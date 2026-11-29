@@ -1,0 +1,251 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { Config } from './config.ts';
+
+const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const EXE = process.platform === 'win32' ? '.exe' : '';
+
+/** Configured path, then a copy in ./bin (handy for portable Windows installs), then PATH. */
+export function resolveBinary(configured: string, name: 'ffmpeg' | 'ffprobe'): string {
+  if (configured) return configured;
+  const bundled = path.join(APP_ROOT, 'bin', name + EXE);
+  if (fs.existsSync(bundled)) return bundled;
+  return name;
+}
+
+export interface RunResult {
+  code: number | null;
+  stdout: Buffer;
+  stderr: string;
+}
+
+export function run(bin: string, args: string[], opts: { timeoutMs?: number } = {}): Promise<RunResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const out: Buffer[] = [];
+    let err = '';
+    let timer: NodeJS.Timeout | undefined;
+    if (opts.timeoutMs) timer = setTimeout(() => child.kill('SIGKILL'), opts.timeoutMs);
+    child.stdout.on('data', (d: Buffer) => out.push(d));
+    child.stderr.on('data', (d: Buffer) => {
+      err += d.toString();
+      if (err.length > 20000) err = err.slice(-20000);
+    });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout: Buffer.concat(out), stderr: err });
+    });
+  });
+}
+
+export interface ProbeStream {
+  index: number;
+  codec_type: 'video' | 'audio' | 'subtitle' | 'attachment' | 'data';
+  codec_name?: string;
+  profile?: string;
+  width?: number;
+  height?: number;
+  pix_fmt?: string;
+  channels?: number;
+  channel_layout?: string;
+  bit_rate?: string;
+  disposition?: Record<string, number>;
+  tags?: Record<string, string>;
+}
+
+export interface ProbeResult {
+  format: { format_name?: string; duration?: string; bit_rate?: string; tags?: Record<string, string> };
+  streams: ProbeStream[];
+}
+
+export class FFmpeg {
+  ffmpeg: string;
+  ffprobe: string;
+  private cfg: () => Config;
+
+  constructor(cfg: () => Config) {
+    this.cfg = cfg;
+    this.ffmpeg = resolveBinary(cfg().ffmpegPath, 'ffmpeg');
+    this.ffprobe = resolveBinary(cfg().ffprobePath, 'ffprobe');
+  }
+
+  refreshPaths() {
+    this.ffmpeg = resolveBinary(this.cfg().ffmpegPath, 'ffmpeg');
+    this.ffprobe = resolveBinary(this.cfg().ffprobePath, 'ffprobe');
+  }
+
+  async version(): Promise<{ ffmpeg: string | null; ffprobe: string | null }> {
+    const first = async (bin: string) => {
+      try {
+        const r = await run(bin, ['-hide_banner', '-version'], { timeoutMs: 10000 });
+        return r.stdout.toString().split('\n')[0]?.trim() || null;
+      } catch {
+        return null;
+      }
+    };
+    return { ffmpeg: await first(this.ffmpeg), ffprobe: await first(this.ffprobe) };
+  }
+
+  async probe(file: string): Promise<ProbeResult> {
+    const r = await run(
+      this.ffprobe,
+      ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file],
+      { timeoutMs: 60000 },
+    );
+    if (r.code !== 0) throw new Error(`ffprobe failed (${r.code}): ${r.stderr.trim().split('\n').pop()}`);
+    return JSON.parse(r.stdout.toString()) as ProbeResult;
+  }
+
+  /**
+   * Time of the video keyframe at or before `t`. When the video is copied rather than re-encoded,
+   * ffmpeg can only start there, so the player needs this to keep its clock accurate.
+   */
+  async keyframeAtOrBefore(file: string, t: number): Promise<number> {
+    if (t <= 0) return 0;
+    const r = await run(
+      this.ffprobe,
+      ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time,flags:format=start_time',
+        '-read_intervals', `${t.toFixed(3)}%+#1`, '-of', 'json', file],
+      { timeoutMs: 20000 },
+    );
+    if (r.code !== 0) return t;
+    try {
+      const j = JSON.parse(r.stdout.toString());
+      const pts = Number(j.packets?.[0]?.pts_time);
+      const base = Number(j.format?.start_time) || 0;
+      if (!Number.isFinite(pts)) return t;
+      const k = pts - base;
+      return k >= 0 && k <= t + 0.05 ? k : t;
+    } catch {
+      return t;
+    }
+  }
+
+  /** Grab a single frame as a JPEG. */
+  async thumbnail(file: string, atSeconds: number, out: string, width = 640): Promise<void> {
+    const tmp = out + '.tmp.jpg';
+    const r = await run(
+      this.ffmpeg,
+      [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-ss', String(Math.max(0, atSeconds)), '-i', file,
+        '-frames:v', '1', '-vf', `scale=${width}:-2`, '-q:v', '4', tmp,
+      ],
+      { timeoutMs: 60000 },
+    );
+    if (r.code !== 0 || !fs.existsSync(tmp)) {
+      fs.rmSync(tmp, { force: true });
+      throw new Error(`thumbnail failed: ${r.stderr.trim().split('\n').pop()}`);
+    }
+    fs.renameSync(tmp, out);
+  }
+
+  /** Convert an embedded text track (by absolute stream index) or a subtitle file to WebVTT. */
+  async toWebVtt(input: string, streamIndex: number | null, out: string): Promise<void> {
+    const tmp = out + '.tmp';
+    const args = ['-hide_banner', '-loglevel', 'error', '-y', '-i', input];
+    if (streamIndex !== null) args.push('-map', `0:${streamIndex}`);
+    args.push('-f', 'webvtt', tmp);
+    const r = await run(this.ffmpeg, args, { timeoutMs: 10 * 60000 });
+    if (r.code !== 0 || !fs.existsSync(tmp)) {
+      fs.rmSync(tmp, { force: true });
+      throw new Error(`subtitle conversion failed: ${r.stderr.trim().split('\n').pop()}`);
+    }
+    fs.renameSync(tmp, out);
+  }
+
+  spawnStream(args: string[]): ChildProcess {
+    return spawn(this.ffmpeg, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  }
+}
+
+export const TEXT_SUB_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text', 'microdvd', 'subviewer']);
+export const BITMAP_SUB_CODECS = new Set(['hdmv_pgs_subtitle', 'dvd_subtitle', 'dvb_subtitle', 'xsub', 'pgssub']);
+
+export interface TranscodeRequest {
+  input: string;
+  start: number;
+  /** Absolute ffprobe stream index of the audio track, or null for none/default. */
+  audioStream: number | null;
+  /** Absolute ffprobe stream index of a bitmap subtitle to burn in. */
+  burnSubtitle: number | null;
+  copyVideo: boolean;
+  copyAudio: boolean;
+  maxHeight: number;
+  /** Target video bitrate in kbit/s when encoding. */
+  videoKbps: number;
+  hevcTag: boolean;
+}
+
+/**
+ * ffmpeg arguments that write fragmented MP4 to stdout. Fragmented MP4 needs no seekable output,
+ * so the browser can start playing as soon as the first fragment arrives.
+ */
+export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[] {
+  const args = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
+  const encodeVideo = !req.copyVideo;
+  const hw = encodeVideo ? cfg.hwAccel : 'none';
+
+  if (hw === 'vaapi') args.push('-vaapi_device', cfg.vaapiDevice);
+  if (req.start > 0) args.push('-ss', req.start.toFixed(3));
+  args.push('-i', req.input);
+
+  // Scale down only, keep aspect, keep even dimensions.
+  const scale = `scale=-2:'min(${req.maxHeight},ih)'`;
+  if (encodeVideo) {
+    let chain = req.burnSubtitle !== null ? `[0:v:0][0:${req.burnSubtitle}]overlay` : '[0:v:0]';
+    chain += (req.burnSubtitle !== null ? ',' : '') + scale + ',format=yuv420p';
+    if (hw === 'vaapi') chain += ',format=nv12,hwupload';
+    args.push('-filter_complex', chain + '[v]', '-map', '[v]');
+  } else {
+    args.push('-map', '0:v:0');
+  }
+  if (req.audioStream !== null) args.push('-map', `0:${req.audioStream}`);
+  else args.push('-map', '0:a:0?');
+
+  if (req.copyVideo) {
+    args.push('-c:v', 'copy');
+    if (req.hevcTag) args.push('-tag:v', 'hvc1');
+  } else {
+    const kbps = req.videoKbps;
+    const rate = ['-b:v', `${kbps}k`, '-maxrate', `${Math.round(kbps * 1.5)}k`, '-bufsize', `${kbps * 2}k`];
+    switch (hw) {
+      case 'nvenc':
+        args.push('-c:v', 'h264_nvenc', '-preset', 'p4', '-profile:v', 'high', ...rate);
+        break;
+      case 'qsv':
+        args.push('-c:v', 'h264_qsv', '-preset', 'veryfast', '-profile:v', 'high', ...rate);
+        break;
+      case 'vaapi':
+        args.push('-c:v', 'h264_vaapi', '-profile:v', 'high', ...rate);
+        break;
+      case 'amf':
+        args.push('-c:v', 'h264_amf', '-quality', 'speed', '-profile:v', 'high', ...rate);
+        break;
+      case 'videotoolbox':
+        args.push('-c:v', 'h264_videotoolbox', '-profile:v', 'high', ...rate);
+        break;
+      default:
+        args.push('-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'high', '-crf', '21', ...rate);
+    }
+    // Keyframe every ~2s keeps fragments small so playback starts quickly.
+    args.push('-g', '48', '-keyint_min', '24');
+  }
+
+  if (req.copyAudio) args.push('-c:a', 'copy');
+  else args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2');
+
+  args.push(
+    '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
+    '-avoid_negative_ts', 'make_zero',
+    '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+    '-f', 'mp4', 'pipe:1',
+  );
+  return args;
+}
