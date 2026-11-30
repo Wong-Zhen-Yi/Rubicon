@@ -1,4 +1,5 @@
 import { ApiError, api, fill, clock, episodeCode, h, icon, languageName, resolutionLabel, runtime, bytes, toast } from './lib.js';
+import { openPairDialog } from './pair.js';
 import { playerView } from './player.js';
 import { settingsView } from './settings.js';
 
@@ -37,8 +38,10 @@ async function render() {
     } catch {}
     cleanup = null;
   }
-  if (!state.me) return;
   const { path, query } = currentRoute();
+  const pairing = pairingCodeIn(path);
+  if (pairing) return redeemPairing(pairing);
+  if (!state.me) return;
   const hit = routes.map(([re, view]) => [path.match(re), view]).find(([m]) => m);
   ensureShell();
   markRail(path);
@@ -70,7 +73,7 @@ async function render() {
 window.addEventListener('hashchange', render);
 window.addEventListener('ovs:signed-out', () => {
   state.me = null;
-  showAuth('login');
+  showPairScreen('This device isn’t paired any more. Pair it again to keep watching.');
 });
 
 // ---------- Shell ----------
@@ -102,10 +105,11 @@ function renderRail() {
       h('a', { href: `#/library/${l.id}`, 'data-path': `/library/${l.id}` }, icon(l.type === 'movies' ? 'film' : 'tv'), l.name, h('span.count', String(l.count))),
     ),
     h('div.spacer'),
-    state.me?.isAdmin
-      ? h('a', { href: '#/settings', 'data-path': '/settings' }, icon('gear'), 'Settings')
-      : h('a', { href: '#/settings/account', 'data-path': '/settings' }, icon('gear'), 'Account'),
-    h('a', { href: '#', onclick: signOut }, icon('out'), `Sign out ${state.me?.username ?? ''}`),
+    // Only the computer running the server can let new devices in.
+    state.me?.local
+      ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); openPairDialog(); } }, icon('qr'), 'Pair a device')
+      : null,
+    h('a', { href: '#/settings', 'data-path': '/settings' }, icon('gear'), 'Settings'),
   );
   markRail(currentRoute().path);
 }
@@ -119,59 +123,77 @@ function markRail(path) {
   }
 }
 
-async function signOut(e) {
-  e.preventDefault();
-  await api('/api/logout', { method: 'POST' }).catch(() => {});
-  state.me = null;
-  showAuth('login');
-}
-
-// ---------- Sign in / first run ----------
-function showAuth(mode) {
+// ---------- Pairing this device ----------
+// There are no accounts. The computer running the server is trusted; any other device is paired once by
+// scanning a QR code shown on that computer, then remembered.
+function showPairScreen(notice = '') {
   if (cleanup) {
     try { cleanup(); } catch {}
     cleanup = null;
   }
-  const error = h('p.error-text', { role: 'alert' });
-  const user = h('input', { type: 'text', name: 'username', autocomplete: 'username', required: true, autofocus: true });
-  const pass = h('input', { type: 'password', name: 'password', autocomplete: mode === 'setup' ? 'new-password' : 'current-password', required: true, minLength: mode === 'setup' ? 6 : undefined });
-  const submit = h('button.btn.primary', { type: 'submit' }, mode === 'setup' ? 'Create account' : 'Sign in');
+  const code = h('input.code-input', { type: 'text', name: 'code', autocomplete: 'one-time-code', autocapitalize: 'characters', spellcheck: false, placeholder: 'ABCD-EFGH', required: true, maxLength: 12 });
+  const error = h('p.error-text', { role: 'alert' }, notice);
+  const submit = h('button.btn.primary', { type: 'submit' }, 'Pair this device');
   const form = h('form.form', {
     async onsubmit(e) {
       e.preventDefault();
       submit.disabled = true;
       error.textContent = '';
       try {
-        const res = await api(mode === 'setup' ? '/api/setup' : '/api/login', { method: 'POST', body: { username: user.value, password: pass.value } });
-        await start(res.user);
-        if (mode === 'setup') go('/settings/libraries');
+        await api('/api/pair/redeem', { method: 'POST', body: { code: code.value } });
+        await start(await api('/api/me'));
       } catch (err) {
         error.textContent = err.message;
         submit.disabled = false;
       }
     },
   },
-    h('label.field', 'Username', user),
-    h('label.field', 'Password', pass),
+    h('label.field', 'Pairing code', code),
     error,
     submit,
   );
   document.title = 'Open Video Stream';
-  fill(app, 
+  fill(app,
     h('div.auth',
       h('div.auth-card',
         h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }),
         h('div', { style: { display: 'grid', gap: '8px' } },
-          h('h1', mode === 'setup' ? 'Set up your server' : 'Sign in'),
-          h('p', mode === 'setup'
-            ? 'Create the administrator account. You can add more people from Settings later.'
-            : 'Sign in to watch your library.'),
+          h('h1', 'Pair this device'),
+          h('p', 'There are no accounts or passwords. To watch here, pair this device with the computer running Open Video Stream.'),
+        ),
+        h('ol.pair-steps',
+          h('li', 'On that computer, choose ', h('strong', 'Pair a device'), ' in the Open Video Stream window (click its tray icon) or on its web page.'),
+          h('li', 'Scan the QR code with this device’s camera, or type the code here.'),
         ),
         form,
       ),
     ),
   );
-  user.focus();
+  code.focus();
+}
+
+function pairingCodeIn(path) {
+  return path.match(/^\/pair\/([0-9A-Za-z-]{6,16})$/)?.[1] ?? null;
+}
+
+/** Arriving from a scanned QR code. */
+let redeeming = false;
+async function redeemPairing(code) {
+  if (redeeming) return;
+  redeeming = true;
+  // The code works once; keep it out of the address bar and history.
+  history.replaceState(null, '', location.pathname + location.search + '#/');
+  document.title = 'Open Video Stream';
+  fill(app, h('div.auth', h('div.auth-card', h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }), h('h1', 'Pairing…'))));
+  try {
+    await api('/api/pair/redeem', { method: 'POST', body: { code } });
+    await start(await api('/api/me'));
+    toast('This device is paired');
+  } catch (err) {
+    showPairScreen(err.message);
+  } finally {
+    redeeming = false;
+  }
 }
 
 async function start(me) {
@@ -182,14 +204,14 @@ async function start(me) {
 }
 
 async function boot() {
+  const pairing = pairingCodeIn(currentRoute().path);
+  if (pairing) return redeemPairing(pairing);
   try {
-    const { needsSetup } = await api('/api/setup');
-    if (needsSetup) return showAuth('setup');
     const me = await api('/api/me').catch((err) => {
       if (err.status === 401) return null;
       throw err;
     });
-    if (!me) return showAuth('login');
+    if (!me) return showPairScreen();
     await start(me);
   } catch (err) {
     fill(app, h('div.auth', h('div.auth-card', h('h1', 'Cannot reach the server'), h('p', err.message), h('button.btn', { onclick: boot }, 'Try again'))));
@@ -258,9 +280,7 @@ async function homeView() {
 
   if (!state.libraries.length) {
     el.append(
-      state.me.isAdmin
-        ? emptyState('Add your first library', 'Point the server at a folder of movies or TV shows and it will index them.', h('a.btn.primary', { href: '#/settings/libraries' }, 'Add a library'))
-        : emptyState('Nothing to watch yet', 'An administrator needs to add a library before anything shows up here.'),
+      emptyState('Add your first library', 'Point the server at a folder of movies or TV shows and it will index them.', h('a.btn.primary', { href: '#/settings/libraries' }, 'Add a library')),
     );
     return { el };
   }
@@ -273,7 +293,7 @@ async function homeView() {
     el.append(shelf(`Recently added to ${r.library.name}`, `#/library/${r.library.id}?sort=added`, cards));
   }
   if (el.children.length === 1) {
-    el.append(emptyState('Your libraries are empty', 'Scanning may still be running. Check Settings → Libraries for progress.', state.me.isAdmin ? h('a.btn', { href: '#/settings/libraries' }, 'Open libraries') : null));
+    el.append(emptyState('Your libraries are empty', 'Scanning may still be running. Check Settings → Libraries for progress.', h('a.btn', { href: '#/settings/libraries' }, 'Open libraries')));
   }
   return { el };
 }
@@ -305,7 +325,7 @@ async function libraryView({ params, query }) {
     h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', filter, sorter)),
     all.length
       ? grid
-      : emptyState('This library is empty', lib.lastScanAt ? 'No videos were found in its folders.' : 'The first scan has not finished yet.', state.me.isAdmin ? h('a.btn', { href: '#/settings/libraries' }, 'Check library folders') : null),
+      : emptyState('This library is empty', lib.lastScanAt ? 'No videos were found in its folders.' : 'The first scan has not finished yet.', h('a.btn', { href: '#/settings/libraries' }, 'Check library folders')),
   );
   return { el };
 }

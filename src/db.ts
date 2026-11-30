@@ -124,6 +124,9 @@ export function openDb(file: string): DatabaseSync {
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
+  // Sessions are paired devices; older databases lack the device name.
+  const sessionCols = db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[];
+  if (!sessionCols.some((c) => c.name === 'device')) db.exec('ALTER TABLE sessions ADD COLUMN device TEXT');
   return db;
 }
 

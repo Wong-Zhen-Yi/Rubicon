@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
@@ -12,7 +13,23 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ovs-test-'));
 const media = path.join(tmp, 'media');
 let app: Awaited<ReturnType<typeof startServer>>;
 let base = '';
-let adminCookie = '';
+let deviceCookie = '';
+const CONTROL = 'test-control-token';
+const TRAY = { Authorization: `Bearer ${CONTROL}` };
+const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
+
+/** fetch() won't set Host or forwarding headers, which decide whether a request counts as this computer. */
+function withHost(method: string, p: string, host: string, headers: Record<string, string> = {}): Promise<{ status: number; body: any }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(base + p, { method, headers: { Host: host, 'X-Requested-With': 'test', ...headers } }, (res) => {
+      let data = '';
+      res.on('data', (c) => (data += c));
+      res.on('end', () => resolve({ status: res.statusCode!, body: JSON.parse(data) }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
 
 function ffmpeg(args: string[]) {
   const r = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', ...args]);
@@ -46,7 +63,7 @@ before(async () => {
     '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'ac3', path.join(showDir, 'Sample.Show.S01E01.Pilot.mkv')]);
   ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=24', '-f', 'lavfi', '-i', 'sine', '-t', '6',
     '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', path.join(showDir, 'Sample.Show.S01E02.mkv')]);
-  app = await startServer({ dataDir: path.join(tmp, 'data'), port: 0, host: '127.0.0.1', quiet: true });
+  app = await startServer({ dataDir: path.join(tmp, 'data'), port: 0, host: '127.0.0.1', quiet: true, controlToken: CONTROL });
   base = `http://127.0.0.1:${app.port}`;
 });
 
@@ -55,40 +72,47 @@ after(async () => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-test('full flow: setup, libraries, browsing, playback, progress', { skip: !hasFfmpeg && 'ffmpeg not installed' }, async (t) => {
-  await t.test('first run needs setup and blocks everything else', async () => {
-    assert.deepEqual(await (await call('/api/setup')).json(), { needsSetup: true });
-    assert.equal((await call('/api/libraries')).status, 401);
-    const bad = await call('/api/setup', { method: 'POST', body: { username: 'admin', password: '123' } });
-    assert.equal(bad.status, 400);
+test('full flow: pairing, libraries, browsing, playback, progress', { skip: !hasFfmpeg && 'ffmpeg not installed' }, async (t) => {
+  await t.test('this computer is trusted without pairing', async () => {
+    assert.deepEqual(await (await call('/api/me')).json(), { local: true, device: null });
+    assert.equal((await call('/api/libraries')).status, 200);
+    // Opened through a domain name, it could be DNS rebinding from a web page, so it isn't trusted.
+    assert.equal((await withHost('GET', '/api/me', 'evil.example:8420')).status, 401);
+    assert.equal((await withHost('GET', '/api/me', '127.0.0.1:8420', { 'X-Forwarded-For': '203.0.113.9' })).status, 401, 'proxied requests are not local');
   });
 
-  await t.test('setup creates an admin and a session cookie', async () => {
-    const res = await call('/api/setup', { method: 'POST', body: { username: 'admin', password: 'secret123' } });
-    assert.equal(res.status, 200);
-    adminCookie = res.headers.get('set-cookie')!.split(';')[0];
-    const me = await (await call('/api/me', { cookie: adminCookie })).json();
-    assert.equal(me.isAdmin, true);
-    assert.equal((await call('/api/setup', { method: 'POST', body: { username: 'x', password: 'secret123' } })).status, 409);
+  await t.test('other devices need pairing, and only this computer can pair them', async () => {
+    app.store.update({ trustLocal: false }); // From here on, requests behave like they come from another device.
+    assert.equal((await call('/api/libraries')).status, 401);
+    assert.equal((await call('/api/me')).status, 401);
+    assert.equal((await call('/api/pair', { method: 'POST' })).status, 401);
+    const p = await (await call('/api/control/pair', { method: 'POST', headers: TRAY })).json();
+    const redeem = await call('/api/pair/redeem', { method: 'POST', body: { code: p.code }, headers: { 'User-Agent': IPHONE } });
+    assert.equal(redeem.status, 200);
+    deviceCookie = redeem.headers.get('set-cookie')!.split(';')[0];
+    const me = await (await call('/api/me', { cookie: deviceCookie })).json();
+    assert.equal(me.local, false);
+    assert.equal(me.device.name, 'Safari on iPhone');
+    assert.equal((await call('/api/pair', { method: 'POST', cookie: deviceCookie })).status, 403, 'paired devices cannot pair others');
   });
 
   await t.test('writes with a cookie require the X-Requested-With header', async () => {
-    const res = await fetch(base + '/api/scan', { method: 'POST', headers: { Cookie: adminCookie } });
+    const res = await fetch(base + '/api/scan', { method: 'POST', headers: { Cookie: deviceCookie } });
     assert.equal(res.status, 403);
   });
 
   await t.test('library folders are validated', async () => {
-    const res = await call('/api/libraries', { method: 'POST', cookie: adminCookie, body: { name: 'X', type: 'movies', paths: [path.join(tmp, 'missing')] } });
+    const res = await call('/api/libraries', { method: 'POST', cookie: deviceCookie, body: { name: 'X', type: 'movies', paths: [path.join(tmp, 'missing')] } });
     assert.equal(res.status, 400);
   });
 
   await t.test('adding libraries scans them', async () => {
     for (const [name, type, dir] of [['Movies', 'movies', 'Movies'], ['Shows', 'shows', 'Shows']]) {
-      const res = await call('/api/libraries', { method: 'POST', cookie: adminCookie, body: { name, type, paths: [path.join(media, dir)] } });
+      const res = await call('/api/libraries', { method: 'POST', cookie: deviceCookie, body: { name, type, paths: [path.join(media, dir)] } });
       assert.equal(res.status, 200);
     }
     await app.scanner.idle();
-    const libs = await (await call('/api/libraries', { cookie: adminCookie })).json();
+    const libs = await (await call('/api/libraries', { cookie: deviceCookie })).json();
     assert.deepEqual(libs.map((l: any) => [l.name, l.count]), [['Movies', 1], ['Shows', 1]]);
     assert.deepEqual(app.scanner.status.errors, []);
   });
@@ -96,22 +120,22 @@ test('full flow: setup, libraries, browsing, playback, progress', { skip: !hasFf
   let movieId = 0;
   let ep1 = 0;
   await t.test('browse movies and series', async () => {
-    const movies = await (await call('/api/libraries/1', { cookie: adminCookie })).json();
+    const movies = await (await call('/api/libraries/1', { cookie: deviceCookie })).json();
     assert.equal(movies.items[0].title, 'Sample Movie');
     assert.equal(movies.items[0].year, 2020);
     movieId = movies.items[0].id;
-    const shows = await (await call('/api/libraries/2', { cookie: adminCookie })).json();
-    const series = await (await call(`/api/series/${shows.series[0].id}`, { cookie: adminCookie })).json();
+    const shows = await (await call('/api/libraries/2', { cookie: deviceCookie })).json();
+    const series = await (await call(`/api/series/${shows.series[0].id}`, { cookie: deviceCookie })).json();
     assert.equal(series.series.title, 'Sample Show');
     assert.deepEqual(series.episodes.map((e: any) => [e.season, e.episode, e.title]), [[1, 1, 'Pilot'], [1, 2, 'Episode 2']]);
     ep1 = series.episodes[0].id;
-    const item = await (await call(`/api/items/${ep1}`, { cookie: adminCookie })).json();
+    const item = await (await call(`/api/items/${ep1}`, { cookie: deviceCookie })).json();
     assert.equal(item.next.episode, 2);
     assert.equal(item.media.audio[0].codec, 'ac3');
   });
 
   await t.test('direct play supports byte ranges', async () => {
-    const res = await call(`/api/items/${movieId}/direct`, { cookie: adminCookie, headers: { Range: 'bytes=0-99' } });
+    const res = await call(`/api/items/${movieId}/direct`, { cookie: deviceCookie, headers: { Range: 'bytes=0-99' } });
     assert.equal(res.status, 206);
     assert.equal((await res.arrayBuffer()).byteLength, 100);
     assert.match(res.headers.get('content-range')!, /^bytes 0-99\/\d+$/);
@@ -119,9 +143,9 @@ test('full flow: setup, libraries, browsing, playback, progress', { skip: !hasFf
 
   await t.test('playback plan picks direct play or conversion', async () => {
     const caps = 'vc=h264&ac=aac,mp3&containers=mp4';
-    const direct = await (await call(`/api/items/${movieId}/plan?${caps}`, { cookie: adminCookie })).json();
+    const direct = await (await call(`/api/items/${movieId}/plan?${caps}`, { cookie: deviceCookie })).json();
     assert.equal(direct.mode, 'direct');
-    const mkv = await (await call(`/api/items/${ep1}/plan?${caps}&start=3`, { cookie: adminCookie })).json();
+    const mkv = await (await call(`/api/items/${ep1}/plan?${caps}&start=3`, { cookie: deviceCookie })).json();
     assert.equal(mkv.mode, 'transcode');
     assert.equal(mkv.copyVideo, true);
     assert.equal(mkv.copyAudio, false); // AC3 is converted to AAC
@@ -129,19 +153,19 @@ test('full flow: setup, libraries, browsing, playback, progress', { skip: !hasFf
   });
 
   await t.test('conversion streams fragmented MP4', async () => {
-    const res = await call(`/api/items/${ep1}/transcode?vc=h264&ac=aac&start=1`, { cookie: adminCookie });
+    const res = await call(`/api/items/${ep1}/transcode?vc=h264&ac=aac&start=1`, { cookie: deviceCookie });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-type'), 'video/mp4');
     const buf = Buffer.from(await res.arrayBuffer());
     assert.equal(buf.subarray(4, 8).toString(), 'ftyp');
     assert.ok(buf.length > 10_000);
-    const encoded = await call(`/api/items/${ep1}/transcode?vc=none&maxHeight=144`, { cookie: adminCookie });
+    const encoded = await call(`/api/items/${ep1}/transcode?vc=none&maxHeight=144`, { cookie: deviceCookie });
     assert.equal(encoded.headers.get('x-transcode-video'), 'encode');
     await encoded.arrayBuffer();
   });
 
   await t.test('subtitles are served as WebVTT', async () => {
-    const res = await call(`/api/items/${movieId}/subtitles/x0.vtt`, { cookie: adminCookie });
+    const res = await call(`/api/items/${movieId}/subtitles/x0.vtt`, { cookie: deviceCookie });
     assert.equal(res.status, 200);
     const text = await res.text();
     assert.match(text, /^WEBVTT/);
@@ -149,41 +173,97 @@ test('full flow: setup, libraries, browsing, playback, progress', { skip: !hasFf
   });
 
   await t.test('thumbnails are generated', async () => {
-    const res = await call(`/api/items/${ep1}/image`, { cookie: adminCookie });
+    const res = await call(`/api/items/${ep1}/image`, { cookie: deviceCookie });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-type'), 'image/jpeg');
   });
 
   await t.test('progress, continue watching and watched state', async () => {
-    let r = await (await call(`/api/items/${ep1}/progress`, { method: 'POST', cookie: adminCookie, body: { position: 2 } })).json();
+    let r = await (await call(`/api/items/${ep1}/progress`, { method: 'POST', cookie: deviceCookie, body: { position: 2 } })).json();
     assert.deepEqual(r, { watched: false, position: 2 });
-    let home = await (await call('/api/home', { cookie: adminCookie })).json();
+    let home = await (await call('/api/home', { cookie: deviceCookie })).json();
     assert.deepEqual(home.continueWatching.map((x: any) => x.id), [ep1]);
-    r = await (await call(`/api/items/${ep1}/progress`, { method: 'POST', cookie: adminCookie, body: { position: 5.9 } })).json();
+    r = await (await call(`/api/items/${ep1}/progress`, { method: 'POST', cookie: deviceCookie, body: { position: 5.9 } })).json();
     assert.equal(r.watched, true);
-    home = await (await call('/api/home', { cookie: adminCookie })).json();
+    home = await (await call('/api/home', { cookie: deviceCookie })).json();
     assert.equal(home.continueWatching.length, 0);
     assert.equal(home.nextUp[0].episode, 2);
   });
 
-  await t.test('regular users can watch but not administer', async () => {
-    assert.equal((await call('/api/users', { method: 'POST', cookie: adminCookie, body: { username: 'kid', password: 'secret123' } })).status, 200);
-    const login = await call('/api/login', { method: 'POST', body: { username: 'kid', password: 'secret123' } });
-    const cookie = login.headers.get('set-cookie')!.split(';')[0];
-    assert.equal((await call('/api/libraries/1', { cookie })).status, 200);
-    assert.equal((await call('/api/settings', { cookie })).status, 403);
-    assert.equal((await call('/api/fs', { cookie })).status, 403);
-    // Progress is per person.
-    const home = await (await call('/api/home', { cookie })).json();
-    assert.equal(home.nextUp.length, 0);
-    assert.equal((await call('/api/login', { method: 'POST', body: { username: 'kid', password: 'wrong' } })).status, 401);
+  await t.test('paired devices can be listed and removed', async () => {
+    const p = await (await call('/api/control/pair', { method: 'POST', headers: TRAY })).json();
+    const tv = (await call('/api/pair/redeem', { method: 'POST', body: { code: p.code } })).headers.get('set-cookie')!.split(';')[0];
+    const devices = await (await call('/api/devices', { cookie: deviceCookie })).json();
+    assert.deepEqual(devices.map((d: any) => [d.name, d.current]).sort(), [['A device', false], ['Safari on iPhone', true]]);
+    // Watch history is shared by every device.
+    assert.equal((await (await call('/api/home', { cookie: tv })).json()).nextUp[0].episode, 2);
+    const other = devices.find((d: any) => !d.current);
+    assert.equal((await call(`/api/devices/${other.id}`, { method: 'DELETE', cookie: deviceCookie })).status, 200);
+    assert.equal((await call('/api/home', { cookie: tv })).status, 401);
+    assert.equal((await call(`/api/devices/${other.id}`, { method: 'DELETE', cookie: deviceCookie })).status, 404);
+  });
+
+  await t.test('pairing codes work once, and pairing again replaces the old entry', async () => {
+    app.store.update({ trustLocal: true });
+    // Opened on this computer by IP address: that address is offered first in the QR code.
+    const { status, body: p } = await withHost('POST', '/api/pair', '192.168.50.5:8420');
+    assert.equal(status, 200);
+    assert.match(p.code, /^[2-9A-HJKMNP-TV-Z]{4}-[2-9A-HJKMNP-TV-Z]{4}$/);
+    assert.ok(p.expiresIn > 250);
+    assert.equal(p.links[0].url, `http://192.168.50.5:8420/#/pair/${p.code.replace('-', '')}`);
+    assert.match(p.links[0].svg, /^<svg /);
+    assert.equal(p.links.length, 1, 'the server listens on 127.0.0.1 only, so no network addresses are offered');
+    assert.equal((await (await call(`/api/pair/${p.code}`)).json()).status, 'waiting');
+
+    // Typed codes work in any case, without the dash.
+    const before = (await (await call('/api/devices')).json()).length;
+    const redeem = await call('/api/pair/redeem', { method: 'POST', cookie: deviceCookie, body: { code: p.code.replace('-', '').toLowerCase() }, headers: { 'User-Agent': IPHONE } });
+    assert.equal(redeem.status, 200);
+    assert.equal((await (await call('/api/devices')).json()).length, before + 1, 'from this computer, the cookie is not looked at');
+    deviceCookie = redeem.headers.get('set-cookie')!.split(';')[0];
+    assert.deepEqual(await (await call(`/api/pair/${p.code}`)).json(), { status: 'paired', device: 'Safari on iPhone' });
+    assert.equal((await call('/api/pair/redeem', { method: 'POST', body: { code: p.code } })).status, 400, 'codes work once');
+    assert.equal((await call('/api/pair/redeem', { method: 'POST', body: { code: 'ZZZZ-ZZZZ' } })).status, 400);
+
+    // Cancelled codes stop working.
+    const c = await (await call('/api/pair', { method: 'POST' })).json();
+    await call(`/api/pair/${c.code}`, { method: 'DELETE' });
+    assert.equal((await call('/api/pair/redeem', { method: 'POST', body: { code: c.code } })).status, 400);
+
+    // From another device, pairing again replaces that device's old entry instead of adding one.
+    app.store.update({ trustLocal: false });
+    const again = await (await call('/api/control/pair', { method: 'POST', headers: TRAY })).json();
+    const count = (await (await call('/api/devices', { cookie: deviceCookie })).json()).length;
+    const replaced = await call('/api/pair/redeem', { method: 'POST', cookie: deviceCookie, body: { code: again.code }, headers: { 'User-Agent': IPHONE } });
+    assert.equal((await call('/api/me', { cookie: deviceCookie })).status, 401, 'the old entry is gone');
+    deviceCookie = replaced.headers.get('set-cookie')!.split(';')[0];
+    assert.equal((await (await call('/api/devices', { cookie: deviceCookie })).json()).length, count);
+    app.store.update({ trustLocal: true });
+  });
+
+  await t.test('the tray app needs its control token', async () => {
+    assert.equal((await call('/api/control/pair', { method: 'POST' })).status, 401);
+    assert.equal((await call('/api/control/pair', { method: 'POST', headers: { Authorization: 'Bearer wrong' } })).status, 401);
+    assert.equal((await call('/api/control/pair', { method: 'POST', cookie: deviceCookie })).status, 401, 'devices cannot use control routes');
+    const p = await (await call('/api/control/pair', { method: 'POST', headers: TRAY })).json();
+    assert.equal((await (await call(`/api/control/pair/${p.code}`, { headers: TRAY })).json()).status, 'waiting');
+    await call(`/api/control/pair/${p.code}`, { method: 'DELETE', headers: TRAY });
+    assert.equal((await (await call(`/api/control/pair/${p.code}`, { headers: TRAY })).json()).status, 'expired');
+  });
+
+  await t.test('a device can forget itself', async () => {
+    app.store.update({ trustLocal: false });
+    const res = await call('/api/devices/forget', { method: 'POST', cookie: deviceCookie });
+    assert.match(res.headers.get('set-cookie')!, /Max-Age=0/);
+    assert.equal((await call('/api/me', { cookie: deviceCookie })).status, 401);
+    app.store.update({ trustLocal: true });
   });
 
   await t.test('removed files leave the library on rescan', async () => {
     fs.rmSync(path.join(media, 'Shows', 'Sample Show', 'Season 1', 'Sample.Show.S01E02.mkv'));
-    await call('/api/scan', { method: 'POST', cookie: adminCookie });
+    await call('/api/scan', { method: 'POST', cookie: deviceCookie });
     await app.scanner.idle();
-    const shows = await (await call('/api/libraries/2', { cookie: adminCookie })).json();
+    const shows = await (await call('/api/libraries/2', { cookie: deviceCookie })).json();
     assert.equal(shows.series[0].episodes, 1);
   });
 });

@@ -1,0 +1,406 @@
+// "Pair a device" window: shows a QR code that lets a phone, tablet or TV watch. There are no accounts.
+// Talks to the server's /api/control routes with the control token the tray app gave the server at start.
+// C# 5 only (see TrayApp.cs).
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Net;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+namespace OpenVideoStream
+{
+    /// <summary>JSON over HTTP to /api/control/*, off the UI thread, with results delivered back on it.</summary>
+    sealed class ControlClient
+    {
+        readonly string baseUrl;
+        readonly string token;
+        readonly Control owner;
+
+        public ControlClient(string baseUrl, string token, Control owner)
+        {
+            this.baseUrl = baseUrl.TrimEnd('/');
+            this.token = token;
+            this.owner = owner;
+        }
+
+        public void Send(string method, string path, object body, Action<object> ok, Action<string> fail)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                object result = null;
+                string error = null;
+                try
+                {
+                    var req = (HttpWebRequest)WebRequest.Create(baseUrl + path);
+                    req.Method = method;
+                    req.Proxy = null;
+                    req.Timeout = 10000;
+                    req.Accept = "application/json";
+                    req.Headers[HttpRequestHeader.Authorization] = "Bearer " + token;
+                    if (body == null && method == "POST")
+                    {
+                        req.ContentLength = 0;
+                    }
+                    else if (body != null)
+                    {
+                        byte[] bytes = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(body));
+                        req.ContentType = "application/json";
+                        req.ContentLength = bytes.Length;
+                        using (Stream s = req.GetRequestStream()) s.Write(bytes, 0, bytes.Length);
+                    }
+                    using (WebResponse resp = req.GetResponse())
+                        result = Parse(resp);
+                }
+                catch (WebException ex)
+                {
+                    error = ErrorText(ex);
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                }
+                if (owner.IsDisposed) return;
+                try
+                {
+                    owner.BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (owner.IsDisposed) return;
+                        if (error != null) { if (fail != null) fail(error); }
+                        else if (ok != null) ok(result);
+                    });
+                }
+                catch (InvalidOperationException) { }
+            });
+        }
+
+        static object Parse(WebResponse resp)
+        {
+            using (var reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                string text = reader.ReadToEnd();
+                return text.Length == 0 ? null : new JavaScriptSerializer().DeserializeObject(text);
+            }
+        }
+
+        static string ErrorText(WebException ex)
+        {
+            if (ex.Response == null) return "Couldn't reach the server: " + ex.Message;
+            try
+            {
+                var data = Parse(ex.Response) as Dictionary<string, object>;
+                object message;
+                if (data != null && data.TryGetValue("error", out message) && message is string) return (string)message;
+            }
+            catch (Exception) { }
+            finally
+            {
+                ex.Response.Close();
+            }
+            return ex.Message;
+        }
+    }
+
+    sealed class PairForm : Form
+    {
+        static readonly Color Gold = Color.FromArgb(0x9a, 0x67, 0x00);
+        static readonly Color Ok = Color.FromArgb(0x1f, 0x8a, 0x4c);
+        static readonly Color Bad = Color.FromArgb(0xc4, 0x2b, 0x1c);
+
+        readonly ControlClient client;
+        readonly ComboBox addressBox = new ComboBox();
+        readonly Label addressLabel = new Label();
+        readonly Label manualLabel = new Label();
+        readonly Label codeLabel = new Label();
+        readonly Label statusLabel = new Label();
+        readonly PictureBox qrBox = new PictureBox();
+        readonly Button newCodeButton = new Button();
+        readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+
+        object[] links;
+        string[] rows;
+        string code;          // The code on screen while it can still be used; null otherwise.
+        DateTime expiresAt;
+        bool requesting;
+        int pollIn;
+
+        public PairForm(string baseUrl, string token, Icon icon)
+        {
+            client = new ControlClient(baseUrl, token, this);
+            SuspendLayout();
+            Text = "Pair a device";
+            Icon = icon;
+            Font = new Font("Segoe UI", 9f);
+            AutoScaleDimensions = new SizeF(96f, 96f);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            ClientSize = new Size(660, 420);
+
+            var root = new TableLayoutPanel();
+            root.Dock = DockStyle.Fill;
+            root.ColumnCount = 2;
+            root.RowCount = 3;
+            root.Padding = new Padding(18, 14, 18, 16);
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            var intro = new FlowLayoutPanel();
+            intro.FlowDirection = FlowDirection.TopDown;
+            intro.WrapContents = false;
+            intro.AutoSize = true;
+            intro.Margin = new Padding(0, 0, 0, 14);
+            var title = new Label();
+            title.Text = "Pair a device";
+            title.AutoSize = true;
+            title.Font = new Font("Segoe UI Semibold", 14f);
+            title.Margin = Padding.Empty;
+            var blurb = new Label();
+            blurb.Text = "Point a phone or tablet camera at the code to let it watch. No account or password needed. Each code works once.";
+            blurb.AutoSize = true;
+            blurb.MaximumSize = new Size(620, 0);
+            blurb.ForeColor = SystemColors.GrayText;
+            blurb.Margin = new Padding(0, 4, 0, 0);
+            intro.Controls.Add(title);
+            intro.Controls.Add(blurb);
+
+            qrBox.Size = new Size(272, 272);
+            qrBox.SizeMode = PictureBoxSizeMode.CenterImage;
+            qrBox.BackColor = Color.White;
+            qrBox.Margin = new Padding(0, 0, 20, 0);
+
+            var side = new FlowLayoutPanel();
+            side.FlowDirection = FlowDirection.TopDown;
+            side.WrapContents = false;
+            side.Dock = DockStyle.Fill;
+            side.Margin = Padding.Empty;
+            addressLabel.Text = "Address the device will open";
+            addressLabel.AutoSize = true;
+            addressLabel.Margin = Padding.Empty;
+            addressBox.DropDownStyle = ComboBoxStyle.DropDownList;
+            addressBox.Width = 320;
+            addressBox.Margin = new Padding(0, 4, 0, 12);
+            addressBox.SelectedIndexChanged += delegate { ShowLink(); };
+            manualLabel.AutoSize = true;
+            manualLabel.MaximumSize = new Size(330, 0);
+            manualLabel.ForeColor = SystemColors.GrayText;
+            manualLabel.Margin = new Padding(0, 4, 0, 4);
+            codeLabel.AutoSize = true;
+            codeLabel.Font = new Font("Consolas", 22f, FontStyle.Bold);
+            codeLabel.ForeColor = Gold;
+            codeLabel.Margin = new Padding(0, 0, 0, 10);
+            statusLabel.AutoSize = true;
+            statusLabel.MaximumSize = new Size(330, 0);
+            statusLabel.Margin = Padding.Empty;
+            side.Controls.Add(addressLabel);
+            side.Controls.Add(addressBox);
+            side.Controls.Add(manualLabel);
+            side.Controls.Add(codeLabel);
+            side.Controls.Add(statusLabel);
+
+            var buttons = new FlowLayoutPanel();
+            buttons.FlowDirection = FlowDirection.RightToLeft;
+            buttons.AutoSize = true;
+            buttons.Dock = DockStyle.Fill;
+            buttons.Margin = new Padding(0, 14, 0, 0);
+            var closeButton = new Button();
+            closeButton.Text = "Close";
+            closeButton.MinimumSize = new Size(100, 32);
+            closeButton.AutoSize = true;
+            closeButton.Margin = Padding.Empty;
+            closeButton.Click += delegate { Close(); };
+            newCodeButton.Text = "New code";
+            newCodeButton.MinimumSize = new Size(100, 32);
+            newCodeButton.AutoSize = true;
+            newCodeButton.Margin = new Padding(0, 0, 8, 0);
+            newCodeButton.Click += delegate { NewCode(); };
+            buttons.Controls.Add(closeButton);
+            buttons.Controls.Add(newCodeButton);
+            CancelButton = closeButton;
+
+            root.Controls.Add(intro, 0, 0);
+            root.SetColumnSpan(intro, 2);
+            root.Controls.Add(qrBox, 0, 1);
+            root.Controls.Add(side, 1, 1);
+            root.Controls.Add(buttons, 0, 2);
+            root.SetColumnSpan(buttons, 2);
+            Controls.Add(root);
+
+            timer.Interval = 1000;
+            timer.Tick += delegate { Tick(); };
+            SetAddressVisible(false);
+            ResumeLayout(true);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            NewCode();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            timer.Stop();
+            CancelCode();
+            base.OnFormClosed(e);
+        }
+
+        void NewCode()
+        {
+            if (requesting) return;
+            CancelCode();
+            timer.Stop();
+            requesting = true;
+            newCodeButton.Enabled = false;
+            client.Send("POST", "/api/control/pair", null, delegate(object result)
+            {
+                requesting = false;
+                newCodeButton.Enabled = true;
+                if (IsDisposed) return;
+                var p = (Dictionary<string, object>)result;
+                links = (object[])p["links"];
+                if (links.Length == 0)
+                {
+                    ClearQr();
+                    SetAddressVisible(false);
+                    SetStatus("Other devices can't reach the server: it only accepts connections from this computer. " +
+                        "Set \"host\" to \"0.0.0.0\" in config.json in the data folder, then restart the server.", Bad);
+                    return;
+                }
+                code = (string)p["code"];
+                expiresAt = DateTime.UtcNow.AddSeconds(Convert.ToDouble(p["expiresIn"]));
+                codeLabel.Text = code;
+                codeLabel.ForeColor = Gold;
+                newCodeButton.Text = "New code";
+
+                int keep = addressBox.SelectedIndex;
+                addressBox.BeginUpdate();
+                addressBox.Items.Clear();
+                foreach (object o in links)
+                {
+                    var link = (Dictionary<string, object>)o;
+                    addressBox.Items.Add((string)link["label"] + ": " + Origin((string)link["url"]));
+                }
+                addressBox.EndUpdate();
+                SetAddressVisible(links.Length > 1);
+                addressBox.SelectedIndex = keep >= 0 && keep < links.Length ? keep : 0;
+                ShowLink();
+                pollIn = 2;
+                Tick();
+                timer.Start();
+            }, delegate(string error)
+            {
+                requesting = false;
+                newCodeButton.Enabled = true;
+                SetStatus(error, Bad);
+            });
+        }
+
+        void ShowLink()
+        {
+            if (links == null || addressBox.SelectedIndex < 0 || addressBox.SelectedIndex >= links.Length) return;
+            var link = (Dictionary<string, object>)links[addressBox.SelectedIndex];
+            rows = Array.ConvertAll((object[])link["rows"], delegate(object o) { return (string)o; });
+            DrawQr(code == null);
+            manualLabel.Text = "Can't scan it? Open " + Origin((string)link["url"]) + " on the device and enter this code:";
+        }
+
+        void Tick()
+        {
+            if (code == null) return;
+            int left = (int)Math.Ceiling((expiresAt - DateTime.UtcNow).TotalSeconds);
+            if (left <= 0)
+            {
+                code = null; // Expired on the server; nothing to cancel.
+                NewCode();   // Keep a usable code on screen while the window is open.
+                return;
+            }
+            SetStatus("Waiting for a device to scan… The code changes in " + (left / 60) + ":" + (left % 60).ToString("00") + ".",
+                SystemColors.GrayText);
+            if (--pollIn > 0) return;
+            pollIn = 2;
+            string polled = code;
+            client.Send("GET", "/api/control/pair/" + polled, null, delegate(object result)
+            {
+                var s = result as Dictionary<string, object>;
+                if (s == null || polled != code || (string)s["status"] != "paired") return;
+                code = null;
+                timer.Stop();
+                DrawQr(true);
+                codeLabel.ForeColor = SystemColors.GrayText;
+                object device;
+                s.TryGetValue("device", out device);
+                SetStatus("✓ Paired " + (device as string ?? "a device") + ". It can watch now.", Ok);
+                newCodeButton.Text = "Pair another device";
+            }, null);
+        }
+
+        void CancelCode()
+        {
+            if (code == null) return;
+            client.Send("DELETE", "/api/control/pair/" + code, null, null, null);
+            code = null;
+        }
+
+        void DrawQr(bool faded)
+        {
+            if (rows == null) return;
+            const int quiet = 4;
+            int n = rows.Length;
+            int total = n + quiet * 2;
+            int scale = Math.Max(1, Math.Min(qrBox.ClientSize.Width, qrBox.ClientSize.Height) / total);
+            var bmp = new Bitmap(total * scale, total * scale);
+            using (Graphics g = Graphics.FromImage(bmp))
+            using (var brush = new SolidBrush(faded ? Color.FromArgb(0xe4, 0xe4, 0xe4) : Color.Black))
+            {
+                g.Clear(Color.White);
+                for (int y = 0; y < n; y++)
+                {
+                    for (int x = 0; x < n; x++)
+                    {
+                        if (rows[y][x] == '1') g.FillRectangle(brush, (x + quiet) * scale, (y + quiet) * scale, scale, scale);
+                    }
+                }
+            }
+            Image old = qrBox.Image;
+            qrBox.Image = bmp;
+            if (old != null) old.Dispose();
+        }
+
+        void ClearQr()
+        {
+            rows = null;
+            Image old = qrBox.Image;
+            qrBox.Image = null;
+            if (old != null) old.Dispose();
+            codeLabel.Text = "";
+            manualLabel.Text = "";
+        }
+
+        void SetAddressVisible(bool visible)
+        {
+            addressLabel.Visible = visible;
+            addressBox.Visible = visible;
+        }
+
+        void SetStatus(string text, Color color)
+        {
+            statusLabel.Text = text;
+            statusLabel.ForeColor = color;
+        }
+
+        static string Origin(string url)
+        {
+            int i = url.IndexOf("/#/", StringComparison.Ordinal);
+            return i < 0 ? url : url.Substring(0, i);
+        }
+    }
+}

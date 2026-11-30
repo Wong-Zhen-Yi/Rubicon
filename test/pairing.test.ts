@@ -1,0 +1,61 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { deviceName, formatCode, normalize, Pairing } from '../src/pairing.ts';
+import { qrEncode, qrRows } from '../src/qr.ts';
+
+test('QR codes pick the smallest version that fits', () => {
+  assert.equal(qrEncode('hi').length, 21); // Version 1
+  assert.equal(qrEncode('http://192.168.1.6:8420/#/pair/ABCDEFGH').length, 29); // 39 bytes: version 3
+  assert.equal(qrEncode('x'.repeat(2331)).length, 177); // Version 40, the largest
+  assert.throws(() => qrEncode('x'.repeat(2332)), /too long/);
+});
+
+test('QR codes have finder patterns, timing lines and the dark module', () => {
+  const rows = qrRows('http://example.test/');
+  const n = rows.length;
+  for (const [x, y] of [[0, 0], [n - 7, 0], [0, n - 7]]) {
+    assert.equal(rows[y].slice(x, x + 7), '1111111');
+    assert.equal(rows[y + 1].slice(x, x + 7), '1000001');
+    assert.equal(rows[y + 2].slice(x, x + 7), '1011101');
+  }
+  for (let i = 8; i < n - 8; i++) {
+    assert.equal(rows[6][i], i % 2 === 0 ? '1' : '0');
+    assert.equal(rows[i][6], i % 2 === 0 ? '1' : '0');
+  }
+  assert.equal(rows[n - 8][8], '1');
+});
+
+test('pairing codes work once and only before they expire', (t) => {
+  const p = new Pairing();
+  const a = p.create();
+  assert.match(a.code, /^[2-9A-HJKMNP-TV-Z]{8}$/);
+  assert.equal(p.redeem(formatCode(a.code).toLowerCase(), undefined), 'A device');
+  assert.throws(() => p.redeem(a.code, undefined), /expired or was already used/);
+  assert.ok(p.find(a.code)!.pairedAt);
+
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const b = p.create();
+  t.mock.timers.tick(5 * 60_000 + 1);
+  assert.throws(() => p.redeem(b.code, undefined), /expired/);
+});
+
+test('at most ten unused codes are kept', () => {
+  const p = new Pairing();
+  const codes = Array.from({ length: 11 }, () => p.create().code);
+  assert.equal(p.find(codes[0]), null);
+  assert.ok(p.find(codes[10]));
+});
+
+test('wrong codes are rate limited', () => {
+  const p = new Pairing();
+  for (let i = 0; i < 30; i++) assert.throws(() => p.redeem('WRONGCODE', undefined), /expired/);
+  const good = p.create();
+  assert.throws(() => p.redeem(good.code, undefined), /Too many/);
+});
+
+test('codes are normalised and devices named', () => {
+  assert.equal(normalize(' abcd-efgh '), 'ABCDEFGH');
+  assert.equal(deviceName('Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36'), 'Chrome on Android');
+  assert.equal(deviceName('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Edg/131.0'), 'Edge on Windows');
+  assert.equal(deviceName(undefined), 'A device');
+});

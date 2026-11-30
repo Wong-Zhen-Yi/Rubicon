@@ -6,8 +6,8 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 - **Plays files as they are when the browser can**, and converts them with ffmpeg on the fly when it can't (MKV, HEVC, 10-bit, AC3/DTS audio, and so on)
 - **Hardware conversion** with NVIDIA NVENC, Intel Quick Sync, VAAPI, AMD AMF or Apple VideoToolbox
 - **Audio track switching, subtitles** (embedded or `.srt`/`.ass`/`.vtt` files next to the video), and burned-in picture subtitles (PGS/VobSub)
-- **Resume, continue watching, next up**, and watched state, kept separately for each person
-- **Multiple accounts** with administrator and regular roles
+- **Resume, continue watching, next up**, and watched state, shared across your devices: start on the TV, finish on your phone
+- **No accounts or passwords.** The computer running the server is trusted; other devices get in by scanning a QR code shown on it
 - **No dependencies beyond Node.js and ffmpeg.** Nothing to `npm install`; the database is SQLite, built into Node.
 
 ## Requirements
@@ -21,8 +21,11 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 
 1. Install Node.js 24+ from nodejs.org.
 2. Get ffmpeg (for example the "release essentials" build from gyan.dev). Either add its `bin` folder to your PATH, or copy `ffmpeg.exe` and `ffprobe.exe` into this project's `bin` folder.
-3. Double-click `start.cmd`. Allow Node.js through Windows Firewall when asked if you want other devices to connect.
-4. Open <http://localhost:8420>.
+3. Double-click `tray\build.cmd` once. It builds `OpenVideoStream.exe` in this folder with the C# compiler built into Windows, so there's nothing else to install.
+4. Run `OpenVideoStream.exe`. It starts the server and opens a control window (see [Windows tray app](#windows-tray-app)). Allow Node.js through Windows Firewall when asked if you want other devices to connect.
+5. Open <http://localhost:8420>.
+
+To run the server in a console window instead, double-click `start.cmd`.
 
 ### Linux
 
@@ -34,7 +37,25 @@ sudo apt install ffmpeg        # or dnf/pacman/etc.
 
 Then open <http://localhost:8420>, or `http://<server-ip>:8420` from another device.
 
-On first visit you create the administrator account, then add a library from **Settings → Libraries**. The folder picker browses the server's disks (drive letters on Windows).
+On the computer running the server there's nothing to set up: open the page and add a library from **Settings → Libraries**. The folder picker browses the server's disks (drive letters on Windows). Other devices need pairing first (below).
+
+## Pairing devices
+
+There are no accounts or passwords. Who can watch is decided like this:
+
+- **The computer running the server** is always trusted when you open the page there as `localhost` or by one of its IP addresses.
+- **Every other device** (phone, tablet, TV, another computer) has to be paired once, and is then remembered.
+
+To pair a device:
+
+1. On the computer running the server, choose **Pair a device**: in the tray app's window or tray menu on Windows, or in the sidebar of the web page.
+2. Point the device's camera at the QR code and open the link. That's it.
+
+Devices that can't scan can open the server address and type the 8-character code shown under the QR code. Each code works once and changes every 5 minutes; the window keeps a fresh one on screen and shows when a device has used it. The code links to this computer's local network address; if it has several (Wi-Fi and Tailscale, say), choose the one the device can reach.
+
+**Settings → Devices** lists paired devices and removes them. A device that goes unused for 90 days is forgotten and has to be paired again. Everyone shares one watch history.
+
+Pairing needs the server to accept connections from other devices (`host` set to `0.0.0.0`, the default). Codes are kept in memory, so restarting the server cancels any that are unused. Paired devices have the same access as the server computer, including settings, so only pair devices you trust.
 
 ## Organising your files
 
@@ -84,6 +105,7 @@ The data folder also holds the database (`library.db`) and cached thumbnails and
 | `vaapiDevice` | `/dev/dri/renderD128` | VAAPI render node (Linux). |
 | `maxTranscodes` | `4` | Most streams converting at once. |
 | `scanIntervalMinutes` | `60` | Automatic rescan interval. `0` turns it off. |
+| `trustLocal` | `true` | Trust browsers on this computer without pairing. Set to `false` if a reverse proxy on this computer forwards outside requests to the server, or everyone coming through it would be trusted. |
 
 Environment variables override the file: `OVS_DATA_DIR`, `OVS_HOST`, `OVS_PORT`, `OVS_FFMPEG`, `OVS_FFPROBE`.
 
@@ -99,7 +121,21 @@ sudo systemctl enable --now open-video-stream
 
 For VAAPI or Quick Sync, the service user needs access to `/dev/dri` (the unit adds the `video` and `render` groups).
 
-**Windows:** the simplest option is Task Scheduler: create a task that runs at log on (or at startup, "run whether user is logged on or not") with program `node`, arguments `src\main.ts`, and "Start in" set to this folder. To run it as a proper Windows service, wrap the same command with [NSSM](https://nssm.cc) or [WinSW](https://github.com/winsw/winsw).
+**Windows:** use the tray app below and tick **Start with Windows**. To run the server before anyone signs in, wrap `node src\main.ts` (started in this folder) as a Windows service with [NSSM](https://nssm.cc) or [WinSW](https://github.com/winsw/winsw) instead.
+
+### Windows tray app
+
+`OpenVideoStream.exe` (built by `tray\build.cmd`) runs the server hidden and puts an icon in the notification area. The play triangle is gold while the server runs and grey when it's stopped.
+
+- **Click the icon** for the control window. It shows status, the addresses to open on other devices, Start/Stop/Restart, the data folder, and the live server log.
+- **Right-click the icon** for Open in browser, Pair a device, Start/Stop/Restart, Start with Windows, and Exit.
+- **Pair a device** shows a QR code that lets a phone, tablet or TV watch. The tray app proves it's allowed with a secret it gives the server each time it starts it.
+- **Closing the window** leaves the server running in the tray. **Exit** stops the server cleanly; if it doesn't stop within 8 seconds, it's killed along with any ffmpeg it started.
+- **Start with Windows** adds an entry to Task Manager → Startup apps that starts the app in the tray at sign-in. You can switch it on or off in either place. From a script: `OpenVideoStream.exe --enable-startup` or `--disable-startup`.
+- The log is also written to `server.log` in the data folder.
+- It uses the first Node.js 24+ it finds: `OVS_NODE`, then `C:\Program Files\nodejs`, then PATH.
+
+Keep the exe in the project folder, because it runs `src\main.ts` from there. If you move the folder, run the exe once from its new location and the startup entry follows it. Exit the app before you rebuild it.
 
 ## How playback works
 
@@ -126,8 +162,10 @@ Node runs the TypeScript in `src/` directly (type stripping), so there is no bui
 | `src/api.ts` | JSON API routes |
 | `src/scanner.ts`, `src/parse.ts` | Library scanning and file name parsing |
 | `src/media.ts`, `src/ffmpeg.ts` | Playback decisions, streaming, conversion, subtitles, thumbnails |
-| `src/auth.ts`, `src/db.ts`, `src/config.ts` | Accounts and sessions, SQLite schema, config file |
+| `src/auth.ts`, `src/db.ts`, `src/config.ts` | Paired devices and the shared profile, SQLite schema, config file |
+| `src/pairing.ts`, `src/qr.ts`, `src/network.ts` | One-time pairing codes, the QR encoder, which addresses to offer |
 | `web/` | Browser client: `app.js` (views), `player.js`, `settings.js` |
+| `tray/` | Windows tray app (C# 5 / WinForms, built by `build.ps1` with the in-box `csc.exe`) |
 
 ## Known limitations
 

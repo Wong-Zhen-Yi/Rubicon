@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { now } from './db.ts';
-import { HttpError } from './http.ts';
+
+// There are no accounts to sign in to. The computer running the server is trusted (see main.ts), and every
+// other device is trusted once it has been paired by scanning a QR code. Everyone shares one household
+// profile, so watch history follows you from the TV to your phone.
 
 export interface User {
   id: number;
@@ -9,86 +12,79 @@ export interface User {
   is_admin: number;
 }
 
-const SESSION_TTL = 60 * 60 * 24 * 90; // 90 days since last use
-
-export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16);
-  const key = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 });
-  return `scrypt$${salt.toString('base64')}$${key.toString('base64')}`;
+export interface Device {
+  id: number;
+  name: string;
+  pairedAt: number;
+  lastSeen: number;
 }
 
-export function verifyPassword(password: string, stored: string): boolean {
-  const [scheme, saltB64, keyB64] = stored.split('$');
-  if (scheme !== 'scrypt' || !saltB64 || !keyB64) return false;
-  const expected = Buffer.from(keyB64, 'base64');
-  const actual = crypto.scryptSync(password, Buffer.from(saltB64, 'base64'), expected.length, { N: 16384, r: 8, p: 1 });
-  return crypto.timingSafeEqual(actual, expected);
-}
-
-export function validateCredentials(username: unknown, password: unknown): { username: string; password: string } {
-  if (typeof username !== 'string' || !/^[\w.@-]{1,64}$/.test(username.trim())) {
-    throw new HttpError(400, 'Usernames use letters, numbers, dots, dashes, underscores or @, up to 64 characters.');
-  }
-  if (typeof password !== 'string' || password.length < 6) throw new HttpError(400, 'Passwords need at least 6 characters.');
-  return { username: username.trim(), password };
-}
+const DEVICE_TTL = 60 * 60 * 24 * 90; // A paired device is forgotten after 90 days unused.
 
 export class Auth {
   private db: DatabaseSync;
+  /** The shared profile that owns watch history. Stored as a row in `users` so progress keeps its foreign key. */
+  readonly household: User;
 
   constructor(db: DatabaseSync) {
     this.db = db;
+    this.household = this.ensureHousehold();
   }
 
-  userCount(): number {
-    return (this.db.prepare('SELECT COUNT(*) AS n FROM users').get() as { n: number }).n;
-  }
-
-  createUser(username: string, password: string, isAdmin: boolean): User {
-    const r = this.db
-      .prepare('INSERT INTO users (username, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?)')
-      .run(username, hashPassword(password), isAdmin ? 1 : 0, now());
-    return { id: Number(r.lastInsertRowid), username, is_admin: isAdmin ? 1 : 0 };
-  }
-
-  setPassword(userId: number, password: string) {
-    this.db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(password), userId);
-    this.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
-  }
-
-  login(username: string, password: string): { token: string; user: User } | null {
-    const row = this.db.prepare('SELECT id, username, is_admin, password_hash FROM users WHERE username = ?').get(username) as
-      | (User & { password_hash: string })
+  private ensureHousehold(): User {
+    // Databases from before pairing may have accounts; the first administrator's history becomes the household's.
+    const row = this.db.prepare('SELECT id, username FROM users ORDER BY is_admin DESC, id LIMIT 1').get() as
+      | { id: number; username: string }
       | undefined;
-    // Hash even for unknown users so response time does not reveal which usernames exist.
-    const ok = verifyPassword(password, row?.password_hash ?? DUMMY_HASH);
-    if (!row || !ok) return null;
+    if (row) {
+      this.db.prepare('UPDATE users SET is_admin = 1 WHERE id = ?').run(row.id);
+      return { id: row.id, username: row.username, is_admin: 1 };
+    }
+    // '!' is not a valid password hash, so nothing can ever sign in with it.
+    const r = this.db
+      .prepare("INSERT INTO users (username, password_hash, is_admin, created_at) VALUES ('household', '!', 1, ?)")
+      .run(now());
+    return { id: Number(r.lastInsertRowid), username: 'household', is_admin: 1 };
+  }
+
+  /** Records a newly paired device and returns the token it keeps in its cookie. */
+  pairDevice(name: string): { token: string; device: Device } {
     const token = crypto.randomBytes(32).toString('base64url');
     const t = now();
-    this.db.prepare('INSERT INTO sessions (token, user_id, created_at, last_seen) VALUES (?, ?, ?, ?)').run(token, row.id, t, t);
-    return { token, user: { id: row.id, username: row.username, is_admin: row.is_admin } };
+    const r = this.db
+      .prepare('INSERT INTO sessions (token, user_id, created_at, last_seen, device) VALUES (?, ?, ?, ?, ?)')
+      .run(token, this.household.id, t, t, name);
+    return { token, device: { id: Number(r.lastInsertRowid), name, pairedAt: t, lastSeen: t } };
   }
 
-  logout(token: string) {
-    this.db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
-  }
-
-  userForToken(token: string | undefined): User | null {
+  /** The paired device holding this token, if it is still paired. */
+  deviceForToken(token: string | undefined): Device | null {
     if (!token) return null;
     const row = this.db
-      .prepare(
-        `SELECT u.id, u.username, u.is_admin, s.last_seen FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`,
-      )
-      .get(token) as (User & { last_seen: number }) | undefined;
+      .prepare('SELECT rowid AS id, device, created_at, last_seen FROM sessions WHERE token = ?')
+      .get(token) as { id: number; device: string | null; created_at: number; last_seen: number } | undefined;
     if (!row) return null;
     const t = now();
-    if (t - row.last_seen > SESSION_TTL) {
-      this.logout(token);
+    if (t - row.last_seen > DEVICE_TTL) {
+      this.forget(token);
       return null;
     }
     if (t - row.last_seen > 300) this.db.prepare('UPDATE sessions SET last_seen = ? WHERE token = ?').run(t, token);
-    return { id: row.id, username: row.username, is_admin: row.is_admin };
+    return { id: row.id, name: row.device ?? 'A device', pairedAt: row.created_at, lastSeen: Math.max(row.last_seen, t) };
+  }
+
+  devices(): Device[] {
+    const rows = this.db
+      .prepare('SELECT rowid AS id, device, created_at, last_seen FROM sessions ORDER BY last_seen DESC')
+      .all() as { id: number; device: string | null; created_at: number; last_seen: number }[];
+    return rows.map((r) => ({ id: r.id, name: r.device ?? 'A device', pairedAt: r.created_at, lastSeen: r.last_seen }));
+  }
+
+  removeDevice(id: number): boolean {
+    return Number(this.db.prepare('DELETE FROM sessions WHERE rowid = ?').run(id).changes) > 0;
+  }
+
+  forget(token: string) {
+    this.db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
   }
 }
-
-const DUMMY_HASH = hashPassword(crypto.randomBytes(12).toString('hex'));

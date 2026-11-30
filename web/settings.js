@@ -1,29 +1,25 @@
 import { api, fill, h, icon, toast } from './lib.js';
 import { emptyState, go, refreshLibraries, state } from './app.js';
+import { openPairDialog } from './pair.js';
 
 const TABS = [
-  ['libraries', 'Libraries', true],
-  ['users', 'People', true],
-  ['server', 'Server', true],
-  ['account', 'Your account', false],
+  ['libraries', 'Libraries'],
+  ['devices', 'Devices'],
+  ['server', 'Server'],
 ];
 
 export async function settingsView({ params }) {
-  const admin = state.me.isAdmin;
-  const tab = params[0] ?? (admin ? 'libraries' : 'account');
-  const visible = TABS.filter(([, , adminOnly]) => admin || !adminOnly);
-  if (!visible.some(([k]) => k === tab)) {
-    go(`/settings/${visible[0][0]}`);
+  const tab = params[0] ?? 'libraries';
+  if (!TABS.some(([k]) => k === tab)) {
+    go('/settings/libraries');
     return {};
   }
-  const view = { libraries: librariesTab, users: usersTab, server: serverTab, account: accountTab }[tab];
+  const view = { libraries: librariesTab, devices: devicesTab, server: serverTab }[tab];
   const out = await view();
   const el = h('div',
-    h('div.page-head', h('h1', admin ? 'Settings' : 'Your account')),
-    visible.length > 1
-      ? h('nav.tabs', { 'aria-label': 'Settings sections' },
-          visible.map(([k, label]) => h('a', { href: `#/settings/${k}`, 'aria-current': k === tab ? 'page' : undefined }, label)))
-      : null,
+    h('div.page-head', h('h1', 'Settings')),
+    h('nav.tabs', { 'aria-label': 'Settings sections' },
+      TABS.map(([k, label]) => h('a', { href: `#/settings/${k}`, 'aria-current': k === tab ? 'page' : undefined }, label))),
     out.el,
   );
   return { el, cleanup: out.cleanup };
@@ -230,78 +226,69 @@ function pickFolder(startPath) {
   });
 }
 
-// ---------- People ----------
-async function usersTab() {
+// ---------- Devices ----------
+async function devicesTab() {
   const panel = h('div.panel');
+  const local = state.me.local;
+
   const draw = async () => {
-    const users = await api('/api/users');
-    const uname = h('input', { type: 'text', required: true, autocomplete: 'off' });
-    const pass = h('input', { type: 'password', required: true, minLength: 6, autocomplete: 'new-password' });
-    const isAdmin = h('input', { type: 'checkbox' });
-    const error = h('p.error-text', { role: 'alert' });
-    fill(panel, 
-      h('div.list', users.map((u) =>
-        h('div.list-item',
-          h('div.grow', h('div', { style: { fontWeight: 600 } }, u.username, u.id === state.me.id ? h('span.muted', ' (you)') : null),
-            h('div.muted.small', u.isAdmin ? 'Administrator: can manage libraries, people and server settings' : 'Can watch everything')),
-          h('div.toolbar',
-            h('button.btn.small', {
-              type: 'button',
-              async onclick() {
-                const pw = prompt(`New password for ${u.username} (at least 6 characters)`);
-                if (!pw) return;
-                try {
-                  await api(`/api/users/${u.id}`, { method: 'PUT', body: { password: pw } });
-                  toast(`Password changed for ${u.username}`);
-                } catch (err) { toast(err.message, 'error'); }
-              },
-            }, 'Reset password'),
-            u.id !== state.me.id
-              ? h('button.btn.small', {
-                  type: 'button',
-                  async onclick() {
-                    try {
-                      await api(`/api/users/${u.id}`, { method: 'PUT', body: { isAdmin: !u.isAdmin } });
-                      draw();
-                    } catch (err) { toast(err.message, 'error'); }
-                  },
-                }, u.isAdmin ? 'Remove admin' : 'Make admin')
-              : null,
-            u.id !== state.me.id
-              ? h('button.btn.small.danger', {
-                  type: 'button',
-                  async onclick() {
-                    if (!confirm(`Delete ${u.username}? Their watch history is deleted too.`)) return;
-                    try {
-                      await api(`/api/users/${u.id}`, { method: 'DELETE' });
-                      draw();
-                    } catch (err) { toast(err.message, 'error'); }
-                  },
-                }, 'Delete')
-              : null,
-          ),
-        ))),
-      h('form.form', {
-        async onsubmit(e) {
-          e.preventDefault();
-          error.textContent = '';
-          try {
-            await api('/api/users', { method: 'POST', body: { username: uname.value, password: pass.value, isAdmin: isAdmin.checked } });
-            toast(`Added ${uname.value}`);
-            draw();
-          } catch (err) { error.textContent = err.message; }
-        },
-      },
-        h('h2', 'Add a person'),
-        h('div.form-row', h('label.field', 'Username', uname), h('label.field', 'Password', pass)),
-        h('label.check', isAdmin, 'Make them an administrator'),
-        error,
-        h('div', h('button.btn.primary', { type: 'submit' }, 'Add person')),
+    const devices = await api('/api/devices');
+    fill(panel,
+      h('div.form-row', { style: { justifyContent: 'space-between' } },
+        h('p.muted', { style: { margin: 0, flex: '1 1 300px' } }, local
+          ? 'This computer runs the server, so it never needs pairing. Phones, tablets, TVs and other computers get in by scanning a QR code shown here.'
+          : 'Devices that can watch on this server. New devices are paired from the computer running it.'),
+        local
+          ? h('div.toolbar', { style: { flex: '0 0 auto' } },
+              h('button.btn.primary', { type: 'button', onclick: () => openPairDialog(draw) }, icon('qr'), 'Pair a device'))
+          : null,
       ),
+      devices.length
+        ? h('div.list', devices.map((d) =>
+            h('div.list-item',
+              h('div', { style: { color: 'var(--dim)' } }, icon(/iPhone|iPad|Android/.test(d.name) ? 'phone' : 'laptop')),
+              h('div.grow',
+                h('div', { style: { fontWeight: 600 } }, d.name, d.current ? h('span.tag', 'This device') : null),
+                h('div.muted.small', `Paired ${new Date(d.pairedAt * 1000).toLocaleDateString()}, last used ${ago(d.lastSeen)}`),
+              ),
+              h('div.toolbar',
+                h('button.btn.small.danger', { type: 'button', onclick: () => remove(d) }, d.current ? 'Unpair this device' : 'Remove'),
+              ),
+            )))
+        : emptyState('No paired devices yet', local ? 'Choose Pair a device, then point a phone or tablet camera at the code.' : null),
     );
   };
+
+  const remove = async (d) => {
+    const question = d.current
+      ? 'Unpair this device? To watch here again, you’ll need to scan a new code on the computer running the server.'
+      : `Remove “${d.name}”? It will need to be paired again before it can watch.`;
+    if (!confirm(question)) return;
+    try {
+      if (d.current) {
+        await api('/api/devices/forget', { method: 'POST' });
+        window.dispatchEvent(new CustomEvent('ovs:signed-out'));
+        return;
+      }
+      await api(`/api/devices/${d.id}`, { method: 'DELETE' });
+      toast(`Removed ${d.name}`);
+      draw();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+
   await draw();
   return { el: panel };
+}
+
+const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+function ago(sec) {
+  const s = Math.max(0, Date.now() / 1000 - sec);
+  if (s < 60) return 'just now';
+  if (s < 3600) return relative.format(-Math.round(s / 60), 'minute');
+  if (s < 86400) return relative.format(-Math.round(s / 3600), 'hour');
+  return relative.format(-Math.round(s / 86400), 'day');
 }
 
 // ---------- Server ----------
@@ -376,32 +363,3 @@ const HW_LABELS = {
   amf: 'AMD graphics (AMF, Windows)',
   videotoolbox: 'Apple VideoToolbox (macOS)',
 };
-
-// ---------- Account ----------
-async function accountTab() {
-  const current = h('input', { type: 'password', required: true, autocomplete: 'current-password' });
-  const next = h('input', { type: 'password', required: true, minLength: 6, autocomplete: 'new-password' });
-  const error = h('p.error-text', { role: 'alert' });
-  const el = h('div.panel',
-    h('form.form', {
-      style: { maxWidth: '420px' },
-      async onsubmit(e) {
-        e.preventDefault();
-        error.textContent = '';
-        try {
-          await api('/api/me/password', { method: 'POST', body: { current: current.value, password: next.value } });
-          toast('Password changed. Sign in again.');
-          window.dispatchEvent(new CustomEvent('ovs:signed-out'));
-        } catch (err) { error.textContent = err.message; }
-      },
-    },
-      h('h2', 'Change password'),
-      h('p.muted', { style: { margin: 0 } }, `Signed in as ${state.me.username}. Changing your password signs you out everywhere.`),
-      h('label.field', 'Current password', current),
-      h('label.field', 'New password', next),
-      error,
-      h('div', h('button.btn.primary', { type: 'submit' }, 'Change password')),
-    ),
-  );
-  return { el };
-}

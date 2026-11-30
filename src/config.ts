@@ -16,6 +16,11 @@ export interface Config {
   maxTranscodes: number;
   /** Minutes between automatic library scans. 0 disables them. */
   scanIntervalMinutes: number;
+  /**
+   * Trust browsers on this computer (localhost or its own IP addresses) without pairing. Turn it off if a
+   * reverse proxy on the same computer forwards requests from elsewhere.
+   */
+  trustLocal: boolean;
 }
 
 export const HW_ACCELS: HwAccel[] = ['none', 'nvenc', 'qsv', 'vaapi', 'amf', 'videotoolbox'];
@@ -29,6 +34,7 @@ const DEFAULTS: Config = {
   vaapiDevice: '/dev/dri/renderD128',
   maxTranscodes: 4,
   scanIntervalMinutes: 60,
+  trustLocal: true,
 };
 
 /** Per-OS application data folder: %APPDATA%\OpenVideoStream on Windows, XDG data dir elsewhere. */
@@ -103,6 +109,7 @@ function sanitize(c: Config): Config {
   if (!HW_ACCELS.includes(out.hwAccel)) out.hwAccel = 'none';
   out.port = clampInt(out.port, 1, 65535, DEFAULTS.port);
   out.maxTranscodes = clampInt(out.maxTranscodes, 1, 64, DEFAULTS.maxTranscodes);
+  out.trustLocal = typeof out.trustLocal === 'boolean' ? out.trustLocal : DEFAULTS.trustLocal;
   out.scanIntervalMinutes = clampInt(out.scanIntervalMinutes, 0, 7 * 24 * 60, DEFAULTS.scanIntervalMinutes);
   for (const k of ['host', 'ffmpegPath', 'ffprobePath', 'vaapiDevice'] as const) {
     out[k] = typeof out[k] === 'string' ? out[k] : DEFAULTS[k];

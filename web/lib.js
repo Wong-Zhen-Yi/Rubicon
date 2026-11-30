@@ -20,7 +20,7 @@ export async function api(path, { method = 'GET', body, keepalive } = {}) {
     data = await res.json();
   } catch {}
   if (!res.ok) {
-    if (res.status === 401 && !path.startsWith('/api/login') && !path.startsWith('/api/me/password')) {
+    if (res.status === 401 && path !== '/api/me' && !path.startsWith('/api/pair/redeem')) {
       window.dispatchEvent(new CustomEvent('ovs:signed-out'));
     }
     throw new ApiError(res.status, data?.error ?? `Request failed (${res.status}).`);
@@ -89,6 +89,9 @@ const ICONS = {
   next: 'M5 4l10 8-10 8zM19 4v16',
   plus: 'M12 5v14M5 12h14',
   refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7',
+  qr: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 14h2M14 18v2h2M18 18h2v2',
+  phone: 'M8 2h8a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zM11 18h2',
+  laptop: 'M5 5h14v10H5zM2 19h20',
 };
 
 export function icon(name) {

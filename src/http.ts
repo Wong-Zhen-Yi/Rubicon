@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
-import type { User } from './auth.ts';
+import type { Device, User } from './auth.ts';
 
 export class HttpError extends Error {
   status: number;
@@ -16,7 +16,12 @@ export interface Ctx {
   res: ServerResponse;
   params: Record<string, string>;
   query: URLSearchParams;
+  /** The shared household profile when the request is allowed in; null otherwise. */
   user: User | null;
+  /** The request comes from the computer running the server (see trustLocal in config.ts). */
+  local: boolean;
+  /** The paired device making the request, when it isn't the local computer. */
+  device: Device | null;
   token: string | undefined;
   body<T = any>(): Promise<T>;
 }

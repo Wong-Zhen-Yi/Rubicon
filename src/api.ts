@@ -1,17 +1,23 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { validateCredentials, type Auth } from './auth.ts';
+import type { Auth } from './auth.ts';
 import { HW_ACCELS, type Config, type ConfigStore } from './config.ts';
 import { now, type ItemRow, type LibraryRow, type SeriesRow } from './db.ts';
 import type { FFmpeg } from './ffmpeg.ts';
 import { HttpError, type Ctx, type Router } from './http.ts';
 import { mediaInfo, type MediaService } from './media.ts';
+import { isLoopbackHost, networkAddresses } from './network.ts';
+import { formatCode, type Pairing, type PairingCode } from './pairing.ts';
+import { qrRows, qrSvg } from './qr.ts';
 import type { Scanner } from './scanner.ts';
 
 export interface Deps {
   db: DatabaseSync;
   auth: Auth;
+  pairing: Pairing;
+  /** The address the server listens on (config, or the override it was started with). */
+  host: string;
   store: ConfigStore;
   ff: FFmpeg;
   scanner: Scanner;
@@ -20,6 +26,8 @@ export interface Deps {
 }
 
 const SESSION_COOKIE = 'ovs_session';
+// Browsers cap cookies at 400 days; the server forgets a device after 90 days unused (auth.ts).
+const DEVICE_COOKIE_AGE = 60 * 60 * 24 * 400;
 
 type ItemWithProgress = ItemRow & { p_position: number | null; p_watched: number | null; p_updated: number | null; series_title?: string };
 
@@ -49,8 +57,8 @@ function itemSummary(r: ItemWithProgress) {
   };
 }
 
-function libraryOut(l: LibraryRow, admin: boolean) {
-  return { id: l.id, name: l.name, type: l.type, lastScanAt: l.last_scan_at, ...(admin ? { paths: JSON.parse(l.paths) } : {}) };
+function libraryOut(l: LibraryRow) {
+  return { id: l.id, name: l.name, type: l.type, lastScanAt: l.last_scan_at, paths: JSON.parse(l.paths) };
 }
 
 function intParam(ctx: Ctx, key: string): number {
@@ -59,58 +67,106 @@ function intParam(ctx: Ctx, key: string): number {
   return n;
 }
 
-function requireAdmin(ctx: Ctx) {
-  if (!ctx.user?.is_admin) throw new HttpError(403, 'Only administrators can do that.');
-}
-
 function sessionCookie(token: string, maxAge: number) {
   return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
 }
 
 export function registerRoutes(r: Router, d: Deps) {
-  const { db, auth, store, scanner, media } = d;
+  const { db, auth, pairing, store, scanner, media } = d;
 
-  // ---- Setup and sessions (public) -------------------------------------------------------
-  r.get('/api/setup', () => ({ needsSetup: auth.userCount() === 0 }));
+  // ---- Access: this computer is trusted; other devices pair by scanning a QR code ---------
+  r.get('/api/me', (ctx) => ({
+    local: ctx.local,
+    device: ctx.device ? { id: ctx.device.id, name: ctx.device.name } : null,
+  }));
 
-  r.post('/api/setup', async (ctx) => {
-    if (auth.userCount() > 0) throw new HttpError(409, 'Setup is already done. Sign in instead.');
-    const body = await ctx.body();
-    const { username, password } = validateCredentials(body.username, body.password);
-    auth.createUser(username, password, true);
-    return startSession(ctx, username, password);
-  });
-
-  r.post('/api/login', async (ctx) => {
-    const body = await ctx.body();
-    if (typeof body.username !== 'string' || typeof body.password !== 'string') throw new HttpError(400, 'Enter a username and password.');
-    return startSession(ctx, body.username.trim(), body.password);
-  });
-
-  function startSession(ctx: Ctx, username: string, password: string) {
-    const s = auth.login(username, password);
-    if (!s) throw new HttpError(401, 'That username and password do not match.');
-    ctx.res.setHeader('Set-Cookie', sessionCookie(s.token, 60 * 60 * 24 * 90));
-    return { user: { id: s.user.id, username: s.user.username, isAdmin: !!s.user.is_admin }, token: s.token };
+  /** Only the computer running the server (or its tray app) can let new devices in. */
+  function requireLocal(ctx: Ctx) {
+    if (!ctx.local) throw new HttpError(403, 'New devices can only be paired from the computer running Open Video Stream.');
   }
 
-  r.post('/api/logout', (ctx) => {
-    if (ctx.token) auth.logout(ctx.token);
-    ctx.res.setHeader('Set-Cookie', sessionCookie('', 0));
+  /** Starts pairing. The page showing the code polls GET until a device has used it. */
+  r.post('/api/pair', (ctx) => {
+    requireLocal(ctx);
+    return pairingOut(ctx, pairing.create(), 'svg');
+  });
+  r.get('/api/pair/:code', (ctx) => {
+    requireLocal(ctx);
+    return pairingStatus(pairing.find(ctx.params.code));
+  });
+  r.delete('/api/pair/:code', (ctx) => {
+    requireLocal(ctx);
+    pairing.cancel(ctx.params.code);
     return { ok: true };
   });
 
-  r.get('/api/me', (ctx) => ({ id: ctx.user!.id, username: ctx.user!.username, isAdmin: !!ctx.user!.is_admin }));
-
-  r.post('/api/me/password', async (ctx) => {
+  /** Public: a new device sends the code from the QR link (or typed in) and is remembered from then on. */
+  r.post('/api/pair/redeem', async (ctx) => {
     const body = await ctx.body();
-    const row = db.prepare('SELECT username FROM users WHERE id = ?').get(ctx.user!.id) as { username: string };
-    if (!auth.login(row.username, String(body.current ?? ''))) throw new HttpError(400, 'Your current password is not correct.');
-    const { password } = validateCredentials(row.username, body.password);
-    auth.setPassword(ctx.user!.id, password);
+    const name = pairing.redeem(body.code, ctx.req.headers['user-agent']);
+    if (ctx.device && ctx.token) auth.forget(ctx.token); // Pairing again replaces this browser's old entry.
+    const { token, device } = auth.pairDevice(name);
+    ctx.res.setHeader('Set-Cookie', sessionCookie(token, DEVICE_COOKIE_AGE));
+    return { device: { id: device.id, name: device.name }, token };
+  });
+
+  r.get('/api/devices', (ctx) => auth.devices().map((d) => ({ ...d, current: d.id === ctx.device?.id })));
+  r.delete('/api/devices/:id', (ctx) => {
+    if (!auth.removeDevice(intParam(ctx, 'id'))) throw new HttpError(404, 'That device is not paired.');
+    return { ok: true };
+  });
+  /** Unpairs the browser making the request. */
+  r.post('/api/devices/forget', (ctx) => {
+    if (ctx.device && ctx.token) auth.forget(ctx.token);
     ctx.res.setHeader('Set-Cookie', sessionCookie('', 0));
     return { ok: true };
   });
+
+  // The Windows tray app authenticates with a per-run control token (checked in main.ts).
+  r.post('/api/control/pair', (ctx) => pairingOut(ctx, pairing.create(), 'rows'));
+  r.get('/api/control/pair/:code', (ctx) => pairingStatus(pairing.find(ctx.params.code)));
+  r.delete('/api/control/pair/:code', (ctx) => {
+    pairing.cancel(ctx.params.code);
+    return { ok: true };
+  });
+
+  function pairingOut(ctx: Ctx, entry: PairingCode, format: 'svg' | 'rows') {
+    return {
+      code: formatCode(entry.code),
+      expiresIn: Math.round((entry.expiresAt - Date.now()) / 1000),
+      links: pairingOrigins(ctx).map(({ origin, label }) => {
+        const url = `${origin}/#/pair/${entry.code}`;
+        return format === 'svg' ? { label, url, svg: qrSvg(url) } : { label, url, rows: qrRows(url) };
+      }),
+    };
+  }
+
+  function pairingStatus(entry: PairingCode | null) {
+    if (entry?.pairedAt) return { status: 'paired', device: entry.device };
+    if (!entry || entry.expiresAt <= Date.now()) return { status: 'expired' };
+    return { status: 'waiting', expiresIn: Math.round((entry.expiresAt - Date.now()) / 1000) };
+  }
+
+  /** Addresses the new device could open: the one this request came in on (unless it's localhost), then the network. */
+  function pairingOrigins(ctx: Ctx): { origin: string; label: string }[] {
+    const out: { origin: string; label: string }[] = [];
+    const add = (origin: string, label: string) => {
+      if (!out.some((o) => o.origin === origin)) out.push({ origin, label });
+    };
+    const host = ctx.req.headers.host ?? '';
+    if (host && !isLoopbackHost(host.replace(/:\d+$/, ''))) {
+      const proto = ctx.req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+      add(`${proto}://${host}`, 'The address you’re using now');
+    }
+    const port = ctx.req.socket.localPort;
+    const bind = d.host;
+    if (bind === '0.0.0.0' || bind === '::') {
+      for (const a of networkAddresses()) add(`http://${a.address}:${port}`, a.label);
+    } else if (!isLoopbackHost(bind)) {
+      add(`http://${bind}:${port}`, 'This server');
+    }
+    return out;
+  }
 
   // ---- Browsing ---------------------------------------------------------------------------
   r.get('/api/libraries', (ctx) => {
@@ -119,7 +175,7 @@ export function registerRoutes(r: Router, d: Deps) {
       const count = l.type === 'movies'
         ? (db.prepare('SELECT COUNT(*) AS n FROM items WHERE library_id = ?').get(l.id) as { n: number }).n
         : (db.prepare('SELECT COUNT(*) AS n FROM series WHERE library_id = ?').get(l.id) as { n: number }).n;
-      return { ...libraryOut(l, !!ctx.user!.is_admin), count };
+      return { ...libraryOut(l), count };
     });
   });
 
@@ -131,7 +187,7 @@ export function registerRoutes(r: Router, d: Deps) {
     if (lib.type === 'movies') {
       const order = { title: 'i.sort_title', added: 'i.added_at DESC', year: 'i.year DESC, i.sort_title' }[sort] ?? 'i.sort_title';
       const items = db.prepare(`${ITEM_SELECT} WHERE i.library_id = ? ORDER BY ${order}`).all(uid, lib.id) as unknown as ItemWithProgress[];
-      return { library: libraryOut(lib, !!ctx.user!.is_admin), items: items.map(itemSummary) };
+      return { library: libraryOut(lib), items: items.map(itemSummary) };
     }
     const order = { title: 's.sort_title', added: 'last_added DESC', year: 's.year DESC, s.sort_title' }[sort] ?? 's.sort_title';
     const series = db
@@ -143,7 +199,7 @@ export function registerRoutes(r: Router, d: Deps) {
          WHERE s.library_id = ? GROUP BY s.id ORDER BY ${order}`,
       )
       .all(uid, lib.id) as any[];
-    return { library: libraryOut(lib, !!ctx.user!.is_admin), series: series.map(seriesSummary) };
+    return { library: libraryOut(lib), series: series.map(seriesSummary) };
   });
 
   function seriesSummary(s: SeriesRow & { episodes: number; watched: number | null; last_added: number; seasons: number }) {
@@ -201,7 +257,7 @@ export function registerRoutes(r: Router, d: Deps) {
     return {
       ...itemSummary(row),
       fileName: path.basename(row.path),
-      ...(ctx.user!.is_admin ? { path: row.path } : {}),
+      path: row.path,
       media: mediaInfo(row),
       next,
       previous,
@@ -235,7 +291,7 @@ export function registerRoutes(r: Router, d: Deps) {
     const recent = libs.map((l) => {
       if (l.type === 'movies') {
         const items = db.prepare(`${ITEM_SELECT} WHERE i.library_id = ? ORDER BY i.added_at DESC, i.id DESC LIMIT 20`).all(uid, l.id) as unknown as ItemWithProgress[];
-        return { library: libraryOut(l, false), items: items.map(itemSummary) };
+        return { library: libraryOut(l), items: items.map(itemSummary) };
       }
       const series = db
         .prepare(
@@ -246,7 +302,7 @@ export function registerRoutes(r: Router, d: Deps) {
            WHERE s.library_id = ? GROUP BY s.id ORDER BY last_added DESC LIMIT 20`,
         )
         .all(uid, l.id) as any[];
-      return { library: libraryOut(l, false), series: series.map(seriesSummary) };
+      return { library: libraryOut(l), series: series.map(seriesSummary) };
     });
     return { continueWatching: continueRows.map(itemSummary), nextUp, recent };
   });
@@ -330,27 +386,24 @@ export function registerRoutes(r: Router, d: Deps) {
 
   // ---- Administration ---------------------------------------------------------------------
   r.post('/api/libraries', async (ctx) => {
-    requireAdmin(ctx);
     const { name, type, paths } = validateLibrary(await ctx.body());
     const res = db.prepare('INSERT INTO libraries (name, type, paths, created_at) VALUES (?, ?, ?, ?)').run(name, type, JSON.stringify(paths), now());
     const id = Number(res.lastInsertRowid);
     scanner.enqueue([id]);
-    return libraryOut(db.prepare('SELECT * FROM libraries WHERE id = ?').get(id) as unknown as LibraryRow, true);
+    return libraryOut(db.prepare('SELECT * FROM libraries WHERE id = ?').get(id) as unknown as LibraryRow);
   });
 
   r.put('/api/libraries/:id', async (ctx) => {
-    requireAdmin(ctx);
     const id = intParam(ctx, 'id');
     const lib = db.prepare('SELECT * FROM libraries WHERE id = ?').get(id) as LibraryRow | undefined;
     if (!lib) throw new HttpError(404, 'Library not found.');
     const { name, paths } = validateLibrary({ ...(await ctx.body()), type: lib.type });
     db.prepare('UPDATE libraries SET name = ?, paths = ? WHERE id = ?').run(name, JSON.stringify(paths), id);
     scanner.enqueue([id]);
-    return libraryOut(db.prepare('SELECT * FROM libraries WHERE id = ?').get(id) as unknown as LibraryRow, true);
+    return libraryOut(db.prepare('SELECT * FROM libraries WHERE id = ?').get(id) as unknown as LibraryRow);
   });
 
   r.delete('/api/libraries/:id', (ctx) => {
-    requireAdmin(ctx);
     const id = intParam(ctx, 'id');
     if (scanner.status.running && scanner.status.libraryId === id) throw new HttpError(409, 'This library is being scanned. Delete it when the scan finishes.');
     db.prepare('DELETE FROM libraries WHERE id = ?').run(id);
@@ -358,68 +411,18 @@ export function registerRoutes(r: Router, d: Deps) {
   });
 
   r.post('/api/libraries/:id/scan', (ctx) => {
-    requireAdmin(ctx);
     scanner.enqueue([intParam(ctx, 'id')]);
     return scanner.status;
   });
 
   r.post('/api/scan', (ctx) => {
-    requireAdmin(ctx);
     scanner.enqueueAll();
     return scanner.status;
   });
 
   r.get('/api/scan', () => scanner.status);
 
-  r.get('/api/users', (ctx) => {
-    requireAdmin(ctx);
-    return (db.prepare('SELECT id, username, is_admin, created_at FROM users ORDER BY username COLLATE NOCASE').all() as any[]).map((u) => ({
-      id: u.id,
-      username: u.username,
-      isAdmin: !!u.is_admin,
-      createdAt: u.created_at,
-    }));
-  });
-
-  r.post('/api/users', async (ctx) => {
-    requireAdmin(ctx);
-    const body = await ctx.body();
-    const { username, password } = validateCredentials(body.username, body.password);
-    if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) throw new HttpError(409, 'That username is taken.');
-    const u = auth.createUser(username, password, !!body.isAdmin);
-    return { id: u.id, username: u.username, isAdmin: !!u.is_admin };
-  });
-
-  r.put('/api/users/:id', async (ctx) => {
-    requireAdmin(ctx);
-    const id = intParam(ctx, 'id');
-    const body = await ctx.body();
-    const u = db.prepare('SELECT id, username, is_admin FROM users WHERE id = ?').get(id) as { id: number; username: string; is_admin: number } | undefined;
-    if (!u) throw new HttpError(404, 'User not found.');
-    if (typeof body.password === 'string' && body.password) auth.setPassword(id, validateCredentials(u.username, body.password).password);
-    if (typeof body.isAdmin === 'boolean') {
-      if (!body.isAdmin && u.is_admin && adminCount() <= 1) throw new HttpError(409, 'There must be at least one administrator.');
-      db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(body.isAdmin ? 1 : 0, id);
-    }
-    return { ok: true };
-  });
-
-  r.delete('/api/users/:id', (ctx) => {
-    requireAdmin(ctx);
-    const id = intParam(ctx, 'id');
-    if (id === ctx.user!.id) throw new HttpError(409, 'You cannot delete your own account while signed in to it.');
-    const u = db.prepare('SELECT is_admin FROM users WHERE id = ?').get(id) as { is_admin: number } | undefined;
-    if (u?.is_admin && adminCount() <= 1) throw new HttpError(409, 'There must be at least one administrator.');
-    db.prepare('DELETE FROM users WHERE id = ?').run(id);
-    return { ok: true };
-  });
-
-  function adminCount() {
-    return (db.prepare('SELECT COUNT(*) AS n FROM users WHERE is_admin = 1').get() as { n: number }).n;
-  }
-
   r.get('/api/settings', async (ctx) => {
-    requireAdmin(ctx);
     return {
       config: store.config,
       configFile: store.file,
@@ -434,7 +437,6 @@ export function registerRoutes(r: Router, d: Deps) {
   });
 
   r.put('/api/settings', async (ctx) => {
-    requireAdmin(ctx);
     const body = await ctx.body();
     const allowed: (keyof Config)[] = ['ffmpegPath', 'ffprobePath', 'hwAccel', 'vaapiDevice', 'maxTranscodes', 'scanIntervalMinutes'];
     const patch: Partial<Config> = {};
@@ -446,7 +448,6 @@ export function registerRoutes(r: Router, d: Deps) {
 
   /** Folder picker for adding libraries. Lists drives on Windows when no path is given. */
   r.get('/api/fs', (ctx) => {
-    requireAdmin(ctx);
     const p = ctx.query.get('path') ?? '';
     if (!p) {
       if (process.platform === 'win32') {

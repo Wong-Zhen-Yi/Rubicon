@@ -1,5 +1,6 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
-import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { registerRoutes } from './api.ts';
@@ -9,16 +10,20 @@ import { openDb } from './db.ts';
 import { FFmpeg } from './ffmpeg.ts';
 import { HttpError, Router, parseCookies, readJson, sendJson, serveStatic, type Ctx } from './http.ts';
 import { MediaService } from './media.ts';
+import { isOwnAddress, networkAddresses } from './network.ts';
+import { Pairing } from './pairing.ts';
 import { Scanner } from './scanner.ts';
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
-const PUBLIC_ROUTES = new Set(['GET /api/setup', 'POST /api/setup', 'POST /api/login']);
+const PUBLIC_ROUTES = new Set(['POST /api/pair/redeem']);
 
 export interface StartOptions {
   dataDir?: string;
   port?: number;
   host?: string;
   quiet?: boolean;
+  /** Secret that unlocks /api/control/* for the Windows tray app. Defaults to OVS_CONTROL_TOKEN. */
+  controlToken?: string;
 }
 
 export async function startServer(opts: StartOptions = {}) {
@@ -27,6 +32,11 @@ export async function startServer(opts: StartOptions = {}) {
   const db = openDb(store.path('library.db'));
   const ff = new FFmpeg(() => store.config);
   const auth = new Auth(db);
+  const pairing = new Pairing();
+  const port = opts.port ?? cfg.port;
+  const host = opts.host ?? cfg.host;
+  const controlToken = opts.controlToken ?? process.env.OVS_CONTROL_TOKEN ?? '';
+  delete process.env.OVS_CONTROL_TOKEN; // Keep it out of ffmpeg's environment.
   const scanner = new Scanner(db, ff);
   const media = new MediaService(db, ff, store);
   const log = opts.quiet ? () => {} : console.log;
@@ -40,7 +50,7 @@ export async function startServer(opts: StartOptions = {}) {
 
   const router = new Router();
   registerRoutes(router, {
-    db, auth, store, ff, scanner, media,
+    db, auth, pairing, store, ff, scanner, media, host,
     onConfigChange: () => {
       ff.refreshPaths();
       scheduleScans();
@@ -62,9 +72,16 @@ export async function startServer(opts: StartOptions = {}) {
       const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1];
       const cookie = parseCookies(req.headers.cookie).ovs_session;
       const token = bearer ?? cookie;
-      const user = auth.userForToken(token);
+      // No accounts: this computer is trusted, and other devices are trusted once paired.
+      const local = isLocalRequest(req, store.config.trustLocal);
+      const device = local ? null : auth.deviceForToken(token);
+      const user = local || device ? auth.household : null;
       const routeKey = `${method} ${url.pathname}`;
-      if (!user && !PUBLIC_ROUTES.has(routeKey)) throw new HttpError(401, 'Sign in to continue.');
+      if (url.pathname.startsWith('/api/control/')) {
+        if (!controlToken || !bearer || !sameSecret(bearer, controlToken)) throw new HttpError(401, 'Control token required.');
+      } else if (!user && !PUBLIC_ROUTES.has(routeKey)) {
+        throw new HttpError(401, 'Pair this device to continue.');
+      }
       // Cookie sessions need a custom header on writes; browsers will not add one cross-site without CORS.
       if (!bearer && method !== 'GET' && method !== 'HEAD' && !req.headers['x-requested-with']) {
         throw new HttpError(403, 'Missing X-Requested-With header.');
@@ -72,7 +89,7 @@ export async function startServer(opts: StartOptions = {}) {
 
       let bodyPromise: Promise<any> | undefined;
       const ctx: Ctx = {
-        req, res, params: match.params, query: url.searchParams, user, token,
+        req, res, params: match.params, query: url.searchParams, user, local, device, token,
         body: () => (bodyPromise ??= readJson(req)),
       };
       const result = await match.handler(ctx);
@@ -86,8 +103,6 @@ export async function startServer(opts: StartOptions = {}) {
     }
   });
 
-  const port = opts.port ?? cfg.port;
-  const host = opts.host ?? cfg.host;
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => resolve());
@@ -106,7 +121,7 @@ export async function startServer(opts: StartOptions = {}) {
   for (const addr of listenAddresses(host)) log(`  Open http://${addr}:${actualPort}`);
 
   scheduleScans();
-  if (auth.userCount() > 0) scanner.enqueueAll();
+  scanner.enqueueAll();
 
   const close = async () => {
     clearInterval(scanTimer);
@@ -120,11 +135,25 @@ export async function startServer(opts: StartOptions = {}) {
 
 function listenAddresses(host: string): string[] {
   if (host !== '0.0.0.0' && host !== '::') return [host];
-  const out = ['localhost'];
-  for (const list of Object.values(os.networkInterfaces())) {
-    for (const a of list ?? []) if (a.family === 'IPv4' && !a.internal) out.push(a.address);
-  }
-  return out;
+  return ['localhost', ...networkAddresses().map((a) => a.address)];
+}
+
+/** Whether a request comes from a browser on this computer, which needs no pairing. */
+function isLocalRequest(req: http.IncomingMessage, trustLocal: boolean): boolean {
+  if (!trustLocal) return false;
+  // A request relayed by a proxy came from somewhere else, even when the proxy itself runs here.
+  if (req.headers['x-forwarded-for'] || req.headers.forwarded || req.headers['x-real-ip']) return false;
+  if (!isOwnAddress(req.socket.remoteAddress ?? '')) return false;
+  // The page must have been opened as localhost or an IP address. A domain name could be DNS rebinding: a web
+  // page whose domain has been pointed at 127.0.0.1 would otherwise count as this computer.
+  const host = (req.headers.host ?? '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
+  return host === 'localhost' || net.isIP(host) !== 0;
+}
+
+function sameSecret(a: string, b: string) {
+  const x = crypto.createHash('sha256').update(a).digest();
+  const y = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(x, y);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -146,4 +175,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  // The Windows tray app runs the server without a console, so it can't send Ctrl+C. It closes stdin instead.
+  if (process.env.OVS_SHUTDOWN_ON_STDIN_CLOSE === '1') {
+    process.stdin.on('end', shutdown);
+    process.stdin.on('close', shutdown);
+    process.stdin.resume();
+  }
 }
