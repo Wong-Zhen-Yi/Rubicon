@@ -6,7 +6,7 @@ The user's media library is private. An agent working on this app never learns w
 
 **Private data lives in:**
 
-- The data folder and everything under it: `config.json` (holds library paths), `library.db`, `cache/` (thumbnails, extracted subtitles) and `server.log`. Its locations are `%APPDATA%\Rubicon` on Windows, `~/.local/share/rubicon` on Linux, `~/Library/Application Support/Rubicon` on macOS, `/var/lib/rubicon` for the systemd service, `./data/`, and wherever `RUBICON_DATA_DIR` points. Before the app was renamed to Rubicon these folders were named `OpenVideoStream` (Windows, macOS) or `open-video-stream` (Linux, systemd), and old ones may still exist.
+- The data folder and everything under it: `config.json` (holds library paths), `library.db`, `cache/` (thumbnails, extracted subtitles), `desktop/` (the Electron window's browser profile, whose cache holds artwork and pages) and `server.log`. Its locations are `%APPDATA%\Rubicon` on Windows, `~/.local/share/rubicon` on Linux, `~/Library/Application Support/Rubicon` on macOS, `/var/lib/rubicon` for the systemd service, `./data/`, and wherever `RUBICON_DATA_DIR` points. Before the app was renamed to Rubicon these folders were named `OpenVideoStream` (Windows, macOS) or `open-video-stream` (Linux, systemd), and old ones may still exist.
 - The user's media folders and disks.
 - The user's running server, which listens on port 8420 by default and is often started by the tray app. Its library, item, series, search, home, image, subtitle, scan and `/api/fs` endpoints all return library contents, and so do its web pages.
 

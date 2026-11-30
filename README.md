@@ -8,7 +8,7 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 - **Audio track switching, subtitles** (embedded or `.srt`/`.ass`/`.vtt` files next to the video), and burned-in picture subtitles (PGS/VobSub)
 - **Resume, continue watching, next up**, and watched state, shared across your devices: start on the TV, finish on your phone
 - **No accounts or passwords.** The computer running the server is trusted; other devices get in by scanning a QR code shown on it
-- **No dependencies beyond Node.js and ffmpeg.** Nothing to `npm install`; the database is SQLite, built into Node.
+- **No dependencies beyond Node.js and ffmpeg.** Nothing to `npm install` for the server; the database is SQLite, built into Node. The optional desktop window uses Electron.
 
 ## Requirements
 
@@ -23,7 +23,7 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 2. Get ffmpeg (for example the "release essentials" build from gyan.dev). Either add its `bin` folder to your PATH, or copy `ffmpeg.exe` and `ffprobe.exe` into this project's `bin` folder.
 3. Double-click `tray\build.cmd` once. It builds `Rubicon.exe` in this folder with the C# compiler built into Windows, so there's nothing else to install.
 4. Run `Rubicon.exe`. It starts the server and opens a control window (see [Windows tray app](#windows-tray-app)). Allow Node.js through Windows Firewall when asked if you want other devices to connect.
-5. Open <http://localhost:8420>.
+5. Optional: for Rubicon in its own window instead of a browser tab, run `npm install` in the `desktop` folder once. **Open Rubicon** in the tray app then opens that window (see [Desktop window](#desktop-window)); without it, it opens your browser at <http://localhost:8420>.
 
 To run the server in a console window instead, double-click `start.cmd`.
 
@@ -128,7 +128,8 @@ For VAAPI or Quick Sync, the service user needs access to `/dev/dri` (the unit a
 `Rubicon.exe` (built by `tray\build.cmd`) runs the server hidden and puts an icon in the notification area. The play triangle is gold while the server runs and grey when it's stopped.
 
 - **Click the icon** for the control window. It shows status, the addresses to open on other devices, Start/Stop/Restart, the data folder, and the live server log.
-- **Right-click the icon** for Open in browser, Pair a device, Start/Stop/Restart, Start with Windows, and Exit.
+- **Open Rubicon** opens the [desktop window](#desktop-window) if it's installed, and your browser if not. **Exit** closes the window too.
+- **Right-click the icon** for Open Rubicon, Pair a device, Start/Stop/Restart, Start with Windows, and Exit.
 - **Pair a device** shows a QR code that lets a phone, tablet or TV watch. The tray app proves it's allowed with a secret it gives the server each time it starts it.
 - **Closing the window** leaves the server running in the tray. **Exit** stops the server cleanly; if it doesn't stop within 8 seconds, it's killed along with any ffmpeg it started.
 - **Start with Windows** adds an entry to Task Manager → Startup apps that starts the app in the tray at sign-in. You can switch it on or off in either place. From a script: `Rubicon.exe --enable-startup` or `--disable-startup`.
@@ -136,6 +137,23 @@ For VAAPI or Quick Sync, the service user needs access to `/dev/dri` (the unit a
 - It uses the first Node.js 24+ it finds: `RUBICON_NODE`, then `C:\Program Files\nodejs`, then PATH.
 
 Keep the exe in the project folder, because it runs `src\main.ts` from there. If you move the folder, run the exe once from its new location and the startup entry follows it. Exit the app before you rebuild it.
+
+### Desktop window
+
+`desktop/` is a small [Electron](https://www.electronjs.org) app that shows Rubicon in its own window rather than a browser tab. It only displays the page; the server still runs on its own (from the tray app, `start.cmd`, `start.sh` or the service).
+
+```sh
+cd desktop
+npm install      # once: downloads Electron (about 100 MB)
+npm start        # opens http://127.0.0.1:8420, or RUBICON_PORT
+npm start -- http://127.0.0.1:9000   # or any address
+```
+
+- On Windows the tray app's **Open Rubicon** uses it automatically once it's installed.
+- It opens a single window; opening it again brings that window forward. Size and position are remembered.
+- While the server is stopped or starting, it shows a waiting page and connects as soon as the server answers.
+- Links to other sites open in your browser. F11 toggles full screen, F5 or Ctrl+R reloads, Ctrl+plus/minus/0 zooms, and F12 opens the developer tools.
+- Its browser profile (cache, cookies, window size) is kept in `desktop` inside the data folder.
 
 ## How playback works
 
@@ -165,6 +183,7 @@ Node runs the TypeScript in `src/` directly (type stripping), so there is no bui
 | `src/auth.ts`, `src/db.ts`, `src/config.ts` | Paired devices and the shared profile, SQLite schema, config file |
 | `src/pairing.ts`, `src/qr.ts`, `src/network.ts` | One-time pairing codes, the QR encoder, which addresses to offer |
 | `web/` | Browser client: `app.js` (views), `player.js`, `settings.js` |
+| `desktop/` | Optional Electron window that shows the web client (`main.js`) |
 | `tray/` | Windows tray app (C# 5 / WinForms, built by `build.ps1` with the in-box `csc.exe`) |
 
 ## Known limitations

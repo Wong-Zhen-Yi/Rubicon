@@ -1,0 +1,229 @@
+// Rubicon's desktop window: the web client in an Electron window instead of a browser tab.
+// It doesn't run the server; it opens one that is already running (the tray app starts it on Windows).
+//
+//   electron . [http://127.0.0.1:8420]
+//
+// With no address it uses RUBICON_PORT, or 8420, on this computer. Opening it while a window is already up
+// brings that window forward instead.
+import { app, BrowserWindow, Menu, screen, shell } from 'electron';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+// Keep the window's browser profile (its cache holds artwork) in Rubicon's data folder, with the rest of
+// the library's private data, rather than in a separate folder of its own. Same rule as defaultDataDir().
+function dataDir() {
+  if (process.env.RUBICON_DATA_DIR) return path.resolve(process.env.RUBICON_DATA_DIR);
+  if (process.platform === 'win32') {
+    return path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Rubicon');
+  }
+  if (process.platform === 'darwin') return path.join(os.homedir(), 'Library', 'Application Support', 'Rubicon');
+  return path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'rubicon');
+}
+
+const profileDir = path.join(dataDir(), 'desktop');
+app.setPath('userData', profileDir);
+app.setName('Rubicon');
+if (process.platform === 'win32') app.setAppUserModelId('Rubicon');
+
+/** The server address from the command line, or this computer's default. Localhost as IPv4: it listens on 0.0.0.0. */
+function serverUrl(argv) {
+  const arg = argv.slice(1).find((a) => /^https?:\/\//i.test(a));
+  const url = new URL(arg ?? `http://127.0.0.1:${process.env.RUBICON_PORT || 8420}/`);
+  if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
+  return url;
+}
+
+let win = null;
+let target = serverUrl(process.argv);
+let retryTimer = null;
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit(); // The window already open gets our address through 'second-instance'.
+} else {
+  app.on('second-instance', (_event, argv) => {
+    const next = serverUrl(argv);
+    if (!win) return;
+    if (next.origin !== target.origin) {
+      target = next;
+      load();
+    }
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  });
+
+  app.whenReady().then(() => {
+    if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
+    createWindow();
+  });
+
+  app.on('window-all-closed', () => app.quit());
+}
+
+function createWindow() {
+  const bounds = readBounds();
+  win = new BrowserWindow({
+    width: bounds?.width ?? 1280,
+    height: bounds?.height ?? 800,
+    x: bounds?.x,
+    y: bounds?.y,
+    minWidth: 480,
+    minHeight: 360,
+    title: 'Rubicon',
+    icon: windowIcon(),
+    backgroundColor: '#141823',
+    show: false,
+    webPreferences: {
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      spellcheck: false,
+    },
+  });
+  if (bounds?.maximized) win.maximize();
+  win.once('ready-to-show', () => win.show());
+  win.on('close', () => saveBounds());
+  win.on('closed', () => {
+    win = null;
+    clearTimeout(retryTimer);
+  });
+
+  const contents = win.webContents;
+  // The page is the only thing this window shows. Links elsewhere open in the browser.
+  contents.setWindowOpenHandler(({ url }) => {
+    openOutside(url);
+    return { action: 'deny' };
+  });
+  contents.on('will-navigate', (event, url) => {
+    if (!sameOrigin(url)) {
+      event.preventDefault();
+      openOutside(url);
+    }
+  });
+  contents.session.setPermissionRequestHandler((_wc, permission, callback) => {
+    callback(permission === 'fullscreen' || permission === 'clipboard-sanitized-write');
+  });
+  contents.on('did-fail-load', (_event, code, _description, url, isMainFrame) => {
+    if (!isMainFrame || code === -3) return; // -3: replaced by another navigation.
+    if (!sameOrigin(url)) return;
+    showUnreachable();
+  });
+  contents.on('before-input-event', (event, input) => {
+    if (input.type === 'keyDown' && handleShortcut(input)) event.preventDefault();
+  });
+
+  load();
+}
+
+function load() {
+  clearTimeout(retryTimer);
+  win?.loadURL(target.href).catch(() => {}); // Failures are handled by did-fail-load.
+}
+
+/** A plain page while the server is down or still starting, then try again. */
+function showUnreachable() {
+  const page = `<!doctype html><meta charset="utf-8"><title>Rubicon</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; height: 100vh; display: grid; place-content: center; text-align: center;
+         background: #141823; color: #e8e6e3; font: 15px/1.5 system-ui, sans-serif; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0 0 6px; }
+  p { margin: 0; color: #9aa0ab; }
+</style>
+<h1>Waiting for the Rubicon server</h1>
+<p>Nothing is answering at ${escapeHtml(target.origin)} yet. This page retries on its own.</p>`;
+  win?.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(page)).catch(() => {});
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(load, 2000);
+}
+
+function handleShortcut(input) {
+  const mod = process.platform === 'darwin' ? input.meta : input.control;
+  const contents = win.webContents;
+  if (input.key === 'F5' || (mod && input.key.toLowerCase() === 'r')) {
+    load();
+    return true;
+  }
+  if (input.key === 'F11' && process.platform !== 'darwin') {
+    win.setFullScreen(!win.isFullScreen());
+    return true;
+  }
+  if (input.key === 'F12' || (mod && input.shift && input.key.toLowerCase() === 'i')) {
+    contents.toggleDevTools();
+    return true;
+  }
+  if (process.platform === 'darwin') return false; // The default menu has zoom.
+  if (mod && (input.key === '=' || input.key === '+')) {
+    contents.setZoomLevel(Math.min(contents.getZoomLevel() + 0.5, 5));
+    return true;
+  }
+  if (mod && input.key === '-') {
+    contents.setZoomLevel(Math.max(contents.getZoomLevel() - 0.5, -3));
+    return true;
+  }
+  if (mod && input.key === '0') {
+    contents.setZoomLevel(0);
+    return true;
+  }
+  return false;
+}
+
+function sameOrigin(url) {
+  try {
+    return new URL(url).origin === target.origin;
+  } catch {
+    return false;
+  }
+}
+
+function openOutside(url) {
+  try {
+    const { protocol } = new URL(url);
+    if (protocol === 'http:' || protocol === 'https:') shell.openExternal(url);
+  } catch {
+    // Not a URL; ignore it.
+  }
+}
+
+/** The tray app's icon, once tray\build.cmd has drawn it. */
+function windowIcon() {
+  const ico = path.join(here, '..', 'tray', 'icon.ico');
+  return process.platform === 'win32' && fs.existsSync(ico) ? ico : undefined;
+}
+
+// ---- Window size and position, kept between runs ----
+
+const boundsFile = path.join(profileDir, 'window.json');
+
+function readBounds() {
+  try {
+    const b = JSON.parse(fs.readFileSync(boundsFile, 'utf8'));
+    if (!Number.isFinite(b.width) || !Number.isFinite(b.height)) return null;
+    // Forget the position if it's on a screen that isn't connected any more.
+    const area = screen.getDisplayMatching(b).workArea;
+    const visible = b.x < area.x + area.width && b.x + b.width > area.x &&
+      b.y < area.y + area.height && b.y + b.height > area.y;
+    return visible ? b : { width: b.width, height: b.height, maximized: b.maximized };
+  } catch {
+    return null;
+  }
+}
+
+function saveBounds() {
+  if (!win) return;
+  try {
+    const b = win.getNormalBounds();
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.writeFileSync(boundsFile, JSON.stringify({ ...b, maximized: win.isMaximized() }));
+  } catch {
+    // Not worth bothering anyone about.
+  }
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}

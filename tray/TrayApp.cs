@@ -91,12 +91,13 @@ namespace Rubicon
         readonly List<string> addresses = new List<string>();
         readonly SessionEndingEventHandler onSessionEnding;
 
-        ToolStripMenuItem miOpenBrowser, miPair, miStartStop, miRestart, miStartup;
+        ToolStripMenuItem miOpenApp, miPair, miStartStop, miRestart, miStartup;
         PairForm pairForm;
         ServerState state = ServerState.Stopped;
         string nodeVersion = "";
         string lastError;
-        bool ffmpegMissing, exiting, shutDown, restartPending, toldAboutTray;
+        Process appWindow;
+        bool ffmpegMissing, exiting, shutDown, restartPending, toldAboutTray, toldAboutDesktop;
 
         public TrayApp(string appDir, bool background, WaitHandle showSignal)
         {
@@ -108,7 +109,7 @@ namespace Rubicon
 
             form = new MainForm(AppIcon(), IconArt.Render(128, true));
             IntPtr forceHandle = form.Handle; // BeginInvoke needs a handle even while the window is hidden.
-            form.OpenBrowserClicked += OpenBrowser;
+            form.OpenAppClicked += OpenApp;
             form.PairClicked += OpenPairing;
             form.StartStopClicked += ToggleServer;
             form.RestartClicked += RestartServer;
@@ -139,8 +140,8 @@ namespace Rubicon
         ContextMenuStrip BuildMenu()
         {
             var menu = new ContextMenuStrip();
-            miOpenBrowser = new ToolStripMenuItem("Open in browser", null, delegate { OpenBrowser(); });
-            miOpenBrowser.Font = new Font(menu.Font, FontStyle.Bold);
+            miOpenApp = new ToolStripMenuItem("Open Rubicon", null, delegate { OpenApp(); });
+            miOpenApp.Font = new Font(menu.Font, FontStyle.Bold);
             miPair = new ToolStripMenuItem("Pair a device…", null, delegate { OpenPairing(); });
             var miShow = new ToolStripMenuItem("Show window", null, delegate { ShowWindow(); });
             miStartStop = new ToolStripMenuItem("Stop server", null, delegate { ToggleServer(); });
@@ -148,7 +149,7 @@ namespace Rubicon
             miStartup = new ToolStripMenuItem("Start with Windows", null, delegate { SetStartup(!miStartup.Checked); });
             var miExit = new ToolStripMenuItem("Exit", null, delegate { ExitApp(); });
             menu.Items.AddRange(new ToolStripItem[] {
-                miOpenBrowser, miPair, miShow, new ToolStripSeparator(),
+                miOpenApp, miPair, miShow, new ToolStripSeparator(),
                 miStartStop, miRestart, new ToolStripSeparator(),
                 miStartup, new ToolStripSeparator(),
                 miExit,
@@ -278,7 +279,7 @@ namespace Rubicon
             miStartStop.Text = next == ServerState.Stopped ? "Start server" : "Stop server";
             miStartStop.Enabled = next != ServerState.Stopping;
             miRestart.Enabled = next != ServerState.Stopping;
-            miOpenBrowser.Enabled = next == ServerState.Running;
+            miOpenApp.Enabled = next == ServerState.Running;
             miPair.Enabled = next == ServerState.Running;
             if (next != ServerState.Running && pairForm != null) pairForm.Close();
             form.SetStatus(next, detail, isError);
@@ -301,10 +302,57 @@ namespace Rubicon
             form.BringToFront();
         }
 
-        void OpenBrowser()
+        /// <summary>Rubicon in its own Electron window (desktop\), or in the browser if that isn't installed.</summary>
+        void OpenApp()
         {
+            // Localhost as IPv4: the server listens on 0.0.0.0, not ::1.
             string url = addresses.Count > 0 ? addresses[0] : "http://localhost:" + AppPaths.ConfiguredPort();
-            Shell(url);
+            url = url.Replace("://localhost", "://127.0.0.1");
+
+            string desktopDir = Path.Combine(appDir, "desktop");
+            string electron = Path.Combine(desktopDir, "node_modules", "electron", "dist", "electron.exe");
+            if (!File.Exists(electron))
+            {
+                if (!toldAboutDesktop)
+                {
+                    toldAboutDesktop = true;
+                    Log("Opening in the browser. To use Rubicon's own window instead, run \"npm install\" in " + desktopDir + ".");
+                }
+                Shell(url);
+                return;
+            }
+            try
+            {
+                var psi = new ProcessStartInfo(electron, "\"" + desktopDir + "\" " + url);
+                psi.UseShellExecute = false;
+                psi.WorkingDirectory = desktopDir;
+                psi.EnvironmentVariables.Remove("ELECTRON_RUN_AS_NODE");
+                Process p = Process.Start(psi);
+                // A second launch just hands its address to the window already open and quits; keep the first.
+                if (appWindow == null || HasExited(appWindow)) appWindow = p;
+                else p.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Log("Couldn't open Rubicon's window (" + ex.Message + "), so opening the browser instead.");
+                Shell(url);
+            }
+        }
+
+        static bool HasExited(Process p)
+        {
+            try { return p.HasExited; }
+            catch (Exception) { return true; }
+        }
+
+        /// <summary>Exit closes the window too, since there's no server left for it to show.</summary>
+        void CloseAppWindow()
+        {
+            if (appWindow == null) return;
+            try { if (!appWindow.HasExited) appWindow.CloseMainWindow(); }
+            catch (Exception) { }
+            appWindow.Dispose();
+            appWindow = null;
         }
 
         void OpenPairing()
@@ -404,6 +452,7 @@ namespace Rubicon
             if (shutDown) return;
             shutDown = true;
             SystemEvents.SessionEnding -= onSessionEnding;
+            CloseAppWindow();
             tray.Visible = false;
             tray.Dispose();
             server.Dispose();
@@ -919,14 +968,14 @@ namespace Rubicon
         const int MaxLogLines = 1500;
         const int TrimLogTo = 1000;
 
-        public event MethodInvoker OpenBrowserClicked, PairClicked, StartStopClicked, RestartClicked, DataFolderClicked, LogFileClicked;
+        public event MethodInvoker OpenAppClicked, PairClicked, StartStopClicked, RestartClicked, DataFolderClicked, LogFileClicked;
         public event Action<bool> StartupToggled;
 
         readonly Label statusDot = new Label();
         readonly Label statusLabel = new Label();
         readonly Label detailLabel = new Label();
         readonly FlowLayoutPanel addressPanel = new FlowLayoutPanel();
-        readonly Button browserButton, pairButton, startStopButton, restartButton, folderButton;
+        readonly Button openButton, pairButton, startStopButton, restartButton, folderButton;
         readonly CheckBox startupBox = new CheckBox();
         readonly TextBox logBox = new TextBox();
         readonly Queue<string> logLines = new Queue<string>();
@@ -1007,12 +1056,12 @@ namespace Rubicon
             buttons.AutoSize = true;
             buttons.Dock = DockStyle.Top;
             buttons.Margin = new Padding(0, 12, 0, 0);
-            browserButton = MakeButton("Open in browser", delegate { Fire(OpenBrowserClicked); });
+            openButton = MakeButton("Open Rubicon", delegate { Fire(OpenAppClicked); });
             pairButton = MakeButton("Pair a device", delegate { Fire(PairClicked); });
             startStopButton = MakeButton("Stop server", delegate { Fire(StartStopClicked); });
             restartButton = MakeButton("Restart", delegate { Fire(RestartClicked); });
             folderButton = MakeButton("Data folder", delegate { Fire(DataFolderClicked); });
-            buttons.Controls.AddRange(new Control[] { browserButton, pairButton, startStopButton, restartButton, folderButton });
+            buttons.Controls.AddRange(new Control[] { openButton, pairButton, startStopButton, restartButton, folderButton });
 
             // Startup option.
             startupBox.Text = "Start with Windows";
@@ -1123,7 +1172,7 @@ namespace Rubicon
             startStopButton.Text = s == ServerState.Stopped ? "Start server" : "Stop server";
             startStopButton.Enabled = s != ServerState.Stopping;
             restartButton.Enabled = s != ServerState.Stopping;
-            browserButton.Enabled = s == ServerState.Running;
+            openButton.Enabled = s == ServerState.Running;
             pairButton.Enabled = s == ServerState.Running;
         }
 

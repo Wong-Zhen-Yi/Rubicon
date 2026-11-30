@@ -1,0 +1,14 @@
+{
+  "name": "rubicon-desktop",
+  "version": "0.1.0",
+  "description": "Rubicon in its own window instead of a browser tab.",
+  "type": "module",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "45.3.2"
+  }
+}
