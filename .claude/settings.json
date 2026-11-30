@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(~/AppData/Roaming/OpenVideoStream/**)",
+      "Read(~/.local/share/open-video-stream/**)",
+      "Read(~/Library/Application Support/OpenVideoStream/**)",
+      "Read(//var/lib/open-video-stream/**)",
+      "Read(/data/**)",
+      "Edit(~/AppData/Roaming/OpenVideoStream/**)",
+      "Edit(~/.local/share/open-video-stream/**)",
+      "Edit(~/Library/Application Support/OpenVideoStream/**)",
+      "Edit(//var/lib/open-video-stream/**)",
+      "Edit(/data/**)"
+    ]
+  }
+}

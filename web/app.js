@@ -1,4 +1,4 @@
-import { ApiError, api, fill, clock, episodeCode, h, icon, languageName, resolutionLabel, runtime, bytes, toast } from './lib.js';
+import { ApiError, announce, api, fill, clock, episodeCode, h, icon, languageName, resolutionLabel, runtime, bytes, toast } from './lib.js';
 import { openPairDialog } from './pair.js';
 import { playerView } from './player.js';
 import { settingsView } from './settings.js';
@@ -30,6 +30,62 @@ function currentRoute() {
   return { path, query: new URLSearchParams(qs ?? '') };
 }
 
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+
+/**
+ * Swap the main view. Where supported, the change cross-fades and a clicked poster grows into the
+ * title page's artwork (both carry view-transition-name: hero-art).
+ */
+function swapView(update) {
+  if (!document.startViewTransition || reducedMotion.matches || document.hidden) {
+    update();
+    return Promise.resolve();
+  }
+  const t = document.startViewTransition(update);
+  t.finished.finally(clearHeroMarks);
+  return t.updateCallbackDone.catch(() => {});
+}
+
+function clearHeroMarks() {
+  for (const el of document.querySelectorAll('.card .art[style*="view-transition-name"]')) el.style.viewTransitionName = '';
+}
+
+// Mark the poster the user clicked so the view transition can morph it into the title page artwork.
+document.addEventListener('click', (e) => {
+  const card = e.target.closest?.('a.card');
+  if (!card || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  clearHeroMarks();
+  // Only title pages have a matching element, and a name must be unique on both sides.
+  if (!/^#\/(item|series)\//.test(card.getAttribute('href') ?? '') || document.querySelector('.title-layout > .art')) return;
+  const art = card.querySelector('.art');
+  if (art) art.style.viewTransitionName = 'hero-art';
+});
+
+let busyTimer = 0;
+function setBusy(on) {
+  clearTimeout(busyTimer);
+  const bar = document.querySelector('.loadbar');
+  const main = document.querySelector('.main');
+  if (on) {
+    main?.setAttribute('aria-busy', 'true');
+    // Only show the bar for loads slow enough to notice.
+    busyTimer = setTimeout(() => bar?.classList.add('on'), 150);
+  } else {
+    main?.removeAttribute('aria-busy');
+    bar?.classList.remove('on');
+  }
+}
+
+/** After a navigation, put focus somewhere sensible so keyboard and screen reader users keep their place. */
+function routeFocus(main) {
+  if (main.contains(document.activeElement) && document.activeElement !== main) return;
+  const target = main.querySelector('[autofocus]') ?? main.querySelector('h1');
+  if (!target) return;
+  if (target.matches('h1')) target.tabIndex = -1;
+  target.focus({ preventScroll: true });
+}
+
+let firstRender = true;
 async function render() {
   const seq = ++renderSeq;
   if (cleanup) {
@@ -46,28 +102,54 @@ async function render() {
   ensureShell();
   markRail(path);
   const main = document.querySelector('.main');
-  fill(main, h('p.muted', 'Loading…'));
-  window.scrollTo(0, 0);
+  // Keep the previous page on screen while the next one loads; only an empty shell gets a placeholder.
+  if (!main.hasChildNodes() || main.querySelector('.player')) fill(main, skeleton());
+  const show = async (el) => {
+    const initial = firstRender;
+    firstRender = false;
+    await (initial ? (fn) => fn() : swapView)(async () => {
+      fill(main, el);
+      window.scrollTo(0, 0);
+      // Let the title artwork decode (briefly) so the poster doesn't morph into an empty box.
+      const hero = main.querySelector('.title-layout > .art img');
+      if (hero && document.startViewTransition) {
+        await Promise.race([hero.decode().catch(() => {}), new Promise((r) => setTimeout(r, 250))]);
+      }
+    });
+    if (!initial) routeFocus(main);
+  };
   if (!hit) {
-    fill(main, emptyState('This page does not exist', 'Head back to your library.', h('a.btn', { href: '#/' }, 'Go home')));
+    await show(emptyState('This page does not exist', 'Head back to your library.', h('a.btn', { href: '#/' }, 'Go home')));
     return;
   }
   const [m, view] = hit;
+  setBusy(true);
   try {
     const out = await view({ params: m.slice(1), query, main });
     if (seq !== renderSeq) {
       out?.cleanup?.();
       return;
     }
-    if (out?.el) fill(main, out.el);
     cleanup = out?.cleanup ?? null;
+    setBusy(false);
+    if (out?.el) await show(out.el);
     const heading = main.querySelector('h1');
-    if (heading) document.title = `${heading.textContent} – Open Video Stream`;
+    if (heading && !main.querySelector('.player')) document.title = `${heading.textContent} – Open Video Stream`;
   } catch (err) {
     if (seq !== renderSeq) return;
+    setBusy(false);
     if (err instanceof ApiError && err.status === 401) return;
-    fill(main, emptyState('Something went wrong', err.message, h('button.btn', { onclick: render }, 'Try again')));
+    await show(emptyState('Something went wrong', err.message, h('button.btn', { onclick: render }, 'Try again')));
   }
+}
+
+function skeleton() {
+  const block = (n, frames) => h('section.shelf', { 'aria-hidden': 'true' },
+    h('div.shelf-head', h('div.skel.skel-line')),
+    h('div.row', { class: frames ? 'frames' : undefined }, Array.from({ length: n }, () =>
+      h('div.card', h('div.art.skel', { class: frames ? 'wide' : undefined }), h('div.skel.skel-line.short')))),
+  );
+  return h('div.skeleton', h('p.visually-hidden', { role: 'status' }, 'Loading'), block(5, true), block(8, false));
 }
 
 window.addEventListener('hashchange', render);
@@ -79,7 +161,9 @@ window.addEventListener('ovs:signed-out', () => {
 // ---------- Shell ----------
 function ensureShell() {
   if (document.querySelector('.shell')) return;
-  fill(app, 
+  fill(app,
+    h('a.skip-link', { href: '#main', onclick: (e) => { e.preventDefault(); routeFocus(document.querySelector('.main')); } }, 'Skip to content'),
+    h('div.loadbar', { 'aria-hidden': 'true' }),
     h('div.shell',
       h('nav.rail', { 'aria-label': 'Main' }),
       h('main.main', { id: 'main' }),
@@ -223,12 +307,15 @@ export function emptyState(title, text, ...actions) {
   return h('div.empty', h('h2', title), text ? h('p', { style: { margin: 0 } }, text) : null, ...actions);
 }
 
-function art(src, label, { wide = false, progress = 0, watched = false, badge = null } = {}) {
-  const img = h('img', { src, alt: '', loading: 'lazy', decoding: 'async' });
+function art(src, label, { wide = false, progress = 0, watched = false, badge = null, playable = false, eager = false } = {}) {
+  const img = h('img', { alt: '', loading: eager ? 'eager' : 'lazy', decoding: 'async' });
+  img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
   img.addEventListener('error', () => img.remove(), { once: true });
+  img.src = src;
   return h('div.art', { class: wide ? 'wide' : undefined },
     h('div.fallback', label),
     img,
+    playable ? h('span.play-hint', { 'aria-hidden': 'true' }, icon('play')) : null,
     watched ? h('span.seen', { title: 'Watched' }, icon('check')) : null,
     badge ? h('span.badge-count', { title: `${badge} unwatched` }, String(badge)) : null,
     progress > 0 && progress < 1 ? h('div.bar', h('i', { style: { width: `${(progress * 100).toFixed(1)}%` } })) : null,
@@ -258,17 +345,92 @@ export function frameCard(it, { play = true } = {}) {
   const title = isEp ? it.seriesTitle ?? it.title : it.title;
   const meta = isEp ? [episodeCode(it), it.title].filter(Boolean).join('  ') : [it.year, runtime(it.duration)].filter(Boolean).join(', ');
   const left = it.duration && it.position ? `${clock(it.duration - it.position)} left` : null;
-  return h('a.card', { href: play ? `#/watch/${it.id}${it.position ? `?t=${Math.floor(it.position)}` : ''}` : `#/item/${it.id}` },
-    art(it.image, title, { wide: true, progress: it.duration ? it.position / it.duration : 0, watched: it.watched }),
+  return h('a.card', { href: play ? watchHref(it) : `#/item/${it.id}` },
+    art(it.image, title, { wide: true, progress: it.duration ? it.position / it.duration : 0, watched: it.watched, playable: play }),
     h('div.card-title', { title }, title),
     h('div.card-meta', [meta, left].filter(Boolean).join(', ')),
   );
 }
 
+function watchHref(it) {
+  return `#/watch/${it.id}${it.position && !it.watched ? `?t=${Math.floor(it.position)}` : ''}`;
+}
+
+let shelfSeq = 0;
+/** A horizontal row of cards with Previous and Next buttons. The row itself stays natively scrollable. */
 function shelf(title, link, cards, frames = false) {
+  const headingId = `shelf-${++shelfSeq}`;
+  const track = h('div.row', { class: frames ? 'frames' : undefined, role: 'list', 'aria-labelledby': headingId });
+  // Wrap rather than set role on the card itself, which would hide that it is a link.
+  for (const c of cards) track.append(h('div.slot', { role: 'listitem' }, c));
+  const prev = h('button.shelf-btn', { type: 'button', 'aria-label': `Previous: ${title}`, disabled: true, onclick: () => page(-1) }, icon('left'));
+  const next = h('button.shelf-btn', { type: 'button', 'aria-label': `Next: ${title}`, onclick: () => page(1) }, icon('right'));
+  const nav = h('div.shelf-nav', prev, next);
+
+  // Scroll to the first card that is cut off, measured from the cards themselves rather than a fixed width.
+  function page(dir) {
+    const box = track.getBoundingClientRect();
+    const items = [...track.children];
+    const target = dir > 0
+      ? items.find((c) => c.getBoundingClientRect().right > box.right + 1)
+      : items.findLast((c) => c.getBoundingClientRect().left < box.left - 1);
+    if (!target) return;
+    const r = target.getBoundingClientRect();
+    track.scrollBy({ left: dir > 0 ? r.left - box.left : r.right - box.right, behavior: reducedMotion.matches ? 'auto' : 'smooth' });
+  }
+
+  let frame = 0;
+  function sync() {
+    frame = 0;
+    const max = track.scrollWidth - track.clientWidth;
+    const atStart = track.scrollLeft <= 1;
+    const atEnd = track.scrollLeft >= max - 1;
+    nav.hidden = max <= 1;
+    track.classList.toggle('fade-start', !atStart);
+    track.classList.toggle('fade-end', !atEnd && max > 1);
+    // A button that disables under focus would drop focus to the page; hand it to its partner.
+    if (atStart && document.activeElement === prev) next.focus();
+    if (atEnd && document.activeElement === next) prev.focus();
+    prev.disabled = atStart;
+    next.disabled = atEnd;
+  }
+  const schedule = () => (frame ||= requestAnimationFrame(sync));
+  track.addEventListener('scroll', schedule, { passive: true });
+  new ResizeObserver(schedule).observe(track);
+
   return h('section.shelf',
-    h('div.shelf-head', h('h2', title), link ? h('a', { href: link }, 'See all') : null),
-    h('div.row', { class: frames ? 'frames' : undefined }, cards),
+    h('div.shelf-head',
+      h('h2', { id: headingId }, title),
+      h('div.shelf-tools', link ? h('a.see-all', { href: link }, 'See all') : null, nav),
+    ),
+    track,
+  );
+}
+
+/** The large panel at the top of Home: whatever the viewer is most likely to want next. */
+function spotlight(it, eyebrow) {
+  const isEp = it.kind === 'episode';
+  const title = isEp ? it.seriesTitle ?? it.title : it.title;
+  const sub = isEp ? [episodeCode(it), it.title].filter(Boolean).join('  ') : [it.year, runtime(it.duration)].filter(Boolean).join(', ');
+  const progress = it.duration && it.position ? Math.min(1, it.position / it.duration) : 0;
+  const resume = progress > 0 && !it.watched;
+  return h('section.spotlight', { 'aria-label': eyebrow },
+    h('div.backdrop', h('img', { src: it.image, alt: '' })),
+    h('div.spotlight-info',
+      h('div.eyebrow', eyebrow),
+      h('h2.spotlight-title', title),
+      sub ? h('div.spotlight-sub', sub) : null,
+      resume
+        ? h('div.spotlight-progress',
+            h('div.meter', { role: 'img', 'aria-label': `${Math.round(progress * 100)}% watched` }, h('i', { style: { width: `${(progress * 100).toFixed(1)}%` } })),
+            h('span', `${clock(it.duration - it.position)} left`))
+        : null,
+      h('div.actions',
+        h('a.btn.primary.large', { href: watchHref(it) }, icon('play'), resume ? 'Resume' : 'Play'),
+        h('a.btn.large.glass', { href: isEp && it.seriesId ? `#/series/${it.seriesId}` : `#/item/${it.id}` }, icon('info'), isEp ? 'Show details' : 'Details'),
+      ),
+    ),
+    h('a.spotlight-art', { href: watchHref(it), tabIndex: -1, 'aria-hidden': 'true' }, art(it.image, title, { wide: true, playable: true, eager: true })),
   );
 }
 
@@ -276,23 +438,30 @@ function shelf(title, link, cards, frames = false) {
 async function homeView() {
   const data = await api('/api/home');
   const el = h('div');
-  el.append(h('div.page-head', h('h1', 'Home')));
 
   if (!state.libraries.length) {
     el.append(
-      emptyState('Add your first library', 'Point the server at a folder of movies or TV shows and it will index them.', h('a.btn.primary', { href: '#/settings/libraries' }, 'Add a library')),
+      h('div.page-head', h('h1', 'Home')),
+      emptyState('Add your first library', 'Point the server at a folder of movies or TV shows and it will index them.', h('a.btn.primary', { href: '#/settings/libraries' }, icon('plus'), 'Add a library')),
     );
     return { el };
   }
 
-  if (data.continueWatching.length) el.append(shelf('Continue watching', null, data.continueWatching.map((x) => frameCard(x)), true));
-  if (data.nextUp.length) el.append(shelf('Next up', null, data.nextUp.map((x) => frameCard(x)), true));
+  const featured = data.continueWatching[0] ? [data.continueWatching[0], 'Continue watching'] : data.nextUp[0] ? [data.nextUp[0], 'Next up'] : null;
+  // With a spotlight the page heading is for screen readers only; the panel is the visual header.
+  el.append(featured ? h('h1.visually-hidden', 'Home') : h('div.page-head', h('h1', 'Home')));
+  if (featured) el.append(spotlight(...featured));
+
+  // The featured item is already on screen in the spotlight, so leave it out of its shelf.
+  const rest = (list) => list.filter((x) => x !== featured?.[0]);
+  if (rest(data.continueWatching).length) el.append(shelf('Continue watching', null, rest(data.continueWatching).map((x) => frameCard(x)), true));
+  if (rest(data.nextUp).length) el.append(shelf('Next up', null, rest(data.nextUp).map((x) => frameCard(x)), true));
   for (const r of data.recent) {
     const cards = r.items ? r.items.map(movieCard) : r.series.map(seriesCard);
     if (!cards.length) continue;
     el.append(shelf(`Recently added to ${r.library.name}`, `#/library/${r.library.id}?sort=added`, cards));
   }
-  if (el.children.length === 1) {
+  if (!el.querySelector('.shelf')) {
     el.append(emptyState('Your libraries are empty', 'Scanning may still be running. Check Settings → Libraries for progress.', h('a.btn', { href: '#/settings/libraries' }, 'Open libraries')));
   }
   return { el };
@@ -322,7 +491,7 @@ async function libraryView({ params, query }) {
   draw();
 
   const el = h('div',
-    h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', filter, sorter)),
+    h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', h('label.search-field.compact', icon('search'), filter), sorter)),
     all.length
       ? grid
       : emptyState('This library is empty', lib.lastScanAt ? 'No videos were found in its folders.' : 'The first scan has not finished yet.', h('a.btn', { href: '#/settings/libraries' }, 'Check library folders')),
@@ -424,7 +593,7 @@ function episodeRow(e, onChange) {
   return h('div.episode',
     h('div.num', e.episode ?? '–'),
     h('a', { href: `#/watch/${e.id}${e.position ? `?t=${Math.floor(e.position)}` : ''}`, 'aria-label': `Play ${e.title}` },
-      art(e.image, episodeCode(e) || e.title, { wide: true, progress: e.duration ? e.position / e.duration : 0, watched: false })),
+      art(e.image, episodeCode(e) || e.title, { wide: true, progress: e.duration ? e.position / e.duration : 0, watched: false, playable: true })),
     h('a', { href: `#/item/${e.id}` },
       h('div.ep-title', e.title),
       h('div.muted.small', [episodeCode(e), runtime(e.duration), e.position && !e.watched ? `${clock(e.duration - e.position)} left` : null].filter(Boolean).join(', ')),
@@ -502,28 +671,35 @@ function channels(n) {
 // ---------- Search ----------
 async function searchView({ query }) {
   const q = query.get('q') ?? '';
-  const input = h('input', { type: 'search', value: q, placeholder: 'Movies, shows or episodes', 'aria-label': 'Search', style: { maxWidth: '520px' } });
+  const input = h('input', { type: 'search', value: q, placeholder: 'Movies, shows or episodes', 'aria-label': 'Search', autofocus: true, enterKeyHint: 'search' });
   const results = h('div');
+  const hint = () => h('p.muted.search-hint', 'Search by title across every library.');
   let timer;
   const run = async () => {
     const term = input.value.trim();
     history.replaceState(null, '', `#/search${term ? `?q=${encodeURIComponent(term)}` : ''}`);
-    if (!term) return fill(results, );
+    if (!term) return fill(results, hint());
     const data = await api(`/api/search?q=${encodeURIComponent(term)}`);
     if (term !== input.value.trim()) return;
     const parts = [];
     if (data.movies.length) parts.push(shelf('Movies', null, data.movies.map(movieCard)));
     if (data.series.length) parts.push(shelf('Shows', null, data.series.map(seriesCard)));
     if (data.episodes.length) parts.push(shelf('Episodes', null, data.episodes.map((e) => frameCard(e, { play: false })), true));
-    fill(results, ...(parts.length ? parts : [h('p.muted', `Nothing matches “${term}”.`)]));
+    const total = data.movies.length + data.series.length + data.episodes.length;
+    fill(results, ...(parts.length ? parts : [emptyState(`Nothing matches “${term}”`, 'Check the spelling, or try part of the title.')]));
+    announce(total ? `${total} result${total === 1 ? '' : 's'}` : 'No results');
   };
   input.addEventListener('input', () => {
     clearTimeout(timer);
     timer = setTimeout(run, 200);
   });
-  const el = h('div', h('div.page-head', h('h1', 'Search')), h('div', { style: { marginBottom: '28px' } }, input), results);
+  const el = h('div',
+    h('div.page-head', h('h1', 'Search')),
+    h('label.search-field', icon('search'), input),
+    results,
+  );
   if (q) run();
-  queueMicrotask(() => input.focus());
+  else fill(results, hint());
   return { el, cleanup: () => clearTimeout(timer) };
 }
 

@@ -1,4 +1,4 @@
-import { api, fill, h, icon, toast } from './lib.js';
+import { api, confirmDialog, fill, h, icon, toast, uid } from './lib.js';
 import { emptyState, go, refreshLibraries, state } from './app.js';
 import { openPairDialog } from './pair.js';
 
@@ -72,7 +72,13 @@ async function librariesTab() {
     poll();
   };
   const removeLibrary = async (l) => {
-    if (!confirm(`Remove “${l.name}” from the server? Your files stay on disk, but watch history for this library is lost.`)) return;
+    const ok = await confirmDialog({
+      title: `Remove ${l.name}?`,
+      text: 'Your files stay on disk, but the watch history for this library is lost.',
+      confirm: 'Remove library',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api(`/api/libraries/${l.id}`, { method: 'DELETE' });
       toast(`Removed ${l.name}`);
@@ -137,7 +143,8 @@ function editLibrary(lib, onSaved) {
   (lib?.paths?.length ? lib.paths : ['']).forEach(addPath);
 
   const error = h('p.error-text', { role: 'alert' });
-  const dialog = h('dialog', { 'aria-label': lib ? 'Edit library' : 'Add library' });
+  const titleId = uid('library');
+  const dialog = h('dialog', { 'aria-labelledby': titleId });
   const form = h('form.form', {
     method: 'dialog',
     async onsubmit(e) {
@@ -159,7 +166,7 @@ function editLibrary(lib, onSaved) {
       }
     },
   },
-    h('h2', lib ? `Edit ${lib.name}` : 'Add library'),
+    h('h1', { id: titleId }, lib ? `Edit ${lib.name}` : 'Add library'),
     h('div.form-row', h('label.field', 'Name', name), h('label.field', 'Contains', type)),
     h('div.field', h('span.muted.small', 'Folders'), paths,
       h('button.btn.small.ghost', { type: 'button', onclick: () => addPath(), style: { justifySelf: 'start' } }, icon('plus'), 'Add another folder')),
@@ -179,7 +186,8 @@ function editLibrary(lib, onSaved) {
 /** Browse the server's folders. Resolves with the chosen path or null. */
 function pickFolder(startPath) {
   return new Promise((resolve) => {
-    const dialog = h('dialog', { 'aria-label': 'Choose a folder' });
+    const titleId = uid('picker');
+    const dialog = h('dialog', { 'aria-labelledby': titleId, closedby: 'any' });
     const where = h('div.picker-path');
     const list = h('div.picker-list');
     const error = h('p.error-text', { role: 'alert' });
@@ -209,7 +217,7 @@ function pickFolder(startPath) {
     };
     dialog.append(
       h('div.picker',
-        h('h2', 'Choose a folder'),
+        h('h1', { id: titleId }, 'Choose a folder'),
         where,
         list,
         error,
@@ -260,10 +268,10 @@ async function devicesTab() {
   };
 
   const remove = async (d) => {
-    const question = d.current
-      ? 'Unpair this device? To watch here again, you’ll need to scan a new code on the computer running the server.'
-      : `Remove “${d.name}”? It will need to be paired again before it can watch.`;
-    if (!confirm(question)) return;
+    const ok = await confirmDialog(d.current
+      ? { title: 'Unpair this device?', text: 'To watch here again, you’ll need to scan a new code on the computer running the server.', confirm: 'Unpair', danger: true }
+      : { title: `Remove ${d.name}?`, text: 'It will need to be paired again before it can watch.', confirm: 'Remove device', danger: true });
+    if (!ok) return;
     try {
       if (d.current) {
         await api('/api/devices/forget', { method: 'POST' });

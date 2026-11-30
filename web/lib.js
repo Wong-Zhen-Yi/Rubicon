@@ -92,6 +92,10 @@ const ICONS = {
   qr: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 14h2M14 18v2h2M18 18h2v2',
   phone: 'M8 2h8a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zM11 18h2',
   laptop: 'M5 5h14v10H5zM2 19h20',
+  close: 'M6 6l12 12M18 6 6 18',
+  left: 'M15 18l-6-6 6-6',
+  right: 'M9 18l6-6-6-6',
+  info: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 8h.01',
 };
 
 export function icon(name) {
@@ -166,13 +170,107 @@ export function languageName(code) {
   }
 }
 
-let toastTimer;
+// ---------- Announcements and toasts ----------
+const canPopover = Object.hasOwn(HTMLElement.prototype, 'popover');
+
+/** Read a message out to screen readers without moving focus. */
+export function announce(message) {
+  if (typeof document.ariaNotify === 'function') {
+    document.ariaNotify(message);
+    return;
+  }
+  const live = document.getElementById('announcer');
+  if (!live) return;
+  // Clear first so the same message twice in a row is still announced.
+  live.textContent = '';
+  setTimeout(() => (live.textContent = message), 50);
+}
+
+let toastRegion = null;
+function toastHost() {
+  if (toastRegion?.isConnected) return toastRegion;
+  // One named region, always in the same place, so assistive tech users can find past messages.
+  toastRegion = h('div.toasts', { role: 'region', 'aria-label': 'Notifications' });
+  if (canPopover) toastRegion.setAttribute('popover', 'manual');
+  document.body.append(toastRegion);
+  return toastRegion;
+}
+
+/** Raise the region above anything else in the top layer (dialogs, the full-screen player). */
+function raiseToasts(host) {
+  if (!canPopover) return;
+  if (host.matches(':popover-open')) host.hidePopover();
+  if (host.childElementCount) host.showPopover();
+}
+
 export function toast(message, kind = '') {
-  document.querySelector('.toast')?.remove();
-  const el = h('div.toast', { role: 'status', class: kind || undefined }, message);
-  document.body.append(el);
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.remove(), 3500);
+  // Never toast behind a modal: it would be inert and missed. Wait until it closes.
+  const modal = document.querySelector('dialog:modal');
+  if (modal) {
+    modal.addEventListener('close', () => toast(message, kind), { once: true });
+    return;
+  }
+  const host = toastHost();
+  let timer = 0;
+  const dismiss = () => {
+    clearTimeout(timer);
+    const hadFocus = el.contains(document.activeElement);
+    const next = el.nextElementSibling ?? el.previousElementSibling;
+    el.remove();
+    if (hadFocus) next?.querySelector('button')?.focus();
+    if (!host.childElementCount && canPopover && host.matches(':popover-open')) host.hidePopover();
+  };
+  const arm = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      // Wait while the pointer or focus is on the toast.
+      if (el.matches(':hover, :focus-within')) arm();
+      else dismiss();
+    }, kind === 'error' ? 8000 : 4500);
+  };
+  const el = h('div.toast', { class: kind || undefined },
+    h('span.toast-text', message),
+    h('button.toast-close', { type: 'button', 'aria-label': 'Dismiss notification', onclick: dismiss }, icon('close')),
+  );
+  host.append(el);
+  while (host.childElementCount > 3) host.firstElementChild.remove();
+  raiseToasts(host);
+  announce(message);
+  arm();
+}
+
+// ---------- Confirm ----------
+let dialogSeq = 0;
+/** Unique id for aria-labelledby. */
+export function uid(prefix = 'ovs') {
+  return `${prefix}-${++dialogSeq}`;
+}
+
+/** A styled replacement for window.confirm(). Resolves true when the user confirms. */
+export function confirmDialog({ title, text, confirm = 'Confirm', cancel = 'Cancel', danger = false }) {
+  return new Promise((resolve) => {
+    const titleId = uid('confirm');
+    const textId = uid('confirm-text');
+    const dialog = h('dialog.confirm', { 'aria-labelledby': titleId, 'aria-describedby': text ? textId : undefined, closedby: 'any' },
+      h('form.form', { method: 'dialog' },
+        h('h1', { id: titleId }, title),
+        text ? h('p.muted', { id: textId, style: { margin: 0 } }, text) : null,
+        h('div.dialog-actions',
+          // The safe choice gets focus, so a stray Enter doesn't destroy anything.
+          h('button.btn.ghost', { value: 'cancel', autofocus: true }, cancel),
+          h(danger ? 'button.btn.danger-solid' : 'button.btn.primary', { value: 'confirm' }, confirm),
+        ),
+      ),
+    );
+    dialog.addEventListener('close', () => {
+      const ok = dialog.returnValue === 'confirm';
+      dialog.returnValue = '';
+      dialog.remove();
+      resolve(ok);
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+  });
 }
 
 export const store = {

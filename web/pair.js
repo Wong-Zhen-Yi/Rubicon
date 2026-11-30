@@ -1,8 +1,9 @@
 // "Pair a device": shows a QR code that lets another device in. Only works on the computer running the server.
-import { api, clock, fill, h, icon } from './lib.js';
+import { api, clock, fill, h, icon, uid } from './lib.js';
 
 export function openPairDialog(onClose) {
-  const dialog = h('dialog.pair', { 'aria-label': 'Pair a device' });
+  const titleId = uid('pair');
+  const dialog = h('dialog.pair', { 'aria-labelledby': titleId, closedby: 'any' });
   const qr = h('div.qr-frame');
   const addressSelect = h('select', { 'aria-label': 'Address the device will open' });
   const addressField = h('label.field', 'Address the device will open', addressSelect);
@@ -112,7 +113,7 @@ export function openPairDialog(onClose) {
   dialog.append(
     h('div.pair-layout',
       h('div',
-        h('h2', 'Pair a device'),
+        h('h1', { id: titleId }, 'Pair a device'),
         h('p.muted', { style: { margin: '6px 0 0' } },
           'Point a phone or tablet camera at the code to let it watch. No account or password needed. Each code works once.'),
       ),

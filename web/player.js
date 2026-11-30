@@ -62,7 +62,8 @@ export async function playerView({ params, query }) {
   video.muted = store.get('muted', false);
   const subs = h('div.subs', { 'aria-live': 'off' });
   const spinner = h('div.spinner', { role: 'status', 'aria-label': 'Loading' });
-  const center = h('div.p-center', spinner);
+  const flashEl = h('div.p-flash', { 'aria-hidden': 'true' });
+  const center = h('div.p-center', spinner, flashEl);
   const errorBox = h('div.player-error', { hidden: true });
 
   const title = it.kind === 'episode'
@@ -94,6 +95,10 @@ export async function playerView({ params, query }) {
     subs: subTracks.length ? h('button.icon-btn', { type: 'button', 'aria-label': 'Subtitles', onclick: () => openMenu('subs') }, icon('cc')) : null,
     quality: h('button.icon-btn', { type: 'button', 'aria-label': 'Quality', onclick: () => openMenu('quality') }, icon('quality')),
   };
+  for (const b of Object.values(menuBtns)) {
+    b?.setAttribute('aria-haspopup', 'menu');
+    b?.setAttribute('aria-expanded', 'false');
+  }
   const nextBtn = it.next
     ? h('button.icon-btn', { type: 'button', 'aria-label': `Next episode: ${it.next.title}`, title: 'Next episode', onclick: () => playNext() }, icon('next'))
     : null;
@@ -391,13 +396,32 @@ export async function playerView({ params, query }) {
           load(position());
         }));
     }
-    fill(menuHost, h('div.menu', { role: 'menu', 'aria-label': heading }, h('h3', heading), items));
-    menuHost.querySelector('button[aria-checked="true"]')?.focus();
+    const menu = h('div.menu', { role: 'menu', 'aria-label': heading, onkeydown: menuKeys }, h('h3', { 'aria-hidden': 'true' }, heading), items);
+    fill(menuHost, menu);
+    for (const [k, b] of Object.entries(menuBtns)) b?.setAttribute('aria-expanded', String(k === kind));
+    (menu.querySelector('button[aria-checked="true"]') ?? menu.querySelector('button'))?.focus();
     showControls();
   }
-  function closeMenu() {
+  /** Up/Down/Home/End move between choices; Tab leaves the menu and closes it. */
+  function menuKeys(e) {
+    const items = [...menuHost.querySelectorAll('.menu button')];
+    const i = items.indexOf(document.activeElement);
+    const to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: items.length - 1 }[e.key];
+    if (to !== undefined) {
+      e.preventDefault();
+      e.stopPropagation();
+      items[(to + items.length) % items.length]?.focus();
+    } else if (e.key === 'Tab') {
+      closeMenu(false);
+    }
+  }
+  function closeMenu(restoreFocus = true) {
+    const trigger = menuOpen ? menuBtns[menuOpen] : null;
+    const hadFocus = menuHost.contains(document.activeElement);
     menuOpen = null;
-    fill(menuHost, );
+    for (const b of Object.values(menuBtns)) b?.setAttribute('aria-expanded', 'false');
+    fill(menuHost);
+    if (restoreFocus && hadFocus) trigger?.focus({ preventScroll: true });
     kickIdle();
   }
 
@@ -450,6 +474,12 @@ export async function playerView({ params, query }) {
   root.addEventListener('touchstart', kickIdle, { passive: true });
   video.addEventListener('click', () => {
     if (menuOpen) return closeMenu();
+    if (!plan) return;
+    // Brief icon in the middle confirms the click, like a remote's on-screen feedback.
+    fill(flashEl, icon(video.paused ? 'play' : 'pause'));
+    flashEl.classList.remove('show');
+    void flashEl.offsetWidth;
+    flashEl.classList.add('show');
     togglePlay();
   });
   video.addEventListener('dblclick', toggleFullscreen);
