@@ -45,6 +45,8 @@ namespace Rubicon
             bool firstInstance;
             using (var mutex = new Mutex(true, @"Local\Rubicon.Tray", out firstInstance))
             using (var showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\Rubicon.Show"))
+            // tray\build.ps1 sets this to close the running copy cleanly before it replaces Rubicon.exe.
+            using (var exitSignal = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\Rubicon.Exit"))
             {
                 if (!firstInstance)
                 {
@@ -66,7 +68,7 @@ namespace Rubicon
                     return 1;
                 }
                 Startup.RefreshPath();
-                Application.Run(new TrayApp(appDir, background, showSignal));
+                Application.Run(new TrayApp(appDir, background, showSignal, exitSignal));
                 GC.KeepAlive(mutex);
             }
             return 0;
@@ -99,7 +101,7 @@ namespace Rubicon
         Process appWindow;
         bool ffmpegMissing, exiting, shutDown, restartPending, toldAboutTray, toldAboutDesktop;
 
-        public TrayApp(string appDir, bool background, WaitHandle showSignal)
+        public TrayApp(string appDir, bool background, WaitHandle showSignal, WaitHandle exitSignal)
         {
             this.appDir = appDir;
             logPath = Path.Combine(AppPaths.DataDir(), "server.log");
@@ -130,6 +132,7 @@ namespace Rubicon
             server.Output += delegate(string line, bool isError) { Post(delegate { OnServerLine(line, isError); }); };
             server.Exited += delegate(int code) { Post(delegate { OnServerExited(code); }); };
             ThreadPool.RegisterWaitForSingleObject(showSignal, delegate { Post(ShowWindow); }, null, -1, false);
+            ThreadPool.RegisterWaitForSingleObject(exitSignal, delegate { Post(ExitApp); }, null, -1, true);
             onSessionEnding = delegate { server.StopAndWait(4000); };
             SystemEvents.SessionEnding += onSessionEnding;
 
