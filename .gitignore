@@ -5,5 +5,5 @@ data/
 Thumbs.db
 bin/*
 !bin/README.txt
-/OpenVideoStream.exe
+/Rubicon.exe
 tray/icon.ico

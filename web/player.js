@@ -553,7 +553,7 @@ export async function playerView({ params, query }) {
     video.removeAttribute('src');
     video.load();
   };
-  document.title = `${it.title} – Open Video Stream`;
+  document.title = `${it.title} – Rubicon`;
   return { el: root, cleanup };
 }
 

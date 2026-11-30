@@ -25,19 +25,83 @@ export interface Deps {
   onConfigChange: (cfg: Config) => void;
 }
 
-const SESSION_COOKIE = 'ovs_session';
+const SESSION_COOKIE = 'rubicon_session';
 // Browsers cap cookies at 400 days; the server forgets a device after 90 days unused (auth.ts).
 const DEVICE_COOKIE_AGE = 60 * 60 * 24 * 400;
 
-type ItemWithProgress = ItemRow & { p_position: number | null; p_watched: number | null; p_updated: number | null; series_title?: string };
+type Progress = { p_position: number | null; p_watched: number | null; p_updated: number | null; series_title?: string };
+type SummaryRow = Pick<ItemRow, 'id' | 'kind' | 'library_id' | 'series_id' | 'title' | 'year' | 'season' | 'episode' | 'duration' | 'height' | 'size' | 'added_at'> & Progress;
+type ItemWithProgress = ItemRow & Progress;
 
-const ITEM_SELECT = `
-  SELECT i.*, p.position AS p_position, p.watched AS p_watched, p.updated_at AS p_updated, s.title AS series_title
-  FROM items i
+const PROGRESS_JOIN = `
   LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?
   LEFT JOIN series s ON s.id = i.series_id`;
 
-function itemSummary(r: ItemWithProgress) {
+/** Everything about one item, for its own page. */
+const ITEM_SELECT = `
+  SELECT i.*, p.position AS p_position, p.watched AS p_watched, p.updated_at AS p_updated, s.title AS series_title
+  FROM items i ${PROGRESS_JOIN}`;
+
+/** Just what a card needs. Lists skip the probe data, which is most of a row's size. */
+const SUMMARY_SELECT = `
+  SELECT i.id, i.kind, i.library_id, i.series_id, i.title, i.year, i.season, i.episode, i.duration, i.height, i.size, i.added_at,
+         p.position AS p_position, p.watched AS p_watched, p.updated_at AS p_updated, s.title AS series_title
+  FROM items i ${PROGRESS_JOIN}`;
+
+const EPISODE_ORDER = 'ORDER BY i.season IS NULL, i.season, i.episode IS NULL, i.episode, i.sort_title';
+
+/** When the item was last played or marked watched. Marking it unwatched clears this. */
+const ITEM_LAST_WATCHED = 'CASE WHEN p.watched = 1 OR p.position > 0 THEN p.updated_at END';
+
+type SeriesListRow = Pick<SeriesRow, 'id' | 'library_id' | 'title' | 'year'> & {
+  episodes: number; watched: number | null; last_added: number; seasons: number; last_watched: number | null;
+};
+
+/**
+ * One row per series with its episode counts; callers add WHERE, GROUP BY s.id and ORDER BY.
+ * ORDER BY may name these aliases, except `watched`: inside an expression SQLite reads that as p.watched.
+ */
+const WATCHED_COUNT = 'SUM(CASE WHEN p.watched = 1 THEN 1 ELSE 0 END)';
+const SERIES_SELECT = `
+  SELECT s.id, s.library_id, s.title, s.year, COUNT(i.id) AS episodes, ${WATCHED_COUNT} AS watched,
+         COUNT(i.id) - ${WATCHED_COUNT} AS unwatched_count,
+         MAX(i.added_at) AS last_added, COUNT(DISTINCT i.season) AS seasons, MAX(${ITEM_LAST_WATCHED}) AS last_watched
+  FROM series s JOIN items i ON i.series_id = s.id
+  LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?`;
+
+/**
+ * Library sort keys: the columns to sort by and their natural direction. `order=asc|desc` reverses it.
+ * Items missing the value (no year, never watched) go last either way. `random` ignores `order`. The web client
+ * mirrors these in app.js, with a seeded shuffle so a random order survives going back to the page.
+ */
+type SortSpec = { cols: string[]; dir: 'ASC' | 'DESC' };
+const MOVIE_SORTS: Record<string, SortSpec> = {
+  title: { cols: ['i.sort_title'], dir: 'ASC' },
+  added: { cols: ['i.added_at', 'i.id'], dir: 'DESC' },
+  year: { cols: ['i.year'], dir: 'DESC' },
+  watched: { cols: [ITEM_LAST_WATCHED], dir: 'DESC' },
+  duration: { cols: ['i.duration'], dir: 'DESC' },
+  resolution: { cols: ['i.height'], dir: 'DESC' },
+  size: { cols: ['i.size'], dir: 'DESC' },
+  random: { cols: ['random()'], dir: 'ASC' },
+};
+const SERIES_SORTS: Record<string, SortSpec> = {
+  title: { cols: ['s.sort_title'], dir: 'ASC' },
+  added: { cols: ['last_added'], dir: 'DESC' },
+  year: { cols: ['s.year'], dir: 'DESC' },
+  watched: { cols: ['last_watched'], dir: 'DESC' },
+  episodes: { cols: ['episodes'], dir: 'DESC' },
+  unwatched: { cols: ['unwatched_count'], dir: 'DESC' },
+  random: { cols: ['random()'], dir: 'ASC' },
+};
+
+function orderBy(sorts: Record<string, SortSpec>, key: string | null, order: string | null, tiebreak: string) {
+  const { cols, dir: natural } = key && Object.hasOwn(sorts, key) ? sorts[key] : sorts.title;
+  const dir = order === 'asc' ? 'ASC' : order === 'desc' ? 'DESC' : natural;
+  return `ORDER BY (${cols[0]}) IS NULL, ${cols.map((c) => `${c} ${dir}`).join(', ')}, ${tiebreak}`;
+}
+
+function itemSummary(r: SummaryRow) {
   return {
     id: r.id,
     kind: r.kind,
@@ -50,10 +114,12 @@ function itemSummary(r: ItemWithProgress) {
     episode: r.episode,
     duration: r.duration,
     height: r.height,
+    size: r.size,
     addedAt: r.added_at,
     image: `/api/items/${r.id}/image`,
     position: r.p_position ?? 0,
     watched: !!r.p_watched,
+    lastWatchedAt: r.p_watched || r.p_position ? r.p_updated : null,
   };
 }
 
@@ -82,7 +148,7 @@ export function registerRoutes(r: Router, d: Deps) {
 
   /** Only the computer running the server (or its tray app) can let new devices in. */
   function requireLocal(ctx: Ctx) {
-    if (!ctx.local) throw new HttpError(403, 'New devices can only be paired from the computer running Open Video Stream.');
+    if (!ctx.local) throw new HttpError(403, 'New devices can only be paired from the computer running Rubicon.');
   }
 
   /** Starts pairing. The page showing the code polls GET until a device has used it. */
@@ -171,38 +237,31 @@ export function registerRoutes(r: Router, d: Deps) {
   // ---- Browsing ---------------------------------------------------------------------------
   r.get('/api/libraries', (ctx) => {
     const rows = db.prepare('SELECT * FROM libraries ORDER BY name COLLATE NOCASE').all() as unknown as LibraryRow[];
-    return rows.map((l) => {
-      const count = l.type === 'movies'
-        ? (db.prepare('SELECT COUNT(*) AS n FROM items WHERE library_id = ?').get(l.id) as { n: number }).n
-        : (db.prepare('SELECT COUNT(*) AS n FROM series WHERE library_id = ?').get(l.id) as { n: number }).n;
-      return { ...libraryOut(l), count };
-    });
+    const tally = (sql: string) => new Map((db.prepare(sql).all() as { id: number; n: number }[]).map((r) => [r.id, r.n]));
+    const items = tally('SELECT library_id AS id, COUNT(*) AS n FROM items GROUP BY library_id');
+    const series = tally('SELECT library_id AS id, COUNT(*) AS n FROM series GROUP BY library_id');
+    return rows.map((l) => ({ ...libraryOut(l), count: (l.type === 'movies' ? items : series).get(l.id) ?? 0 }));
   });
 
   r.get('/api/libraries/:id', (ctx) => {
     const lib = db.prepare('SELECT * FROM libraries WHERE id = ?').get(intParam(ctx, 'id')) as LibraryRow | undefined;
     if (!lib) throw new HttpError(404, 'Library not found.');
-    const sort = ctx.query.get('sort') ?? 'title';
+    const sort = ctx.query.get('sort');
+    const order = ctx.query.get('order');
     const uid = ctx.user!.id;
     if (lib.type === 'movies') {
-      const order = { title: 'i.sort_title', added: 'i.added_at DESC', year: 'i.year DESC, i.sort_title' }[sort] ?? 'i.sort_title';
-      const items = db.prepare(`${ITEM_SELECT} WHERE i.library_id = ? ORDER BY ${order}`).all(uid, lib.id) as unknown as ItemWithProgress[];
+      const items = db
+        .prepare(`${SUMMARY_SELECT} WHERE i.library_id = ? ${orderBy(MOVIE_SORTS, sort, order, 'i.sort_title, i.id')}`)
+        .all(uid, lib.id) as unknown as SummaryRow[];
       return { library: libraryOut(lib), items: items.map(itemSummary) };
     }
-    const order = { title: 's.sort_title', added: 'last_added DESC', year: 's.year DESC, s.sort_title' }[sort] ?? 's.sort_title';
     const series = db
-      .prepare(
-        `SELECT s.*, COUNT(i.id) AS episodes, SUM(CASE WHEN p.watched = 1 THEN 1 ELSE 0 END) AS watched, MAX(i.added_at) AS last_added,
-                COUNT(DISTINCT i.season) AS seasons
-         FROM series s JOIN items i ON i.series_id = s.id
-         LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?
-         WHERE s.library_id = ? GROUP BY s.id ORDER BY ${order}`,
-      )
-      .all(uid, lib.id) as any[];
+      .prepare(`${SERIES_SELECT} WHERE s.library_id = ? GROUP BY s.id ${orderBy(SERIES_SORTS, sort, order, 's.sort_title')}`)
+      .all(uid, lib.id) as unknown as SeriesListRow[];
     return { library: libraryOut(lib), series: series.map(seriesSummary) };
   });
 
-  function seriesSummary(s: SeriesRow & { episodes: number; watched: number | null; last_added: number; seasons: number }) {
+  function seriesSummary(s: SeriesListRow) {
     return {
       id: s.id,
       libraryId: s.library_id,
@@ -212,18 +271,20 @@ export function registerRoutes(r: Router, d: Deps) {
       seasons: s.seasons,
       watched: s.watched ?? 0,
       addedAt: s.last_added,
+      lastWatchedAt: s.last_watched,
       image: `/api/series/${s.id}/image`,
     };
+  }
+
+  function episodesOf(uid: number, seriesId: number) {
+    return (db.prepare(`${SUMMARY_SELECT} WHERE i.series_id = ? ${EPISODE_ORDER}`).all(uid, seriesId) as unknown as SummaryRow[]).map(itemSummary);
   }
 
   r.get('/api/series/:id', (ctx) => {
     const id = intParam(ctx, 'id');
     const s = db.prepare('SELECT * FROM series WHERE id = ?').get(id) as SeriesRow | undefined;
     if (!s) throw new HttpError(404, 'Series not found.');
-    const eps = db
-      .prepare(`${ITEM_SELECT} WHERE i.series_id = ? ORDER BY i.season IS NULL, i.season, i.episode IS NULL, i.episode, i.sort_title`)
-      .all(ctx.user!.id, id) as unknown as ItemWithProgress[];
-    const episodes = eps.map(itemSummary);
+    const episodes = episodesOf(ctx.user!.id, id);
     return {
       series: { id: s.id, libraryId: s.library_id, title: s.title, year: s.year, image: `/api/series/${s.id}/image` },
       episodes,
@@ -247,12 +308,10 @@ export function registerRoutes(r: Router, d: Deps) {
     let next = null;
     let previous = null;
     if (row.series_id) {
-      const eps = db
-        .prepare(`${ITEM_SELECT} WHERE i.series_id = ? ORDER BY i.season IS NULL, i.season, i.episode IS NULL, i.episode, i.sort_title`)
-        .all(ctx.user!.id, row.series_id) as unknown as ItemWithProgress[];
+      const eps = episodesOf(ctx.user!.id, row.series_id);
       const i = eps.findIndex((e) => e.id === id);
-      next = eps[i + 1] ? itemSummary(eps[i + 1]) : null;
-      previous = i > 0 ? itemSummary(eps[i - 1]) : null;
+      next = eps[i + 1] ?? null;
+      previous = i > 0 ? eps[i - 1] : null;
     }
     return {
       ...itemSummary(row),
@@ -267,8 +326,8 @@ export function registerRoutes(r: Router, d: Deps) {
   r.get('/api/home', (ctx) => {
     const uid = ctx.user!.id;
     const continueRows = db
-      .prepare(`${ITEM_SELECT} WHERE p.watched = 0 AND p.position > 0 ORDER BY p.updated_at DESC LIMIT 20`)
-      .all(uid) as unknown as ItemWithProgress[];
+      .prepare(`${SUMMARY_SELECT} WHERE p.watched = 0 AND p.position > 0 ORDER BY p.updated_at DESC LIMIT 20`)
+      .all(uid) as unknown as SummaryRow[];
     const continueIds = new Set(continueRows.map((r) => r.id));
 
     // Next up: series watched recently whose next episode is not already in "continue".
@@ -280,9 +339,7 @@ export function registerRoutes(r: Router, d: Deps) {
       .all(uid) as { id: number }[];
     const nextUp = [];
     for (const s of recentSeries) {
-      const eps = (db
-        .prepare(`${ITEM_SELECT} WHERE i.series_id = ? ORDER BY i.season IS NULL, i.season, i.episode IS NULL, i.episode, i.sort_title`)
-        .all(uid, s.id) as unknown as ItemWithProgress[]).map(itemSummary);
+      const eps = episodesOf(uid, s.id);
       const n = nextEpisode(eps);
       if (n && !continueIds.has(n.id) && eps.some((e) => e.watched)) nextUp.push(n);
     }
@@ -290,18 +347,14 @@ export function registerRoutes(r: Router, d: Deps) {
     const libs = db.prepare('SELECT * FROM libraries ORDER BY name COLLATE NOCASE').all() as unknown as LibraryRow[];
     const recent = libs.map((l) => {
       if (l.type === 'movies') {
-        const items = db.prepare(`${ITEM_SELECT} WHERE i.library_id = ? ORDER BY i.added_at DESC, i.id DESC LIMIT 20`).all(uid, l.id) as unknown as ItemWithProgress[];
+        const items = db
+          .prepare(`${SUMMARY_SELECT} WHERE i.library_id = ? ORDER BY i.added_at DESC, i.id DESC LIMIT 20`)
+          .all(uid, l.id) as unknown as SummaryRow[];
         return { library: libraryOut(l), items: items.map(itemSummary) };
       }
       const series = db
-        .prepare(
-          `SELECT s.*, COUNT(i.id) AS episodes, SUM(CASE WHEN p.watched = 1 THEN 1 ELSE 0 END) AS watched, MAX(i.added_at) AS last_added,
-                  COUNT(DISTINCT i.season) AS seasons
-           FROM series s JOIN items i ON i.series_id = s.id
-           LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?
-           WHERE s.library_id = ? GROUP BY s.id ORDER BY last_added DESC LIMIT 20`,
-        )
-        .all(uid, l.id) as any[];
+        .prepare(`${SERIES_SELECT} WHERE s.library_id = ? GROUP BY s.id ORDER BY last_added DESC LIMIT 20`)
+        .all(uid, l.id) as unknown as SeriesListRow[];
       return { library: libraryOut(l), series: series.map(seriesSummary) };
     });
     return { continueWatching: continueRows.map(itemSummary), nextUp, recent };
@@ -313,20 +366,14 @@ export function registerRoutes(r: Router, d: Deps) {
     const like = `%${q.replace(/[\\%_]/g, (c) => '\\' + c)}%`;
     const uid = ctx.user!.id;
     const movies = db
-      .prepare(`${ITEM_SELECT} WHERE i.kind = 'movie' AND i.title LIKE ? ESCAPE '\\' ORDER BY i.sort_title LIMIT 40`)
-      .all(uid, like) as unknown as ItemWithProgress[];
+      .prepare(`${SUMMARY_SELECT} WHERE i.kind = 'movie' AND i.title LIKE ? ESCAPE '\\' ORDER BY i.sort_title LIMIT 40`)
+      .all(uid, like) as unknown as SummaryRow[];
     const episodes = db
-      .prepare(`${ITEM_SELECT} WHERE i.kind = 'episode' AND i.title LIKE ? ESCAPE '\\' ORDER BY s.sort_title, i.season, i.episode LIMIT 40`)
-      .all(uid, like) as unknown as ItemWithProgress[];
+      .prepare(`${SUMMARY_SELECT} WHERE i.kind = 'episode' AND i.title LIKE ? ESCAPE '\\' ORDER BY s.sort_title, i.season, i.episode LIMIT 40`)
+      .all(uid, like) as unknown as SummaryRow[];
     const series = db
-      .prepare(
-        `SELECT s.*, COUNT(i.id) AS episodes, SUM(CASE WHEN p.watched = 1 THEN 1 ELSE 0 END) AS watched, MAX(i.added_at) AS last_added,
-                COUNT(DISTINCT i.season) AS seasons
-         FROM series s JOIN items i ON i.series_id = s.id
-         LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?
-         WHERE s.title LIKE ? ESCAPE '\\' GROUP BY s.id ORDER BY s.sort_title LIMIT 40`,
-      )
-      .all(uid, like) as any[];
+      .prepare(`${SERIES_SELECT} WHERE s.title LIKE ? ESCAPE '\\' GROUP BY s.id ORDER BY s.sort_title LIMIT 40`)
+      .all(uid, like) as unknown as SeriesListRow[];
     return { movies: movies.map(itemSummary), series: series.map(seriesSummary), episodes: episodes.map(itemSummary) };
   });
 
@@ -381,7 +428,7 @@ export function registerRoutes(r: Router, d: Deps) {
     if (!/^[sx]\d+$/.test(key)) throw new HttpError(400, 'Invalid subtitle key.');
     return media.subtitle(ctx.req, ctx.res, media.item(intParam(ctx, 'id')), key);
   });
-  r.get('/api/items/:id/image', (ctx) => media.itemImage(ctx.req, ctx.res, media.item(intParam(ctx, 'id'))));
+  r.get('/api/items/:id/image', (ctx) => media.itemImage(ctx.req, ctx.res, media.imageSource(intParam(ctx, 'id'))));
   r.get('/api/series/:id/image', (ctx) => media.seriesImage(ctx.req, ctx.res, intParam(ctx, 'id')));
 
   // ---- Administration ---------------------------------------------------------------------

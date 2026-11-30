@@ -1,4 +1,4 @@
-# Open Video Stream
+# Rubicon
 
 A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your movie and TV folders and watch them in any modern browser on your network. It runs the same way on Windows and Linux.
 
@@ -21,8 +21,8 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 
 1. Install Node.js 24+ from nodejs.org.
 2. Get ffmpeg (for example the "release essentials" build from gyan.dev). Either add its `bin` folder to your PATH, or copy `ffmpeg.exe` and `ffprobe.exe` into this project's `bin` folder.
-3. Double-click `tray\build.cmd` once. It builds `OpenVideoStream.exe` in this folder with the C# compiler built into Windows, so there's nothing else to install.
-4. Run `OpenVideoStream.exe`. It starts the server and opens a control window (see [Windows tray app](#windows-tray-app)). Allow Node.js through Windows Firewall when asked if you want other devices to connect.
+3. Double-click `tray\build.cmd` once. It builds `Rubicon.exe` in this folder with the C# compiler built into Windows, so there's nothing else to install.
+4. Run `Rubicon.exe`. It starts the server and opens a control window (see [Windows tray app](#windows-tray-app)). Allow Node.js through Windows Firewall when asked if you want other devices to connect.
 5. Open <http://localhost:8420>.
 
 To run the server in a console window instead, double-click `start.cmd`.
@@ -91,10 +91,10 @@ Settings live in `config.json` in the data folder:
 
 | OS | Data folder |
 | --- | --- |
-| Windows | `%APPDATA%\OpenVideoStream` |
-| Linux | `~/.local/share/open-video-stream` (or `$XDG_DATA_HOME`) |
+| Windows | `%APPDATA%\Rubicon` |
+| Linux | `~/.local/share/rubicon` (or `$XDG_DATA_HOME`) |
 
-The data folder also holds the database (`library.db`) and cached thumbnails and subtitles. Most settings can be changed in **Settings → Server**; the address and port need a restart.
+If you used the app when it was called Open Video Stream, Rubicon moves the old `OpenVideoStream` (or `open-video-stream`) folder to the new name the first time it runs. The data folder also holds the database (`library.db`) and cached thumbnails and subtitles. Most settings can be changed in **Settings → Server**; the address and port need a restart.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -107,16 +107,16 @@ The data folder also holds the database (`library.db`) and cached thumbnails and
 | `scanIntervalMinutes` | `60` | Automatic rescan interval. `0` turns it off. |
 | `trustLocal` | `true` | Trust browsers on this computer without pairing. Set to `false` if a reverse proxy on this computer forwards outside requests to the server, or everyone coming through it would be trusted. |
 
-Environment variables override the file: `OVS_DATA_DIR`, `OVS_HOST`, `OVS_PORT`, `OVS_FFMPEG`, `OVS_FFPROBE`.
+Environment variables override the file: `RUBICON_DATA_DIR`, `RUBICON_HOST`, `RUBICON_PORT`, `RUBICON_FFMPEG`, `RUBICON_FFPROBE`.
 
 ## Running it in the background
 
-**Linux (systemd):** edit `deploy/open-video-stream.service` (user and paths), then:
+**Linux (systemd):** edit `deploy/rubicon.service` (user and paths), then:
 
 ```sh
-sudo cp deploy/open-video-stream.service /etc/systemd/system/
+sudo cp deploy/rubicon.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now open-video-stream
+sudo systemctl enable --now rubicon
 ```
 
 For VAAPI or Quick Sync, the service user needs access to `/dev/dri` (the unit adds the `video` and `render` groups).
@@ -125,15 +125,15 @@ For VAAPI or Quick Sync, the service user needs access to `/dev/dri` (the unit a
 
 ### Windows tray app
 
-`OpenVideoStream.exe` (built by `tray\build.cmd`) runs the server hidden and puts an icon in the notification area. The play triangle is gold while the server runs and grey when it's stopped.
+`Rubicon.exe` (built by `tray\build.cmd`) runs the server hidden and puts an icon in the notification area. The play triangle is gold while the server runs and grey when it's stopped.
 
 - **Click the icon** for the control window. It shows status, the addresses to open on other devices, Start/Stop/Restart, the data folder, and the live server log.
 - **Right-click the icon** for Open in browser, Pair a device, Start/Stop/Restart, Start with Windows, and Exit.
 - **Pair a device** shows a QR code that lets a phone, tablet or TV watch. The tray app proves it's allowed with a secret it gives the server each time it starts it.
 - **Closing the window** leaves the server running in the tray. **Exit** stops the server cleanly; if it doesn't stop within 8 seconds, it's killed along with any ffmpeg it started.
-- **Start with Windows** adds an entry to Task Manager → Startup apps that starts the app in the tray at sign-in. You can switch it on or off in either place. From a script: `OpenVideoStream.exe --enable-startup` or `--disable-startup`.
+- **Start with Windows** adds an entry to Task Manager → Startup apps that starts the app in the tray at sign-in. You can switch it on or off in either place. From a script: `Rubicon.exe --enable-startup` or `--disable-startup`.
 - The log is also written to `server.log` in the data folder.
-- It uses the first Node.js 24+ it finds: `OVS_NODE`, then `C:\Program Files\nodejs`, then PATH.
+- It uses the first Node.js 24+ it finds: `RUBICON_NODE`, then `C:\Program Files\nodejs`, then PATH.
 
 Keep the exe in the project folder, because it runs `src\main.ts` from there. If you move the folder, run the exe once from its new location and the startup entry follows it. Exit the app before you rebuild it.
 

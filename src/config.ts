@@ -37,18 +37,33 @@ const DEFAULTS: Config = {
   trustLocal: true,
 };
 
-/** Per-OS application data folder: %APPDATA%\OpenVideoStream on Windows, XDG data dir elsewhere. */
+/** Per-OS application data folder: %APPDATA%\Rubicon on Windows, XDG data dir elsewhere. */
 export function defaultDataDir(): string {
-  if (process.env.OVS_DATA_DIR) return path.resolve(process.env.OVS_DATA_DIR);
+  if (process.env.RUBICON_DATA_DIR) return path.resolve(process.env.RUBICON_DATA_DIR);
   if (process.platform === 'win32') {
     const base = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
-    return path.join(base, 'OpenVideoStream');
+    return adoptLegacyDataDir(path.join(base, 'Rubicon'), path.join(base, 'OpenVideoStream'));
   }
   if (process.platform === 'darwin') {
-    return path.join(os.homedir(), 'Library', 'Application Support', 'OpenVideoStream');
+    const base = path.join(os.homedir(), 'Library', 'Application Support');
+    return adoptLegacyDataDir(path.join(base, 'Rubicon'), path.join(base, 'OpenVideoStream'));
   }
   const xdg = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
-  return path.join(xdg, 'open-video-stream');
+  return adoptLegacyDataDir(path.join(xdg, 'rubicon'), path.join(xdg, 'open-video-stream'));
+}
+
+/**
+ * The app used to be called Open Video Stream. Move its data folder to the new name the first
+ * time Rubicon runs. If the move fails (an old copy still has files open), keep using the old one.
+ */
+export function adoptLegacyDataDir(dir: string, legacy: string): string {
+  if (fs.existsSync(dir) || !fs.existsSync(legacy)) return dir;
+  try {
+    fs.renameSync(legacy, dir);
+    return dir;
+  } catch {
+    return legacy;
+  }
 }
 
 export class ConfigStore {
@@ -60,7 +75,7 @@ export class ConfigStore {
     this.dataDir = dataDir;
     this.file = path.join(dataDir, 'config.json');
     fs.mkdirSync(dataDir, { recursive: true });
-    for (const sub of ['cache/thumbs', 'cache/subs']) {
+    for (const sub of ['cache/thumbs', 'cache/subs', 'cache/posters']) {
       fs.mkdirSync(path.join(dataDir, sub), { recursive: true });
     }
     this.config = this.load();
@@ -79,10 +94,10 @@ export class ConfigStore {
     if (!fs.existsSync(this.file)) this.write(cfg);
     // Environment variables win over the file but are never written back.
     const env = process.env;
-    if (env.OVS_HOST) cfg.host = env.OVS_HOST;
-    if (env.OVS_PORT) cfg.port = Number(env.OVS_PORT);
-    if (env.OVS_FFMPEG) cfg.ffmpegPath = env.OVS_FFMPEG;
-    if (env.OVS_FFPROBE) cfg.ffprobePath = env.OVS_FFPROBE;
+    if (env.RUBICON_HOST) cfg.host = env.RUBICON_HOST;
+    if (env.RUBICON_PORT) cfg.port = Number(env.RUBICON_PORT);
+    if (env.RUBICON_FFMPEG) cfg.ffmpegPath = env.RUBICON_FFMPEG;
+    if (env.RUBICON_FFPROBE) cfg.ffprobePath = env.RUBICON_FFPROBE;
     return cfg;
   }
 

@@ -8,7 +8,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 
-namespace OpenVideoStream
+namespace Rubicon
 {
     public static class IconArt
     {

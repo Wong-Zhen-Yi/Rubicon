@@ -9,7 +9,7 @@ import { after, before, test } from 'node:test';
 import { startServer } from '../src/main.ts';
 
 const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ovs-test-'));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-test-'));
 const media = path.join(tmp, 'media');
 let app: Awaited<ReturnType<typeof startServer>>;
 let base = '';
@@ -58,6 +58,11 @@ before(async () => {
   fs.mkdirSync(showDir, { recursive: true });
   ffmpeg(['-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=24', '-f', 'lavfi', '-i', 'sine', '-t', '6',
     '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', path.join(movieDir, 'sample.movie.2020.mp4')]);
+  const olderDir = path.join(media, 'Movies', 'Another Film (1999)');
+  fs.mkdirSync(olderDir, { recursive: true });
+  ffmpeg(['-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=24', '-t', '3', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(olderDir, 'Another.Film.1999.mp4')]);
+  // A big noisy poster, like the multi-megabyte artwork people keep beside their films.
+  ffmpeg(['-f', 'lavfi', '-i', 'nullsrc=s=1200x1800,geq=random(1)*255:128:128', '-frames:v', '1', '-q:v', '2', path.join(olderDir, 'poster.jpg')]);
   fs.writeFileSync(path.join(movieDir, 'sample.movie.2020.en.srt'), '1\n00:00:01,000 --> 00:00:02,000\nHello\n\n');
   ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=24', '-f', 'lavfi', '-i', 'sine', '-t', '6', '-g', '48',
     '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'ac3', path.join(showDir, 'Sample.Show.S01E01.Pilot.mkv')]);
@@ -113,7 +118,7 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     }
     await app.scanner.idle();
     const libs = await (await call('/api/libraries', { cookie: deviceCookie })).json();
-    assert.deepEqual(libs.map((l: any) => [l.name, l.count]), [['Movies', 1], ['Shows', 1]]);
+    assert.deepEqual(libs.map((l: any) => [l.name, l.count]), [['Movies', 2], ['Shows', 1]]);
     assert.deepEqual(app.scanner.status.errors, []);
   });
 
@@ -121,9 +126,8 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
   let ep1 = 0;
   await t.test('browse movies and series', async () => {
     const movies = await (await call('/api/libraries/1', { cookie: deviceCookie })).json();
-    assert.equal(movies.items[0].title, 'Sample Movie');
-    assert.equal(movies.items[0].year, 2020);
-    movieId = movies.items[0].id;
+    assert.deepEqual(movies.items.map((m: any) => [m.title, m.year]), [['Another Film', 1999], ['Sample Movie', 2020]]);
+    movieId = movies.items[1].id;
     const shows = await (await call('/api/libraries/2', { cookie: deviceCookie })).json();
     const series = await (await call(`/api/series/${shows.series[0].id}`, { cookie: deviceCookie })).json();
     assert.equal(series.series.title, 'Sample Show');
@@ -132,6 +136,39 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     const item = await (await call(`/api/items/${ep1}`, { cookie: deviceCookie })).json();
     assert.equal(item.next.episode, 2);
     assert.equal(item.media.audio[0].codec, 'ac3');
+  });
+
+  await t.test('libraries sort by every option, in either order', async () => {
+    const titles = async (q: string) => (await (await call(`/api/libraries/1?${q}`, { cookie: deviceCookie })).json()).items.map((m: any) => m.title);
+    assert.deepEqual(await titles('sort=year'), ['Sample Movie', 'Another Film']);
+    assert.deepEqual(await titles('sort=year&order=asc'), ['Another Film', 'Sample Movie']);
+    assert.deepEqual(await titles('sort=duration'), ['Sample Movie', 'Another Film']);
+    assert.deepEqual(await titles('sort=title&order=desc'), ['Sample Movie', 'Another Film']);
+    assert.deepEqual(await titles('sort=constructor'), ['Another Film', 'Sample Movie'], 'unknown keys sort by title');
+    assert.deepEqual((await titles('sort=random')).toSorted(), ['Another Film', 'Sample Movie'], 'a random order still lists everything');
+    for (const [lib, keys] of [[1, ['title', 'added', 'year', 'watched', 'duration', 'resolution', 'size', 'random']], [2, ['title', 'added', 'year', 'watched', 'episodes', 'unwatched', 'random']]] as const) {
+      for (const key of keys) {
+        for (const order of ['', 'asc', 'desc']) {
+          const res = await call(`/api/libraries/${lib}?sort=${key}&order=${order}`, { cookie: deviceCookie });
+          assert.equal(res.status, 200, `library ${lib} sort=${key} order=${order}`);
+        }
+      }
+    }
+    const m = (await (await call('/api/libraries/1', { cookie: deviceCookie })).json()).items[1];
+    assert.ok(m.size > 0);
+    assert.equal(m.lastWatchedAt, null);
+  });
+
+  await t.test('the app files are compressed when the browser accepts it', async () => {
+    for (const [p, enc] of [['/app.js', 'br'], ['/app.js', 'gzip'], ['/styles.css', 'br']]) {
+      const res = await call(p, { cookie: deviceCookie, headers: { 'Accept-Encoding': enc } });
+      assert.equal(res.headers.get('content-encoding'), enc, `${p} ${enc}`);
+      assert.ok((await res.text()).length > 0);
+    }
+    const plain = await call('/app.js', { headers: { 'Accept-Encoding': 'identity' } });
+    assert.equal(plain.headers.get('content-encoding'), null);
+    const etag = (await call('/app.js', { headers: { 'Accept-Encoding': 'br' } })).headers.get('etag')!;
+    assert.equal((await call('/app.js', { headers: { 'Accept-Encoding': 'br', 'If-None-Match': etag } })).status, 304);
   });
 
   await t.test('direct play supports byte ranges', async () => {
@@ -176,6 +213,19 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     const res = await call(`/api/items/${ep1}/image`, { cookie: deviceCookie });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-type'), 'image/jpeg');
+  });
+
+  await t.test('large posters are shrunk to card size after the first request', async () => {
+    const movies = await (await call('/api/libraries/1', { cookie: deviceCookie })).json();
+    const id = movies.items.find((m: any) => m.title === 'Another Film').id;
+    const original = fs.statSync(path.join(media, 'Movies', 'Another Film (1999)', 'poster.jpg')).size;
+    const first = await call(`/api/items/${id}/image`, { cookie: deviceCookie });
+    assert.equal((await first.arrayBuffer()).byteLength, original, 'the first request gets the original');
+    const dir = app.store.path('cache', 'posters');
+    for (let i = 0; i < 100 && !fs.readdirSync(dir).some((f) => f.endsWith('.jpg') && !f.includes('.tmp')); i++) await new Promise((r) => setTimeout(r, 100));
+    const second = await call(`/api/items/${id}/image`, { cookie: deviceCookie });
+    assert.equal(second.headers.get('content-type'), 'image/jpeg');
+    assert.ok((await second.arrayBuffer()).byteLength < original / 2, 'later requests get the small copy');
   });
 
   await t.test('progress, continue watching and watched state', async () => {

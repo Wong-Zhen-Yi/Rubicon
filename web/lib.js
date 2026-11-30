@@ -12,7 +12,7 @@ export async function api(path, { method = 'GET', body, keepalive } = {}) {
     method,
     keepalive,
     credentials: 'same-origin',
-    headers: { 'X-Requested-With': 'ovs', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+    headers: { 'X-Requested-With': 'rubicon', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   let data = null;
@@ -21,7 +21,7 @@ export async function api(path, { method = 'GET', body, keepalive } = {}) {
   } catch {}
   if (!res.ok) {
     if (res.status === 401 && path !== '/api/me' && !path.startsWith('/api/pair/redeem')) {
-      window.dispatchEvent(new CustomEvent('ovs:signed-out'));
+      window.dispatchEvent(new CustomEvent('rubicon:signed-out'));
     }
     throw new ApiError(res.status, data?.error ?? `Request failed (${res.status}).`);
   }
@@ -89,6 +89,7 @@ const ICONS = {
   next: 'M5 4l10 8-10 8zM19 4v16',
   plus: 'M12 5v14M5 12h14',
   refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7',
+  shuffle: 'M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5',
   qr: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 14h2M14 18v2h2M18 18h2v2',
   phone: 'M8 2h8a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zM11 18h2',
   laptop: 'M5 5h14v10H5zM2 19h20',
@@ -242,7 +243,7 @@ export function toast(message, kind = '') {
 // ---------- Confirm ----------
 let dialogSeq = 0;
 /** Unique id for aria-labelledby. */
-export function uid(prefix = 'ovs') {
+export function uid(prefix = 'rubicon') {
   return `${prefix}-${++dialogSeq}`;
 }
 
@@ -276,7 +277,8 @@ export function confirmDialog({ title, text, confirm = 'Confirm', cancel = 'Canc
 export const store = {
   get(key, fallback) {
     try {
-      const v = localStorage.getItem('ovs.' + key);
+      // ovs.*: settings saved before the rename to Rubicon.
+      const v = localStorage.getItem('rubicon.' + key) ?? localStorage.getItem('ovs.' + key);
       return v === null ? fallback : JSON.parse(v);
     } catch {
       return fallback;
@@ -284,7 +286,7 @@ export const store = {
   },
   set(key, value) {
     try {
-      localStorage.setItem('ovs.' + key, JSON.stringify(value));
+      localStorage.setItem('rubicon.' + key, JSON.stringify(value));
     } catch {}
   },
 };

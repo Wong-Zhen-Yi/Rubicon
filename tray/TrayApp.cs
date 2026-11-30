@@ -1,4 +1,4 @@
-// Open Video Stream for Windows: a tray app and control window that runs the Node.js server in the background.
+// Rubicon for Windows: a tray app and control window that runs the Node.js server in the background.
 // Built by build.ps1 with the C# compiler that ships with Windows (.NET Framework 4.x, C# 5), so nothing extra
 // needs installing. Keep to C# 5 syntax: no string interpolation, ?., nameof or expression-bodied members.
 using System;
@@ -14,14 +14,14 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Open Video Stream")]
-[assembly: AssemblyProduct("Open Video Stream")]
-[assembly: AssemblyDescription("Runs the Open Video Stream media server from the Windows tray.")]
-[assembly: AssemblyCompany("Open Video Stream")]
+[assembly: AssemblyTitle("Rubicon")]
+[assembly: AssemblyProduct("Rubicon")]
+[assembly: AssemblyDescription("Runs the Rubicon media server from the Windows tray.")]
+[assembly: AssemblyCompany("Rubicon")]
 [assembly: AssemblyVersion("0.1.0.0")]
 [assembly: AssemblyFileVersion("0.1.0.0")]
 
-namespace OpenVideoStream
+namespace Rubicon
 {
     static class Program
     {
@@ -43,8 +43,8 @@ namespace OpenVideoStream
             }
 
             bool firstInstance;
-            using (var mutex = new Mutex(true, @"Local\OpenVideoStream.Tray", out firstInstance))
-            using (var showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\OpenVideoStream.Show"))
+            using (var mutex = new Mutex(true, @"Local\Rubicon.Tray", out firstInstance))
+            using (var showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\Rubicon.Show"))
             {
                 if (!firstInstance)
                 {
@@ -61,8 +61,8 @@ namespace OpenVideoStream
                 if (appDir == null)
                 {
                     MessageBox.Show("Couldn't find src\\main.ts next to " + Application.ExecutablePath +
-                        ". Keep OpenVideoStream.exe in the Open Video Stream folder.",
-                        "Open Video Stream", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        ". Keep Rubicon.exe in the Rubicon folder.",
+                        "Rubicon", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return 1;
                 }
                 Startup.RefreshPath();
@@ -121,7 +121,7 @@ namespace OpenVideoStream
 
             tray = new NotifyIcon();
             tray.Icon = iconStopped;
-            tray.Text = "Open Video Stream";
+            tray.Text = "Rubicon";
             tray.ContextMenuStrip = BuildMenu();
             tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ShowWindow(); };
             tray.Visible = true;
@@ -233,7 +233,7 @@ namespace OpenVideoStream
                 addresses.Add(m.Groups[1].Value);
                 form.SetAddresses(addresses);
             }
-            if (state == ServerState.Starting && line.StartsWith("Open Video Stream is running"))
+            if (state == ServerState.Starting && line.StartsWith("Rubicon is running"))
             {
                 SetState(ServerState.Running, RunningDetail(), ffmpegMissing);
             }
@@ -267,14 +267,14 @@ namespace OpenVideoStream
             restartPending = false;
             string why = lastError ?? ("Exit code " + code + ".");
             SetState(ServerState.Stopped, why, true);
-            Notify("Open Video Stream stopped", why, ToolTipIcon.Warning);
+            Notify("Rubicon stopped", why, ToolTipIcon.Warning);
         }
 
         void SetState(ServerState next, string detail, bool isError)
         {
             state = next;
             tray.Icon = next == ServerState.Running ? iconRunning : iconStopped;
-            tray.Text = "Open Video Stream: " + OpenVideoStream.MainForm.StateName(next);
+            tray.Text = "Rubicon: " + Rubicon.MainForm.StateName(next);
             miStartStop.Text = next == ServerState.Stopped ? "Start server" : "Stop server";
             miStartStop.Enabled = next != ServerState.Stopping;
             miRestart.Enabled = next != ServerState.Stopping;
@@ -344,7 +344,7 @@ namespace OpenVideoStream
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Couldn't change the startup setting: " + ex.Message, "Open Video Stream",
+                MessageBox.Show("Couldn't change the startup setting: " + ex.Message, "Rubicon",
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             bool now = Startup.IsEnabled();
@@ -363,7 +363,7 @@ namespace OpenVideoStream
             try { Process.Start(target); }
             catch (Exception ex)
             {
-                MessageBox.Show("Couldn't open " + target + ": " + ex.Message, "Open Video Stream",
+                MessageBox.Show("Couldn't open " + target + ": " + ex.Message, "Rubicon",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
@@ -380,7 +380,7 @@ namespace OpenVideoStream
             {
                 toldAboutTray = true;
                 Notify("Still running in the tray",
-                    "Open Video Stream keeps serving in the background. Right-click the tray icon to stop it or exit.",
+                    "Rubicon keeps serving in the background. Right-click the tray icon to stop it or exit.",
                     ToolTipIcon.Info);
             }
         }
@@ -426,7 +426,7 @@ namespace OpenVideoStream
         {
             try
             {
-                using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("OpenVideoStream.icon.ico"))
+                using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("Rubicon.icon.ico"))
                     if (s != null) return new Icon(s);
             }
             catch (Exception) { }
@@ -459,9 +459,9 @@ namespace OpenVideoStream
             psi.StandardOutputEncoding = new UTF8Encoding(false);
             psi.StandardErrorEncoding = new UTF8Encoding(false);
             psi.EnvironmentVariables["PATH"] = EnvPath.Fresh();
-            psi.EnvironmentVariables["OVS_SHUTDOWN_ON_STDIN_CLOSE"] = "1";
+            psi.EnvironmentVariables["RUBICON_SHUTDOWN_ON_STDIN_CLOSE"] = "1";
             ControlToken = NewToken();
-            psi.EnvironmentVariables["OVS_CONTROL_TOKEN"] = ControlToken;
+            psi.EnvironmentVariables["RUBICON_CONTROL_TOKEN"] = ControlToken;
 
             var p = new Process();
             p.StartInfo = psi;
@@ -641,7 +641,7 @@ namespace OpenVideoStream
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         // Task Manager records its enable/disable toggle here; an odd first byte means disabled.
         const string ApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-        const string ValueName = "Open Video Stream";
+        const string ValueName = "Rubicon";
 
         static string Command
         {
@@ -678,6 +678,7 @@ namespace OpenVideoStream
         /// <summary>If the folder moved, point the existing startup entry at this copy of the exe.</summary>
         public static void RefreshPath()
         {
+            AdoptLegacyEntry();
             try
             {
                 using (RegistryKey run = Registry.CurrentUser.OpenSubKey(RunKey, true))
@@ -686,6 +687,32 @@ namespace OpenVideoStream
                     string current = run.GetValue(ValueName) as string;
                     if (current != null && current != Command) run.SetValue(ValueName, Command);
                 }
+            }
+            catch (Exception) { }
+        }
+
+        /// <summary>Replace the entry left by Open Video Stream (the old name), keeping its on/off state.</summary>
+        static void AdoptLegacyEntry()
+        {
+            const string LegacyName = "Open Video Stream";
+            try
+            {
+                bool wasDisabled = false;
+                using (RegistryKey run = Registry.CurrentUser.OpenSubKey(RunKey, true))
+                {
+                    if (run == null || run.GetValue(LegacyName) == null) return;
+                    run.DeleteValue(LegacyName, false);
+                }
+                using (RegistryKey approved = Registry.CurrentUser.OpenSubKey(ApprovedKey, true))
+                {
+                    if (approved != null)
+                    {
+                        byte[] flags = approved.GetValue(LegacyName) as byte[];
+                        wasDisabled = flags != null && flags.Length > 0 && (flags[0] & 1) != 0;
+                        approved.DeleteValue(LegacyName, false);
+                    }
+                }
+                if (!wasDisabled && !IsEnabled()) SetEnabled(true);
             }
             catch (Exception) { }
         }
@@ -708,15 +735,25 @@ namespace OpenVideoStream
         /// <summary>Same rule as defaultDataDir() in src/config.ts.</summary>
         public static string DataDir()
         {
-            string env = Environment.GetEnvironmentVariable("OVS_DATA_DIR");
+            string env = Environment.GetEnvironmentVariable("RUBICON_DATA_DIR");
             if (!string.IsNullOrEmpty(env)) return Path.GetFullPath(env);
-            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OpenVideoStream");
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string dir = Path.Combine(appData, "Rubicon");
+            string legacy = Path.Combine(appData, "OpenVideoStream");
+            // Same as adoptLegacyDataDir(): carry over data from when the app was Open Video Stream.
+            if (Directory.Exists(dir) || !Directory.Exists(legacy)) return dir;
+            try
+            {
+                Directory.Move(legacy, dir);
+                return dir;
+            }
+            catch (Exception) { return legacy; }
         }
 
         public static int ConfiguredPort()
         {
             int port;
-            if (int.TryParse(Environment.GetEnvironmentVariable("OVS_PORT"), out port)) return port;
+            if (int.TryParse(Environment.GetEnvironmentVariable("RUBICON_PORT"), out port)) return port;
             try
             {
                 string json = File.ReadAllText(Path.Combine(DataDir(), "config.json"));
@@ -769,11 +806,11 @@ namespace OpenVideoStream
     {
         public const int MinMajor = 24;
 
-        /// <summary>The first node.exe that is new enough: OVS_NODE, then Program Files, then PATH.</summary>
+        /// <summary>The first node.exe that is new enough: RUBICON_NODE, then Program Files, then PATH.</summary>
         public static string Find(out string version, out string problem)
         {
             var candidates = new List<string>();
-            string env = Environment.GetEnvironmentVariable("OVS_NODE");
+            string env = Environment.GetEnvironmentVariable("RUBICON_NODE");
             if (!string.IsNullOrEmpty(env)) candidates.Add(env);
             candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"));
             foreach (string dir in EnvPath.Fresh().Split(';'))
@@ -898,7 +935,7 @@ namespace OpenVideoStream
         public MainForm(Icon icon, Image logo)
         {
             SuspendLayout();
-            Text = "Open Video Stream";
+            Text = "Rubicon";
             Icon = icon;
             Font = new Font("Segoe UI", 9f);
             AutoScaleDimensions = new SizeF(96f, 96f);
@@ -932,7 +969,7 @@ namespace OpenVideoStream
             titleStack.AutoSize = true;
             titleStack.Margin = Padding.Empty;
             var title = new Label();
-            title.Text = "Open Video Stream";
+            title.Text = "Rubicon";
             title.AutoSize = true;
             title.Font = new Font("Segoe UI Semibold", 15f);
             title.Margin = Padding.Empty;

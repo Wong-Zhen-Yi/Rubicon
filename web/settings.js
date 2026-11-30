@@ -275,7 +275,7 @@ async function devicesTab() {
     try {
       if (d.current) {
         await api('/api/devices/forget', { method: 'POST' });
-        window.dispatchEvent(new CustomEvent('ovs:signed-out'));
+        window.dispatchEvent(new CustomEvent('rubicon:signed-out'));
         return;
       }
       await api(`/api/devices/${d.id}`, { method: 'DELETE' });

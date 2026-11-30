@@ -1,17 +1,17 @@
 # systemd unit for Linux. Edit User and the paths, then:
-#   sudo cp deploy/open-video-stream.service /etc/systemd/system/
-#   sudo systemctl daemon-reload && sudo systemctl enable --now open-video-stream
+#   sudo cp deploy/rubicon.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now rubicon
 [Unit]
-Description=Open Video Stream media server
+Description=Rubicon media server
 After=network-online.target remote-fs.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=media
-WorkingDirectory=/opt/open-video-stream
+WorkingDirectory=/opt/rubicon
 ExecStart=/usr/bin/node src/main.ts
-Environment=OVS_DATA_DIR=/var/lib/open-video-stream
+Environment=RUBICON_DATA_DIR=/var/lib/rubicon
 # Needed for VAAPI/Quick Sync hardware conversion.
 SupplementaryGroups=video render
 Restart=on-failure

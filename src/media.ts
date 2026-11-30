@@ -1,4 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
@@ -102,6 +103,14 @@ class JobPool {
   }
 }
 
+/** The columns serving an item's picture needs. */
+type ImageSource = Pick<ItemRow, 'id' | 'path' | 'mtime' | 'duration' | 'poster_path'>;
+const IMAGE_COLS = 'id, path, mtime, duration, poster_path';
+
+/** Posters are shrunk to this width for cards and title pages. Files up to POSTER_KEEP_BYTES are sent as they are. */
+const POSTER_WIDTH = 600;
+const POSTER_KEEP_BYTES = 150 * 1024;
+
 const DIRECT_TYPES: Record<string, string> = { mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/mp4', webm: 'video/webm' };
 
 const BITRATE_BY_HEIGHT: [number, number][] = [
@@ -113,6 +122,9 @@ export class MediaService {
   private ff: FFmpeg;
   private store: ConfigStore;
   private jobs = new JobPool(3);
+  /** Poster shrinking runs in the background, one at a time, so it never holds up playback jobs. */
+  private posterJobs = new JobPool(1);
+  private posterFailures = new Set<string>();
   readonly transcodes = new Set<ChildProcess>();
 
   constructor(db: DatabaseSync, ff: FFmpeg, store: ConfigStore) {
@@ -123,6 +135,12 @@ export class MediaService {
 
   item(id: number): ItemRow {
     const row = this.db.prepare('SELECT * FROM items WHERE id = ?').get(id) as ItemRow | undefined;
+    if (!row) throw new HttpError(404, 'That item is no longer in the library.');
+    return row;
+  }
+
+  imageSource(id: number): ImageSource {
+    const row = this.db.prepare(`SELECT ${IMAGE_COLS} FROM items WHERE id = ?`).get(id) as ImageSource | undefined;
     if (!row) throw new HttpError(404, 'That item is no longer in the library.');
     return row;
   }
@@ -266,10 +284,8 @@ export class MediaService {
     sendFile(req, res, out, { type: 'text/vtt; charset=utf-8', cache: 'private, max-age=86400' });
   }
 
-  async itemImage(req: IncomingMessage, res: ServerResponse, item: ItemRow) {
-    if (item.poster_path && fs.existsSync(item.poster_path)) {
-      return sendFile(req, res, item.poster_path, { cache: 'private, max-age=86400' });
-    }
+  async itemImage(req: IncomingMessage, res: ServerResponse, item: ImageSource) {
+    if (item.poster_path && this.poster(req, res, item.poster_path)) return;
     const out = this.store.path('cache', 'thumbs', `item-${item.id}-${item.mtime}.jpg`);
     if (!fs.existsSync(out)) {
       const at = item.duration ? Math.min(item.duration * 0.2, 600) : 5;
@@ -285,12 +301,44 @@ export class MediaService {
   async seriesImage(req: IncomingMessage, res: ServerResponse, seriesId: number) {
     const s = this.db.prepare('SELECT poster_path FROM series WHERE id = ?').get(seriesId) as { poster_path: string | null } | undefined;
     if (!s) throw new HttpError(404, 'Series not found.');
-    if (s.poster_path && fs.existsSync(s.poster_path)) return sendFile(req, res, s.poster_path, { cache: 'private, max-age=86400' });
+    if (s.poster_path && this.poster(req, res, s.poster_path)) return;
     const first = this.db
-      .prepare('SELECT * FROM items WHERE series_id = ? ORDER BY season IS NULL, season, episode, sort_title LIMIT 1')
-      .get(seriesId) as ItemRow | undefined;
+      .prepare(`SELECT ${IMAGE_COLS} FROM items WHERE series_id = ? ORDER BY season IS NULL, season, episode, sort_title LIMIT 1`)
+      .get(seriesId) as ImageSource | undefined;
     if (!first) throw new HttpError(404, 'No image for this series.');
     return this.itemImage(req, res, first);
+  }
+
+  /**
+   * Send a poster, preferring a cached copy shrunk to card size: poster files are often several megabytes,
+   * which makes a page of cards slow on phones and remote connections. The first request gets the original
+   * while the small copy is made in the background. Returns false when the file is gone.
+   */
+  private poster(req: IncomingMessage, res: ServerResponse, file: string): boolean {
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(file);
+      if (!st.isFile()) return false;
+    } catch {
+      return false;
+    }
+    const cache = { cache: 'private, max-age=86400' };
+    if (st.size <= POSTER_KEEP_BYTES) {
+      sendFile(req, res, file, cache);
+      return true;
+    }
+    // Named by a hash so cache file names don't reveal the library's folder names.
+    const key = createHash('sha1').update(file).digest('hex').slice(0, 16);
+    const out = this.store.path('cache', 'posters', `${key}-${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}.jpg`);
+    if (fs.existsSync(out)) {
+      sendFile(req, res, out, cache);
+      return true;
+    }
+    if (!this.posterFailures.has(out)) {
+      this.posterJobs.run(out, () => this.ff.resizeImage(file, out, POSTER_WIDTH)).catch(() => this.posterFailures.add(out));
+    }
+    sendFile(req, res, file, cache);
+    return true;
   }
 
   stopAll() {

@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Starts Open Video Stream on Linux (or macOS).
+# Starts Rubicon on Linux (or macOS).
 cd "$(dirname "$0")" || exit 1
 if ! command -v node >/dev/null 2>&1; then
   echo "Node.js 24 or newer is required: https://nodejs.org" >&2

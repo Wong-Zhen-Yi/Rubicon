@@ -11,7 +11,7 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-namespace OpenVideoStream
+namespace Rubicon
 {
     /// <summary>JSON over HTTP to /api/control/*, off the UI thread, with results delivered back on it.</summary>
     sealed class ControlClient

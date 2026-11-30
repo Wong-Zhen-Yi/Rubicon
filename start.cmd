@@ -1,5 +1,5 @@
 @echo off
-rem Starts Open Video Stream on Windows. Double-click this file or run it from a terminal.
+rem Starts Rubicon on Windows. Double-click this file or run it from a terminal.
 cd /d "%~dp0"
 where node >nul 2>nul
 if errorlevel 1 (

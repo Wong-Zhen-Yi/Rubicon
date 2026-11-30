@@ -134,7 +134,7 @@ async function render() {
     setBusy(false);
     if (out?.el) await show(out.el);
     const heading = main.querySelector('h1');
-    if (heading && !main.querySelector('.player')) document.title = `${heading.textContent} – Open Video Stream`;
+    if (heading && !main.querySelector('.player')) document.title = `${heading.textContent} – Rubicon`;
   } catch (err) {
     if (seq !== renderSeq) return;
     setBusy(false);
@@ -153,7 +153,7 @@ function skeleton() {
 }
 
 window.addEventListener('hashchange', render);
-window.addEventListener('ovs:signed-out', () => {
+window.addEventListener('rubicon:signed-out', () => {
   state.me = null;
   showPairScreen('This device isn’t paired any more. Pair it again to keep watching.');
 });
@@ -181,7 +181,7 @@ function renderRail() {
   const rail = document.querySelector('.rail');
   if (!rail) return;
   fill(rail, 
-    h('a.brand', { href: '#/' }, h('img', { src: '/icon.svg', alt: '' }), 'Open Video Stream'),
+    h('a.brand', { href: '#/' }, h('img', { src: '/icon.svg', alt: '' }), 'Rubicon'),
     h('a', { href: '#/', 'data-path': '/' }, icon('home'), 'Home'),
     h('a', { href: '#/search', 'data-path': '/search' }, icon('search'), 'Search'),
     state.libraries.length ? h('div.rail-group', 'Libraries') : null,
@@ -236,17 +236,17 @@ function showPairScreen(notice = '') {
     error,
     submit,
   );
-  document.title = 'Open Video Stream';
+  document.title = 'Rubicon';
   fill(app,
     h('div.auth',
       h('div.auth-card',
         h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }),
         h('div', { style: { display: 'grid', gap: '8px' } },
           h('h1', 'Pair this device'),
-          h('p', 'There are no accounts or passwords. To watch here, pair this device with the computer running Open Video Stream.'),
+          h('p', 'There are no accounts or passwords. To watch here, pair this device with the computer running Rubicon.'),
         ),
         h('ol.pair-steps',
-          h('li', 'On that computer, choose ', h('strong', 'Pair a device'), ' in the Open Video Stream window (click its tray icon) or on its web page.'),
+          h('li', 'On that computer, choose ', h('strong', 'Pair a device'), ' in the Rubicon window (click its tray icon) or on its web page.'),
           h('li', 'Scan the QR code with this device’s camera, or type the code here.'),
         ),
         form,
@@ -267,7 +267,7 @@ async function redeemPairing(code) {
   redeeming = true;
   // The code works once; keep it out of the address bar and history.
   history.replaceState(null, '', location.pathname + location.search + '#/');
-  document.title = 'Open Video Stream';
+  document.title = 'Rubicon';
   fill(app, h('div.auth', h('div.auth-card', h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }), h('h1', 'Pairing…'))));
   try {
     await api('/api/pair/redeem', { method: 'POST', body: { code } });
@@ -280,11 +280,16 @@ async function redeemPairing(code) {
   }
 }
 
+/** Settles once the rail's library list has loaded. Pages that name a library wait for it. */
+let librariesReady = Promise.resolve();
+
 async function start(me) {
   state.me = me;
-  fill(app, );
-  await refreshLibraries();
+  fill(app);
+  // Load the library list and the first page at the same time rather than one after the other.
+  librariesReady = refreshLibraries();
   render();
+  await librariesReady;
 }
 
 async function boot() {
@@ -439,7 +444,8 @@ async function homeView() {
   const data = await api('/api/home');
   const el = h('div');
 
-  if (!state.libraries.length) {
+  // `recent` has an entry for every library, so this doesn't need to wait for the library list.
+  if (!data.recent.length) {
     el.append(
       h('div.page-head', h('h1', 'Home')),
       emptyState('Add your first library', 'Point the server at a folder of movies or TV shows and it will index them.', h('a.btn.primary', { href: '#/settings/libraries' }, icon('plus'), 'Add a library')),
@@ -468,31 +474,163 @@ async function homeView() {
 }
 
 // ---------- Library ----------
+/**
+ * Sort options for library pages. `dir` is the natural direction and `orders` names both directions,
+ * natural first. Titles without the value (no year, never watched) go last either way. `shuffle` sorts
+ * have no direction. The server accepts the same keys (MOVIE_SORTS and SERIES_SORTS in api.ts).
+ */
+const NEWEST = ['Newest first', 'Oldest first'];
+const TITLE_SORT = { key: 'title', label: 'Title', dir: 'asc', orders: ['A to Z', 'Z to A'] };
+const RANDOM_SORT = { key: 'random', label: 'Random', shuffle: true };
+const LIBRARY_SORTS = {
+  movies: [
+    TITLE_SORT,
+    { key: 'added', label: 'Date added', dir: 'desc', orders: NEWEST, value: (x) => x.addedAt, tie: (x) => x.id },
+    { key: 'year', label: 'Release year', dir: 'desc', orders: NEWEST, value: (x) => x.year },
+    { key: 'watched', label: 'Last watched', dir: 'desc', orders: ['Most recent first', 'Least recent first'], value: (x) => x.lastWatchedAt },
+    { key: 'duration', label: 'Runtime', dir: 'desc', orders: ['Longest first', 'Shortest first'], value: (x) => x.duration },
+    { key: 'resolution', label: 'Resolution', dir: 'desc', orders: ['Highest first', 'Lowest first'], value: (x) => x.height },
+    { key: 'size', label: 'File size', dir: 'desc', orders: ['Largest first', 'Smallest first'], value: (x) => x.size },
+    RANDOM_SORT,
+  ],
+  shows: [
+    TITLE_SORT,
+    { key: 'added', label: 'Date added', dir: 'desc', orders: NEWEST, value: (x) => x.addedAt },
+    { key: 'year', label: 'Release year', dir: 'desc', orders: NEWEST, value: (x) => x.year },
+    { key: 'watched', label: 'Last watched', dir: 'desc', orders: ['Most recent first', 'Least recent first'], value: (x) => x.lastWatchedAt },
+    { key: 'episodes', label: 'Episode count', dir: 'desc', orders: ['Most first', 'Fewest first'], value: (x) => x.episodes },
+    { key: 'unwatched', label: 'Episodes left', dir: 'desc', orders: ['Most first', 'Fewest first'], value: (x) => x.episodes - x.watched },
+    RANDOM_SORT,
+  ],
+};
+
+const newSeed = () => Math.floor(Math.random() * 2 ** 32);
+
+/**
+ * Shuffle with a seeded generator (mulberry32), so the same seed and library give the same order.
+ * The seed goes in the address, so coming back from a title keeps the shuffle you were browsing.
+ */
+function shuffled(entries, seed) {
+  let s = seed >>> 0;
+  const rand = () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), s | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+  };
+  const out = entries.slice();
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+/** Entries carry `rank`, their place in title order, which also breaks ties. */
+function sortEntries(entries, spec, dir, seed) {
+  if (spec.shuffle) return shuffled(entries, seed);
+  const sign = dir === 'asc' ? 1 : -1;
+  return entries.toSorted((a, b) => {
+    if (!spec.value) return sign * (a.rank - b.rank);
+    const va = spec.value(a.x);
+    const vb = spec.value(b.x);
+    if ((va == null) !== (vb == null)) return va == null ? 1 : -1;
+    if (va != null && va !== vb) return sign * (va - vb);
+    const t = spec.tie ? spec.tie(a.x) - spec.tie(b.x) : 0;
+    return t ? sign * t : a.rank - b.rank;
+  });
+}
+
+/** Put `nodes` in `container` in this order, moving existing elements rather than recreating them. */
+function reorder(container, nodes) {
+  const keep = new Set(nodes);
+  for (const el of [...container.children]) if (!keep.has(el)) el.remove();
+  // moveBefore keeps focus and loaded images untouched; it only works within a page that is on screen.
+  const canMove = typeof container.moveBefore === 'function' && container.isConnected;
+  for (const n of nodes) {
+    if (canMove && n.parentNode === container) container.moveBefore(n, null);
+    else container.append(n);
+  }
+}
+
 async function libraryView({ params, query }) {
-  const sort = query.get('sort') ?? 'title';
-  const data = await api(`/api/libraries/${params[0]}?sort=${encodeURIComponent(sort)}`);
+  // Always fetched in title order. Sorting happens here, so changing it is instant and needs no reload.
+  const data = await api(`/api/libraries/${params[0]}`);
   const lib = data.library;
-  const all = data.items ?? data.series;
   const isMovies = lib.type === 'movies';
+  const sorts = LIBRARY_SORTS[lib.type];
+  let spec = sorts.find((s) => s.key === query.get('sort')) ?? sorts[0];
+  let dir = ['asc', 'desc'].includes(query.get('order')) ? query.get('order') : spec.dir;
+  const urlSeed = Number(query.get('seed'));
+  let seed = Number.isInteger(urlSeed) && urlSeed >= 0 && urlSeed < 2 ** 32 ? urlSeed : newSeed();
+
+  // Each card is built once. Sorting and filtering move the cards, so artwork already shown stays loaded.
+  const entries = (data.items ?? data.series).map((x, rank) => ({ x, rank, title: x.title.toLowerCase(), node: (isMovies ? movieCard : seriesCard)(x) }));
+  let sorted = sortEntries(entries, spec, dir, seed);
 
   const grid = h('div.grid');
   const count = h('div.sub');
+  const noun = (n) => (isMovies ? (n === 1 ? 'movie' : 'movies') : n === 1 ? 'show' : 'shows');
   const filter = h('input', { type: 'search', placeholder: `Filter ${lib.name}`, 'aria-label': `Filter ${lib.name}` });
   const draw = () => {
     const q = filter.value.trim().toLowerCase();
-    const shown = q ? all.filter((x) => x.title.toLowerCase().includes(q)) : all;
-    fill(grid, ...shown.map(isMovies ? movieCard : seriesCard));
-    count.textContent = `${shown.length} ${isMovies ? (shown.length === 1 ? 'movie' : 'movies') : shown.length === 1 ? 'show' : 'shows'}`;
+    const shown = q ? sorted.filter((e) => e.title.includes(q)) : sorted;
+    reorder(grid, shown.map((e) => e.node));
+    count.textContent = `${shown.length} ${noun(shown.length)}`;
+    return shown.length;
   };
   filter.addEventListener('input', draw);
-  const sorter = h('select', { 'aria-label': 'Sort by', onchange: (e) => go(`/library/${lib.id}?sort=${e.target.value}`) },
-    [['title', 'Title'], ['added', 'Recently added'], ['year', 'Year']].map(([v, label]) => h('option', { value: v, selected: v === sort }, label)),
-  );
+
+  const sortBy = h('select', { 'aria-label': 'Sort by' }, sorts.map((s) => h('option', { value: s.key, selected: s === spec }, s.label)));
+  const order = h('select', { 'aria-label': 'Order' });
+  // A random order has no direction, so the order menu gives way to a button that shuffles again.
+  const reshuffle = h('button.btn', {
+    type: 'button',
+    onclick() {
+      seed = newSeed();
+      resort();
+    },
+  }, icon('shuffle'), 'Shuffle again');
+  const fillOrder = () => {
+    order.hidden = !!spec.shuffle;
+    reshuffle.hidden = !spec.shuffle;
+    if (spec.shuffle) return;
+    const dirs = spec.dir === 'asc' ? ['asc', 'desc'] : ['desc', 'asc'];
+    fill(order, dirs.map((d, i) => h('option', { value: d, selected: d === dir }, spec.orders[i])));
+  };
+  const resort = () => {
+    sorted = sortEntries(entries, spec, dir, seed);
+    const n = draw();
+    // Keep the choice in the address, so going back to this page restores it. replaceState doesn't reload the page.
+    const qs = new URLSearchParams();
+    if (spec !== sorts[0]) qs.set('sort', spec.key);
+    if (spec.shuffle) qs.set('seed', String(seed));
+    else if (dir !== spec.dir) qs.set('order', dir);
+    history.replaceState(null, '', `#/library/${lib.id}${qs.toString() ? `?${qs}` : ''}`);
+    announce(spec.shuffle
+      ? `Shuffled, ${n} ${noun(n)}`
+      : `Sorted by ${spec.label.toLowerCase()}, ${spec.orders[dir === spec.dir ? 0 : 1].toLowerCase()}, ${n} ${noun(n)}`);
+  };
+  sortBy.addEventListener('change', () => {
+    spec = sorts.find((s) => s.key === sortBy.value) ?? sorts[0];
+    dir = spec.dir;
+    if (spec.shuffle) seed = newSeed();
+    fillOrder();
+    resort();
+  });
+  order.addEventListener('change', () => {
+    dir = order.value;
+    resort();
+  });
+  fillOrder();
   draw();
 
   const el = h('div',
-    h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', h('label.search-field.compact', icon('search'), filter), sorter)),
-    all.length
+    h('div.page-head',
+      h('div', h('h1', lib.name), count),
+      h('div.toolbar', h('label.search-field.compact', icon('search'), filter), sortBy, order, reshuffle),
+    ),
+    entries.length
       ? grid
       : emptyState('This library is empty', lib.lastScanAt ? 'No videos were found in its folders.' : 'The first scan has not finished yet.', h('a.btn', { href: '#/settings/libraries' }, 'Check library folders')),
   );
@@ -501,7 +639,7 @@ async function libraryView({ params, query }) {
 
 // ---------- Series ----------
 async function seriesView({ params, query }) {
-  const data = await api(`/api/series/${params[0]}`);
+  const [data] = await Promise.all([api(`/api/series/${params[0]}`), librariesReady.catch(() => {})]);
   const s = data.series;
   const seasons = [...new Set(data.episodes.map((e) => e.season))];
   let current = query.has('season') ? Number(query.get('season')) : (data.nextUp?.season ?? seasons[0]);
@@ -608,7 +746,7 @@ function libraryName(id) {
 
 // ---------- Item ----------
 async function itemView({ params }) {
-  const it = await api(`/api/items/${params[0]}`);
+  const [it] = await Promise.all([api(`/api/items/${params[0]}`), librariesReady.catch(() => {})]);
   const m = it.media;
   const isEp = it.kind === 'episode';
   const watchBtn = h('button.btn', {

@@ -1,5 +1,5 @@
 {
-  "name": "open-video-stream",
+  "name": "rubicon",
   "version": "0.1.0",
   "description": "Self-hosted media server for streaming your own video library (Windows and Linux).",
   "type": "module",

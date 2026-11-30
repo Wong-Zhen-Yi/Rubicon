@@ -22,7 +22,7 @@ export interface StartOptions {
   port?: number;
   host?: string;
   quiet?: boolean;
-  /** Secret that unlocks /api/control/* for the Windows tray app. Defaults to OVS_CONTROL_TOKEN. */
+  /** Secret that unlocks /api/control/* for the Windows tray app. Defaults to RUBICON_CONTROL_TOKEN. */
   controlToken?: string;
 }
 
@@ -35,8 +35,8 @@ export async function startServer(opts: StartOptions = {}) {
   const pairing = new Pairing();
   const port = opts.port ?? cfg.port;
   const host = opts.host ?? cfg.host;
-  const controlToken = opts.controlToken ?? process.env.OVS_CONTROL_TOKEN ?? '';
-  delete process.env.OVS_CONTROL_TOKEN; // Keep it out of ffmpeg's environment.
+  const controlToken = opts.controlToken ?? process.env.RUBICON_CONTROL_TOKEN ?? '';
+  delete process.env.RUBICON_CONTROL_TOKEN; // Keep it out of ffmpeg's environment.
   const scanner = new Scanner(db, ff);
   const media = new MediaService(db, ff, store);
   const log = opts.quiet ? () => {} : console.log;
@@ -70,7 +70,9 @@ export async function startServer(opts: StartOptions = {}) {
       if (match === 'method') throw new HttpError(405, 'Method not allowed.');
 
       const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1];
-      const cookie = parseCookies(req.headers.cookie).ovs_session;
+      const cookies = parseCookies(req.headers.cookie);
+      // ovs_session: devices paired before the rename to Rubicon.
+      const cookie = cookies.rubicon_session ?? cookies.ovs_session;
       const token = bearer ?? cookie;
       // No accounts: this computer is trusted, and other devices are trusted once paired.
       const local = isLocalRequest(req, store.config.trustLocal);
@@ -110,7 +112,7 @@ export async function startServer(opts: StartOptions = {}) {
   const actualPort = (server.address() as { port: number }).port;
 
   const versions = await ff.version();
-  log(`Open Video Stream is running.`);
+  log(`Rubicon is running.`);
   log(`  Data folder: ${store.dataDir}`);
   if (!versions.ffmpeg || !versions.ffprobe) {
     log(`  WARNING: ffmpeg/ffprobe not found (tried "${ff.ffmpeg}" and "${ff.ffprobe}").`);
@@ -159,7 +161,7 @@ function sameSecret(a: string, b: string) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const app = await startServer().catch((err) => {
     if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE') {
-      console.error(`Port is already in use. Set a different "port" in the config file or OVS_PORT.`);
+      console.error(`Port is already in use. Set a different "port" in the config file or RUBICON_PORT.`);
     } else {
       console.error(err);
     }
@@ -176,7 +178,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
   // The Windows tray app runs the server without a console, so it can't send Ctrl+C. It closes stdin instead.
-  if (process.env.OVS_SHUTDOWN_ON_STDIN_CLOSE === '1') {
+  if (process.env.RUBICON_SHUTDOWN_ON_STDIN_CLOSE === '1') {
     process.stdin.on('end', shutdown);
     process.stdin.on('close', shutdown);
     process.stdin.resume();

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import type { Device, User } from './auth.ts';
 
 export class HttpError extends Error {
@@ -96,14 +97,45 @@ export function readJson(req: IncomingMessage, limit = 1 << 20): Promise<any> {
   });
 }
 
+type Encoding = 'br' | 'gzip';
+
+/** The best compression the client accepts, if any. */
+function pickEncoding(req: IncomingMessage): Encoding | null {
+  const accepted = new Set<string>();
+  for (const part of String(req.headers['accept-encoding'] ?? '').split(',')) {
+    const [name, ...params] = part.trim().toLowerCase().split(';');
+    if (!params.some((p) => /^\s*q=0(\.0*)?\s*$/.test(p))) accepted.add(name);
+  }
+  return accepted.has('br') ? 'br' : accepted.has('gzip') ? 'gzip' : null;
+}
+
+function compress(body: Buffer, enc: Encoding, brotliQuality: number): Buffer {
+  return enc === 'br'
+    ? zlib.brotliCompressSync(body, {
+        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: brotliQuality, [zlib.constants.BROTLI_PARAM_SIZE_HINT]: body.length },
+      })
+    : zlib.gzipSync(body, { level: 6 });
+}
+
+/** Smaller than this, compressing saves less than it costs. */
+const COMPRESS_MIN_BYTES = 1024;
+
 export function sendJson(res: ServerResponse, status: number, data: unknown) {
-  const body = JSON.stringify(data);
-  res.writeHead(status, {
+  let body = Buffer.from(JSON.stringify(data));
+  const headers: Record<string, string | number> = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
-  });
-  res.end(body);
+    Vary: 'Accept-Encoding',
+  };
+  // Library listings run to hundreds of kilobytes; compressed they are a fraction of that.
+  const enc = body.length >= COMPRESS_MIN_BYTES ? pickEncoding(res.req) : null;
+  if (enc) {
+    body = compress(body, enc, 5);
+    headers['Content-Encoding'] = enc;
+  }
+  headers['Content-Length'] = body.length;
+  res.writeHead(status, headers);
+  res.end(res.req.method === 'HEAD' ? undefined : body);
 }
 
 export function parseCookies(header: string | undefined): Record<string, string> {
@@ -211,5 +243,32 @@ export function serveStatic(req: IncomingMessage, res: ServerResponse, root: str
     if (path.extname(rel)) throw new HttpError(404, 'Not found.');
     file = path.join(root, 'index.html');
   }
-  sendFile(req, res, file, { cache: 'no-cache' });
+  const type = mimeFor(file);
+  const enc = /^(text\/|application\/(json|manifest\+json)|image\/svg\+xml)/.test(type) ? pickEncoding(req) : null;
+  if (!enc) return sendFile(req, res, file, { cache: 'no-cache' });
+
+  // The app's scripts and styles, compressed once per version of each file and kept in memory.
+  const st = fs.statSync(file);
+  const version = `${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}`;
+  const headers: Record<string, string | number> = {
+    'Content-Type': type,
+    'Content-Encoding': enc,
+    ETag: `"${version}-${enc}"`,
+    'Last-Modified': st.mtime.toUTCString(),
+    'Cache-Control': 'no-cache',
+    Vary: 'Accept-Encoding',
+  };
+  if (req.headers['if-none-match'] === headers.ETag) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  let entry = compressedStatic.get(file);
+  if (entry?.version !== version) compressedStatic.set(file, (entry = { version }));
+  const body = (entry[enc] ??= compress(fs.readFileSync(file), enc, 11));
+  headers['Content-Length'] = body.length;
+  res.writeHead(200, headers);
+  res.end(req.method === 'HEAD' ? undefined : body);
 }
+
+const compressedStatic = new Map<string, { version: string; br?: Buffer; gzip?: Buffer }>();

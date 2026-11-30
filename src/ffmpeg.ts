@@ -146,6 +146,21 @@ export class FFmpeg {
     fs.renameSync(tmp, out);
   }
 
+  /** Save a JPEG copy of an image, scaled down to at most `width` pixels wide. */
+  async resizeImage(input: string, out: string, width: number): Promise<void> {
+    const tmp = out + '.tmp.jpg';
+    const r = await run(
+      this.ffmpeg,
+      ['-hide_banner', '-loglevel', 'error', '-y', '-i', input, '-frames:v', '1', '-vf', `scale='min(${width},iw)':-2`, '-q:v', '3', tmp],
+      { timeoutMs: 30000 },
+    );
+    if (r.code !== 0 || !fs.existsSync(tmp)) {
+      fs.rmSync(tmp, { force: true });
+      throw new Error(`image resize failed: ${r.stderr.trim().split('\n').pop()}`);
+    }
+    fs.renameSync(tmp, out);
+  }
+
   /** Convert an embedded text track (by absolute stream index) or a subtitle file to WebVTT. */
   async toWebVtt(input: string, streamIndex: number | null, out: string): Promise<void> {
     const tmp = out + '.tmp';
