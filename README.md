@@ -55,7 +55,7 @@ Devices that can't scan can open the server address and type the 8-character cod
 
 **Settings → Devices** lists paired devices and removes them. A device that goes unused for 90 days is forgotten and has to be paired again. Everyone shares one watch history.
 
-Pairing needs the server to accept connections from other devices (`host` set to `0.0.0.0`, the default). Codes are kept in memory, so restarting the server cancels any that are unused. Paired devices have the same access as the server computer, including settings, so only pair devices you trust.
+Pairing needs the server to accept connections from other devices (`host` set to `0.0.0.0`, the default). Codes are kept in memory, so restarting the server cancels any that are unused. Paired devices have almost the same access as the server computer, including settings, so only pair devices you trust. The one exception is the ffmpeg location: it names a program the server runs, so it can only be changed on the server computer.
 
 ## Organising your files
 
@@ -191,4 +191,4 @@ Node runs the TypeScript in `src/` directly (type stripping), so there is no bui
 - No online metadata yet (posters, descriptions and cast from TMDB/TVDB); titles come from file names.
 - Safari and iOS are picky about streamed fragmented MP4, so converted streams may not play there. HLS output would fix this.
 - When the video is copied rather than re-encoded, a seek lands on the nearest keyframe at or before the point you picked.
-- Use it on your home network or behind a VPN or HTTPS reverse proxy. It doesn't serve HTTPS itself.
+- Use it on your home network or behind a VPN or HTTPS reverse proxy. It doesn't serve HTTPS itself, so on plain HTTP anyone on the same network can watch the traffic and copy a paired device's cookie. Behind an HTTPS proxy that sets `X-Forwarded-Proto`, the cookie is marked `Secure`.

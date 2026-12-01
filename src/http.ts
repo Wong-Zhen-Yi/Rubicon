@@ -65,7 +65,7 @@ export class Router {
       pathMatched = true;
       if (r.method !== method && !(method === 'HEAD' && r.method === 'GET')) continue;
       const params: Record<string, string> = {};
-      r.keys.forEach((k, i) => (params[k] = decodeURIComponent(m[i + 1])));
+      r.keys.forEach((k, i) => (params[k] = decodePath(m[i + 1])));
       return { handler: r.handler, params };
     }
     return pathMatched ? 'method' : null;
@@ -144,9 +144,24 @@ export function parseCookies(header: string | undefined): Record<string, string>
   for (const part of header.split(';')) {
     const i = part.indexOf('=');
     if (i < 0) continue;
-    out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    const value = part.slice(i + 1).trim();
+    // Cookies on localhost are shared by every port, so another app's badly encoded cookie must not break requests.
+    try {
+      out[part.slice(0, i).trim()] = decodeURIComponent(value);
+    } catch {
+      out[part.slice(0, i).trim()] = value;
+    }
   }
   return out;
+}
+
+/** decodeURIComponent for URL paths, answering 400 instead of 500 for malformed escapes. */
+function decodePath(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    throw new HttpError(400, 'Malformed URL.');
+  }
 }
 
 const MIME: Record<string, string> = {
@@ -236,7 +251,7 @@ export function sendFile(req: IncomingMessage, res: ServerResponse, file: string
 
 /** Static files from a folder, falling back to index.html for client-side routes. */
 export function serveStatic(req: IncomingMessage, res: ServerResponse, root: string, pathname: string) {
-  const rel = path.normalize(decodeURIComponent(pathname)).replace(/^([/\\])+/, '');
+  const rel = path.normalize(decodePath(pathname)).replace(/^([/\\])+/, '');
   let file = path.join(root, rel);
   if (!file.startsWith(path.resolve(root))) throw new HttpError(404, 'Not found.');
   if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) {

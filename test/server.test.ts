@@ -301,6 +301,87 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     assert.equal((await (await call(`/api/control/pair/${p.code}`, { headers: TRAY })).json()).status, 'expired');
   });
 
+  await t.test('other websites cannot use this computer’s trust or a device cookie', async () => {
+    const stream = `/api/items/${movieId}/direct`;
+    for (const site of ['cross-site', 'same-site']) {
+      const res = await call(stream, { headers: { 'Sec-Fetch-Site': site, 'Sec-Fetch-Dest': 'video' } });
+      assert.equal(res.status, 403, `local, ${site}`);
+      app.store.update({ trustLocal: false });
+      const paired = await call(stream, { cookie: deviceCookie, headers: { 'Sec-Fetch-Site': site } });
+      app.store.update({ trustLocal: true });
+      assert.equal(paired.status, 403, `cookie, ${site}`);
+    }
+    app.store.update({ trustLocal: false });
+    const own = await call(stream, { cookie: deviceCookie, headers: { 'Sec-Fetch-Site': 'same-origin', Range: 'bytes=0-9' } });
+    app.store.update({ trustLocal: true });
+    assert.equal(own.status, 206, 'the cookie still works from Rubicon’s own pages');
+    await own.arrayBuffer();
+    assert.equal((await call(`/api/items/${ep1}/transcode?vc=none`, { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+    assert.equal((await (await call('/api/settings')).json()).activeTranscodes, 0, 'no conversion was started');
+    // Rubicon's own pages, the address bar, and programs that send no Sec-Fetch-Site still work.
+    for (const site of ['same-origin', 'none']) {
+      const res = await call(stream, { headers: { 'Sec-Fetch-Site': site, Range: 'bytes=0-9' } });
+      assert.equal(res.status, 206, site);
+      await res.arrayBuffer();
+    }
+    // The tray app's token isn't sent by browsers on their own, so it isn't checked.
+    const tray = await call('/api/control/pair', { method: 'POST', headers: { ...TRAY, 'Sec-Fetch-Site': 'cross-site' } });
+    assert.equal(tray.status, 200);
+  });
+
+  await t.test('responses tell browsers not to frame, sniff or share them with other sites', async () => {
+    for (const p of ['/', `/api/items/${movieId}/direct`, '/api/me']) {
+      const res = await call(p, { headers: { Range: 'bytes=0-0' } });
+      await res.arrayBuffer();
+      assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin', p);
+      assert.equal(res.headers.get('x-content-type-options'), 'nosniff', p);
+      assert.equal(res.headers.get('x-frame-options'), 'DENY', p);
+      assert.match(res.headers.get('content-security-policy')!, /frame-ancestors 'none'/, p);
+      assert.match(res.headers.get('content-security-policy')!, /script-src 'self'/, p);
+    }
+  });
+
+  await t.test('only this computer can choose which programs the server runs', async () => {
+    app.store.update({ trustLocal: false });
+    const s = await (await call('/api/settings', { cookie: deviceCookie })).json();
+    assert.equal(s.canChangePrograms, false);
+    const evil = process.platform === 'win32' ? '\\\\203.0.113.9\\share\\evil.exe' : '/tmp/evil';
+    for (const key of ['ffmpegPath', 'ffprobePath']) {
+      const res = await call('/api/settings', { method: 'PUT', cookie: deviceCookie, body: { [key]: evil } });
+      assert.equal(res.status, 403, key);
+    }
+    assert.equal(app.store.config.ffmpegPath, '');
+    // Sending the current values back unchanged, along with settings a device may change, is fine.
+    const ok = await call('/api/settings', { method: 'PUT', cookie: deviceCookie, body: { ffmpegPath: '', maxTranscodes: 3 } });
+    assert.equal(ok.status, 200);
+    assert.equal(app.store.config.maxTranscodes, 3);
+    app.store.update({ trustLocal: true });
+    assert.equal((await (await call('/api/settings')).json()).canChangePrograms, true);
+    app.store.update({ maxTranscodes: 4 });
+  });
+
+  await t.test('HEAD on a conversion answers without starting ffmpeg', async () => {
+    const res = await call(`/api/items/${ep1}/transcode?vc=none`, { method: 'HEAD' });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-transcode-video'), 'encode');
+    assert.equal((await (await call('/api/settings')).json()).activeTranscodes, 0);
+  });
+
+  await t.test('the session cookie is Secure behind an HTTPS proxy', async () => {
+    const p = await (await call('/api/control/pair', { method: 'POST', headers: TRAY })).json();
+    const viaProxy = await call('/api/pair/redeem', { method: 'POST', body: { code: p.code }, headers: { 'X-Forwarded-Proto': 'https' } });
+    assert.match(viaProxy.headers.get('set-cookie')!, /; Secure/);
+    const q = await (await call('/api/control/pair', { method: 'POST', headers: TRAY })).json();
+    const plain = await call('/api/pair/redeem', { method: 'POST', body: { code: q.code } });
+    assert.doesNotMatch(plain.headers.get('set-cookie')!, /Secure/);
+  });
+
+  await t.test('badly encoded cookies and URLs are client errors, not server errors', async () => {
+    assert.equal((await call('/api/me', { headers: { Cookie: 'other_app=%E0%A4%A' } })).status, 200);
+    assert.equal((await call('/api/items/%E0%A4%A/plan')).status, 400);
+    assert.equal((await call('/%E0%A4%A.js')).status, 400);
+  });
+
   await t.test('a device can forget itself', async () => {
     app.store.update({ trustLocal: false });
     const res = await call('/api/devices/forget', { method: 'POST', cookie: deviceCookie });

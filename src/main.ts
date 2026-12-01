@@ -60,6 +60,7 @@ export async function startServer(opts: StartOptions = {}) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const method = req.method ?? 'GET';
+    for (const [name, value] of SECURITY_HEADERS) res.setHeader(name, value);
     try {
       if (!url.pathname.startsWith('/api/')) {
         if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed.');
@@ -70,6 +71,9 @@ export async function startServer(opts: StartOptions = {}) {
       if (match === 'method') throw new HttpError(405, 'Method not allowed.');
 
       const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1];
+      // Being on this computer, or holding the cookie, is ambient authority: a browser applies it to requests any web
+      // page makes. Stop other sites from using it to play or probe the library, or to start conversions.
+      if (!bearer && !fromOwnPages(req)) throw new HttpError(403, 'Requests from other websites are not allowed.');
       const cookies = parseCookies(req.headers.cookie);
       // ovs_session: devices paired before the rename to Rubicon.
       const cookie = cookies.rubicon_session ?? cookies.ovs_session;
@@ -151,6 +155,24 @@ function isLocalRequest(req: http.IncomingMessage, trustLocal: boolean): boolean
   const host = (req.headers.host ?? '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
   return host === 'localhost' || net.isIP(host) !== 0;
 }
+
+/**
+ * Whether a browser request came from Rubicon's own pages (or the address bar), going by the Sec-Fetch-Site header
+ * browsers add. Requests without it come from other programs or old browsers, which can't be told apart.
+ */
+function fromOwnPages(req: http.IncomingMessage): boolean {
+  const site = req.headers['sec-fetch-site'];
+  return site === undefined || site === 'same-origin' || site === 'none';
+}
+
+const SECURITY_HEADERS: [string, string][] = [
+  // Other sites can't embed the app in a frame (clickjacking) or load its streams, pictures and data.
+  ['Content-Security-Policy', "script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"],
+  ['X-Frame-Options', 'DENY'],
+  ['Cross-Origin-Resource-Policy', 'same-origin'],
+  ['X-Content-Type-Options', 'nosniff'],
+  ['Referrer-Policy', 'same-origin'],
+];
 
 function sameSecret(a: string, b: string) {
   const x = crypto.createHash('sha256').update(a).digest();

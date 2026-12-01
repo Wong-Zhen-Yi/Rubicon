@@ -303,8 +303,9 @@ function ago(sec) {
 async function serverTab() {
   const s = await api('/api/settings');
   const c = s.config;
-  const ffmpegPath = h('input', { type: 'text', value: c.ffmpegPath, placeholder: s.ffmpegResolved.ffmpeg });
-  const ffprobePath = h('input', { type: 'text', value: c.ffprobePath, placeholder: s.ffmpegResolved.ffprobe });
+  const programs = s.canChangePrograms;
+  const ffmpegPath = h('input', { type: 'text', value: c.ffmpegPath, placeholder: s.ffmpegResolved.ffmpeg, disabled: !programs });
+  const ffprobePath = h('input', { type: 'text', value: c.ffprobePath, placeholder: s.ffmpegResolved.ffprobe, disabled: !programs });
   const hw = h('select', s.hwAccelOptions.map((o) => h('option', { value: o, selected: o === c.hwAccel }, HW_LABELS[o] ?? o)));
   const vaapi = h('input', { type: 'text', value: c.vaapiDevice });
   const maxT = h('input', { type: 'number', min: 1, max: 64, value: c.maxTranscodes });
@@ -335,8 +336,7 @@ async function serverTab() {
           await api('/api/settings', {
             method: 'PUT',
             body: {
-              ffmpegPath: ffmpegPath.value.trim(),
-              ffprobePath: ffprobePath.value.trim(),
+              ...(programs ? { ffmpegPath: ffmpegPath.value.trim(), ffprobePath: ffprobePath.value.trim() } : {}),
               hwAccel: hw.value,
               vaapiDevice: vaapi.value.trim(),
               maxTranscodes: Number(maxT.value),
@@ -354,7 +354,9 @@ async function serverTab() {
       h('div.form-row', h('label.field', 'Convert with', hw), vaapiRow),
       h('div.form-row', h('label.field', 'Most streams converting at once', maxT), h('label.field', 'Rescan libraries every (minutes, 0 = never)', interval)),
       h('h2', { style: { marginTop: '10px' } }, 'ffmpeg location'),
-      h('p.muted', { style: { margin: 0 } }, 'Leave empty to use the copy in the app’s bin folder or the one on PATH.'),
+      h('p.muted', { style: { margin: 0 } }, programs
+        ? 'Leave empty to use the copy in the app’s bin folder or the one on PATH.'
+        : 'These can only be changed on the computer running Rubicon.'),
       h('div.form-row', h('label.field', 'ffmpeg', ffmpegPath), h('label.field', 'ffprobe', ffprobePath)),
       error,
       h('div', h('button.btn.primary', { type: 'submit' }, 'Save settings')),

@@ -133,9 +133,14 @@ function intParam(ctx: Ctx, key: string): number {
   return n;
 }
 
-function sessionCookie(token: string, maxAge: number) {
-  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
+function sessionCookie(ctx: Ctx, token: string, maxAge: number) {
+  // Behind an HTTPS reverse proxy, keep the browser from ever sending the cookie over plain HTTP.
+  const secure = ctx.req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
 }
+
+/** Settings naming programs the server runs. Only the computer running it may change them (see PUT /api/settings). */
+const LOCAL_ONLY_SETTINGS: (keyof Config)[] = ['ffmpegPath', 'ffprobePath'];
 
 export function registerRoutes(r: Router, d: Deps) {
   const { db, auth, pairing, store, scanner, media } = d;
@@ -172,7 +177,7 @@ export function registerRoutes(r: Router, d: Deps) {
     const name = pairing.redeem(body.code, ctx.req.headers['user-agent']);
     if (ctx.device && ctx.token) auth.forget(ctx.token); // Pairing again replaces this browser's old entry.
     const { token, device } = auth.pairDevice(name);
-    ctx.res.setHeader('Set-Cookie', sessionCookie(token, DEVICE_COOKIE_AGE));
+    ctx.res.setHeader('Set-Cookie', sessionCookie(ctx, token, DEVICE_COOKIE_AGE));
     return { device: { id: device.id, name: device.name }, token };
   });
 
@@ -184,7 +189,7 @@ export function registerRoutes(r: Router, d: Deps) {
   /** Unpairs the browser making the request. */
   r.post('/api/devices/forget', (ctx) => {
     if (ctx.device && ctx.token) auth.forget(ctx.token);
-    ctx.res.setHeader('Set-Cookie', sessionCookie('', 0));
+    ctx.res.setHeader('Set-Cookie', sessionCookie(ctx, '', 0));
     return { ok: true };
   });
 
@@ -480,6 +485,7 @@ export function registerRoutes(r: Router, d: Deps) {
       versions: await d.ff.version(),
       activeTranscodes: media.transcodes.size,
       hwAccelOptions: HW_ACCELS,
+      canChangePrograms: ctx.local,
     };
   });
 
@@ -488,6 +494,11 @@ export function registerRoutes(r: Router, d: Deps) {
     const allowed: (keyof Config)[] = ['ffmpegPath', 'ffprobePath', 'hwAccel', 'vaapiDevice', 'maxTranscodes', 'scanIntervalMinutes'];
     const patch: Partial<Config> = {};
     for (const k of allowed) if (k in body) (patch as any)[k] = body[k];
+    // A paired device that could pick the ffmpeg program could run anything on this computer, and its cookie
+    // travels over plain HTTP unless there's an HTTPS proxy in front.
+    if (!ctx.local && LOCAL_ONLY_SETTINGS.some((k) => k in patch && patch[k] !== store.config[k])) {
+      throw new HttpError(403, 'The ffmpeg location can only be changed on the computer running Rubicon.');
+    }
     const cfg = store.update(patch);
     d.onConfigChange(cfg);
     return { config: cfg };

@@ -225,6 +225,17 @@ export class MediaService {
     }
     const d = this.decide(item, q);
     const { copyVideo, copyAudio } = d;
+    const headers = {
+      'Content-Type': 'video/mp4',
+      'Cache-Control': 'no-store',
+      'X-Transcode-Video': copyVideo ? 'copy' : 'encode',
+      'X-Transcode-Audio': copyAudio ? 'copy' : 'encode',
+    };
+    if (req.method === 'HEAD') {
+      res.writeHead(200, headers);
+      res.end();
+      return;
+    }
     const args = buildTranscodeArgs({ input: item.path, ...d }, this.store.config);
 
     const child = this.ff.spawnStream(args);
@@ -244,22 +255,12 @@ export class MediaService {
     });
     child.on('close', (code) => {
       this.transcodes.delete(child);
-      if (code && code !== 255 && !res.destroyed) console.error(`[transcode] ffmpeg exited with ${code} for ${item.path}: ${stderr.trim()}`);
+      if (code && code !== 255 && !res.destroyed) console.error(`[transcode] ffmpeg exited with ${code} for item ${item.id}: ${stderr.replaceAll(item.path, '<file>').trim()}`);
       res.end();
     });
     res.on('close', stop);
 
-    res.writeHead(200, {
-      'Content-Type': 'video/mp4',
-      'Cache-Control': 'no-store',
-      'X-Transcode-Video': copyVideo ? 'copy' : 'encode',
-      'X-Transcode-Audio': copyAudio ? 'copy' : 'encode',
-    });
-    if (req.method === 'HEAD') {
-      stop();
-      res.end();
-      return;
-    }
+    res.writeHead(200, headers);
     child.stdout!.pipe(res);
   }
 
