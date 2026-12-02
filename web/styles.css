@@ -226,6 +226,8 @@ a:hover .play-hint, a:focus-visible .play-hint { opacity: 1; scale: 1; }
 .facts { display: flex; flex-wrap: wrap; gap: 6px 10px; color: var(--dim); }
 .facts span + span::before { content: "•"; content: "•" / ""; margin-right: 10px; opacity: .5; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
+.page-back { position: absolute; top: 14px; left: var(--gutter); padding-left: 10px; }
+.title-page:has(> .page-back) { padding-top: clamp(72px, 9vw, 120px); }
 .crumb { color: var(--dim); font-size: 15px; }
 .crumb:hover { color: var(--screen); }
 @media (max-width: 640px) {

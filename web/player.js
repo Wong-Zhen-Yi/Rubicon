@@ -506,8 +506,14 @@ export async function playerView({ params, query }) {
    * screen while handling a user gesture.
    */
   function toggleFullscreen() {
-    if (fullscreenElement()) return exitFullscreen();
-    if (videoFs) return video.webkitExitFullscreen?.();
+    if (fullscreenElement()) {
+      exitingFs = true;
+      return exitFullscreen();
+    }
+    if (videoFs) {
+      exitingFs = true;
+      return video.webkitExitFullscreen?.();
+    }
     if (!root.requestFullscreen && !root.webkitRequestFullscreen) return videoFullscreen(true);
     let request;
     try {
@@ -545,12 +551,51 @@ export async function playerView({ params, query }) {
       screen.orientation?.unlock?.();
     } catch {}
   }
+  // Leaving full screen is how a phone viewer says "back", so it goes straight to the page they came from
+  // instead of stopping at the windowed player first.
+  // - iPhone plays full screen in the system player, which this page can't add a button to. Its Done (✕)
+  //   button ends full screen, and that is the way back.
+  // - Android's back button leaves full screen itself and the page never sees a navigation.
+  // An exit the player asked for (its button, F, a double tap) doesn't count. Neither do exits the viewer
+  // didn't choose: the video ending (the next episode takes over), picture-in-picture, or switching apps.
+  const androidBack = /Android/i.test(navigator.userAgent);
+  let exitingFs = false;
+  let hiddenAt = -Infinity;
+  let blurAt = -Infinity;
+  const markHidden = () => {
+    if (document.hidden) hiddenAt = performance.now();
+  };
+  const markBlur = () => {
+    blurAt = performance.now();
+  };
+  document.addEventListener('visibilitychange', markHidden);
+  window.addEventListener('blur', markBlur);
+  let fsBackTimer = 0;
+  let wasFs = false;
+  function exitedFullscreen(native) {
+    const exitAt = performance.now();
+    clearTimeout(fsBackTimer);
+    // Wait a moment: the browser may report the page hidden, unfocused or in picture-in-picture just after
+    // it leaves full screen.
+    fsBackTimer = setTimeout(() => {
+      if (destroyed || fullscreenElement() || videoFs || document.hidden || video.ended) return;
+      if (document.pictureInPictureElement || video.webkitPresentationMode === 'picture-in-picture') return;
+      if (hiddenAt > exitAt - 1000) return;
+      // The iPhone system player takes focus while it's open, so focus only says something on Android.
+      if (!native && (!document.hasFocus() || blurAt > exitAt - 1000)) return;
+      leave();
+    }, 300);
+  }
   const onFs = () => {
     const on = !!fullscreenElement() || videoFs;
     fill(fsBtn, icon(on ? 'exitfull' : 'full'));
     fsBtn.setAttribute('aria-label', on ? 'Exit full screen' : 'Full screen');
     if (fullscreenElement()) lockLandscape();
     else unlockOrientation();
+    const nowFs = !!fullscreenElement();
+    if (wasFs && !nowFs && !exitingFs && androidBack) exitedFullscreen(false);
+    if (!nowFs) exitingFs = false;
+    wasFs = nowFs;
   };
   document.addEventListener('fullscreenchange', onFs);
   document.addEventListener('webkitfullscreenchange', onFs);
@@ -559,8 +604,10 @@ export async function playerView({ params, query }) {
     onFs();
   });
   video.addEventListener('webkitendfullscreen', () => {
+    const asked = exitingFs;
     videoFs = false;
     onFs();
+    if (!asked) exitedFullscreen(true);
   });
 
   const onKey = (e) => {
@@ -623,6 +670,9 @@ export async function playerView({ params, query }) {
     document.removeEventListener('keydown', onKey);
     document.removeEventListener('fullscreenchange', onFs);
     document.removeEventListener('webkitfullscreenchange', onFs);
+    document.removeEventListener('visibilitychange', markHidden);
+    window.removeEventListener('blur', markBlur);
+    clearTimeout(fsBackTimer);
     if (fullscreenElement()) exitFullscreen();
     if (videoFs) video.webkitExitFullscreen?.();
     unlockOrientation();

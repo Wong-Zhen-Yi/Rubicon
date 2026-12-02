@@ -32,6 +32,8 @@ let replacing = false;
 /** Navigate to an app path. `replace` swaps the current history entry instead of adding one. */
 export function go(path, { replace = false } = {}) {
   if (!replace) {
+    clearTimeout(scrollTimer);
+    saveScroll();
     location.hash = '#' + path;
     return;
   }
@@ -54,14 +56,27 @@ export function updateEntry(patch, url) {
 }
 
 // Remember the scroll position on the entry itself, so Back (including Android's back button) restores it.
+// The player and the loading placeholder aren't the page the entry belongs to, so their scroll isn't kept.
+function saveScroll() {
+  if (document.querySelector('.main > .player, .main > .skeleton')) return;
+  updateEntry({ scrollY: Math.round(window.scrollY) });
+}
 let scrollTimer = 0;
 window.addEventListener('scroll', () => {
   clearTimeout(scrollTimer);
   const hash = location.hash;
   scrollTimer = setTimeout(() => {
-    if (location.hash === hash && !document.querySelector('.main > .player')) updateEntry({ scrollY: Math.round(window.scrollY) });
+    if (location.hash === hash) saveScroll();
   }, 150);
 }, { passive: true });
+// Following a link saves at once, before the page changes. A tap soon after scrolling would otherwise
+// leave the save above still waiting, and it gives up once the address has changed.
+document.addEventListener('click', (e) => {
+  const link = e.target.closest?.('a[href^="#"]');
+  if (!link || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  clearTimeout(scrollTimer);
+  saveScroll();
+}, true);
 
 function currentRoute() {
   const raw = location.hash.slice(1) || '/';
@@ -756,6 +771,7 @@ async function seriesView({ params, query }) {
   const el = h('div',
     h('section.title-page',
       h('div.backdrop', h('img', { src: s.image, alt: '' })),
+      backButton(`/library/${s.libraryId}`),
       h('div.title-layout',
         art(s.image, s.title),
         h('div.title-info',
@@ -807,6 +823,18 @@ function episodeRow(e, onChange) {
   );
 }
 
+/**
+ * Back, for title pages. iPhone has no back button, and a home-screen app has no browser toolbar either, so
+ * the page needs its own. It goes back through history, so the page before comes back scrolled to where it
+ * was. Opened from a link or bookmark, it goes up to `fallback` instead of leaving the app.
+ */
+function backButton(fallback) {
+  return h('button.btn.glass.page-back', {
+    type: 'button',
+    onclick: () => (canGoBack() ? history.back() : go(fallback, { replace: true })),
+  }, icon('back'), 'Back');
+}
+
 function libraryName(id) {
   return state.libraries.find((l) => l.id === id)?.name ?? 'Library';
 }
@@ -837,6 +865,7 @@ async function itemView({ params }) {
   const el = h('div',
     h('section.title-page',
       h('div.backdrop', h('img', { src: it.image, alt: '' })),
+      backButton(isEp && it.seriesId ? `/series/${it.seriesId}` : `/library/${it.libraryId}`),
       h('div.title-layout', { class: isEp ? 'wide-art' : undefined },
         art(it.image, it.title, { wide: isEp }),
         h('div.title-info',
