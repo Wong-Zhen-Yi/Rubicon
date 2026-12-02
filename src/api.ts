@@ -159,7 +159,17 @@ export function registerRoutes(r: Router, d: Deps) {
   /** Starts pairing. The page showing the code polls GET until a device has used it. */
   r.post('/api/pair', (ctx) => {
     requireLocal(ctx);
-    return pairingOut(ctx, pairing.create(), 'svg');
+    const origins = pairingOrigins(ctx);
+    if (!origins.length) {
+      if (isLoopbackHost(d.host)) {
+        throw new HttpError(409, 'Rubicon only listens on this computer. To pair a device on your network, '
+          + 'set "host" to "0.0.0.0" in config.json and restart the server. '
+          + 'If your launcher or service sets RUBICON_HOST, set RUBICON_HOST=0.0.0.0 there instead.');
+      }
+      throw new HttpError(409, 'Rubicon couldn’t find a network address for pairing. '
+        + 'Connect this computer to a network the other device can reach, then try again.');
+    }
+    return pairingOut(origins, 'svg');
   });
   r.get('/api/pair/:code', (ctx) => {
     requireLocal(ctx);
@@ -194,18 +204,19 @@ export function registerRoutes(r: Router, d: Deps) {
   });
 
   // The Windows tray app authenticates with a per-run control token (checked in main.ts).
-  r.post('/api/control/pair', (ctx) => pairingOut(ctx, pairing.create(), 'rows'));
+  r.post('/api/control/pair', (ctx) => pairingOut(pairingOrigins(ctx), 'rows'));
   r.get('/api/control/pair/:code', (ctx) => pairingStatus(pairing.find(ctx.params.code)));
   r.delete('/api/control/pair/:code', (ctx) => {
     pairing.cancel(ctx.params.code);
     return { ok: true };
   });
 
-  function pairingOut(ctx: Ctx, entry: PairingCode, format: 'svg' | 'rows') {
+  function pairingOut(origins: { origin: string; label: string }[], format: 'svg' | 'rows') {
+    const entry = pairing.create();
     return {
       code: formatCode(entry.code),
       expiresIn: Math.round((entry.expiresAt - Date.now()) / 1000),
-      links: pairingOrigins(ctx).map(({ origin, label }) => {
+      links: origins.map(({ origin, label }) => {
         const url = `${origin}/#/pair/${entry.code}`;
         return format === 'svg' ? { label, url, svg: qrSvg(url) } : { label, url, rows: qrRows(url) };
       }),

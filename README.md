@@ -57,6 +57,8 @@ Devices that can't scan can open the server address and type the 8-character cod
 
 Pairing needs the server to accept connections from other devices (`host` set to `0.0.0.0`, the default). Codes are kept in memory, so restarting the server cancels any that are unused. Paired devices have almost the same access as the server computer, including settings, so only pair devices you trust. The one exception is the ffmpeg location: it names a program the server runs, so it can only be changed on the server computer.
 
+On Linux, if the pairing dialog says Rubicon only listens on this computer, restart it with `RUBICON_HOST=0.0.0.0 ./start.sh` to listen on the network. For a persistent setting, set `"host": "0.0.0.0"` in `config.json`, or update `RUBICON_HOST` in the launcher or systemd service if it is set there.
+
 ## Organising your files
 
 The scanner reads folder and file names. This layout works best:

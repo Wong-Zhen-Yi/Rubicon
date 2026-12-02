@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
+import { startServer } from '../src/main.ts';
 import { deviceName, formatCode, normalize, Pairing } from '../src/pairing.ts';
 import { qrEncode, qrRows } from '../src/qr.ts';
 
@@ -58,4 +62,26 @@ test('codes are normalised and devices named', () => {
   assert.equal(deviceName('Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36'), 'Chrome on Android');
   assert.equal(deviceName('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Edg/131.0'), 'Edge on Windows');
   assert.equal(deviceName(undefined), 'A device');
+});
+
+test('pairing explains why no QR address is available', async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'rubicon-pairing-'));
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  t.mock.method(os, 'networkInterfaces', () => ({}));
+
+  for (const [host, message] of [
+    ['127.0.0.1', /RUBICON_HOST=0\.0\.0\.0/],
+    ['0.0.0.0', /Connect this computer to a network/],
+  ] as const) {
+    const app = await startServer({ dataDir: path.join(tmp, host), port: 0, host, quiet: true });
+    try {
+      const res = await fetch(`http://127.0.0.1:${app.port}/api/pair`, {
+        method: 'POST', headers: { 'X-Requested-With': 'rubicon' },
+      });
+      assert.equal(res.status, 409);
+      assert.match((await res.json()).error, message);
+    } finally {
+      await app.close();
+    }
+  }
 });

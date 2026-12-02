@@ -10,7 +10,8 @@ export function openPairDialog(onClose) {
   const code = h('div.pair-code', { 'aria-label': 'Pairing code' });
   const manual = h('p.muted.small');
   const status = h('p.pair-status', { role: 'status' });
-  const body = h('div.pair-body');
+  const body = h('div.pair-body', { hidden: true });
+  const error = h('p.pair-status.bad', { role: 'alert' });
   const newCodeBtn = h('button.btn', { type: 'button', onclick: () => refresh() }, icon('refresh'), 'New code');
   const doneBtn = h('button.btn.primary', { type: 'button', onclick: () => dialog.close() }, 'Done');
 
@@ -74,11 +75,6 @@ export function openPairDialog(onClose) {
         api(`/api/pair/${p.code}`, { method: 'DELETE' }).catch(() => {});
         return;
       }
-      if (!p.links.length) {
-        fill(body, h('p.error-text', 'Other devices can’t reach this server: it only accepts connections from this computer. '
-          + 'An administrator can change the address it listens on (host) to 0.0.0.0 in the config file, then restart it.'));
-        return;
-      }
       current = { code: p.code, links: p.links, expiresAt: Date.now() + p.expiresIn * 1000 };
       const keep = Number(addressSelect.value) || 0;
       fill(addressSelect, p.links.map((l, i) => h('option', { value: String(i) }, `${l.label}: ${l.url.split('/#/')[0]}`)));
@@ -88,12 +84,16 @@ export function openPairDialog(onClose) {
       code.textContent = p.code;
       newCodeBtn.lastChild.textContent = 'New code';
       showLink();
+      error.textContent = '';
+      body.hidden = false;
       tick();
       tickTimer = setInterval(tick, 1000);
       pollTimer = setTimeout(poll, 2000);
     } catch (err) {
-      status.className = 'pair-status bad';
-      status.textContent = err.message;
+      if (closed) return;
+      body.hidden = true;
+      error.textContent = err.message;
+      newCodeBtn.lastChild.textContent = 'Try again';
     } finally {
       newCodeBtn.disabled = false;
     }
@@ -117,7 +117,7 @@ export function openPairDialog(onClose) {
         h('p.muted', { style: { margin: '6px 0 0' } },
           'Point a phone or tablet camera at the code to let it watch. No account or password needed. Each code works once.'),
       ),
-      body,
+      h('div', body, error),
       h('div.dialog-actions', newCodeBtn, doneBtn),
     ),
   );
