@@ -1,5 +1,5 @@
 import { api, fill, clock, episodeCode, h, icon, languageName, store, toast } from './lib.js';
-import { go } from './app.js';
+import { canGoBack, go } from './app.js';
 
 const QUALITIES = [
   [0, 'Original'],
@@ -455,7 +455,8 @@ export async function playerView({ params, query }) {
   function playNext() {
     clearInterval(upNextTimer);
     report();
-    location.replace(`#/watch/${it.next.id}${it.next.position && !it.next.watched ? `?t=${Math.floor(it.next.position)}` : ''}`);
+    // Replace this entry, so Back still returns to the page the viewer started from.
+    go(`/watch/${it.next.id}${it.next.position && !it.next.watched ? `?t=${Math.floor(it.next.position)}` : ''}`, { replace: true });
   }
 
   // ---------- Chrome: idle hiding, full screen, keys ----------
@@ -472,6 +473,19 @@ export async function playerView({ params, query }) {
   }
   root.addEventListener('pointermove', kickIdle);
   root.addEventListener('touchstart', kickIdle, { passive: true });
+  // Hidden controls can't be seen on a touch screen, so the first tap only brings them back. It must not
+  // pause the video or press an invisible button. Taps while the controls show go through untouched.
+  let revealTap = false;
+  root.addEventListener('pointerdown', (e) => {
+    revealTap = e.pointerType !== 'mouse' && root.classList.contains('idle');
+  }, true);
+  root.addEventListener('click', (e) => {
+    const swallow = revealTap && e.detail > 0;
+    revealTap = false;
+    if (!swallow) return;
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
   video.addEventListener('click', () => {
     if (menuOpen) return closeMenu();
     if (!plan) return;
@@ -484,16 +498,70 @@ export async function playerView({ params, query }) {
   });
   video.addEventListener('dblclick', toggleFullscreen);
 
+  // Full screen. The whole player goes full screen where the browser allows it, so the controls and
+  // subtitles come along. iPhone Safari only lets a <video> go full screen, in the system player.
+  let videoFs = false;
+  /**
+   * Runs straight from the click, tap or key press, with nothing awaited first: browsers only allow full
+   * screen while handling a user gesture.
+   */
   function toggleFullscreen() {
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    else root.requestFullscreen?.().catch(() => {});
+    if (fullscreenElement()) return exitFullscreen();
+    if (videoFs) return video.webkitExitFullscreen?.();
+    if (!root.requestFullscreen && !root.webkitRequestFullscreen) return videoFullscreen(true);
+    let request;
+    try {
+      // Older Safari has only the prefixed method, which returns nothing rather than a promise.
+      request = root.requestFullscreen ? root.requestFullscreen({ navigationUI: 'hide' }) : root.webkitRequestFullscreen();
+    } catch (err) {
+      request = Promise.reject(err);
+    }
+    Promise.resolve(request).catch(() => videoFullscreen(false));
+  }
+  function videoFullscreen(explain) {
+    try {
+      if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+      else if (explain) toast('Full screen is not available in this browser.', 'error');
+    } catch {
+      // Not ready yet (no video data loaded), or refused. Nothing changes.
+    }
+  }
+  // Phones turn to landscape for a landscape video. Only supported on some browsers, and only in full screen.
+  let orientationLocked = false;
+  function lockLandscape() {
+    if (orientationLocked || !matchMedia('(pointer: coarse)').matches) return;
+    if (video.videoWidth && video.videoHeight > video.videoWidth) return;
+    try {
+      screen.orientation?.lock?.('landscape').then(() => {
+        orientationLocked = true;
+        if (!fullscreenElement()) unlockOrientation();
+      }, () => {});
+    } catch {}
+  }
+  function unlockOrientation() {
+    if (!orientationLocked) return;
+    orientationLocked = false;
+    try {
+      screen.orientation?.unlock?.();
+    } catch {}
   }
   const onFs = () => {
-    const on = !!document.fullscreenElement;
+    const on = !!fullscreenElement() || videoFs;
     fill(fsBtn, icon(on ? 'exitfull' : 'full'));
     fsBtn.setAttribute('aria-label', on ? 'Exit full screen' : 'Full screen');
+    if (fullscreenElement()) lockLandscape();
+    else unlockOrientation();
   };
   document.addEventListener('fullscreenchange', onFs);
+  document.addEventListener('webkitfullscreenchange', onFs);
+  video.addEventListener('webkitbeginfullscreen', () => {
+    videoFs = true;
+    onFs();
+  });
+  video.addEventListener('webkitendfullscreen', () => {
+    videoFs = false;
+    onFs();
+  });
 
   const onKey = (e) => {
     if (e.target instanceof HTMLInputElement && e.target.type !== 'range') return;
@@ -521,16 +589,22 @@ export async function playerView({ params, query }) {
     else if (k === 'n' && it.next) playNext();
     else if (k === 'Escape') {
       if (menuOpen) closeMenu();
-      else if (!document.fullscreenElement) leave();
+      else if (!fullscreenElement()) leave();
       return;
     } else return;
     kickIdle();
   };
   document.addEventListener('keydown', onKey);
 
+  // Back returns to the page the viewer came from, the same way the browser's or phone's back button does.
+  // Opened from a link or bookmark straight to the player, it goes to the title's page instead of leaving
+  // the app. Leaving runs cleanup, which saves progress, stops the stream and leaves full screen.
+  let leaving = false;
   function leave() {
-    if (history.length > 1) history.back();
-    else go(it.kind === 'episode' ? `/series/${it.seriesId}` : `/item/${it.id}`);
+    if (leaving) return;
+    leaving = true;
+    if (canGoBack()) history.back();
+    else go(it.kind === 'episode' && it.seriesId ? `/series/${it.seriesId}` : `/item/${it.id}`, { replace: true });
   }
 
   // ---------- Start ----------
@@ -548,13 +622,27 @@ export async function playerView({ params, query }) {
     clearInterval(upNextTimer);
     document.removeEventListener('keydown', onKey);
     document.removeEventListener('fullscreenchange', onFs);
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    document.removeEventListener('webkitfullscreenchange', onFs);
+    if (fullscreenElement()) exitFullscreen();
+    if (videoFs) video.webkitExitFullscreen?.();
+    unlockOrientation();
     video.pause();
     video.removeAttribute('src');
     video.load();
   };
   document.title = `${it.title} – Rubicon`;
   return { el: root, cleanup };
+}
+
+function fullscreenElement() {
+  return document.fullscreenElement ?? document.webkitFullscreenElement ?? null;
+}
+
+function exitFullscreen() {
+  try {
+    const done = document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen?.();
+    Promise.resolve(done).catch(() => {});
+  } catch {}
 }
 
 function pickAudio(tracks) {

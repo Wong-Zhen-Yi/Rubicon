@@ -1,4 +1,4 @@
-import { ApiError, announce, api, fill, clock, episodeCode, h, icon, languageName, resolutionLabel, runtime, bytes, toast } from './lib.js';
+import { ApiError, announce, api, fill, clock, episodeCode, h, icon, languageName, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
 import { openPairDialog } from './pair.js';
 import { playerView } from './player.js';
 import { settingsView } from './settings.js';
@@ -20,9 +20,48 @@ const routes = [
 let cleanup = null;
 let renderSeq = 0;
 
-export function go(path) {
-  location.hash = '#' + path;
+/**
+ * Every history entry the app renders carries `idx`, how many app pages lie behind it, and `scrollY`, where
+ * the page was scrolled to. `idx` tells the player whether history.back() stays inside the app, and
+ * `scrollY` puts a page back where it was when the user returns to it with Back.
+ */
+if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+let entryIdx = -1;
+let replacing = false;
+
+/** Navigate to an app path. `replace` swaps the current history entry instead of adding one. */
+export function go(path, { replace = false } = {}) {
+  if (!replace) {
+    location.hash = '#' + path;
+    return;
+  }
+  replacing = true;
+  location.replace('#' + path);
 }
+
+/** True when the previous history entry is a page of this app, so going back doesn't leave it. */
+export function canGoBack() {
+  return entryIdx > 0;
+}
+
+/** Update the current history entry, keeping the state already on it. Pass `url` to change the address too. */
+export function updateEntry(patch, url) {
+  try {
+    history.replaceState({ ...history.state, ...patch }, '', url);
+  } catch {
+    // Safari throttles replaceState; losing one update is harmless.
+  }
+}
+
+// Remember the scroll position on the entry itself, so Back (including Android's back button) restores it.
+let scrollTimer = 0;
+window.addEventListener('scroll', () => {
+  clearTimeout(scrollTimer);
+  const hash = location.hash;
+  scrollTimer = setTimeout(() => {
+    if (location.hash === hash && !document.querySelector('.main > .player')) updateEntry({ scrollY: Math.round(window.scrollY) });
+  }, 150);
+}, { passive: true });
 
 function currentRoute() {
   const raw = location.hash.slice(1) || '/';
@@ -42,7 +81,10 @@ function swapView(update) {
     return Promise.resolve();
   }
   const t = document.startViewTransition(update);
-  t.finished.finally(clearHeroMarks);
+  // A newer navigation skips this transition, which rejects `ready` (and `finished` if the
+  // update threw). The view still swaps, so swallow those to avoid unhandled rejections.
+  t.ready.catch(() => {});
+  t.finished.catch(() => {}).finally(clearHeroMarks);
   return t.updateCallbackDone.catch(() => {});
 }
 
@@ -98,6 +140,15 @@ async function render() {
   const pairing = pairingCodeIn(path);
   if (pairing) return redeemPairing(pairing);
   if (!state.me) return;
+  const entry = history.state;
+  if (Number.isInteger(entry?.idx)) entryIdx = entry.idx;
+  else {
+    // A new entry: one deeper than the page it came from, or the same depth when it replaced that page.
+    entryIdx = replacing ? Math.max(0, entryIdx) : entryIdx + 1;
+    updateEntry({ idx: entryIdx });
+  }
+  replacing = false;
+  const restoreY = Number(entry?.scrollY) || 0;
   const hit = routes.map(([re, view]) => [path.match(re), view]).find(([m]) => m);
   ensureShell();
   markRail(path);
@@ -109,7 +160,7 @@ async function render() {
     firstRender = false;
     await (initial ? (fn) => fn() : swapView)(async () => {
       fill(main, el);
-      window.scrollTo(0, 0);
+      window.scrollTo(0, restoreY);
       // Let the title artwork decode (briefly) so the poster doesn't morph into an empty box.
       const hero = main.querySelector('.title-layout > .art img');
       if (hero && document.startViewTransition) {
@@ -330,7 +381,7 @@ function art(src, label, { wide = false, progress = 0, watched = false, badge = 
 export function movieCard(m) {
   return h('a.card', { href: `#/item/${m.id}` },
     art(m.image, m.title, { progress: m.duration ? m.position / m.duration : 0, watched: m.watched }),
-    h('div.card-title', { title: m.title }, m.title),
+    h('div.card-title', m.title),
     h('div.card-meta', m.year ?? '\u00a0'),
   );
 }
@@ -339,7 +390,7 @@ export function seriesCard(s) {
   const left = s.episodes - s.watched;
   return h('a.card', { href: `#/series/${s.id}` },
     art(s.image, s.title, { watched: left === 0 && s.episodes > 0, badge: left > 0 && s.watched > 0 ? left : null }),
-    h('div.card-title', { title: s.title }, s.title),
+    h('div.card-title', s.title),
     h('div.card-meta', [s.year, `${s.episodes} episode${s.episodes === 1 ? '' : 's'}`].filter(Boolean).join(', ')),
   );
 }
@@ -352,7 +403,7 @@ export function frameCard(it, { play = true } = {}) {
   const left = it.duration && it.position ? `${clock(it.duration - it.position)} left` : null;
   return h('a.card', { href: play ? watchHref(it) : `#/item/${it.id}` },
     art(it.image, title, { wide: true, progress: it.duration ? it.position / it.duration : 0, watched: it.watched, playable: play }),
-    h('div.card-title', { title }, title),
+    h('div.card-title', title),
     h('div.card-meta', [meta, left].filter(Boolean).join(', ')),
   );
 }
@@ -409,6 +460,14 @@ function shelf(title, link, cards, frames = false) {
       h('div.shelf-tools', link ? h('a.see-all', { href: link }, 'See all') : null, nav),
     ),
     track,
+  );
+}
+
+/** A heading over a wrapping grid of cards, laid out like a library page. Used for search results. */
+function gridSection(title, cards, frames = false) {
+  return h('section.shelf',
+    h('div.shelf-head', h('h2', title)),
+    h('div.grid', { class: frames ? 'frames' : undefined }, cards),
   );
 }
 
@@ -559,8 +618,14 @@ async function libraryView({ params, query }) {
   const lib = data.library;
   const isMovies = lib.type === 'movies';
   const sorts = LIBRARY_SORTS[lib.type];
-  let spec = sorts.find((s) => s.key === query.get('sort')) ?? sorts[0];
-  let dir = ['asc', 'desc'].includes(query.get('order')) ? query.get('order') : spec.dir;
+  // A sort in the address (a "See all" link, or Back to this page) wins; otherwise use the last one chosen here.
+  const sortKey = `sort.${lib.id}`;
+  const saved = store.get(sortKey, null);
+  const wanted = ['sort', 'order', 'seed'].some((k) => query.has(k))
+    ? { sort: query.get('sort'), order: query.get('order') }
+    : saved && typeof saved === 'object' ? saved : {};
+  let spec = sorts.find((s) => s.key === wanted.sort) ?? sorts[0];
+  let dir = ['asc', 'desc'].includes(wanted.order) ? wanted.order : spec.dir;
   const urlSeed = Number(query.get('seed'));
   let seed = Number.isInteger(urlSeed) && urlSeed >= 0 && urlSeed < 2 ** 32 ? urlSeed : newSeed();
 
@@ -606,7 +671,9 @@ async function libraryView({ params, query }) {
     if (spec !== sorts[0]) qs.set('sort', spec.key);
     if (spec.shuffle) qs.set('seed', String(seed));
     else if (dir !== spec.dir) qs.set('order', dir);
-    history.replaceState(null, '', `#/library/${lib.id}${qs.toString() ? `?${qs}` : ''}`);
+    updateEntry({}, `#/library/${lib.id}${qs.toString() ? `?${qs}` : ''}`);
+    // And remember it for next time. A shuffle's seed isn't kept: a new visit gets a new shuffle.
+    store.set(sortKey, { sort: spec.key, order: dir });
     announce(spec.shuffle
       ? `Shuffled, ${n} ${noun(n)}`
       : `Sorted by ${spec.label.toLowerCase()}, ${spec.orders[dir === spec.dir ? 0 : 1].toLowerCase()}, ${n} ${noun(n)}`);
@@ -815,14 +882,14 @@ async function searchView({ query }) {
   let timer;
   const run = async () => {
     const term = input.value.trim();
-    history.replaceState(null, '', `#/search${term ? `?q=${encodeURIComponent(term)}` : ''}`);
+    updateEntry({}, `#/search${term ? `?q=${encodeURIComponent(term)}` : ''}`);
     if (!term) return fill(results, hint());
     const data = await api(`/api/search?q=${encodeURIComponent(term)}`);
     if (term !== input.value.trim()) return;
     const parts = [];
-    if (data.movies.length) parts.push(shelf('Movies', null, data.movies.map(movieCard)));
-    if (data.series.length) parts.push(shelf('Shows', null, data.series.map(seriesCard)));
-    if (data.episodes.length) parts.push(shelf('Episodes', null, data.episodes.map((e) => frameCard(e, { play: false })), true));
+    if (data.movies.length) parts.push(gridSection('Movies', data.movies.map(movieCard)));
+    if (data.series.length) parts.push(gridSection('Shows', data.series.map(seriesCard)));
+    if (data.episodes.length) parts.push(gridSection('Episodes', data.episodes.map((e) => frameCard(e, { play: false })), true));
     const total = data.movies.length + data.series.length + data.episodes.length;
     fill(results, ...(parts.length ? parts : [emptyState(`Nothing matches “${term}”`, 'Check the spelling, or try part of the title.')]));
     announce(total ? `${total} result${total === 1 ? '' : 's'}` : 'No results');
@@ -836,7 +903,8 @@ async function searchView({ query }) {
     h('label.search-field', icon('search'), input),
     results,
   );
-  if (q) run();
+  // Wait for the first results, so returning here with Back can restore the scroll position.
+  if (q) await run();
   else fill(results, hint());
   return { el, cleanup: () => clearTimeout(timer) };
 }
