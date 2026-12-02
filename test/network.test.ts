@@ -1,0 +1,24 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import { test } from 'node:test';
+import { networkAddresses } from '../src/network.ts';
+
+test('Linux pairing offers the preferred local network first', { skip: process.platform !== 'linux' }, (t) => {
+  const address = (address: string): os.NetworkInterfaceInfoIPv4 => ({
+    address, family: 'IPv4', internal: false, netmask: '255.255.255.0', mac: '', cidr: null,
+  });
+  t.mock.method(os, 'networkInterfaces', () => ({
+    eth0: [address('10.77.0.1')],
+    wlan0: [address('192.168.1.5')],
+    tailscale0: [address('100.64.0.10')],
+  }));
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, options) => file === '/proc/net/route'
+    ? 'Iface Destination Gateway Flags RefCnt Use Metric Mask\n'
+      + 'eth0 00000000 02004D0A 0003 0 0 25000 00000000\n'
+      + 'wlan0 00000000 FE01A8C0 0003 0 0 100 00000000\n'
+    : read(file, options));
+
+  assert.deepEqual(networkAddresses().map(({ address }) => address), ['192.168.1.5', '10.77.0.1', '100.64.0.10']);
+});

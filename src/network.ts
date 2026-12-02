@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import os from 'node:os';
 
 export interface NetAddress {
@@ -16,21 +17,41 @@ const VIRTUAL = /\bWSL\b|Default Switch|docker|vboxnet|VirtualBox|VMware|VMnet|^
  * adapters are left out.
  */
 export function networkAddresses(): NetAddress[] {
-  const out: (NetAddress & { rank: number })[] = [];
+  const metrics = defaultRouteMetrics();
+  const out: (NetAddress & { rank: number; metric: number })[] = [];
   for (const [name, list] of Object.entries(os.networkInterfaces())) {
     if (VIRTUAL.test(name)) continue;
+    const metric = metrics.get(name) ?? Number.MAX_SAFE_INTEGER;
     for (const a of list ?? []) {
       if (a.family !== 'IPv4' || a.internal || a.address.startsWith('169.254.')) continue;
       if (/tailscale/i.test(name) || isCgnat(a.address)) {
-        out.push({ address: a.address, label: /tailscale/i.test(name) ? 'Tailscale' : `VPN (${name})`, rank: 1 });
+        out.push({ address: a.address, label: /tailscale/i.test(name) ? 'Tailscale' : `VPN (${name})`, rank: 1, metric });
       } else if (isPrivate(a.address)) {
-        out.push({ address: a.address, label: `Local network (${name})`, rank: 0 });
+        out.push({ address: a.address, label: `Local network (${name})`, rank: 0, metric });
       } else {
-        out.push({ address: a.address, label: name, rank: 2 });
+        out.push({ address: a.address, label: name, rank: 2, metric });
       }
     }
   }
-  return out.sort((a, b) => a.rank - b.rank).map(({ address, label }) => ({ address, label }));
+  return out.sort((a, b) => a.rank - b.rank || a.metric - b.metric).map(({ address, label }) => ({ address, label }));
+}
+
+/** On Linux, prefer networks in the order the kernel uses their IPv4 default routes. */
+function defaultRouteMetrics(): Map<string, number> {
+  const metrics = new Map<string, number>();
+  if (process.platform !== 'linux') return metrics;
+  try {
+    const rows = fs.readFileSync('/proc/net/route', 'utf8').trim().split('\n').slice(1);
+    for (const row of rows) {
+      const [name, destination, , flags, , , rawMetric, mask] = row.trim().split(/\s+/);
+      if (destination !== '00000000' || mask !== '00000000' || !(parseInt(flags, 16) & 1)) continue;
+      const metric = Number(rawMetric);
+      if (Number.isFinite(metric) && metric < (metrics.get(name) ?? Infinity)) metrics.set(name, metric);
+    }
+  } catch {
+    // Interface enumeration still works when procfs is unavailable.
+  }
+  return metrics;
 }
 
 function octets(ip: string) {
