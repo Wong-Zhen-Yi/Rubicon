@@ -278,7 +278,7 @@ async function devicesTab() {
         onchange: (e) => store.set('splash', e.target.checked),
       }),
       'Show the “Enter the Rubicon” screen when Rubicon opens'),
-    h('p.muted.small', { style: { margin: 0 } }, 'Nothing from your library appears until you choose to go in, even in a tab the browser reopens on its own.'),
+    h('p.muted.small', { style: { margin: 0 } }, 'Nothing from your library appears until you choose to go in, even in a tab the browser reopens on its own. On phones and tablets the screen comes back each time you switch away from Rubicon, and the video’s title is hidden from the tab switcher and lock screen.'),
   );
 
   const remove = async (d) => {

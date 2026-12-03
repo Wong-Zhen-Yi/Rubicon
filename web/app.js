@@ -394,6 +394,53 @@ function showSplash(me) {
   enter.focus();
 }
 
+/**
+ * Phones and tablets seldom reload a tab: going back to the browser shows the page as it was left, and the
+ * tab switcher, lock screen and media notification show its title. So on touch devices the splash comes
+ * back as a curtain whenever Rubicon goes out of sight. It sits over the page rather than replacing it, so
+ * the page underneath (a paused video, a scroll position) is still there after Enter.
+ * A modal dialog is in the top layer, above a full-screen player too.
+ */
+const touchDevice = matchMedia('(hover: none) and (pointer: coarse)');
+let curtain = null;
+
+function drawCurtain() {
+  if (curtain || !state.me || !touchDevice.matches || !store.get('splash', true)) return;
+  const title = document.title;
+  document.title = 'Rubicon';
+  // Lock screens and media notifications show the page title and artwork unless told otherwise.
+  if ('mediaSession' in navigator && typeof MediaMetadata === 'function') {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: 'Rubicon' });
+  }
+  // The iPhone's own video player is outside the page, where no curtain can cover it. The player stays
+  // put: it ignores leaving full screen while the page is hidden.
+  const video = document.querySelector('video');
+  try { if (video?.webkitDisplayingFullscreen) video.webkitExitFullscreen(); } catch {}
+
+  const enter = h('button.btn.primary.large', { type: 'button' }, 'Enter the Rubicon');
+  curtain = h('dialog.curtain', { 'aria-label': 'Rubicon', closedby: 'none' },
+    h('div.splash-card', h('img', { src: '/icon.svg', alt: '', width: 72, height: 72 }), h('h1', 'Rubicon'), enter));
+  // Escape and Android's back gesture would close it.
+  curtain.addEventListener('cancel', (e) => e.preventDefault());
+  enter.addEventListener('click', () => {
+    curtain.remove();
+    curtain = null;
+    if (document.title === 'Rubicon') document.title = title;
+    if ('mediaSession' in navigator) navigator.mediaSession.metadata = null;
+  });
+  document.body.append(curtain);
+  curtain.showModal();
+  enter.focus();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) drawCurtain();
+});
+// Returning to a page kept in the back/forward cache.
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted) drawCurtain();
+});
+
 // ---------- Shared pieces ----------
 export function emptyState(title, text, ...actions) {
   return h('div.empty', h('h2', title), text ? h('p', { style: { margin: 0 } }, text) : null, ...actions);
