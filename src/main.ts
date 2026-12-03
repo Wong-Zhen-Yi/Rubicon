@@ -15,12 +15,22 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     await updateOnStartup();
   }
 
+  const send = process.send?.bind(process);
+  const logs: string[] = [];
+  const reportStartup = async (error?: string) => {
+    if (!send || !process.connected) return;
+    await new Promise<void>((resolve) => send({ logs, error }, () => resolve()));
+    if (process.connected) process.disconnect?.();
+  };
+
   // Load server code only after the checkout is up to date.
-  const app = await startServer().catch((err) => {
-    if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE') {
-      console.error(`Port is already in use. Set a different "port" in the config file or RUBICON_PORT.`);
+  const app = await startServer(send ? { log: (line) => logs.push(line) } : {}).catch(async (err) => {
+    const portInUse = (err as NodeJS.ErrnoException).code === 'EADDRINUSE';
+    const portError = 'Port is already in use. Set a different "port" in the config file or RUBICON_PORT.';
+    if (send) {
+      await reportStartup(portInUse ? portError : 'Rubicon could not start. Run ./start.sh to see the error.');
     } else {
-      console.error(err);
+      console.error(portInUse ? portError : err);
     }
     process.exit(1);
   });
@@ -35,9 +45,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
   // The Windows tray app runs the server without a console, so it can't send Ctrl+C. It closes stdin instead.
-  if (process.env.RUBICON_SHUTDOWN_ON_STDIN_CLOSE === '1') {
+  if (!send && process.env.RUBICON_SHUTDOWN_ON_STDIN_CLOSE === '1') {
     process.stdin.on('end', shutdown);
     process.stdin.on('close', shutdown);
     process.stdin.resume();
   }
+  await reportStartup();
 }

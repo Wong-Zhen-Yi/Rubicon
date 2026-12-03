@@ -22,6 +22,7 @@ export interface StartOptions {
   port?: number;
   host?: string;
   quiet?: boolean;
+  log?: (line: string) => void;
   /** Secret that unlocks /api/control/* for the Windows tray app. Defaults to RUBICON_CONTROL_TOKEN. */
   controlToken?: string;
 }
@@ -39,7 +40,7 @@ export async function startServer(opts: StartOptions = {}) {
   delete process.env.RUBICON_CONTROL_TOKEN; // Keep it out of ffmpeg's environment.
   const scanner = new Scanner(db, ff);
   const media = new MediaService(db, ff, store);
-  const log = opts.quiet ? () => {} : console.log;
+  const log = opts.quiet ? () => {} : opts.log ?? console.log;
 
   let scanTimer: NodeJS.Timeout | undefined;
   const scheduleScans = () => {

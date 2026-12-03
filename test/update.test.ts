@@ -65,15 +65,16 @@ test('loads updated server code on the same launch and honors the opt-out', (t) 
 test('terminal launcher runs the updated entry point through a PATH symlink', { skip: process.platform === 'win32' }, (t) => {
   const { upstream, local } = checkout(t);
   fs.mkdirSync(path.join(upstream, 'src'));
-  for (const file of ['package.json', 'start.sh', 'src/update.ts']) {
+  for (const file of ['package.json', 'start.sh', 'src/update.ts', 'src/detach.ts']) {
     fs.copyFileSync(new URL(`../${file}`, import.meta.url), path.join(upstream, file));
     git(upstream, 'add', '--', file);
   }
   fs.chmodSync(path.join(upstream, 'start.sh'), 0o755);
   git(upstream, 'add', '--', 'start.sh');
-  const installed = commitFile(upstream, 'src/main.ts', 'console.log("installed main");');
+  const entryPoint = (message: string) => `process.send?.({ logs: [${JSON.stringify(message)}] }); process.disconnect?.();`;
+  const installed = commitFile(upstream, 'src/main.ts', entryPoint('installed main'));
   git(local, 'pull', '-q', '--ff-only');
-  const latest = commitFile(upstream, 'src/main.ts', 'console.log("updated main");');
+  const latest = commitFile(upstream, 'src/main.ts', entryPoint('updated main'));
 
   const cwd = path.dirname(local);
   const launcher = path.join(cwd, 'rubicon');
@@ -87,7 +88,45 @@ test('terminal launcher runs the updated entry point through a PATH symlink', { 
   assert.equal(git(local, 'rev-parse', 'HEAD'), installed);
   assert.match(launch(), /Rubicon updated[^\n]*\nupdated main/);
   assert.equal(git(local, 'rev-parse', 'HEAD'), latest);
-  assert.equal(launch().trim(), 'updated main');
+  assert.match(launch(), /^updated main\n/);
+});
+
+test('rubicon returns after startup and leaves the server running', { skip: process.platform === 'win32' }, async (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-detach-'));
+  const launcher = path.join(cwd, 'rubicon');
+  fs.symlinkSync(new URL('../start.sh', import.meta.url), launcher);
+  let pid: number | undefined;
+  t.after(() => {
+    if (pid) process.kill(pid, 'SIGTERM');
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  const launch = (port: string) => execFileSync(launcher, ['--no-update'], {
+    cwd, encoding: 'utf8', timeout: 5_000,
+    env: {
+      ...process.env,
+      RUBICON_DATA_DIR: cwd,
+      RUBICON_HOST: '127.0.0.1',
+      RUBICON_PORT: port,
+      RUBICON_FFMPEG: path.join(cwd, 'missing-ffmpeg'),
+      RUBICON_FFPROBE: path.join(cwd, 'missing-ffprobe'),
+    },
+  });
+
+  const output = launch('0');
+  pid = Number(output.match(/PID (\d+)/)?.[1]);
+  assert.ok(pid);
+  assert.match(output, /Could not run ffmpeg, ffprobe/);
+  const address = output.match(/Open (http:\/\/127\.0\.0\.1:(\d+))/);
+  assert.ok(address);
+  assert.notEqual(address[2], '8420');
+  const response = await fetch(address[1]);
+  assert.equal(response.status, 200);
+  await response.arrayBuffer();
+  assert.throws(() => launch(address[2]), (err: Error & { status?: number; stderr?: string }) => {
+    assert.equal(err.status, 1);
+    assert.match(err.stderr ?? '', /Port is already in use/);
+    return true;
+  });
 });
 
 test('updates a clean checkout to the latest official commit only once', async (t) => {

@@ -16,4 +16,7 @@ fi
 
 # Run the updater in its own process so even changes to main.ts take effect on this launch.
 node src/update.ts "$@" || exit $?
+if [ "$(basename "$0")" = rubicon ]; then
+  exec node src/detach.ts "$@" --no-update
+fi
 exec node src/main.ts "$@" --no-update

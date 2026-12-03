@@ -38,7 +38,7 @@ ln -s "$PWD/start.sh" ~/.local/bin/rubicon  # run once from the checkout
 rubicon
 ```
 
-Add `~/.local/bin` to your `PATH` if needed. You can also launch with `./start.sh` from the checkout.
+Add `~/.local/bin` to your `PATH` if needed. `rubicon` returns the terminal prompt once the server is ready. It prints the server's process ID so you can stop it with `kill PID`. To run in the foreground and see runtime logs, use `./start.sh` from the checkout.
 
 Then open <http://localhost:8420>, or `http://<server-ip>:8420` from another device.
 
