@@ -203,7 +203,7 @@ export function registerRoutes(r: Router, d: Deps) {
     return { ok: true };
   });
 
-  // The Windows tray app authenticates with a per-run control token (checked in main.ts).
+  // The Windows tray app authenticates with a per-run control token (checked in server.ts).
   r.post('/api/control/pair', (ctx) => pairingOut(pairingOrigins(ctx), 'rows'));
   r.get('/api/control/pair/:code', (ctx) => pairingStatus(pairing.find(ctx.params.code)));
   r.delete('/api/control/pair/:code', (ctx) => {

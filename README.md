@@ -14,6 +14,7 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 
 - [Node.js](https://nodejs.org) **24 or newer**
 - [ffmpeg](https://ffmpeg.org/download.html), including `ffprobe`
+- Git for automatic updates
 
 ## Quick start
 
@@ -38,6 +39,14 @@ sudo apt install ffmpeg        # or dnf/pacman/etc.
 Then open <http://localhost:8420>, or `http://<server-ip>:8420` from another device.
 
 On the computer running the server there's nothing to set up: open the page and add a library from **Settings → Libraries**. The folder picker browses the server's disks (drive letters on Windows). Other devices need pairing first (below).
+
+## Automatic updates
+
+On each server start, Rubicon checks GitHub and applies new commits before it starts serving. Install with `git clone https://github.com/Wong-Zhen-Yi/Rubicon.git` to get updates. The checkout must be on `master`, track the official `origin/master`, and have no changes to tracked files. Rubicon only fast-forwards, so local commits and edits are preserved. If GitHub is unreachable, Rubicon starts with the installed files.
+
+For a server that runs continuously, restart it to check for updates. If Rubicon runs as a service, its service user needs write access to the checkout. Set `RUBICON_AUTO_UPDATE=0` in the server's environment to turn off the check. `npm run dev` also skips it.
+
+The Windows tray executable and optional Electron dependencies are installed separately. If an update changes the tray app, rebuild it with `tray\build.cmd`. If it changes the Electron dependency, run `npm install` in `desktop` again.
 
 ## Pairing devices
 
@@ -180,7 +189,8 @@ Node runs the TypeScript in `src/` directly (type stripping), so there is no bui
 
 | Path | What it does |
 | --- | --- |
-| `src/main.ts` | HTTP server, auth gate, startup |
+| `src/main.ts`, `src/update.ts` | Startup, Git updates and shutdown |
+| `src/server.ts` | HTTP server and auth gate |
 | `src/api.ts` | JSON API routes |
 | `src/scanner.ts`, `src/parse.ts` | Library scanning and file name parsing |
 | `src/media.ts`, `src/ffmpeg.ts` | Playback decisions, streaming, conversion, subtitles, thumbnails |

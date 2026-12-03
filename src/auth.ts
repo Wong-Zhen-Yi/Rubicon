@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { now } from './db.ts';
 
-// There are no accounts to sign in to. The computer running the server is trusted (see main.ts), and every
+// There are no accounts to sign in to. The computer running the server is trusted (see server.ts), and every
 // other device is trusted once it has been paired by scanning a QR code. Everyone shares one household
 // profile, so watch history follows you from the TV to your phone.
 
