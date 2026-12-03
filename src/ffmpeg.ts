@@ -186,7 +186,9 @@ export const BITMAP_SUB_CODECS = new Set(['hdmv_pgs_subtitle', 'dvd_subtitle', '
 
 export interface TranscodeRequest {
   input: string;
-  format: 'mp4' | 'webm';
+  /** hls writes a playlist and fMP4 segments into hlsDir; the others stream to stdout. */
+  format: 'mp4' | 'webm' | 'hls';
+  hlsDir?: string;
   start: number;
   /** Absolute ffprobe stream index of the audio track, or null for none/default. */
   audioStream: number | null;
@@ -201,12 +203,13 @@ export interface TranscodeRequest {
 }
 
 /**
- * Write fragmented MP4 or live WebM to stdout so playback can start during conversion.
+ * Write fragmented MP4 or live WebM to stdout so playback can start during conversion, or an HLS playlist
+ * that grows as segments are written (for Apple's browsers, which won't play a stream without byte ranges).
  */
 export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[] {
   const args = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
   const encodeVideo = !req.copyVideo;
-  const hw = encodeVideo && req.format === 'mp4' ? cfg.hwAccel : 'none';
+  const hw = encodeVideo && req.format !== 'webm' ? cfg.hwAccel : 'none';
 
   if (hw === 'vaapi') args.push('-vaapi_device', cfg.vaapiDevice);
   if (req.start > 0) args.push('-ss', req.start.toFixed(3));
@@ -264,6 +267,17 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
     '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
     '-avoid_negative_ts', 'make_zero',
   );
+  if (req.format === 'hls') {
+    const dir = req.hlsDir!;
+    args.push(
+      '-f', 'hls', '-hls_time', '4', '-hls_list_size', '0', '-hls_playlist_type', 'event',
+      '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4',
+      // temp_file: the playlist only ever lists finished segments.
+      '-hls_flags', 'temp_file+independent_segments',
+      '-hls_segment_filename', path.join(dir, 'seg%05d.m4s'), path.join(dir, 'index.m3u8'),
+    );
+    return args;
+  }
   if (req.format === 'webm') args.push('-live', '1', '-cluster_time_limit', '1000');
   else args.push('-movflags', 'frag_keyframe+empty_moov+default_base_moof');
   args.push('-f', req.format, 'pipe:1');

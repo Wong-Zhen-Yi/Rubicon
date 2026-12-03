@@ -439,6 +439,11 @@ export function registerRoutes(r: Router, d: Deps) {
   r.get('/api/items/:id/direct', (ctx) => media.direct(ctx.req, ctx.res, media.item(intParam(ctx, 'id'))));
   r.get('/api/items/:id/plan', (ctx) => media.plan(media.item(intParam(ctx, 'id')), ctx.query));
   r.get('/api/items/:id/transcode', (ctx) => media.transcode(ctx.req, ctx.res, media.item(intParam(ctx, 'id')), ctx.query));
+  r.get('/api/hls/:sid/:file', (ctx) => media.hlsFile(ctx.req, ctx.res, ctx.params.sid, ctx.params.file));
+  r.delete('/api/hls/:sid', (ctx) => {
+    media.stopHls(ctx.params.sid);
+    return { ok: true };
+  });
   r.get('/api/items/:id/subtitles/:key', (ctx) => {
     const key = ctx.params.key.replace(/\.vtt$/, '');
     if (!/^[sx]\d+$/.test(key)) throw new HttpError(400, 'Invalid subtitle key.');

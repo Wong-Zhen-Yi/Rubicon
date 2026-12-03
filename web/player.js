@@ -34,7 +34,10 @@ function capabilities() {
     ac: ['opus', 'vorbis'].filter((c) => can(`audio/webm; codecs="${c}"`)),
     containers: ['webm'],
   } : null;
-  return { mp4: { vc, ac, containers }, webm };
+  // Apple's engine (Safari, and every browser on iPhone and iPad) only plays a progressive stream when the
+  // server answers byte-range requests, which a conversion in progress can't. It gets conversions as HLS.
+  const hls = navigator.vendor === 'Apple Computer, Inc.' && can('application/vnd.apple.mpegurl') ? { vc, ac, containers } : null;
+  return { mp4: { vc, ac, containers }, webm, hls };
 }
 
 export async function playerView({ params, query }) {
@@ -51,7 +54,7 @@ export async function playerView({ params, query }) {
     noDirect: false,
     force: false,
     burn: null,
-    format: caps.webm && !canPlayConvertedMp4 ? 'webm' : 'mp4',
+    format: caps.hls ? 'hls' : caps.webm && !canPlayConvertedMp4 ? 'webm' : 'mp4',
   };
   let plan = null;
   let offset = 0;
@@ -157,6 +160,7 @@ export async function playerView({ params, query }) {
     if (opts.audio !== null) q.set('audio', String(opts.audio));
     if (opts.burn) q.set('burn', opts.burn);
     if (opts.force) q.set('forceTranscode', '1');
+    const prev = plan;
     try {
       const next = await api(`/api/items/${it.id}/plan?${q}`);
       if (destroyed || id !== loadId) return;
@@ -168,6 +172,7 @@ export async function playerView({ params, query }) {
       return fail(err.message);
     }
     planning = false;
+    stopHls(prev);
     offset = plan.start;
     modeLabel.textContent = describeMode(plan);
     // Drop the old stream first so the server can stop its conversion.
@@ -178,6 +183,13 @@ export async function playerView({ params, query }) {
       : null;
     video.src = plan.url;
     video.play().catch(() => {});
+  }
+
+  /** An HLS conversion runs in its own folder on the server until it is told to stop. */
+  function stopHls(p) {
+    if (p?.url.startsWith('/api/hls/')) {
+      api(p.url.replace(/\/index\.m3u8$/, ''), { method: 'DELETE', keepalive: true }).catch(() => {});
+    }
   }
 
   function seekTo(t) {
@@ -727,6 +739,7 @@ export async function playerView({ params, query }) {
     video.pause();
     video.removeAttribute('src');
     video.load();
+    stopHls(plan);
   };
   return { el: root, cleanup, title: it.title };
 }

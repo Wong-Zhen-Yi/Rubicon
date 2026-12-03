@@ -203,9 +203,7 @@ async function render() {
     const heading = main.querySelector('h1');
     const title = out?.title ?? heading?.textContent;
     if (title) {
-      const pageTitle = `${title} – Rubicon`;
-      if (curtain) coveredTitle = pageTitle;
-      else document.title = pageTitle;
+      document.title = `${title} – Rubicon`;
     }
   } catch (err) {
     if (seq !== renderSeq) return;
@@ -283,8 +281,6 @@ function markRail(path) {
 // There are no accounts. The computer running the server is trusted; any other device is paired once by
 // scanning a QR code shown on that computer, then remembered.
 function showPairScreen(notice = '') {
-  curtain?.remove();
-  curtain = null;
   if (cleanup) {
     try { cleanup(); } catch {}
     cleanup = null;
@@ -423,64 +419,28 @@ function showSplash(me) {
   enter.focus();
 }
 
-/**
- * Phones and tablets seldom reload a tab: going back to the browser shows the page as it was left, and the
- * tab switcher, lock screen and media notification show its title. So on touch devices the splash comes
- * back as a curtain whenever Rubicon goes out of sight. It sits over the page rather than replacing it, so
- * the page underneath (a paused video, a scroll position) is still there after Enter.
- * A modal dialog is in the top layer, above a full-screen player too.
- */
 const touchDevice = matchMedia('(hover: none) and (pointer: coarse)');
-let curtain = null;
-let coveredTitle;
-
-function drawCurtain() {
-  if (curtain || !state.me || !touchDevice.matches || !store.get('splash', true)) return;
-  coveredTitle = document.title;
-  document.title = 'Rubicon';
-  // Lock screens and media notifications show the page title and artwork unless told otherwise.
-  if ('mediaSession' in navigator && typeof MediaMetadata === 'function') {
-    navigator.mediaSession.metadata = new MediaMetadata({ title: 'Rubicon' });
-  }
-  // The iPhone's own video player is outside the page, where no curtain can cover it. The player stays
-  // put: it ignores leaving full screen while the page is hidden.
-  const video = document.querySelector('video');
-  try { if (video?.webkitDisplayingFullscreen) video.webkitExitFullscreen(); } catch {}
-
-  const enter = h('button.btn.primary.large', { type: 'button' }, video ? 'Back to video' : 'Open library');
-  curtain = h('dialog.curtain', { 'aria-label': 'Rubicon', closedby: 'none' },
-    h('div.splash-card', h('img', { src: '/icon.svg', alt: '', width: 72, height: 72 }), h('h1', 'Rubicon'), enter));
-  // Escape and Android's back gesture would close it.
-  curtain.addEventListener('cancel', (e) => e.preventDefault());
-  enter.addEventListener('click', () => {
-    curtain.close();
-    curtain.remove();
-    curtain = null;
-    document.title = coveredTitle;
-    if ('mediaSession' in navigator) navigator.mediaSession.metadata = null;
-  });
-  document.body.append(curtain);
-  curtain.showModal();
-  enter.focus();
-}
-
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) drawCurtain();
-});
-// Returning to a page kept in the back/forward cache.
-window.addEventListener('pageshow', (e) => {
-  if (e.persisted) drawCurtain();
-});
 
 // ---------- Shared pieces ----------
 export function emptyState(title, text, ...actions) {
   return h('div.empty', h('h2', title), text ? h('p', { style: { margin: 0 } }, text) : null, ...actions);
 }
 
+const IMAGE_RETRY_MS = [2000, 6000, 15000];
+
 function art(src, label, { wide = false, progress = 0, watched = false, badge = null, playable = false, eager = false } = {}) {
   const img = h('img', { alt: '', loading: eager ? 'eager' : 'lazy', decoding: 'async' });
   img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
-  img.addEventListener('error', () => img.remove(), { once: true });
+  // The server makes a thumbnail the first time it is asked for one, which can take a while on a slow disk
+  // with a page full of cards waiting, and a phone drops requests when it locks or switches apps. Try again
+  // a few times before settling for the title card. A changed address makes the browser really refetch.
+  let tries = 0;
+  img.addEventListener('error', () => {
+    if (tries >= IMAGE_RETRY_MS.length) return img.remove();
+    setTimeout(() => {
+      if (img.isConnected) img.src = `${src}${src.includes('?') ? '&' : '?'}retry=${tries}`;
+    }, IMAGE_RETRY_MS[tries++]);
+  });
   img.src = src;
   return h('div.art', { class: wide ? 'wide' : undefined },
     h('div.fallback', label),

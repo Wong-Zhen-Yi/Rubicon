@@ -1,6 +1,7 @@
 // End-to-end: real server, real ffmpeg, generated sample videos. Skipped when ffmpeg is not installed.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -220,6 +221,47 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     });
     assert.equal(probe.status, 0, probe.stderr);
     assert.deepEqual(probe.stdout.trim().split(/\r?\n/), ['vp8', 'opus']);
+  });
+
+  await t.test('Apple browsers get conversions as HLS, which they can play without byte ranges', async () => {
+    const caps = 'format=hls&vc=h264,hevc&ac=aac,mp3&containers=mp4';
+    // A file the browser plays as it is still plays directly.
+    const direct = await (await call(`/api/items/${movieId}/plan?${caps}`, { cookie: deviceCookie })).json();
+    assert.equal(direct.mode, 'direct');
+
+    const plan = await (await call(`/api/items/${ep1}/plan?${caps}&start=3`, { cookie: deviceCookie })).json();
+    assert.equal(plan.mode, 'transcode');
+    assert.equal(plan.copyVideo, true);
+    assert.ok(Math.abs(plan.start - 2) < 0.05, `start ${plan.start}`);
+    assert.match(plan.url, /^\/api\/hls\/[\w-]+\/index\.m3u8$/);
+
+    const res = await call(plan.url, { cookie: deviceCookie });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'application/vnd.apple.mpegurl');
+    const playlist = await res.text();
+    // Without a start point Safari treats an unfinished playlist as live and joins near the end.
+    assert.match(playlist, /#EXT-X-START:TIME-OFFSET=0/);
+    assert.match(playlist, /#EXTINF:/);
+    assert.match(playlist, /#EXT-X-MAP:URI="init\.mp4"/);
+    const segment = playlist.split('\n').find((l) => l.endsWith('.m4s'))!;
+    const dir = plan.url.replace(/index\.m3u8$/, '');
+    for (const f of ['init.mp4', segment]) {
+      const r = await call(dir + f, { cookie: deviceCookie });
+      assert.equal(r.status, 200, f);
+      await r.arrayBuffer();
+    }
+    // Only the conversion's own files are served.
+    assert.equal((await call(dir + '..%2Fconfig.json', { cookie: deviceCookie })).status, 404);
+
+    // The whole conversion decodes as video and AAC audio.
+    // ffprobe fetches from this process's server, so it must not block the event loop.
+    const { stdout } = await promisify(execFile)('ffprobe', ['-v', 'error', '-headers', `Cookie: ${deviceCookie}\r\n`, '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', base + plan.url]);
+    // An HLS stream lists its streams once on their own and once in its program.
+    assert.deepEqual([...new Set(stdout.split(/\r?\n/).filter(Boolean))].sort(), ['aac', 'h264']);
+
+    // The player stops a conversion it no longer needs.
+    assert.equal((await call(plan.url.replace(/\/index\.m3u8$/, ''), { method: 'DELETE', cookie: deviceCookie })).status, 200);
+    assert.equal((await call(plan.url, { cookie: deviceCookie })).status, 404);
   });
 
   await t.test('subtitles are served as WebVTT', async () => {

@@ -180,7 +180,7 @@ When you press play, the browser reports which codecs it can decode and the serv
 2. **Repackaging.** The video is fine but the container or audio isn't (an H.264 MKV with AC3 audio, say). ffmpeg copies the video and converts only the audio, which barely uses the CPU.
 3. **Converting.** The video codec isn't supported, or you picked a lower quality, or you're burning in picture subtitles. ffmpeg re-encodes to H.264, using the GPU if `hwAccel` is set.
 
-Rubicon's built-in player uses fragmented MP4 for most conversions. If the browser lacks H.264 or AAC support, or MP4 playback fails, the player can use WebM with VP8 and Opus. This fallback uses the server's CPU and requires an ffmpeg build with `libvpx` and `libopus`.
+Rubicon's built-in player uses fragmented MP4 for most conversions. Safari and every iPhone and iPad browser get conversions as HLS instead: Apple's engine won't play a stream without byte-range support, which a conversion in progress can't offer. If the browser lacks H.264 or AAC support, or MP4 playback fails, the player can use WebM with VP8 and Opus. This fallback uses the server's CPU and requires an ffmpeg build with `libvpx` and `libopus`.
 
 Converted video is sent as it's produced. Seeking within what has arrived is instant; seeking further restarts ffmpeg at the new point. The player shows which mode it's using in the bottom bar.
 
@@ -209,6 +209,5 @@ Node runs the TypeScript in `src/` directly (type stripping), so there is no bui
 ## Known limitations
 
 - No online metadata yet (posters, descriptions and cast from TMDB/TVDB); titles come from file names.
-- Safari and iOS are picky about streamed fragmented MP4, so converted streams may not play there. HLS output would fix this.
 - When the video is copied rather than re-encoded, a seek lands on the nearest keyframe at or before the point you picked.
 - Use it on your home network or behind a VPN or HTTPS reverse proxy. It doesn't serve HTTPS itself, so on plain HTTP anyone on the same network can watch the traffic and copy a paired device's cookie. Behind an HTTPS proxy that sets `X-Forwarded-Proto`, the cookie is marked `Secure`.
