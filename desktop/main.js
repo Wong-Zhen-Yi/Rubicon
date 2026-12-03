@@ -78,6 +78,7 @@ function createWindow() {
     backgroundColor: '#141823',
     show: false,
     webPreferences: {
+      preload: path.join(here, 'preload.cjs'),
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,

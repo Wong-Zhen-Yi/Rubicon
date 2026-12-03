@@ -156,7 +156,7 @@ export function registerRoutes(r: Router, d: Deps) {
     if (!ctx.local) throw new HttpError(403, 'New devices can only be paired from the computer running Rubicon.');
   }
 
-  /** Starts pairing. The page showing the code polls GET until a device has used it. */
+  /** Starts pairing. The page showing the code polls GET for status. */
   r.post('/api/pair', (ctx) => {
     requireLocal(ctx);
     const origins = pairingOrigins(ctx);
@@ -224,9 +224,10 @@ export function registerRoutes(r: Router, d: Deps) {
   }
 
   function pairingStatus(entry: PairingCode | null) {
-    if (entry?.pairedAt) return { status: 'paired', device: entry.device };
-    if (!entry || entry.expiresAt <= Date.now()) return { status: 'expired' };
-    return { status: 'waiting', expiresIn: Math.round((entry.expiresAt - Date.now()) / 1000) };
+    const now = Date.now();
+    if (!entry || entry.expiresAt <= now) return { status: 'expired' };
+    if (entry.pairedAt !== null) return { status: 'paired', device: entry.device };
+    return { status: 'waiting', expiresIn: Math.round((entry.expiresAt - now) / 1000) };
   }
 
   /** Addresses the new device could open: the one this request came in on (unless it's localhost), then the network. */

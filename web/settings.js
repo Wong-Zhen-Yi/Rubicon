@@ -143,6 +143,35 @@ function editLibrary(lib, onSaved) {
   (lib?.paths?.length ? lib.paths : ['']).forEach(addPath);
 
   const error = h('p.error-text', { role: 'alert' });
+  const dropZone = window.rubiconFolderDrop ? h('div.folder-drop.muted.small', {
+    'data-library-folder-drop': '',
+    ondragover(event) {
+      if (!event.dataTransfer.types.includes('Files')) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+      dropZone.classList.add('drag-over');
+    },
+    ondragleave() {
+      dropZone.classList.remove('drag-over');
+    },
+    ondrop() {
+      dropZone.classList.remove('drag-over');
+    },
+    'onlibrary-folder-drop'(event) {
+      const dropped = event.detail;
+      error.textContent = dropped.length ? '' : 'Drop a folder from your file manager.';
+      const inputs = [...paths.querySelectorAll('input')];
+      const existing = new Set(inputs.map((input) => input.value.trim()));
+      const empty = inputs.filter((input) => !input.value.trim());
+      for (const folder of dropped) {
+        if (existing.has(folder.trim())) continue;
+        const input = empty.shift();
+        if (input) input.value = folder;
+        else addPath(folder);
+        existing.add(folder.trim());
+      }
+    },
+  }, 'Drop folders here') : null;
   const titleId = uid('library');
   const dialog = h('dialog', { 'aria-labelledby': titleId });
   const form = h('form.form', {
@@ -168,7 +197,7 @@ function editLibrary(lib, onSaved) {
   },
     h('h1', { id: titleId }, lib ? `Edit ${lib.name}` : 'Add library'),
     h('div.form-row', h('label.field', 'Name', name), h('label.field', 'Contains', type)),
-    h('div.field', h('span.muted.small', 'Folders'), paths,
+    h('div.field', h('span.muted.small', 'Folders'), dropZone, paths,
       h('button.btn.small.ghost', { type: 'button', onclick: () => addPath(), style: { justifySelf: 'start' } }, icon('plus'), 'Add another folder')),
     error,
     h('div.dialog-actions',

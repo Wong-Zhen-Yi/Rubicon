@@ -2,11 +2,11 @@ import crypto from 'node:crypto';
 import { HttpError } from './http.ts';
 
 // Pairing is the only way into the server from another device: the computer running it shows a QR code
-// (or the code itself), and the device that uses it is remembered. Codes live in memory only: they last a few
-// minutes, work once, and a restart clears them.
+// (or the code itself), and each device that uses it is remembered. Codes stay in memory and can be
+// reused for five minutes after creation. A restart clears them.
 
 const TTL_MS = 5 * 60_000;
-// Unused codes kept at once; the oldest is dropped beyond this (several open pairing windows, say).
+// The oldest active code is dropped when issuing a new one would exceed this limit.
 const MAX_OPEN = 10;
 // No 0/O, 1/I/L or U, so a code read off the screen can't be mistyped into a different valid one.
 const ALPHABET = '23456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -28,8 +28,7 @@ export class Pairing {
 
   create(): PairingCode {
     this.prune();
-    const open = [...this.codes.values()].filter((c) => !c.pairedAt).sort((a, b) => a.createdAt - b.createdAt);
-    while (open.length >= MAX_OPEN) this.codes.delete(open.shift()!.code);
+    if (this.codes.size >= MAX_OPEN) this.codes.delete(this.codes.keys().next().value!);
 
     let code: string;
     do {
@@ -41,17 +40,16 @@ export class Pairing {
     return entry;
   }
 
-  /** So the screen showing the QR code can tell when it has been used. */
+  /** Lets the pairing screen show the most recently paired device. */
   find(code: string): PairingCode | null {
     return this.codes.get(normalize(code)) ?? null;
   }
 
   cancel(code: string) {
-    const entry = this.find(code);
-    if (entry && !entry.pairedAt) this.codes.delete(entry.code);
+    this.codes.delete(normalize(code));
   }
 
-  /** Uses up a code and returns the new device's name. Throws if the code is wrong, used or expired. */
+  /** Records a pairing and returns the device name. Throws if the code is invalid or expired. */
   redeem(input: unknown, userAgent: string | undefined): string {
     const t = Date.now();
     this.failures = this.failures.filter((f) => t - f < 60_000);
@@ -59,9 +57,9 @@ export class Pairing {
       throw new HttpError(429, 'Too many wrong codes. Wait a minute and try again.');
     }
     const entry = typeof input === 'string' ? this.codes.get(normalize(input)) : undefined;
-    if (!entry || entry.pairedAt || entry.expiresAt <= t) {
+    if (!entry || entry.expiresAt <= t) {
       this.failures.push(t);
-      throw new HttpError(400, 'That pairing code has expired or was already used. Show a new one and try again.');
+      throw new HttpError(400, 'That pairing code is invalid or has expired. Show a new one and try again.');
     }
     entry.pairedAt = t;
     entry.device = deviceName(userAgent);
@@ -71,8 +69,7 @@ export class Pairing {
   private prune() {
     const t = Date.now();
     for (const [code, c] of this.codes) {
-      // Keep used codes a little longer so the QR screen can still report "paired".
-      if (c.expiresAt <= t - (c.pairedAt ? TTL_MS : 0)) this.codes.delete(code);
+      if (c.expiresAt <= t) this.codes.delete(code);
     }
   }
 }

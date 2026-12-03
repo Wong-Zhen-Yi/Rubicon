@@ -376,7 +376,7 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     assert.equal((await call(`/api/devices/${other.id}`, { method: 'DELETE', cookie: deviceCookie })).status, 404);
   });
 
-  await t.test('pairing codes work once, and pairing again replaces the old entry', async () => {
+  await t.test('pairing links can pair multiple devices, and pairing again replaces the old entry', async (t) => {
     app.store.update({ trustLocal: true });
     // Opened on this computer by IP address: that address is offered first in the QR code.
     const { status, body: p } = await withHost('POST', '/api/pair', '192.168.50.5:8420');
@@ -395,13 +395,17 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     assert.equal((await (await call('/api/devices')).json()).length, before + 1, 'from this computer, the cookie is not looked at');
     deviceCookie = redeem.headers.get('set-cookie')!.split(';')[0];
     assert.deepEqual(await (await call(`/api/pair/${p.code}`)).json(), { status: 'paired', device: 'Safari on iPhone' });
-    assert.equal((await call('/api/pair/redeem', { method: 'POST', body: { code: p.code } })).status, 400, 'codes work once');
+    const linkCode = new URL(p.links[0].url).hash.split('/').pop();
+    const second = await call('/api/pair/redeem', { method: 'POST', body: { code: linkCode } });
+    assert.equal(second.status, 200);
+    assert.notEqual(second.headers.get('set-cookie')!.split(';')[0], deviceCookie);
+    assert.equal((await (await call('/api/devices')).json()).length, before + 2);
+    assert.deepEqual(await (await call(`/api/pair/${p.code}`)).json(), { status: 'paired', device: 'A device' });
     assert.equal((await call('/api/pair/redeem', { method: 'POST', body: { code: 'ZZZZ-ZZZZ' } })).status, 400);
 
-    // Cancelled codes stop working.
-    const c = await (await call('/api/pair', { method: 'POST' })).json();
-    await call(`/api/pair/${c.code}`, { method: 'DELETE' });
-    assert.equal((await call('/api/pair/redeem', { method: 'POST', body: { code: c.code } })).status, 400);
+    // Cancelling a link stops further pairings even after it has been used.
+    await call(`/api/pair/${p.code}`, { method: 'DELETE' });
+    assert.equal((await call('/api/pair/redeem', { method: 'POST', body: { code: linkCode } })).status, 400);
 
     // From another device, pairing again replaces that device's old entry instead of adding one.
     app.store.update({ trustLocal: false });
@@ -412,6 +416,11 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     deviceCookie = replaced.headers.get('set-cookie')!.split(';')[0];
     assert.equal((await (await call('/api/devices', { cookie: deviceCookie })).json()).length, count);
     app.store.update({ trustLocal: true });
+
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    t.mock.timers.tick(5 * 60_000);
+    assert.equal((await (await call(`/api/pair/${again.code}`)).json()).status, 'expired');
+    assert.equal((await call('/api/pair/redeem', { method: 'POST', body: { code: again.code } })).status, 400);
   });
 
   await t.test('the tray app needs its control token', async () => {

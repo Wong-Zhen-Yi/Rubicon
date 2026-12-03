@@ -66,11 +66,11 @@ To pair a device:
 1. On the computer running the server, choose **Pair a device**: in the tray app's window or tray menu on Windows, or in the sidebar of the web page.
 2. Point the device's camera at the QR code and open the link. That's it.
 
-Devices that can't scan can open the server address and type the 8-character code shown under the QR code. Each code works once and changes every 5 minutes; the window keeps a fresh one on screen and shows when a device has used it. The code links to this computer's local network address; if it has several (Wi-Fi and Tailscale, say), choose the one the device can reach.
+Devices that can't scan can open the server address and type the 8-character code shown under the QR code. You can use the same link or code to pair multiple devices for up to 5 minutes after it was generated, even if you close the pairing window. While open, the window shows the most recently paired device and refreshes the code when it expires. Choose **New code** to replace it early. If the computer has several addresses, such as Wi-Fi and Tailscale, choose one the device can reach.
 
 **Settings → Devices** lists paired devices and removes them. A device that goes unused for 90 days is forgotten and has to be paired again. Everyone shares one watch history.
 
-Pairing needs the server to accept connections from other devices (`host` set to `0.0.0.0`, the default). Codes are kept in memory, so restarting the server cancels any that are unused. Paired devices have almost the same access as the server computer, including settings, so only pair devices you trust. The one exception is the ffmpeg location: it names a program the server runs, so it can only be changed on the server computer.
+Pairing needs the server to accept connections from other devices (`host` set to `0.0.0.0`, the default). Codes are kept in memory, so restarting the server cancels them. Paired devices have almost the same access as the server computer, including settings, so only pair devices you trust. The one exception is the ffmpeg location: it names a program the server runs, so it can only be changed on the server computer.
 
 On Linux, if the pairing dialog says Rubicon only listens on this computer, restart it with `RUBICON_HOST=0.0.0.0 ./start.sh` to listen on the network. For a persistent setting, set `"host": "0.0.0.0"` in `config.json`, or update `RUBICON_HOST` in the launcher or systemd service if it is set there.
 
@@ -202,7 +202,7 @@ Node runs the TypeScript in `src/` directly (type stripping), so there is no bui
 | `src/scanner.ts`, `src/parse.ts` | Library scanning and file name parsing |
 | `src/media.ts`, `src/ffmpeg.ts` | Playback decisions, streaming, conversion, subtitles, thumbnails |
 | `src/auth.ts`, `src/db.ts`, `src/config.ts` | Paired devices and the shared profile, SQLite schema, config file |
-| `src/pairing.ts`, `src/qr.ts`, `src/network.ts` | One-time pairing codes, the QR encoder, which addresses to offer |
+| `src/pairing.ts`, `src/qr.ts`, `src/network.ts` | Expiring pairing codes, the QR encoder, which addresses to offer |
 | `web/` | Browser client: `app.js` (views), `player.js`, `settings.js` |
 | `desktop/` | Optional Electron window that shows the web client (`main.js`) |
 | `tray/` | Windows tray app (C# 5 / WinForms, built by `build.ps1` with the in-box `csc.exe`) |

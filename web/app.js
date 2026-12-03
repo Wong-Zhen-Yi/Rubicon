@@ -400,7 +400,7 @@ let redeeming = false;
 async function redeemPairing(code) {
   if (redeeming) return;
   redeeming = true;
-  // The code works once; keep it out of the address bar and history.
+  // Keep the pairing code out of the address bar and history.
   history.replaceState(null, '', location.pathname);
   document.title = 'Rubicon';
   fill(app, h('div.auth', h('div.auth-card', h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }), h('h1', 'Pairing…'))));
@@ -471,6 +471,7 @@ export function emptyState(title, text, ...actions) {
 }
 
 const IMAGE_RETRY_MS = [2000, 6000, 15000];
+const LIBRARY_ARTWORK_CONCURRENCY = 2;
 
 function art(src, label, { wide = false, progress = 0, watched = false, badge = null, playable = false, eager = false, deferImage } = {}) {
   const img = h('img', { alt: '', loading: eager || deferImage ? 'eager' : 'lazy', decoding: 'async' });
@@ -761,15 +762,40 @@ async function libraryView({ params, query }) {
   // Start requests and retries as cards approach the viewport. Keep exhausted retries available for the next redraw.
   const pendingImages = new WeakMap();
   const failedImages = new Map();
+  const nearbyImages = new Set();
+  const loadingImages = new Set();
   let active = true;
-  const artworkObserver = new IntersectionObserver((changes) => {
-    for (const { target, isIntersecting } of changes) {
-      const load = pendingImages.get(target);
-      if (!active || !isIntersecting || !target.isConnected || !load) continue;
-      artworkObserver.unobserve(target);
-      pendingImages.delete(target);
+
+  // A shuffle can expose a fresh batch of uncached artwork. Leave connections free for navigation
+  // and playback even while the server is still generating thumbnails.
+  const loadNearbyImages = () => {
+    if (!active) return;
+    for (const img of nearbyImages) {
+      if (loadingImages.size >= LIBRARY_ARTWORK_CONCURRENCY) break;
+      nearbyImages.delete(img);
+      if (!img.isConnected) continue;
+      const load = pendingImages.get(img);
+      if (!load) continue;
+      artworkObserver.unobserve(img);
+      pendingImages.delete(img);
+      loadingImages.add(img);
+      const finish = () => {
+        img.removeEventListener('load', finish);
+        img.removeEventListener('error', finish);
+        loadingImages.delete(img);
+        loadNearbyImages();
+      };
+      img.addEventListener('load', finish);
+      img.addEventListener('error', finish);
       load();
     }
+  };
+  const artworkObserver = new IntersectionObserver((changes) => {
+    for (const { target, isIntersecting } of changes) {
+      if (isIntersecting && pendingImages.has(target)) nearbyImages.add(target);
+      else nearbyImages.delete(target);
+    }
+    loadNearbyImages();
   }, { rootMargin: '300px 0px' });
   const deferImage = (img, load, { afterRedraw = false } = {}) => {
     if (!active) return;
@@ -861,6 +887,10 @@ async function libraryView({ params, query }) {
   return { el, cleanup() {
     active = false;
     artworkObserver.disconnect();
+    for (const img of loadingImages) img.removeAttribute('src');
+    loadingImages.clear();
+    nearbyImages.clear();
+    failedImages.clear();
   } };
 }
 

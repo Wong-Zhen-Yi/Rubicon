@@ -35,7 +35,7 @@ export function openPairDialog(onClose) {
   const newCodeBtn = h('button.btn', { type: 'button', onclick: () => refresh() }, icon('refresh'), 'New code');
   const doneBtn = h('button.btn.primary', { type: 'button', onclick: () => dialog.close() }, 'Done');
 
-  let current = null; // { code, links, expiresAt }
+  let current = null; // { code, links, expiresAt, device }
   let pollTimer = 0;
   let tickTimer = 0;
   let closed = false;
@@ -50,8 +50,8 @@ export function openPairDialog(onClose) {
 
   const tick = () => {
     if (!current) return;
-    const left = Math.max(0, Math.round((current.expiresAt - Date.now()) / 1000));
-    if (left === 0) {
+    const left = Math.ceil((current.expiresAt - Date.now()) / 1000);
+    if (left <= 0) {
       // Keep a fresh code on screen for as long as the dialog is open.
       refresh();
       return;
@@ -65,17 +65,12 @@ export function openPairDialog(onClose) {
     try {
       const s = await api(`/api/pair/${entry.code}`);
       if (closed || current !== entry) return;
-      if (s.status === 'paired') {
-        stop();
-        current = null;
-        qr.classList.add('used');
-        scan.hidden = waiting.hidden = countdown.hidden = true;
-        status.className = 'pair-status ok';
-        fill(status, icon('check'), `Paired ${s.device}.`);
-        newCodeBtn.lastChild.textContent = 'Pair another device';
-        return;
-      }
       if (s.status === 'expired') return refresh();
+      if (s.status === 'paired' && s.device !== entry.device) {
+        entry.device = s.device;
+        status.className = 'pair-status ok';
+        fill(status, icon('check'), `Paired ${s.device}. You can use this code again.`);
+      }
     } catch {}
     if (!closed && current === entry) pollTimer = setTimeout(poll, 2000);
   };
@@ -100,19 +95,17 @@ export function openPairDialog(onClose) {
         api(`/api/pair/${p.code}`, { method: 'DELETE' }).catch(() => {});
         return;
       }
-      current = { code: p.code, links: p.links, expiresAt: Date.now() + p.expiresIn * 1000 };
+      current = { code: p.code, links: p.links, expiresAt: Date.now() + p.expiresIn * 1000, device: null };
       const keep = addressSelect.selectedOptions[0]?.dataset.origin;
       const origins = p.links.map((l) => l.url.split('/#/')[0]);
       fill(addressSelect, p.links.map((l, i) => h('option', { value: String(i), 'data-origin': origins[i] }, `${l.label} · ${origins[i]}`)));
       addressSelect.value = String(Math.max(0, origins.indexOf(keep)));
       addressField.hidden = alternate.hidden = p.links.length < 2;
-      qr.classList.remove('used');
       code.textContent = p.code;
       newCodeBtn.lastChild.textContent = 'New code';
       showLink();
       error.textContent = '';
       body.hidden = false;
-      scan.hidden = waiting.hidden = countdown.hidden = false;
       status.className = 'pair-status';
       status.textContent = 'Waiting for your device…';
       tick();
@@ -145,7 +138,6 @@ export function openPairDialog(onClose) {
   dialog.addEventListener('close', () => {
     closed = true;
     stop();
-    if (current) api(`/api/pair/${current.code}`, { method: 'DELETE' }).catch(() => {});
     dialog.remove();
     onClose?.();
   });

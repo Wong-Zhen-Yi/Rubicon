@@ -124,6 +124,7 @@ namespace Rubicon
         object[] links;
         string[] rows;
         string code;          // The code on screen while it can still be used; null otherwise.
+        string pairedDevice;
         DateTime expiresAt;
         bool requesting;
         int pollIn;
@@ -263,7 +264,6 @@ namespace Rubicon
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             timer.Stop();
-            CancelCode();
             base.OnFormClosed(e);
         }
 
@@ -291,6 +291,7 @@ namespace Rubicon
                     return;
                 }
                 code = (string)p["code"];
+                pairedDevice = null;
                 expiresAt = DateTime.UtcNow.AddSeconds(Convert.ToDouble(p["expiresIn"]));
                 codeLabel.Text = code;
                 codeLabel.ForeColor = Gold;
@@ -325,7 +326,7 @@ namespace Rubicon
             if (links == null || addressBox.SelectedIndex < 0 || addressBox.SelectedIndex >= links.Length) return;
             var link = (Dictionary<string, object>)links[addressBox.SelectedIndex];
             rows = Array.ConvertAll((object[])link["rows"], delegate(object o) { return (string)o; });
-            DrawQr(code == null);
+            DrawQr();
             manualLabel.Text = "Can't scan it? Open " + Origin((string)link["url"]) + " on the device and enter this code:";
         }
 
@@ -339,26 +340,26 @@ namespace Rubicon
                 NewCode();   // Keep a usable code on screen while the window is open.
                 return;
             }
-            SetStatus("Waiting for a device to scan… The code changes in " + (left / 60) + ":" + (left % 60).ToString("00") + ".",
-                SystemColors.GrayText);
+            string pairing = pairedDevice == null ? "Waiting for a device to scan…" : "✓ Paired " + pairedDevice + ". You can use this code again.";
+            SetStatus(pairing + " The code changes in " + (left / 60) + ":" + (left % 60).ToString("00") + ".",
+                pairedDevice == null ? SystemColors.GrayText : Ok);
             if (--pollIn > 0) return;
             pollIn = 2;
             string polled = code;
             client.Send("GET", "/api/control/pair/" + polled, null, delegate(object result)
             {
                 var s = result as Dictionary<string, object>;
-                if (s == null || polled != code || (string)s["status"] != "paired") return;
-                code = null;
-                timer.Stop();
-                DrawQr(true);
-                codeLabel.Text = "";
-                manualLabel.Text = "Open Rubicon at the same address in the same browser next time.";
-                SetAddressVisible(false);
-                helpLink.Visible = false;
-                object device;
-                s.TryGetValue("device", out device);
-                SetStatus("✓ Paired " + (device as string ?? "a device") + ". It can watch now.", Ok);
-                newCodeButton.Text = "Pair another device";
+                if (s == null || polled != code) return;
+                string status = (string)s["status"];
+                if (status == "expired")
+                {
+                    code = null;
+                    NewCode();
+                }
+                else if (status == "paired")
+                {
+                    pairedDevice = (string)s["device"];
+                }
             }, null);
         }
 
@@ -369,7 +370,7 @@ namespace Rubicon
             code = null;
         }
 
-        void DrawQr(bool faded)
+        void DrawQr()
         {
             if (rows == null) return;
             const int quiet = 4;
@@ -378,14 +379,13 @@ namespace Rubicon
             int scale = Math.Max(1, Math.Min(qrBox.ClientSize.Width, qrBox.ClientSize.Height) / total);
             var bmp = new Bitmap(total * scale, total * scale);
             using (Graphics g = Graphics.FromImage(bmp))
-            using (var brush = new SolidBrush(faded ? Color.FromArgb(0xe4, 0xe4, 0xe4) : Color.Black))
             {
                 g.Clear(Color.White);
                 for (int y = 0; y < n; y++)
                 {
                     for (int x = 0; x < n; x++)
                     {
-                        if (rows[y][x] == '1') g.FillRectangle(brush, (x + quiet) * scale, (y + quiet) * scale, scale, scale);
+                        if (rows[y][x] == '1') g.FillRectangle(Brushes.Black, (x + quiet) * scale, (y + quiet) * scale, scale, scale);
                     }
                 }
             }

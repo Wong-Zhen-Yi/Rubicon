@@ -29,25 +29,27 @@ test('QR codes have finder patterns, timing lines and the dark module', () => {
   assert.equal(rows[n - 8][8], '1');
 });
 
-test('pairing codes work once and only before they expire', (t) => {
+test('pairing codes can be reused until five minutes after creation', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const p = new Pairing();
   const a = p.create();
   assert.match(a.code, /^[2-9A-HJKMNP-TV-Z]{8}$/);
   assert.equal(p.redeem(formatCode(a.code).toLowerCase(), undefined), 'A device');
-  assert.throws(() => p.redeem(a.code, undefined), /expired or was already used/);
   assert.ok(p.find(a.code)!.pairedAt);
 
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  const b = p.create();
-  t.mock.timers.tick(5 * 60_000 + 1);
-  assert.throws(() => p.redeem(b.code, undefined), /expired/);
+  t.mock.timers.tick(5 * 60_000 - 1);
+  assert.equal(p.redeem(a.code, 'Firefox on Linux'), 'Firefox on Linux');
+  t.mock.timers.tick(1);
+  assert.throws(() => p.redeem(a.code, undefined), /expired/);
 });
 
-test('at most ten unused codes are kept', () => {
+test('at most ten active codes are kept', () => {
   const p = new Pairing();
-  const codes = Array.from({ length: 11 }, () => p.create().code);
-  assert.equal(p.find(codes[0]), null);
-  assert.ok(p.find(codes[10]));
+  const first = p.create().code;
+  p.redeem(first, undefined);
+  const newer = Array.from({ length: 10 }, () => p.create().code);
+  assert.equal(p.find(first), null);
+  assert.ok(p.find(newer[9]));
 });
 
 test('wrong codes are rate limited', () => {
