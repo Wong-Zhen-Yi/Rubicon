@@ -35,11 +35,16 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exit(1);
   });
   let stopping = false;
+  let closeRestart: (() => Promise<void>) | undefined;
+  const close = async () => {
+    console.log('Shutting down…');
+    await closeRestart?.();
+    await app.close();
+  };
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
-    console.log('Shutting down…');
-    await app.close();
+    await close();
     process.exit(0);
   };
   process.on('SIGINT', shutdown);
@@ -49,6 +54,20 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.stdin.on('end', shutdown);
     process.stdin.on('close', shutdown);
     process.stdin.resume();
+  }
+  if (send && process.platform !== 'win32') {
+    try {
+      const { listenForRestart } = await import('./restart.ts');
+      closeRestart = await listenForRestart(app.store.dataDir, async () => {
+        if (stopping) throw new Error('Rubicon is already shutting down.');
+        stopping = true;
+        await close();
+      });
+    } catch {
+      await close();
+      await reportStartup('Rubicon could not set up the local restart socket.');
+      process.exit(1);
+    }
   }
   await reportStartup();
 }

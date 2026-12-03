@@ -437,13 +437,23 @@ function art(src, label, { wide = false, progress = 0, watched = false, badge = 
   // with a page full of cards waiting, and a phone drops requests when it locks or switches apps. Try again
   // a few times before settling for the title card. A changed address makes the browser really refetch.
   let tries = 0;
+  let retryNumber = 0;
+  const retry = () => {
+    img.src = `${src}${src.includes('?') ? '&' : '?'}retry=${++retryNumber}`;
+  };
   img.addEventListener('error', () => {
-    if (tries >= IMAGE_RETRY_MS.length) return img.remove();
+    if (tries >= IMAGE_RETRY_MS.length) {
+      if (!deferImage) return img.remove();
+      tries = 0;
+      deferImage(img, retry, { afterRedraw: true });
+      return;
+    }
     setTimeout(() => {
-      if (img.isConnected) img.src = `${src}${src.includes('?') ? '&' : '?'}retry=${tries}`;
+      if (deferImage) deferImage(img, retry);
+      else if (img.isConnected) retry();
     }, IMAGE_RETRY_MS[tries++]);
   });
-  if (deferImage) deferImage(img, src);
+  if (deferImage) deferImage(img, () => { img.src = src; });
   else img.src = src;
   return h('div.art', { class: wide ? 'wide' : undefined },
     h('div.fallback', label),
@@ -706,18 +716,26 @@ async function libraryView({ params, query }) {
   const savedSeed = wanted.seed == null || wanted.seed === '' ? NaN : Number(wanted.seed);
   let seed = Number.isInteger(savedSeed) && savedSeed >= 0 && savedSeed < 2 ** 32 ? savedSeed : newSeed();
 
-  // Start requests as cards approach the viewport, including when a shuffle moves new cards into it.
+  // Start requests and retries as cards approach the viewport. Keep exhausted retries available for the next redraw.
   const pendingImages = new WeakMap();
+  const failedImages = new Map();
+  let active = true;
   const artworkObserver = new IntersectionObserver((changes) => {
     for (const { target, isIntersecting } of changes) {
-      if (!isIntersecting || !target.isConnected || !pendingImages.has(target)) continue;
+      const load = pendingImages.get(target);
+      if (!active || !isIntersecting || !target.isConnected || !load) continue;
       artworkObserver.unobserve(target);
-      target.src = pendingImages.get(target);
       pendingImages.delete(target);
+      load();
     }
   }, { rootMargin: '300px 0px' });
-  const deferImage = (img, src) => {
-    pendingImages.set(img, src);
+  const deferImage = (img, load, { afterRedraw = false } = {}) => {
+    if (!active) return;
+    if (afterRedraw) {
+      failedImages.set(img, load);
+      return;
+    }
+    pendingImages.set(img, load);
     artworkObserver.observe(img);
   };
 
@@ -734,6 +752,11 @@ async function libraryView({ params, query }) {
     const q = filter.value.trim().toLowerCase();
     const shown = q ? sorted.filter((e) => e.title.includes(q)) : sorted;
     reorder(grid, shown.map((e) => e.node));
+    for (const [img, load] of failedImages) {
+      if (!grid.contains(img)) continue;
+      failedImages.delete(img);
+      deferImage(img, load);
+    }
     count.textContent = `${shown.length} ${noun(shown.length)}`;
     return shown.length;
   };
@@ -793,7 +816,10 @@ async function libraryView({ params, query }) {
       ? grid
       : emptyState('This library is empty', lib.lastScanAt ? 'No videos were found in its folders.' : 'The first scan has not finished yet.', h('a.btn', { href: '#/settings/libraries' }, 'Check library folders')),
   );
-  return { el, cleanup: () => artworkObserver.disconnect() };
+  return { el, cleanup() {
+    active = false;
+    artworkObserver.disconnect();
+  } };
 }
 
 // ---------- Series ----------

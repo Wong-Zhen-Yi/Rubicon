@@ -1,7 +1,20 @@
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const child = fork(fileURLToPath(new URL('./main.ts', import.meta.url)), process.argv.slice(2), {
+const args = process.argv.slice(2);
+if (args[0] === 'restart') {
+  args.shift();
+  try {
+    const { defaultDataDir } = await import('./config.ts');
+    const { stopDetachedServer } = await import('./restart.ts');
+    await stopDetachedServer(defaultDataDir());
+  } catch {
+    console.error('Rubicon could not stop the background server.');
+    process.exit(1);
+  }
+}
+
+const child = fork(fileURLToPath(new URL('./main.ts', import.meta.url)), args, {
   detached: true,
   stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
 });
