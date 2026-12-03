@@ -104,6 +104,7 @@ export async function playerView({ params, query }) {
   });
   const fsBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Full screen', onclick: toggleFullscreen }, icon('full'));
   const menuBtns = {
+    options: h('button.icon-btn.p-options', { type: 'button', 'aria-label': 'Playback options', onclick: () => openMenu('options') }, icon('gear')),
     audio: audioTracks.length > 1 ? h('button.icon-btn', { type: 'button', 'aria-label': 'Audio track', onclick: () => openMenu('audio') }, icon('audio')) : null,
     subs: subTracks.length ? h('button.icon-btn', { type: 'button', 'aria-label': 'Subtitles', onclick: () => openMenu('subs') }, icon('cc')) : null,
     quality: h('button.icon-btn', { type: 'button', 'aria-label': 'Quality', onclick: () => openMenu('quality') }, icon('quality')),
@@ -112,6 +113,7 @@ export async function playerView({ params, query }) {
     b?.setAttribute('aria-haspopup', 'menu');
     b?.setAttribute('aria-expanded', 'false');
   }
+  for (const b of [muteBtn, menuBtns.audio, menuBtns.subs, menuBtns.quality]) b?.classList.add('p-desktop');
   const nextBtn = it.next
     ? h('button.icon-btn', { type: 'button', 'aria-label': `Next episode: ${it.next.title}`, title: 'Next episode', onclick: () => playNext() }, icon('next'))
     : null;
@@ -127,13 +129,17 @@ export async function playerView({ params, query }) {
       timeLabel,
       h('span.spacer'),
       modeLabel,
-      menuBtns.audio, menuBtns.subs, menuBtns.quality,
+      menuBtns.audio, menuBtns.subs, menuBtns.quality, menuBtns.options,
       fsBtn,
     ),
   );
   const menuHost = h('div');
   const upNextHost = h('div');
   const root = h('div.player', video, subs, center, errorBox, top, bottom, menuHost, upNextHost);
+  const controlsSize = new ResizeObserver(() => {
+    root.style.setProperty('--controls-height', `${bottom.offsetHeight}px`);
+  });
+  controlsSize.observe(bottom);
 
   // ---------- Playback ----------
   function position() {
@@ -447,7 +453,16 @@ export async function playerView({ params, query }) {
         h('span', label, sub ? h('small', sub) : null));
     let items = [];
     let heading = '';
-    if (kind === 'audio') {
+    if (kind === 'options') {
+      heading = 'Playback options';
+      const entry = (label, onclick) => h('button', { type: 'button', role: 'menuitem', onclick }, label);
+      items = [
+        menuBtns.audio ? entry('Audio track', () => openMenu('audio')) : null,
+        menuBtns.subs ? entry('Subtitles', () => openMenu('subs')) : null,
+        entry('Quality', () => openMenu('quality')),
+        entry(video.muted ? 'Unmute' : 'Mute', () => { video.muted = !video.muted; closeMenu(); }),
+      ];
+    } else if (kind === 'audio') {
       heading = 'Audio';
       items = audioTracks.map((a, i) =>
         choice(opts.audio === a.index || (opts.audio === null && i === 0), trackLabel(a, i), [a.codec?.toUpperCase(), a.channels ? `${a.channels} ch` : null].filter(Boolean).join(', '), () => {
@@ -474,9 +489,12 @@ export async function playerView({ params, query }) {
     }
     const menu = h('div.menu', { role: 'menu', 'aria-label': heading, onkeydown: menuKeys }, h('h3', { 'aria-hidden': 'true' }, heading), items);
     fill(menuHost, menu);
-    for (const [k, b] of Object.entries(menuBtns)) b?.setAttribute('aria-expanded', String(k === kind));
+    for (const b of Object.values(menuBtns)) b?.setAttribute('aria-expanded', String(b === menuTrigger(kind)));
     (menu.querySelector('button[aria-checked="true"]') ?? menu.querySelector('button'))?.focus();
     showControls();
+  }
+  function menuTrigger(kind) {
+    return menuBtns.options.getClientRects().length ? menuBtns.options : menuBtns[kind];
   }
   /** Up/Down/Home/End move between choices; Tab leaves the menu and closes it. */
   function menuKeys(e) {
@@ -492,7 +510,7 @@ export async function playerView({ params, query }) {
     }
   }
   function closeMenu(restoreFocus = true) {
-    const trigger = menuOpen ? menuBtns[menuOpen] : null;
+    const trigger = menuOpen ? menuTrigger(menuOpen) : null;
     const hadFocus = menuHost.contains(document.activeElement);
     menuOpen = null;
     for (const b of Object.values(menuBtns)) b?.setAttribute('aria-expanded', 'false');
@@ -739,6 +757,7 @@ export async function playerView({ params, query }) {
 
   const cleanup = () => {
     destroyed = true;
+    controlsSize.disconnect();
     report();
     cancelAnimationFrame(raf);
     clearTimeout(idleTimer);

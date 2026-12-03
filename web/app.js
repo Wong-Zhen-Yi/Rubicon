@@ -19,6 +19,8 @@ const routes = [
 
 let cleanup = null;
 let renderSeq = 0;
+const compactNavigation = matchMedia('(max-width: 760px)');
+compactNavigation.addEventListener('change', renderRail);
 
 /**
  * Every history entry the app renders carries `idx`, how many app pages lie behind it, and `scrollY`, where
@@ -72,6 +74,9 @@ window.addEventListener('scroll', () => {
 // Following a link saves at once, before the page changes. A tap soon after scrolling would otherwise
 // leave the save above still waiting, and it gives up once the address has changed.
 document.addEventListener('click', (e) => {
+  for (const menu of document.querySelectorAll('.rail details[open], .ep-options[open]')) {
+    if (!menu.contains(e.target)) menu.open = false;
+  }
   const link = e.target.closest?.('a[href^="#"]');
   if (!link || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   clearTimeout(scrollTimer);
@@ -250,25 +255,57 @@ export async function refreshLibraries() {
 function renderRail() {
   const rail = document.querySelector('.rail');
   if (!rail) return;
-  fill(rail, 
-    h('a.brand', { href: '#/' }, h('img', { src: '/icon.svg', alt: '' }), 'Rubicon'),
+  const primary = [
     h('a', { href: '#/', 'data-path': '/' }, icon('home'), 'Home'),
     h('a', { href: '#/search', 'data-path': '/search' }, icon('search'), 'Search'),
-    state.libraries.length ? h('div.rail-group', 'Libraries') : null,
-    state.libraries.map((l) =>
-      h('a', { href: `#/library/${l.id}`, 'data-path': `/library/${l.id}` }, icon(l.type === 'movies' ? 'film' : 'tv'), l.name, h('span.count', String(l.count))),
-    ),
-    h('div.spacer'),
-    // Only the computer running the server can let new devices in.
-    state.me?.local
-      ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); openPairDialog(); } }, icon('qr'), 'Pair a device')
-      : null,
-    h('a', { href: '#/settings', 'data-path': '/settings' }, icon('gear'), 'Settings'),
+  ];
+  const libraries = state.libraries.map((l) =>
+    h('a', { href: `#/library/${l.id}`, 'data-path': `/library/${l.id}` }, icon(l.type === 'movies' ? 'film' : 'tv'), l.name, h('span.count', String(l.count))),
   );
+  const settings = h('a', { href: '#/settings', 'data-path': '/settings' }, icon('gear'), 'Settings');
+  // Only the computer running the server can let new devices in.
+  const pair = state.me?.local
+    ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); openPairDialog(); } }, icon('qr'), 'Pair a device')
+    : null;
+
+  if (compactNavigation.matches) {
+    fill(rail, primary,
+      railDisclosure('Libraries', 'film', libraries.length ? libraries : [h('a', { href: '#/settings/libraries' }, 'Manage libraries')]),
+      railDisclosure('More', 'gear', [settings, pair]),
+    );
+  } else {
+    fill(rail,
+      h('a.brand', { href: '#/' }, h('img', { src: '/icon.svg', alt: '' }), 'Rubicon'),
+      primary,
+      libraries.length ? h('div.rail-group', 'Libraries') : null,
+      libraries, h('div.spacer'), pair, settings,
+    );
+  }
   markRail(currentRoute().path);
 }
 
+function railDisclosure(label, glyph, links) {
+  const trigger = h('summary', icon(glyph), label);
+  const panel = h('div.rail-menu', {
+    onclick(e) {
+      if (!e.target.closest('a') || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      trigger.focus({ preventScroll: true });
+      disclosure.open = false;
+    },
+  }, links);
+  const disclosure = h('details', {
+    onkeydown(e) {
+      if (e.key !== 'Escape' || !disclosure.open) return;
+      e.stopPropagation();
+      disclosure.open = false;
+      trigger.focus();
+    },
+  }, trigger, panel);
+  return disclosure;
+}
+
 function markRail(path) {
+  for (const menu of document.querySelectorAll('.rail details[open]')) menu.open = false;
   for (const a of document.querySelectorAll('.rail a[data-path]')) {
     const p = a.dataset.path;
     const on = p === '/' ? path === '/' : path === p || path.startsWith(p + '/');
@@ -613,7 +650,7 @@ async function homeView() {
     if (!cards.length) continue;
     el.append(shelf(`Recently added to ${r.library.name}`, `#/library/${r.library.id}?sort=added`, cards));
   }
-  if (!el.querySelector('.shelf')) {
+  if (!featured && !el.querySelector('.shelf')) {
     el.append(emptyState('Your libraries are empty', 'Scanning may still be running. Check Settings → Libraries for progress.', h('a.btn', { href: '#/settings/libraries' }, 'Open libraries')));
   }
   return { el };
@@ -903,24 +940,45 @@ function seasonName(n) {
 }
 
 function episodeRow(e, onChange) {
+  const watching = e.position > 0 && !e.watched;
+  const playHref = `#/watch/${e.id}${e.position ? `?t=${Math.floor(e.position)}` : ''}`;
+  const detailsHref = `#/item/${e.id}`;
+  const watchedAction = e.watched ? 'Mark unwatched' : 'Mark watched';
+  const metadata = [episodeCode(e), runtime(e.duration), watching ? `${clock(e.duration - e.position)} left` : null].filter(Boolean).join(', ');
+  const episodeInfo = () => [
+    h('div.ep-title', e.title),
+    h('div.muted.small', metadata),
+  ];
+  const setWatched = async () => {
+    await api(`/api/items/${e.id}/watched`, { method: 'POST', body: { watched: !e.watched } });
+    onChange();
+  };
   const toggle = h('button.icon-btn', {
     type: 'button',
-    title: e.watched ? 'Mark unwatched' : 'Mark watched',
-    'aria-label': `${e.watched ? 'Mark unwatched' : 'Mark watched'}: ${e.title}`,
+    title: watchedAction,
+    'aria-label': `${watchedAction}: ${e.title}`,
     style: { color: e.watched ? 'var(--lamp)' : 'var(--dim)' },
-    async onclick(ev) {
-      ev.preventDefault();
-      await api(`/api/items/${e.id}/watched`, { method: 'POST', body: { watched: !e.watched } });
-      onChange();
-    },
+    onclick: setWatched,
   }, icon('check'));
   return h('div.episode',
     h('div.num', e.episode ?? '–'),
-    h('a', { href: `#/watch/${e.id}${e.position ? `?t=${Math.floor(e.position)}` : ''}`, 'aria-label': `Play ${e.title}` },
-      art(e.image, episodeCode(e) || e.title, { wide: true, progress: e.duration ? e.position / e.duration : 0, watched: false, playable: true })),
-    h('a', { href: `#/item/${e.id}` },
-      h('div.ep-title', e.title),
-      h('div.muted.small', [episodeCode(e), runtime(e.duration), e.position && !e.watched ? `${clock(e.duration - e.position)} left` : null].filter(Boolean).join(', ')),
+    h('a.ep-play', { href: playHref, 'aria-label': `${watching ? 'Resume' : 'Play'} ${e.title}` },
+      art(e.image, episodeCode(e) || e.title, { wide: true, progress: e.duration ? e.position / e.duration : 0, watched: e.watched, playable: true }),
+      h('div.ep-compact-info', episodeInfo()),
+    ),
+    h('a.ep-details', { href: detailsHref }, episodeInfo()),
+    h('details.ep-options', {
+      onkeydown(e) {
+        if (e.key !== 'Escape' || !e.currentTarget.open) return;
+        e.currentTarget.open = false;
+        e.currentTarget.querySelector('summary').focus();
+      },
+    },
+      h('summary', { 'aria-label': `Options for ${e.title}` }, icon('gear')),
+      h('div.ep-menu',
+        h('a', { href: detailsHref }, 'Episode details'),
+        h('button', { type: 'button', onclick: setWatched }, watchedAction),
+      ),
     ),
     toggle,
   );
