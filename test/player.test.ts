@@ -26,8 +26,8 @@ async function runPlayer(script: string, width?: number) {
       res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><iframe src="/fixture" width="${width}" height="500"></iframe>`);
     } else if (req.url === '/styles.css' || /^\/[a-z]+\.js$/.test(req.url ?? '')) {
       try {
-        const js = await readFile(new URL('../web' + req.url, import.meta.url));
-        res.writeHead(200, { 'Content-Type': req.url === '/styles.css' ? 'text/css' : 'text/javascript' }).end(js);
+        const asset = await readFile(new URL('../web' + req.url, import.meta.url));
+        res.writeHead(200, { 'Content-Type': req.url === '/styles.css' ? 'text/css' : 'text/javascript' }).end(asset);
       } catch {
         res.writeHead(404).end();
       }
@@ -115,11 +115,15 @@ test('playback options and seeking fit on a 320px screen', { skip: !chrome }, as
     if (skip.offsetHeight < 44 || view.el.querySelector('[role="slider"]').offsetHeight < 44) throw new Error('Touch target is too small');
     options.click();
     const menu = view.el.querySelector('[role="menu"]');
-    await until(() => menu.getBoundingClientRect().bottom <= skip.getBoundingClientRect().top);
+    await until(() => menu.getBoundingClientRect().bottom <= view.el.querySelector('[role="slider"]').getBoundingClientRect().top);
     [...menu.querySelectorAll('button')].find((button) => button.textContent === 'Quality').click();
     if (!view.el.querySelector('[role="menu"][aria-label="Quality"]')) throw new Error('Quality menu did not open');
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     if (document.activeElement !== options) throw new Error('Focus did not return to Playback options');
+    options.click();
+    frameElement.width = 800;
+    await until(() => innerWidth === 800 && !view.el.querySelector('[role="menu"]'));
+    if (document.activeElement !== button('Quality')) throw new Error('Focus did not follow the desktop controls');
     view.cleanup();
   `, 320);
 });

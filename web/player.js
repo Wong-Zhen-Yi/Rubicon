@@ -138,6 +138,8 @@ export async function playerView({ params, query }) {
   const root = h('div.player', video, subs, center, errorBox, top, bottom, menuHost, upNextHost);
   const controlsSize = new ResizeObserver(() => {
     root.style.setProperty('--controls-height', `${bottom.offsetHeight}px`);
+    if (menuOpen === 'options' && menuTrigger() === menuBtns.quality) closeMenu();
+    else if (menuOpen) syncMenuTriggers();
   });
   controlsSize.observe(bottom);
 
@@ -489,12 +491,18 @@ export async function playerView({ params, query }) {
     }
     const menu = h('div.menu', { role: 'menu', 'aria-label': heading, onkeydown: menuKeys }, h('h3', { 'aria-hidden': 'true' }, heading), items);
     fill(menuHost, menu);
-    for (const b of Object.values(menuBtns)) b?.setAttribute('aria-expanded', String(b === menuTrigger(kind)));
+    syncMenuTriggers();
     (menu.querySelector('button[aria-checked="true"]') ?? menu.querySelector('button'))?.focus();
     showControls();
   }
-  function menuTrigger(kind) {
-    return menuBtns.options.getClientRects().length ? menuBtns.options : menuBtns[kind];
+  function menuTrigger() {
+    if (!menuOpen) return null;
+    if (menuBtns.options.getClientRects().length) return menuBtns.options;
+    return menuOpen === 'options' ? menuBtns.quality : menuBtns[menuOpen];
+  }
+  function syncMenuTriggers() {
+    const trigger = menuTrigger();
+    for (const b of Object.values(menuBtns)) b?.setAttribute('aria-expanded', String(b === trigger));
   }
   /** Up/Down/Home/End move between choices; Tab leaves the menu and closes it. */
   function menuKeys(e) {
@@ -510,10 +518,10 @@ export async function playerView({ params, query }) {
     }
   }
   function closeMenu(restoreFocus = true) {
-    const trigger = menuOpen ? menuTrigger(menuOpen) : null;
+    const trigger = menuTrigger();
     const hadFocus = menuHost.contains(document.activeElement);
     menuOpen = null;
-    for (const b of Object.values(menuBtns)) b?.setAttribute('aria-expanded', 'false');
+    syncMenuTriggers();
     fill(menuHost);
     if (restoreFocus && hadFocus) trigger?.focus({ preventScroll: true });
     kickIdle();

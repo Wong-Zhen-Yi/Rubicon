@@ -71,12 +71,14 @@ window.addEventListener('scroll', () => {
     if (location.hash === hash) saveScroll();
   }, 150);
 }, { passive: true });
-// Following a link saves at once, before the page changes. A tap soon after scrolling would otherwise
-// leave the save above still waiting, and it gives up once the address has changed.
 document.addEventListener('click', (e) => {
   for (const menu of document.querySelectorAll('.rail details[open], .ep-options[open]')) {
     if (!menu.contains(e.target)) menu.open = false;
   }
+}, true);
+// Following a link saves at once, before the page changes. A tap soon after scrolling would otherwise
+// leave the save above still waiting, and it gives up once the address has changed.
+document.addEventListener('click', (e) => {
   const link = e.target.closest?.('a[href^="#"]');
   if (!link || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   clearTimeout(scrollTimer);
@@ -289,19 +291,22 @@ function railDisclosure(label, glyph, links) {
   const panel = h('div.rail-menu', {
     onclick(e) {
       if (!e.target.closest('a') || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-      trigger.focus({ preventScroll: true });
-      disclosure.open = false;
+      closeDisclosure(disclosure);
     },
   }, links);
-  const disclosure = h('details', {
-    onkeydown(e) {
-      if (e.key !== 'Escape' || !disclosure.open) return;
-      e.stopPropagation();
-      disclosure.open = false;
-      trigger.focus();
-    },
-  }, trigger, panel);
+  const disclosure = h('details', { onkeydown: dismissDisclosureOnEscape }, trigger, panel);
   return disclosure;
+}
+
+function dismissDisclosureOnEscape(e) {
+  if (e.key !== 'Escape' || !e.currentTarget.open) return;
+  e.stopPropagation();
+  closeDisclosure(e.currentTarget);
+}
+
+function closeDisclosure(disclosure) {
+  disclosure.open = false;
+  disclosure.querySelector('summary').focus({ preventScroll: true });
 }
 
 function markRail(path) {
@@ -941,7 +946,6 @@ function seasonName(n) {
 
 function episodeRow(e, onChange) {
   const watching = e.position > 0 && !e.watched;
-  const playHref = `#/watch/${e.id}${e.position ? `?t=${Math.floor(e.position)}` : ''}`;
   const detailsHref = `#/item/${e.id}`;
   const watchedAction = e.watched ? 'Mark unwatched' : 'Mark watched';
   const metadata = [episodeCode(e), runtime(e.duration), watching ? `${clock(e.duration - e.position)} left` : null].filter(Boolean).join(', ');
@@ -962,18 +966,12 @@ function episodeRow(e, onChange) {
   }, icon('check'));
   return h('div.episode',
     h('div.num', e.episode ?? '–'),
-    h('a.ep-play', { href: playHref, 'aria-label': `${watching ? 'Resume' : 'Play'} ${e.title}` },
+    h('a.ep-play', { href: watchHref(e), 'aria-label': `${watching ? 'Resume' : 'Play'} ${e.title}` },
       art(e.image, episodeCode(e) || e.title, { wide: true, progress: e.duration ? e.position / e.duration : 0, watched: e.watched, playable: true }),
       h('div.ep-compact-info', episodeInfo()),
     ),
     h('a.ep-details', { href: detailsHref }, episodeInfo()),
-    h('details.ep-options', {
-      onkeydown(e) {
-        if (e.key !== 'Escape' || !e.currentTarget.open) return;
-        e.currentTarget.open = false;
-        e.currentTarget.querySelector('summary').focus();
-      },
-    },
+    h('details.ep-options', { onkeydown: dismissDisclosureOnEscape },
       h('summary', { 'aria-label': `Options for ${e.title}` }, icon('gear')),
       h('div.ep-menu',
         h('a', { href: detailsHref }, 'Episode details'),
