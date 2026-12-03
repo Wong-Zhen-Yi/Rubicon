@@ -367,10 +367,31 @@ async function boot() {
       throw err;
     });
     if (!me) return showPairScreen();
+    if (store.get('splash', true)) return showSplash(me);
     await start(me);
   } catch (err) {
     fill(app, h('div.auth', h('div.auth-card', h('h1', 'Cannot reach the server'), h('p', err.message), h('button.btn', { onclick: boot }, 'Try again'))));
   }
+}
+
+/**
+ * A plain screen in front of the library each time Rubicon opens, so a tab the browser restores or a window
+ * opened in company shows nothing until the user chooses to go in. Nothing from the library is requested
+ * before then: not the rail's library names, not artwork. Turned off per device in Settings → Devices.
+ */
+function showSplash(me) {
+  document.title = 'Rubicon';
+  const enter = h('button.btn.primary.large', { type: 'button', onclick: () => start(me) }, 'Enter the Rubicon');
+  fill(app,
+    h('div.auth.splash',
+      h('div.splash-card',
+        h('img', { src: '/icon.svg', alt: '', width: 72, height: 72 }),
+        h('h1', 'Rubicon'),
+        enter,
+      ),
+    ),
+  );
+  enter.focus();
 }
 
 // ---------- Shared pieces ----------

@@ -1,4 +1,4 @@
-import { api, confirmDialog, fill, h, icon, toast, uid } from './lib.js';
+import { api, confirmDialog, fill, h, icon, store, toast, uid } from './lib.js';
 import { emptyState, go, refreshLibraries, state } from './app.js';
 import { openPairDialog } from './pair.js';
 
@@ -264,8 +264,22 @@ async function devicesTab() {
               ),
             )))
         : emptyState('No paired devices yet', local ? 'Choose Pair a device, then point a phone or tablet camera at the code.' : null),
+      thisDevice(),
     );
   };
+
+  // Kept in this browser, not on the server: each device chooses for itself.
+  const thisDevice = () => h('section', { style: { display: 'grid', gap: '8px' } },
+    h('h2', 'On this device'),
+    h('label.check',
+      h('input', {
+        type: 'checkbox',
+        checked: store.get('splash', true),
+        onchange: (e) => store.set('splash', e.target.checked),
+      }),
+      'Show the “Enter the Rubicon” screen when Rubicon opens'),
+    h('p.muted.small', { style: { margin: 0 } }, 'Nothing from your library appears until you choose to go in, even in a tab the browser reopens on its own.'),
+  );
 
   const remove = async (d) => {
     const ok = await confirmDialog(d.current
