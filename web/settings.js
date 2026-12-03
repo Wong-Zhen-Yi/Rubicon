@@ -1,6 +1,6 @@
 import { api, confirmDialog, fill, h, icon, store, toast, uid } from './lib.js';
 import { emptyState, go, refreshLibraries, state } from './app.js';
-import { openPairDialog } from './pair.js';
+import { homeShortcutHelp, openPairDialog } from './pair.js';
 
 const TABS = [
   ['libraries', 'Libraries'],
@@ -277,8 +277,9 @@ async function devicesTab() {
         checked: store.get('splash', true),
         onchange: (e) => store.set('splash', e.target.checked),
       }),
-      'Show the “Enter the Rubicon” screen when Rubicon opens'),
+      'Show the privacy screen when Rubicon opens'),
     h('p.muted.small', { style: { margin: 0 } }, 'Nothing from your library appears until you choose to go in, even in a tab the browser reopens on its own. On phones and tablets the screen comes back each time you switch away from Rubicon, and the video’s title is hidden from the tab switcher and lock screen.'),
+    matchMedia('(hover: none) and (pointer: coarse)').matches ? homeShortcutHelp() : null,
   );
 
   const remove = async (d) => {

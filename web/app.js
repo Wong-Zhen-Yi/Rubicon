@@ -1,5 +1,5 @@
 import { ApiError, announce, api, fill, clock, episodeCode, h, icon, languageName, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
-import { openPairDialog } from './pair.js';
+import { homeShortcutHelp, openPairDialog } from './pair.js';
 import { playerView } from './player.js';
 import { settingsView } from './settings.js';
 
@@ -199,8 +199,14 @@ async function render() {
     cleanup = out?.cleanup ?? null;
     setBusy(false);
     if (out?.el) await show(out.el);
+    if (seq !== renderSeq) return;
     const heading = main.querySelector('h1');
-    if (heading && !main.querySelector('.player')) document.title = `${heading.textContent} – Rubicon`;
+    const title = out?.title ?? heading?.textContent;
+    if (title) {
+      const pageTitle = `${title} – Rubicon`;
+      if (curtain) coveredTitle = pageTitle;
+      else document.title = pageTitle;
+    }
   } catch (err) {
     if (seq !== renderSeq) return;
     setBusy(false);
@@ -277,6 +283,8 @@ function markRail(path) {
 // There are no accounts. The computer running the server is trusted; any other device is paired once by
 // scanning a QR code shown on that computer, then remembered.
 function showPairScreen(notice = '') {
+  curtain?.remove();
+  curtain = null;
   if (cleanup) {
     try { cleanup(); } catch {}
     cleanup = null;
@@ -291,7 +299,7 @@ function showPairScreen(notice = '') {
       error.textContent = '';
       try {
         await api('/api/pair/redeem', { method: 'POST', body: { code: code.value } });
-        await start(await api('/api/me'));
+        await finishPairing(await api('/api/me'));
       } catch (err) {
         error.textContent = err.message;
         submit.disabled = false;
@@ -326,19 +334,40 @@ function pairingCodeIn(path) {
   return path.match(/^\/pair\/([0-9A-Za-z-]{6,16})$/)?.[1] ?? null;
 }
 
+async function finishPairing(me) {
+  if (!touchDevice.matches) {
+    await start(me);
+    toast('This device is paired');
+    return;
+  }
+
+  // A browser bookmark or Home Screen shortcut should open the reusable address.
+  history.replaceState(null, '', location.pathname);
+  state.me = null;
+  document.title = 'Rubicon';
+  const title = h('h1', { tabIndex: -1 }, 'Pairing complete');
+  fill(app, h('div.auth', h('div.auth-card',
+    h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }),
+    title,
+    h('p', 'Open Rubicon at this address in the same browser next time.'),
+    h('button.btn.primary.large', { type: 'button', onclick: () => start(me) }, 'Open library'),
+    homeShortcutHelp({ atHome: true }),
+  )));
+  title.focus();
+}
+
 /** Arriving from a scanned QR code. */
 let redeeming = false;
 async function redeemPairing(code) {
   if (redeeming) return;
   redeeming = true;
   // The code works once; keep it out of the address bar and history.
-  history.replaceState(null, '', location.pathname + location.search + '#/');
+  history.replaceState(null, '', location.pathname);
   document.title = 'Rubicon';
   fill(app, h('div.auth', h('div.auth-card', h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }), h('h1', 'Pairing…'))));
   try {
     await api('/api/pair/redeem', { method: 'POST', body: { code } });
-    await start(await api('/api/me'));
-    toast('This device is paired');
+    await finishPairing(await api('/api/me'));
   } catch (err) {
     showPairScreen(err.message);
   } finally {
@@ -381,7 +410,7 @@ async function boot() {
  */
 function showSplash(me) {
   document.title = 'Rubicon';
-  const enter = h('button.btn.primary.large', { type: 'button', onclick: () => start(me) }, 'Enter the Rubicon');
+  const enter = h('button.btn.primary.large', { type: 'button', onclick: () => start(me) }, 'Open library');
   fill(app,
     h('div.auth.splash',
       h('div.splash-card',
@@ -403,10 +432,11 @@ function showSplash(me) {
  */
 const touchDevice = matchMedia('(hover: none) and (pointer: coarse)');
 let curtain = null;
+let coveredTitle;
 
 function drawCurtain() {
   if (curtain || !state.me || !touchDevice.matches || !store.get('splash', true)) return;
-  const title = document.title;
+  coveredTitle = document.title;
   document.title = 'Rubicon';
   // Lock screens and media notifications show the page title and artwork unless told otherwise.
   if ('mediaSession' in navigator && typeof MediaMetadata === 'function') {
@@ -417,15 +447,16 @@ function drawCurtain() {
   const video = document.querySelector('video');
   try { if (video?.webkitDisplayingFullscreen) video.webkitExitFullscreen(); } catch {}
 
-  const enter = h('button.btn.primary.large', { type: 'button' }, 'Enter the Rubicon');
+  const enter = h('button.btn.primary.large', { type: 'button' }, video ? 'Back to video' : 'Open library');
   curtain = h('dialog.curtain', { 'aria-label': 'Rubicon', closedby: 'none' },
     h('div.splash-card', h('img', { src: '/icon.svg', alt: '', width: 72, height: 72 }), h('h1', 'Rubicon'), enter));
   // Escape and Android's back gesture would close it.
   curtain.addEventListener('cancel', (e) => e.preventDefault());
   enter.addEventListener('click', () => {
+    curtain.close();
     curtain.remove();
     curtain = null;
-    if (document.title === 'Rubicon') document.title = title;
+    document.title = coveredTitle;
     if ('mediaSession' in navigator) navigator.mediaSession.metadata = null;
   });
   document.body.append(curtain);

@@ -51,6 +51,8 @@ export async function playerView({ params, query }) {
   let subCues = [];
   let subKey = null;
   let destroyed = false;
+  let loadId = 0;
+  let planning = false;
   let retries = 0;
   let lastReport = 0;
   let wanted = Math.max(0, Number(query.get('t')) || 0);
@@ -64,7 +66,7 @@ export async function playerView({ params, query }) {
   const spinner = h('div.spinner', { role: 'status', 'aria-label': 'Loading' });
   const flashEl = h('div.p-flash', { 'aria-hidden': 'true' });
   const center = h('div.p-center', spinner, flashEl);
-  const errorBox = h('div.player-error', { hidden: true });
+  const errorBox = h('div.player-error', { hidden: true, 'aria-live': 'polite' });
 
   const title = it.kind === 'episode'
     ? h('div.t', h('div.series', [it.seriesTitle, episodeCode(it)].filter(Boolean).join('  ')), h('div.name', it.title))
@@ -130,6 +132,8 @@ export async function playerView({ params, query }) {
   }
 
   async function load(at) {
+    const id = ++loadId;
+    planning = true;
     at = Math.max(0, Math.min(at, Math.max(0, duration - 2)));
     pendingSeek = at;
     spinner.hidden = false;
@@ -144,23 +148,26 @@ export async function playerView({ params, query }) {
     if (opts.audio !== null) q.set('audio', String(opts.audio));
     if (opts.burn) q.set('burn', opts.burn);
     if (opts.force) q.set('forceTranscode', '1');
-    let next;
     try {
-      next = await api(`/api/items/${it.id}/plan?${q}`);
+      const next = await api(`/api/items/${it.id}/plan?${q}`);
+      if (destroyed || id !== loadId) return;
+      plan = next;
     } catch (err) {
+      if (destroyed || id !== loadId) return;
+      planning = false;
+      if (err instanceof TypeError) return connectionLost(at);
       return fail(err.message);
     }
-    if (destroyed) return;
-    plan = next;
+    planning = false;
     offset = plan.start;
     modeLabel.textContent = describeMode(plan);
     // Drop the old stream first so the server can stop its conversion.
     video.removeAttribute('src');
     video.load();
+    video.onloadedmetadata = plan.mode === 'direct' && at > 0
+      ? () => { if (id === loadId) video.currentTime = at; }
+      : null;
     video.src = plan.url;
-    if (plan.mode === 'direct' && at > 0) {
-      video.addEventListener('loadedmetadata', () => { video.currentTime = at; }, { once: true });
-    }
     video.play().catch(() => {});
   }
 
@@ -183,20 +190,28 @@ export async function playerView({ params, query }) {
   }
 
   function togglePlay() {
-    if (!plan) return;
+    if (!plan || !errorBox.hidden) return;
     if (video.paused) video.play().catch(() => {});
     else video.pause();
   }
 
-  function fail(message) {
+  function connectionLost(at = position()) {
+    pendingSeek = at;
+    video.pause();
+    fail('Check that you’re on a network that can reach Rubicon, then resume from your place.', true);
+  }
+
+  function fail(message, connection = false) {
     spinner.hidden = true;
     errorBox.hidden = false;
     fill(errorBox, 
       h('div',
-        h('h2', 'This video will not play'),
+        h('h2', connection ? 'Connection lost' : 'This video will not play'),
         h('p.muted', { style: { margin: 0 } }, message),
         h('div.actions',
-          h('button.btn.primary', { type: 'button', onclick: () => { opts.force = true; opts.noDirect = true; load(position()); } }, 'Try converting it'),
+          connection
+            ? h('button.btn.primary', { type: 'button', onclick: () => load(position()) }, 'Reconnect and resume')
+            : h('button.btn.primary', { type: 'button', onclick: () => { opts.force = true; opts.noDirect = true; load(position()); } }, 'Try converting it'),
           h('button.btn', { type: 'button', onclick: leave }, 'Go back'),
         ),
       ),
@@ -205,6 +220,7 @@ export async function playerView({ params, query }) {
   }
 
   video.addEventListener('playing', () => {
+    if (planning || !errorBox.hidden) return;
     pendingSeek = null;
     spinner.hidden = true;
     retries = 0;
@@ -218,9 +234,22 @@ export async function playerView({ params, query }) {
     showControls();
     report();
   });
-  video.addEventListener('waiting', () => (spinner.hidden = false));
-  video.addEventListener('canplay', () => (spinner.hidden = true));
+  function onOffline() {
+    if (!planning && errorBox.hidden && !video.paused && video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+      connectionLost();
+    }
+  }
+  window.addEventListener('offline', onOffline);
+  video.addEventListener('waiting', () => {
+    if (planning || !errorBox.hidden) return;
+    if (!navigator.onLine) return onOffline();
+    spinner.hidden = false;
+  });
+  video.addEventListener('canplay', () => {
+    if (!planning) spinner.hidden = true;
+  });
   video.addEventListener('seeked', () => {
+    if (planning || !errorBox.hidden) return;
     pendingSeek = null;
     report();
   });
@@ -231,8 +260,9 @@ export async function playerView({ params, query }) {
     store.set('muted', video.muted);
   });
   video.addEventListener('error', () => {
-    if (destroyed || !video.getAttribute('src')) return;
+    if (destroyed || planning || !errorBox.hidden || !video.getAttribute('src')) return;
     const at = position();
+    if (!navigator.onLine || video.error?.code === MediaError.MEDIA_ERR_NETWORK) return connectionLost(at);
     if (plan?.mode === 'direct') {
       opts.noDirect = true;
       return load(at);
@@ -244,7 +274,9 @@ export async function playerView({ params, query }) {
     fail('The browser could not decode the stream. Check the server log for ffmpeg errors, or set Conversion to Processor in Settings → Server.');
   });
   video.addEventListener('ended', () => {
+    if (destroyed || planning || !errorBox.hidden) return;
     const at = position();
+    if (!navigator.onLine && duration && at < duration - 5) return connectionLost(at);
     // A converted stream that ends early means ffmpeg stopped; pick up where it left off.
     if (plan?.mode === 'transcode' && duration && at < duration - 5 && retries < 3) {
       retries++;
@@ -672,6 +704,7 @@ export async function playerView({ params, query }) {
     document.removeEventListener('webkitfullscreenchange', onFs);
     document.removeEventListener('visibilitychange', markHidden);
     window.removeEventListener('blur', markBlur);
+    window.removeEventListener('offline', onOffline);
     clearTimeout(fsBackTimer);
     if (fullscreenElement()) exitFullscreen();
     if (videoFs) video.webkitExitFullscreen?.();
@@ -680,8 +713,7 @@ export async function playerView({ params, query }) {
     video.removeAttribute('src');
     video.load();
   };
-  document.title = `${it.title} – Rubicon`;
-  return { el: root, cleanup };
+  return { el: root, cleanup, title: it.title };
 }
 
 function fullscreenElement() {

@@ -116,6 +116,7 @@ namespace Rubicon
         readonly Label manualLabel = new Label();
         readonly Label codeLabel = new Label();
         readonly Label statusLabel = new Label();
+        readonly LinkLabel helpLink = new LinkLabel();
         readonly PictureBox qrBox = new PictureBox();
         readonly Button newCodeButton = new Button();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
@@ -164,7 +165,7 @@ namespace Rubicon
             title.Font = new Font("Segoe UI Semibold", 14f);
             title.Margin = Padding.Empty;
             var blurb = new Label();
-            blurb.Text = "Point a phone or tablet camera at the code to let it watch. No account or password needed. Each code works once.";
+            blurb.Text = "Open your phone's camera, scan the QR code, and tap the link.";
             blurb.AutoSize = true;
             blurb.MaximumSize = new Size(620, 0);
             blurb.ForeColor = SystemColors.GrayText;
@@ -182,13 +183,25 @@ namespace Rubicon
             side.WrapContents = false;
             side.Dock = DockStyle.Fill;
             side.Margin = Padding.Empty;
-            addressLabel.Text = "Address the device will open";
+            addressLabel.Text = "Connection for your device";
             addressLabel.AutoSize = true;
             addressLabel.Margin = Padding.Empty;
             addressBox.DropDownStyle = ComboBoxStyle.DropDownList;
             addressBox.Width = 320;
             addressBox.Margin = new Padding(0, 4, 0, 12);
             addressBox.SelectedIndexChanged += delegate { ShowLink(); };
+            helpLink.Text = "Phone can't connect?";
+            helpLink.AutoSize = true;
+            helpLink.Margin = new Padding(0, 4, 0, 4);
+            helpLink.Visible = false;
+            helpLink.LinkClicked += delegate
+            {
+                string help = "For a local network address, connect your phone to the same Wi-Fi network as this computer. " +
+                    "For a VPN address such as Tailscale, connect the phone to that VPN first.";
+                if (links != null && links.Length > 1)
+                    help += "\n\nIf the link still won't open, choose another connection and scan again.";
+                MessageBox.Show(this, help, "Phone can't connect?", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            };
             manualLabel.AutoSize = true;
             manualLabel.MaximumSize = new Size(330, 0);
             manualLabel.ForeColor = SystemColors.GrayText;
@@ -202,6 +215,7 @@ namespace Rubicon
             statusLabel.Margin = Padding.Empty;
             side.Controls.Add(addressLabel);
             side.Controls.Add(addressBox);
+            side.Controls.Add(helpLink);
             side.Controls.Add(manualLabel);
             side.Controls.Add(codeLabel);
             side.Controls.Add(statusLabel);
@@ -271,6 +285,7 @@ namespace Rubicon
                 {
                     ClearQr();
                     SetAddressVisible(false);
+                    helpLink.Visible = false;
                     SetStatus("Other devices can't reach the server: it only accepts connections from this computer. " +
                         "Set \"host\" to \"0.0.0.0\" in config.json in the data folder, then restart the server.", Bad);
                     return;
@@ -292,6 +307,7 @@ namespace Rubicon
                 addressBox.EndUpdate();
                 SetAddressVisible(links.Length > 1);
                 addressBox.SelectedIndex = keep >= 0 && keep < links.Length ? keep : 0;
+                helpLink.Visible = true;
                 ShowLink();
                 pollIn = 2;
                 Tick();
@@ -335,7 +351,10 @@ namespace Rubicon
                 code = null;
                 timer.Stop();
                 DrawQr(true);
-                codeLabel.ForeColor = SystemColors.GrayText;
+                codeLabel.Text = "";
+                manualLabel.Text = "Open Rubicon at the same address in the same browser next time.";
+                SetAddressVisible(false);
+                helpLink.Visible = false;
                 object device;
                 s.TryGetValue("device", out device);
                 SetStatus("✓ Paired " + (device as string ?? "a device") + ". It can watch now.", Ok);
