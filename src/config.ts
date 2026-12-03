@@ -14,6 +14,8 @@ export interface Config {
   /** VAAPI render node, Linux only. */
   vaapiDevice: string;
   maxTranscodes: number;
+  /** Total disk budget for temporary HLS conversions. */
+  maxHlsCacheBytes: number;
   /** Minutes between automatic library scans. 0 disables them. */
   scanIntervalMinutes: number;
   /**
@@ -33,6 +35,7 @@ const DEFAULTS: Config = {
   hwAccel: 'none',
   vaapiDevice: '/dev/dri/renderD128',
   maxTranscodes: 4,
+  maxHlsCacheBytes: 4 * 1024 ** 3,
   scanIntervalMinutes: 60,
   trustLocal: true,
 };
@@ -124,6 +127,7 @@ function sanitize(c: Config): Config {
   if (!HW_ACCELS.includes(out.hwAccel)) out.hwAccel = 'none';
   out.port = clampInt(out.port, 1, 65535, DEFAULTS.port);
   out.maxTranscodes = clampInt(out.maxTranscodes, 1, 64, DEFAULTS.maxTranscodes);
+  out.maxHlsCacheBytes = clampInt(out.maxHlsCacheBytes, 1024, 64 * 1024 ** 3, DEFAULTS.maxHlsCacheBytes);
   out.trustLocal = typeof out.trustLocal === 'boolean' ? out.trustLocal : DEFAULTS.trustLocal;
   out.scanIntervalMinutes = clampInt(out.scanIntervalMinutes, 0, 7 * 24 * 60, DEFAULTS.scanIntervalMinutes);
   for (const k of ['host', 'ffmpegPath', 'ffprobePath', 'vaapiDevice'] as const) {

@@ -118,14 +118,19 @@ const WEBM_AUDIO = new Set(['opus', 'vorbis']);
 
 interface HlsSession {
   dir: string;
-  child: ChildProcess;
+  request: TranscodeRequest;
+  itemId: number;
+  child: ChildProcess | null;
   done: boolean;
   error: string | null;
   lastUsed: number;
+  disposal?: Promise<void>;
+  cacheFull?: boolean;
 }
 /** An HLS conversion nobody has asked for anything from in this long is stopped and its files deleted. */
 const HLS_IDLE_MS = 15 * 60_000;
 const HLS_FIRST_SEGMENT_MS = 60_000;
+const HLS_CACHE_FULL = 'The temporary HLS cache is full. Try a lower quality or stop another stream.';
 
 const BITRATE_BY_HEIGHT: [number, number][] = [
   [2160, 20000], [1440, 12000], [1080, 8000], [720, 4000], [480, 1800], [360, 1000], [0, 700],
@@ -142,6 +147,7 @@ export class MediaService {
   readonly transcodes = new Set<ChildProcess>();
   private hls = new Map<string, HlsSession>();
   private hlsReaper: NodeJS.Timeout;
+  private hlsBudgetCheck: NodeJS.Timeout;
 
   constructor(db: DatabaseSync, ff: FFmpeg, store: ConfigStore) {
     this.db = db;
@@ -153,6 +159,7 @@ export class MediaService {
       for (const [id, sess] of this.hls) if (Date.now() - sess.lastUsed > HLS_IDLE_MS) this.stopHls(id);
     }, 60_000);
     this.hlsReaper.unref();
+    this.hlsBudgetCheck = setInterval(() => this.enforceHlsBudget(), 1000).unref();
   }
 
   item(id: number): ItemRow {
@@ -234,7 +241,12 @@ export class MediaService {
     // A copied video stream can only begin on a keyframe; report where it really starts.
     const start = d.copyVideo ? await this.ff.keyframeAtOrBefore(item.path, d.start) : d.start;
     if (d.format === 'hls') {
-      const id = this.startHls(item, { ...d, start });
+      const id = randomUUID();
+      const dir = this.store.path('cache', 'hls', id);
+      this.hls.set(id, {
+        dir, request: { input: item.path, ...d, start, hlsDir: dir }, itemId: item.id,
+        child: null, done: false, error: null, lastUsed: Date.now(),
+      });
       return { mode: 'transcode' as const, url: `/api/hls/${id}/index.m3u8`, start, copyVideo: d.copyVideo, copyAudio: d.copyAudio };
     }
     const params = new URLSearchParams(q);
@@ -249,6 +261,7 @@ export class MediaService {
   }
 
   transcode(req: IncomingMessage, res: ServerResponse, item: ItemRow, q: URLSearchParams) {
+    if (q.get('format') === 'hls') throw new HttpError(400, 'Request HLS through the playback plan.');
     if (this.transcodes.size >= this.store.config.maxTranscodes) {
       throw new HttpError(503, 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.');
     }
@@ -298,16 +311,13 @@ export class MediaService {
    * all use Apple's engine) only play a progressive stream the server can answer byte-range requests for, which
    * a conversion in progress can't do. HLS gives them a playlist of finished segments instead.
    */
-  private startHls(item: ItemRow, d: ReturnType<MediaService['decide']>): string {
+  private startHls(sess: HlsSession) {
     if (this.transcodes.size >= this.store.config.maxTranscodes) {
       throw new HttpError(503, 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.');
     }
-    const id = randomUUID();
-    const dir = this.store.path('cache', 'hls', id);
-    fs.mkdirSync(dir, { recursive: true });
-    const child = this.ff.spawnStream(buildTranscodeArgs({ input: item.path, ...d, hlsDir: dir }, this.store.config));
-    const sess: HlsSession = { dir, child, done: false, error: null, lastUsed: Date.now() };
-    this.hls.set(id, sess);
+    fs.mkdirSync(sess.dir, { recursive: true });
+    const child = this.ff.spawnStream(buildTranscodeArgs(sess.request, this.store.config));
+    sess.child = child;
     this.transcodes.add(child);
     let stderr = '';
     child.stderr!.on('data', (b: Buffer) => {
@@ -317,23 +327,79 @@ export class MediaService {
       this.transcodes.delete(child);
       sess.done = true;
       sess.error = error;
-      if (error) console.error(`[transcode] HLS conversion of item ${item.id} failed: ${error}`);
+      if (error) console.error(`[transcode] HLS conversion of item ${sess.itemId} failed: ${error}`);
     };
     child.on('error', (err) => finish(`could not start ffmpeg: ${err.message}`));
     child.on('close', (code, signal) => {
       if (sess.done) return;
-      finish(code && !signal ? `ffmpeg exited with ${code}: ${stderr.replaceAll(item.path, '<file>').trim()}` : null);
+      finish(code && !signal ? `ffmpeg exited with ${code}: ${stderr.replaceAll(sess.request.input, '<file>').trim()}` : null);
     });
-    return id;
+  }
+
+  private enforceHlsBudget() {
+    const sessions: { sess: HlsSession; bytes: number }[] = [];
+    let total = 0;
+    for (const sess of this.hls.values()) {
+      if (!sess.child || sess.disposal) continue;
+      let bytes = 0;
+      try {
+        for (const name of fs.readdirSync(sess.dir)) {
+          bytes += fs.statSync(path.join(sess.dir, name), { throwIfNoEntry: false })?.size ?? 0;
+        }
+      } catch {
+        // The conversion directory can be removed while stopping.
+        continue;
+      }
+      total += bytes;
+      sessions.push({ sess, bytes });
+    }
+    const limit = this.store.config.maxHlsCacheBytes;
+    if (total <= limit) return;
+    // Free the most space per cancelled stream. Count unfinished segment files too.
+    sessions.sort((a, b) => b.bytes - a.bytes);
+    for (const { sess, bytes } of sessions) {
+      sess.cacheFull = true;
+      void this.disposeHlsFiles(sess);
+      total -= bytes;
+      if (total <= limit) break;
+    }
+  }
+
+  private disposeHlsFiles(sess: HlsSession): Promise<void> {
+    return sess.disposal ??= (async () => {
+      const child = sess.child;
+      if (!child) return;
+      if (!sess.done) {
+        await new Promise<void>((resolve) => {
+          child.once('close', () => resolve());
+          if (child.exitCode === null && !child.killed) child.kill('SIGKILL');
+        });
+      }
+      try {
+        await fs.promises.rm(sess.dir, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        console.error('[transcode] Could not remove temporary HLS files.');
+      }
+    })();
   }
 
   /** Serve a file of an HLS conversion: its playlist, init segment or a media segment. */
   async hlsFile(req: IncomingMessage, res: ServerResponse, id: string, file: string) {
     const sess = this.hls.get(id);
     if (!sess || !/^(index\.m3u8|init\.mp4|seg\d{5}\.m4s)$/.test(file)) throw new HttpError(404, 'That stream has ended.');
+    if (sess.cacheFull) throw new HttpError(507, HLS_CACHE_FULL);
     sess.lastUsed = Date.now();
     const p = path.join(sess.dir, file);
     if (file !== 'index.m3u8') return sendFile(req, res, p, { type: 'video/mp4', cache: 'private, max-age=3600' });
+
+    const headers = { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' };
+    if (req.method === 'HEAD') {
+      res.writeHead(200, headers);
+      res.end();
+      return;
+    }
+    const starting = !sess.child;
+    if (starting) this.startHls(sess);
 
     // The first segment takes a moment to appear. Hold the first request until there is something to play.
     const deadline = Date.now() + HLS_FIRST_SEGMENT_MS;
@@ -342,27 +408,26 @@ export class MediaService {
       try {
         text = fs.readFileSync(p, 'utf8');
       } catch {}
-      if (text.includes('#EXTINF') || sess.done || Date.now() > deadline || res.destroyed) break;
+      if (text.includes('#EXTINF') || !this.hls.has(id) || sess.cacheFull || sess.done || Date.now() > deadline || res.destroyed) break;
       await new Promise((r) => setTimeout(r, 200));
     }
     if (!this.hls.has(id)) throw new HttpError(404, 'That stream has ended.');
+    if (starting) this.enforceHlsBudget();
+    if (sess.cacheFull) throw new HttpError(507, HLS_CACHE_FULL);
     if (!text.includes('#EXTINF')) {
       throw new HttpError(500, sess.error ? 'The server could not convert this video. Check the server log for ffmpeg errors.' : 'The conversion is taking too long to start.');
     }
     // Until it is finished the playlist has no end, and Safari would treat it as live and join near the end.
     text = text.replace('#EXTM3U\n', '#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n');
-    res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
-    res.end(req.method === 'HEAD' ? undefined : text);
+    res.writeHead(200, headers);
+    res.end(text);
   }
 
-  stopHls(id: string): boolean {
+  async stopHls(id: string) {
     const sess = this.hls.get(id);
-    if (!sess) return false;
+    if (!sess) return;
     this.hls.delete(id);
-    if (sess.child.exitCode === null && !sess.child.killed) sess.child.kill('SIGKILL');
-    this.transcodes.delete(sess.child);
-    fs.rm(sess.dir, { recursive: true, force: true }, () => {});
-    return true;
+    await this.disposeHlsFiles(sess);
   }
 
   async subtitle(req: IncomingMessage, res: ServerResponse, item: ItemRow, key: string) {
@@ -444,10 +509,12 @@ export class MediaService {
     return true;
   }
 
-  stopAll() {
+  async stopAll() {
     clearInterval(this.hlsReaper);
-    for (const id of [...this.hls.keys()]) this.stopHls(id);
-    for (const c of this.transcodes) c.kill('SIGKILL');
+    clearInterval(this.hlsBudgetCheck);
+    const hlsChildren = new Set([...this.hls.values()].map((sess) => sess.child));
+    for (const c of this.transcodes) if (!hlsChildren.has(c)) c.kill('SIGKILL');
+    await Promise.all([...this.hls.keys()].map((id) => this.stopHls(id)));
   }
 }
 

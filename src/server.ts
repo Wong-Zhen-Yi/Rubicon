@@ -133,9 +133,10 @@ export async function startServer(opts: StartOptions = {}) {
 
   const close = async () => {
     clearInterval(scanTimer);
-    media.stopAll();
+    const stopping = media.stopAll();
     server.closeAllConnections();
     await new Promise<void>((r) => server.close(() => r()));
+    await stopping;
     db.close();
   };
   return { server, port: actualPort, store, db, scanner, close };

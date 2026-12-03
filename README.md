@@ -121,6 +121,7 @@ If you used the app when it was called Open Video Stream, Rubicon moves the old 
 | `hwAccel` | `none` | `none`, `nvenc`, `qsv`, `vaapi`, `amf` or `videotoolbox`. |
 | `vaapiDevice` | `/dev/dri/renderD128` | VAAPI render node (Linux). |
 | `maxTranscodes` | `4` | Most streams converting at once. |
+| `maxHlsCacheBytes` | `4294967296` (4 GiB) | Temporary HLS cache budget. Rubicon checks it periodically and stops the largest conversions when the cache exceeds it. |
 | `scanIntervalMinutes` | `60` | Automatic rescan interval. `0` turns it off. |
 | `trustLocal` | `true` | Trust browsers on this computer without pairing. Set to `false` if a reverse proxy on this computer forwards outside requests to the server, or everyone coming through it would be trusted. |
 
@@ -188,7 +189,7 @@ Converted video is sent as it's produced. Seeking within what has arrived is ins
 
 ```sh
 npm run dev     # restarts on file changes
-npm test        # unit tests, plus an end-to-end test that uses ffmpeg
+npm test        # unit tests, plus integration tests that use ffmpeg and Chrome when available
 ```
 
 Node runs the TypeScript in `src/` directly (type stripping), so there is no build step. The web client in `web/` is plain JavaScript modules with no framework or bundler.

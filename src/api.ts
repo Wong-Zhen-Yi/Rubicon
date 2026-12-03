@@ -440,8 +440,8 @@ export function registerRoutes(r: Router, d: Deps) {
   r.get('/api/items/:id/plan', (ctx) => media.plan(media.item(intParam(ctx, 'id')), ctx.query));
   r.get('/api/items/:id/transcode', (ctx) => media.transcode(ctx.req, ctx.res, media.item(intParam(ctx, 'id')), ctx.query));
   r.get('/api/hls/:sid/:file', (ctx) => media.hlsFile(ctx.req, ctx.res, ctx.params.sid, ctx.params.file));
-  r.delete('/api/hls/:sid', (ctx) => {
-    media.stopHls(ctx.params.sid);
+  r.delete('/api/hls/:sid', async (ctx) => {
+    await media.stopHls(ctx.params.sid);
     return { ok: true };
   });
   r.get('/api/items/:id/subtitles/:key', (ctx) => {
@@ -507,7 +507,7 @@ export function registerRoutes(r: Router, d: Deps) {
 
   r.put('/api/settings', async (ctx) => {
     const body = await ctx.body();
-    const allowed: (keyof Config)[] = ['ffmpegPath', 'ffprobePath', 'hwAccel', 'vaapiDevice', 'maxTranscodes', 'scanIntervalMinutes'];
+    const allowed: (keyof Config)[] = ['ffmpegPath', 'ffprobePath', 'hwAccel', 'vaapiDevice', 'maxTranscodes', 'maxHlsCacheBytes', 'scanIntervalMinutes'];
     const patch: Partial<Config> = {};
     for (const k of allowed) if (k in body) (patch as any)[k] = body[k];
     // A paired device that could pick the ffmpeg program could run anything on this computer, and its cookie

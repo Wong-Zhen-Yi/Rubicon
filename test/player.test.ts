@@ -1,0 +1,151 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { once } from 'node:events';
+
+const chrome = [process.env.RUBICON_TEST_CHROME, 'google-chrome', 'chromium']
+  .find((bin) => bin && spawnSync(bin, ['--version'], { timeout: 3000 }).status === 0);
+
+async function runPlayer(script: string) {
+  const profile = await mkdtemp(path.join(os.tmpdir(), 'rubicon-player-test-'));
+  let complete!: (error: string) => void;
+  const result = new Promise<string>((resolve) => { complete = resolve; });
+  const server = http.createServer(async (req, res) => {
+    if (req.url?.startsWith('/result')) {
+      complete(new URL(req.url, 'http://localhost').searchParams.get('error') ?? '');
+      res.end();
+    } else if (req.url?.startsWith('/api/hls/')) {
+      // Keep native media requests pending. These tests exercise player controls and API calls.
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      res.flushHeaders();
+    } else if (/^\/[a-z]+\.js$/.test(req.url ?? '')) {
+      try {
+        const js = await readFile(new URL('../web' + req.url, import.meta.url));
+        res.writeHead(200, { 'Content-Type': 'text/javascript' }).end(js);
+      } catch {
+        res.writeHead(404).end();
+      }
+    } else {
+      res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><div id="app"></div>
+        <script type="module">
+          const network = window.fetch.bind(window);
+          const json = (value) => new Response(JSON.stringify(value));
+          const playlist = (id) => ({
+            mode: 'transcode', start: 0, url: '/api/hls/' + id + '/index.m3u8',
+          });
+          const until = async (predicate) => {
+            for (let i = 0; i < 200; i++) {
+              if (predicate()) return;
+              await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            throw new Error('Timed out waiting for player behavior');
+          };
+          Object.defineProperty(navigator, 'vendor', { value: 'Apple Computer, Inc.' });
+          HTMLMediaElement.prototype.canPlayType = () => 'probably';
+          HTMLMediaElement.prototype.load = () => {};
+          HTMLMediaElement.prototype.pause = () => {};
+          HTMLMediaElement.prototype.play = async () => {};
+          const respond = (api) => {
+            window.fetch = async (url, options) => {
+              if (url === '/api/me') return new Promise(() => {});
+              if (url === '/api/items/1') return json({
+                id: 1, title: 'Test Movie', duration: 120, media: { audio: [], subtitles: [] },
+              });
+              if (url.startsWith('/api/')) return api(url, options);
+              return network(url, options);
+            };
+          };
+          const mount = async () => {
+            const { playerView } = await import('/player.js');
+            const view = await playerView({ params: [1], query: new URLSearchParams() });
+            document.body.append(view.el);
+            return view;
+          };
+          try {
+            ${script}
+            await network('/result');
+          } catch (error) {
+            await network('/result?error=' + encodeURIComponent(error.stack));
+          }
+        </script>`);
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address() as { port: number };
+  const browser = spawn(chrome!, [
+    '--headless', '--no-sandbox', '--no-first-run', '--disable-background-networking',
+    '--user-data-dir=' + profile, 'http://127.0.0.1:' + address.port,
+  ], { stdio: 'ignore' });
+  const closed = once(browser, 'close');
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const error = await Promise.race([
+      result,
+      closed.then(([code]) => 'Chrome exited before reporting the result (' + code + ')'),
+      new Promise<string>((resolve) => { timer = setTimeout(() => resolve('Player test timed out'), 12000); }),
+    ]);
+    assert.equal(error, '');
+  } finally {
+    clearTimeout(timer);
+    browser.kill();
+    await closed;
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
+test('seeking releases the current HLS conversion before requesting its replacement', { skip: !chrome }, async () => {
+  await runPlayer(`
+    let plans = 0;
+    let release;
+    let slotAvailable = false;
+    respond(async (url, options) => {
+      if (options.method === 'DELETE') {
+        await new Promise((resolve) => { release = resolve; });
+        slotAvailable = true;
+        return json({});
+      }
+      if (url.includes('/plan?')) {
+        if (++plans === 1) return json(playlist('first'));
+        if (slotAvailable) return json(playlist('replacement'));
+        return new Response('{}', { status: 503 });
+      }
+      return json({});
+    });
+    const view = await mount();
+    const video = view.el.querySelector('video');
+    await until(() => video.src.endsWith('/first/index.m3u8'));
+    view.el.querySelector('[aria-label="Forward 30 seconds"]').click();
+    await until(() => release || plans === 2);
+    if (plans === 2) throw new Error('The replacement was requested before deletion finished');
+    release();
+    await until(() => video.src.endsWith('/replacement/index.m3u8'));
+    view.cleanup();
+  `);
+});
+
+test('leaving during planning releases the HLS session when its response arrives', { skip: !chrome }, async () => {
+  await runPlayer(`
+    let finishPlan;
+    let released = false;
+    respond(async (url, options) => {
+      if (url.includes('/plan?')) {
+        return new Promise((resolve) => { finishPlan = () => resolve(json(playlist('unused'))); });
+      }
+      if (options.method === 'DELETE' && url === '/api/hls/unused') released = true;
+      return json({});
+    });
+    const view = await mount();
+    await until(() => finishPlan);
+    view.cleanup();
+    finishPlan();
+    await until(() => released);
+    if (view.el.querySelector('video').hasAttribute('src')) throw new Error('An unused playlist was attached');
+  `);
+});

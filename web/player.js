@@ -57,6 +57,7 @@ export async function playerView({ params, query }) {
     format: caps.hls ? 'hls' : caps.webm && !canPlayConvertedMp4 ? 'webm' : 'mp4',
   };
   let plan = null;
+  let stoppingHls = null;
   let offset = 0;
   let subCues = [];
   let subKey = null;
@@ -160,11 +161,24 @@ export async function playerView({ params, query }) {
     if (opts.audio !== null) q.set('audio', String(opts.audio));
     if (opts.burn) q.set('burn', opts.burn);
     if (opts.force) q.set('forceTranscode', '1');
-    const prev = plan;
     try {
+      if (isHls(plan)) {
+        // Release the slot before requesting another conversion. Rapid seeks share the pending deletion.
+        if (!stoppingHls) {
+          video.removeAttribute('src');
+          video.load();
+          stoppingHls = stopHls(plan);
+        }
+        await stoppingHls;
+        if (destroyed || id !== loadId) return;
+      }
       const next = await api(`/api/items/${it.id}/plan?${q}`);
-      if (destroyed || id !== loadId) return;
+      if (destroyed || id !== loadId) {
+        stopHls(next);
+        return;
+      }
       plan = next;
+      stoppingHls = null;
     } catch (err) {
       if (destroyed || id !== loadId) return;
       planning = false;
@@ -172,7 +186,6 @@ export async function playerView({ params, query }) {
       return fail(err.message);
     }
     planning = false;
-    stopHls(prev);
     offset = plan.start;
     modeLabel.textContent = describeMode(plan);
     // Drop the old stream first so the server can stop its conversion.
@@ -185,10 +198,14 @@ export async function playerView({ params, query }) {
     video.play().catch(() => {});
   }
 
+  function isHls(p) {
+    return p?.url.startsWith('/api/hls/');
+  }
+
   /** An HLS conversion runs in its own folder on the server until it is told to stop. */
   function stopHls(p) {
-    if (p?.url.startsWith('/api/hls/')) {
-      api(p.url.replace(/\/index\.m3u8$/, ''), { method: 'DELETE', keepalive: true }).catch(() => {});
+    if (isHls(p)) {
+      return api(p.url.replace(/\/index\.m3u8$/, ''), { method: 'DELETE', keepalive: true }).catch(() => {});
     }
   }
 
@@ -739,7 +756,7 @@ export async function playerView({ params, query }) {
     video.pause();
     video.removeAttribute('src');
     video.load();
-    stopHls(plan);
+    if (!stoppingHls) stopHls(plan);
   };
   return { el: root, cleanup, title: it.title };
 }

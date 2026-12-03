@@ -223,6 +223,66 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     assert.deepEqual(probe.stdout.trim().split(/\r?\n/), ['vp8', 'opus']);
   });
 
+  await t.test('the progressive endpoint rejects HLS for GET and HEAD', async () => {
+    for (const method of ['GET', 'HEAD']) {
+      const res = await call(`/api/items/${ep1}/transcode?format=hls`, { method, cookie: deviceCookie });
+      assert.equal(res.status, 400, method);
+      await res.arrayBuffer();
+    }
+  });
+
+  await t.test('unused HLS plans leave the only conversion slot available', async () => {
+    const settings = await call('/api/settings', { method: 'PUT', cookie: deviceCookie, body: { maxTranscodes: 1 } });
+    assert.equal((await settings.json()).config.maxTranscodes, 1);
+    const endpoint = `/api/items/${ep1}/plan?format=hls&forceTranscode=1`;
+    const unused = await call(endpoint, { cookie: deviceCookie });
+    assert.equal(unused.status, 200);
+    const abandoned = await unused.json();
+    try {
+      const head = await call(abandoned.url, { method: 'HEAD', cookie: deviceCookie });
+      assert.equal(head.status, 200);
+      const init = await call(abandoned.url.replace('index.m3u8', 'init.mp4'), { cookie: deviceCookie });
+      assert.equal(init.status, 404, 'planning and probing a playlist do not generate segments');
+      await init.arrayBuffer();
+      const replacement = await call(endpoint + '&start=2', { cookie: deviceCookie });
+      assert.equal(replacement.status, 200);
+      const plan = await replacement.json();
+      try {
+        const playlist = await call(plan.url, { cookie: deviceCookie });
+        assert.equal(playlist.status, 200);
+        assert.match(await playlist.text(), /#EXTINF/);
+      } finally {
+        await (await call(plan.url.replace('/index.m3u8', ''), { method: 'DELETE', cookie: deviceCookie })).arrayBuffer();
+      }
+    } finally {
+      await (await call(abandoned.url.replace('/index.m3u8', ''), { method: 'DELETE', cookie: deviceCookie })).arrayBuffer();
+      await (await call('/api/settings', { method: 'PUT', cookie: deviceCookie, body: { maxTranscodes: 4 } })).arrayBuffer();
+    }
+  });
+
+  await t.test('HLS stops serving conversions that exceed the cache budget', async () => {
+    const settings = await call('/api/settings', {
+      method: 'PUT', cookie: deviceCookie, body: { maxHlsCacheBytes: 1024 },
+    });
+    assert.equal((await settings.json()).config.maxHlsCacheBytes, 1024);
+    const response = await call(`/api/items/${ep1}/plan?format=hls`, { cookie: deviceCookie });
+    assert.equal(response.status, 200);
+    const plan = await response.json();
+    try {
+      const playlist = await call(plan.url, { cookie: deviceCookie });
+      assert.equal(playlist.status, 507);
+      assert.match((await playlist.json()).error, /cache/i);
+      const segment = await call(plan.url.replace('index.m3u8', 'seg00000.m4s'), { cookie: deviceCookie });
+      assert.equal(segment.status, 507);
+      await segment.arrayBuffer();
+    } finally {
+      await (await call(plan.url.replace('/index.m3u8', ''), { method: 'DELETE', cookie: deviceCookie })).arrayBuffer();
+      await (await call('/api/settings', {
+        method: 'PUT', cookie: deviceCookie, body: { maxHlsCacheBytes: 4 * 1024 ** 3 },
+      })).arrayBuffer();
+    }
+  });
+
   await t.test('Apple browsers get conversions as HLS, which they can play without byte ranges', async () => {
     const caps = 'format=hls&vc=h264,hevc&ac=aac,mp3&containers=mp4';
     // A file the browser plays as it is still plays directly.
