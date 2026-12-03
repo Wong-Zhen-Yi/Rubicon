@@ -84,12 +84,13 @@ export class FFmpeg {
     const first = async (bin: string) => {
       try {
         const r = await run(bin, ['-hide_banner', '-version'], { timeoutMs: 10000 });
-        return r.stdout.toString().split('\n')[0]?.trim() || null;
+        return r.code === 0 ? r.stdout.toString().split('\n')[0]?.trim() || null : null;
       } catch {
         return null;
       }
     };
-    return { ffmpeg: await first(this.ffmpeg), ffprobe: await first(this.ffprobe) };
+    const [ffmpeg, ffprobe] = await Promise.all([first(this.ffmpeg), first(this.ffprobe)]);
+    return { ffmpeg, ffprobe };
   }
 
   async probe(file: string): Promise<ProbeResult> {

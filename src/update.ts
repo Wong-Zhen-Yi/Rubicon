@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
@@ -45,4 +47,15 @@ export async function updateCheckout(root: string): Promise<'updated' | 'skipped
     // Do not log Git output, which can mention local file paths.
     return 'unavailable';
   }
+}
+
+export async function updateOnStartup(): Promise<void> {
+  if (process.env.RUBICON_AUTO_UPDATE === '0' || process.argv.includes('--no-update')) return;
+  const result = await updateCheckout(fileURLToPath(new URL('..', import.meta.url)));
+  if (result === 'updated') console.log('Rubicon updated to the latest commit.');
+  if (result === 'unavailable') console.warn('Rubicon could not update. Starting with the installed files.');
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await updateOnStartup();
 }

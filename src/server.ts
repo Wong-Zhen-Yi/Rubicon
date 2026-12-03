@@ -109,21 +109,22 @@ export async function startServer(opts: StartOptions = {}) {
     }
   });
 
+  const versions = await ff.version();
+  if (!versions.ffmpeg || !versions.ffprobe) {
+    const missing = [!versions.ffmpeg && 'ffmpeg', !versions.ffprobe && 'ffprobe'].filter(Boolean).join(', ');
+    log(`  WARNING: Could not run ${missing}.`);
+    log(`  Install ffmpeg, put it on PATH or in the bin folder, or set ffmpegPath/ffprobePath in ${store.file}.`);
+  }
+
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => resolve());
   });
   const actualPort = (server.address() as { port: number }).port;
 
-  const versions = await ff.version();
   log(`Rubicon is running.`);
   log(`  Data folder: ${store.dataDir}`);
-  if (!versions.ffmpeg || !versions.ffprobe) {
-    log(`  WARNING: ffmpeg/ffprobe not found (tried "${ff.ffmpeg}" and "${ff.ffprobe}").`);
-    log(`  Install ffmpeg, put it on PATH or in the bin folder, or set ffmpegPath/ffprobePath in ${store.file}.`);
-  } else {
-    log(`  ${versions.ffmpeg}`);
-  }
+  if (versions.ffmpeg && versions.ffprobe) log(`  ${versions.ffmpeg}`);
   for (const addr of listenAddresses(host)) log(`  Open http://${addr}:${actualPort}`);
 
   scheduleScans();

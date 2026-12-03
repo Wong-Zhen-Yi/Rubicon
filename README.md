@@ -33,8 +33,12 @@ To run the server in a console window instead, double-click `start.cmd`.
 ```sh
 sudo apt install ffmpeg        # or dnf/pacman/etc.
 # Node 24+: use your distro, nodesource, or nvm
-./start.sh
+mkdir -p ~/.local/bin
+ln -s "$PWD/start.sh" ~/.local/bin/rubicon  # run once from the checkout
+rubicon
 ```
+
+Add `~/.local/bin` to your `PATH` if needed. You can also launch with `./start.sh` from the checkout.
 
 Then open <http://localhost:8420>, or `http://<server-ip>:8420` from another device.
 
@@ -43,6 +47,8 @@ On the computer running the server there's nothing to set up: open the page and 
 ## Automatic updates
 
 On each server start, Rubicon checks GitHub and applies new commits before it starts serving. Install with `git clone https://github.com/Wong-Zhen-Yi/Rubicon.git` to get updates. The checkout must be on `master`, track the official `origin/master`, and have no changes to tracked files. Rubicon only fast-forwards, so local commits and edits are preserved. If GitHub is unreachable, Rubicon starts with the installed files.
+
+The `rubicon` command checks Node.js, applies any available update, then starts a fresh server process. The server checks `ffmpeg` and `ffprobe` before it starts listening. Use `rubicon --no-update` to skip the update check for one launch.
 
 For a server that runs continuously, restart it to check for updates. If Rubicon runs as a service, its service user needs write access to the checkout. Set `RUBICON_AUTO_UPDATE=0` in the server's environment to turn off the check. `npm run dev` also skips it.
 

@@ -11,10 +11,8 @@ export async function startServer(opts: StartOptions = {}) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.env.RUBICON_AUTO_UPDATE !== '0' && !process.argv.includes('--no-update')) {
-    const { updateCheckout } = await import('./update.ts');
-    const result = await updateCheckout(fileURLToPath(new URL('..', import.meta.url)));
-    if (result === 'updated') console.log('Rubicon updated to the latest commit.');
-    if (result === 'unavailable') console.warn('Rubicon could not update. Starting with the installed files.');
+    const { updateOnStartup } = await import('./update.ts');
+    await updateOnStartup();
   }
 
   // Load server code only after the checkout is up to date.

@@ -62,6 +62,34 @@ test('loads updated server code on the same launch and honors the opt-out', (t) 
   assert.equal(git(local, 'rev-parse', 'HEAD'), latest);
 });
 
+test('terminal launcher runs the updated entry point through a PATH symlink', { skip: process.platform === 'win32' }, (t) => {
+  const { upstream, local } = checkout(t);
+  fs.mkdirSync(path.join(upstream, 'src'));
+  for (const file of ['package.json', 'start.sh', 'src/update.ts']) {
+    fs.copyFileSync(new URL(`../${file}`, import.meta.url), path.join(upstream, file));
+    git(upstream, 'add', '--', file);
+  }
+  fs.chmodSync(path.join(upstream, 'start.sh'), 0o755);
+  git(upstream, 'add', '--', 'start.sh');
+  const installed = commitFile(upstream, 'src/main.ts', 'console.log("installed main");');
+  git(local, 'pull', '-q', '--ff-only');
+  const latest = commitFile(upstream, 'src/main.ts', 'console.log("updated main");');
+
+  const cwd = path.dirname(local);
+  const launcher = path.join(cwd, 'rubicon');
+  fs.symlinkSync(path.join(path.basename(local), 'start.sh'), launcher);
+  const launch = (...args: string[]) => execFileSync('rubicon', args, {
+    cwd, encoding: 'utf8', timeout: 15_000,
+    env: { ...process.env, PATH: [cwd, path.dirname(process.execPath), process.env.PATH].join(path.delimiter), RUBICON_AUTO_UPDATE: '1' },
+  });
+
+  assert.match(launch('--no-update'), /installed main/);
+  assert.equal(git(local, 'rev-parse', 'HEAD'), installed);
+  assert.match(launch(), /Rubicon updated[^\n]*\nupdated main/);
+  assert.equal(git(local, 'rev-parse', 'HEAD'), latest);
+  assert.equal(launch().trim(), 'updated main');
+});
+
 test('updates a clean checkout to the latest official commit only once', async (t) => {
   const { local, latest } = checkout(t);
   assert.equal(await updateCheckout(local), 'updated');
