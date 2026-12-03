@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ConfigStore } from './config.ts';
 import type { ItemRow } from './db.ts';
-import { BITMAP_SUB_CODECS, TEXT_SUB_CODECS, buildTranscodeArgs, type FFmpeg, type ProbeStream } from './ffmpeg.ts';
+import { BITMAP_SUB_CODECS, TEXT_SUB_CODECS, buildTranscodeArgs, type FFmpeg, type ProbeStream, type TranscodeRequest } from './ffmpeg.ts';
 import { HttpError, sendFile } from './http.ts';
 
 export interface AudioTrack {
@@ -112,6 +112,8 @@ const POSTER_WIDTH = 600;
 const POSTER_KEEP_BYTES = 150 * 1024;
 
 const DIRECT_TYPES: Record<string, string> = { mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/mp4', webm: 'video/webm' };
+const WEBM_VIDEO = new Set(['vp8', 'vp9', 'av1']);
+const WEBM_AUDIO = new Set(['opus', 'vorbis']);
 
 const BITRATE_BY_HEIGHT: [number, number][] = [
   [2160, 20000], [1440, 12000], [1080, 8000], [720, 4000], [480, 1800], [360, 1000], [0, 700],
@@ -152,7 +154,8 @@ export class MediaService {
 
   /**
    * Decide how a client should play an item. The client describes what it can decode:
-   *   vc / ac       codecs it plays inside MP4 (e.g. "h264,hevc" / "aac,mp3,opus")
+   *   format        conversion output, MP4 by default
+   *   vc / ac       codecs it plays (e.g. "h264,hevc" / "aac,mp3,opus")
    *   containers    containers it plays directly (e.g. "mp4,webm")
    *   audio / burn  chosen audio stream index / picture subtitle to burn in
    *   maxHeight, start, forceTranscode
@@ -167,6 +170,7 @@ export class MediaService {
     const audioCodecs = list('ac', 'aac,mp3');
     const containers = list('containers', '');
     const force = q.get('forceTranscode') === '1';
+    const format: TranscodeRequest['format'] = q.get('format') === 'webm' ? 'webm' : 'mp4';
 
     const defaultAudio = info.audio.find((a) => a.default) ?? info.audio[0];
     const audioIdx = q.get('audio') ? Number(q.get('audio')) : null;
@@ -187,16 +191,16 @@ export class MediaService {
     const container = item.container ?? '';
     const directContainer =
       (['mp4', 'm4v', 'mov'].includes(container) && containers.has('mp4')) ||
-      (container === 'webm' && containers.has('webm') && ['vp8', 'vp9', 'av1'].includes(v.codec ?? ''));
+      (container === 'webm' && containers.has('webm') && WEBM_VIDEO.has(v.codec ?? ''));
     const directAudio = !audio || audio.index === info.audio[0]?.index;
     const direct = !force && !burn && directContainer && videoOk && audioOk && directAudio;
 
-    const copyVideo = !force && !burn && videoOk;
-    const copyAudio = audioOk;
+    const copyVideo = !force && !burn && videoOk && (format === 'mp4' || WEBM_VIDEO.has(v.codec ?? ''));
+    const copyAudio = audioOk && (format === 'mp4' || !audio || WEBM_AUDIO.has(audio.codec ?? ''));
     const target = Math.min(maxHeight, v.height ?? maxHeight);
     const videoKbps = BITRATE_BY_HEIGHT.find(([h]) => target >= h)![1];
     return {
-      direct, start, copyVideo, copyAudio, maxHeight, videoKbps,
+      direct, format, start, copyVideo, copyAudio, maxHeight, videoKbps,
       audioStream: audio?.index ?? null,
       burnSubtitle: burn ? Number(burn.key.slice(1)) : null,
       hevcTag: copyVideo && v.codec === 'hevc',
@@ -226,7 +230,7 @@ export class MediaService {
     const d = this.decide(item, q);
     const { copyVideo, copyAudio } = d;
     const headers = {
-      'Content-Type': 'video/mp4',
+      'Content-Type': `video/${d.format}`,
       'Cache-Control': 'no-store',
       'X-Transcode-Video': copyVideo ? 'copy' : 'encode',
       'X-Transcode-Audio': copyAudio ? 'copy' : 'encode',

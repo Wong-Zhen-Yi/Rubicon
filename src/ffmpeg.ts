@@ -185,6 +185,7 @@ export const BITMAP_SUB_CODECS = new Set(['hdmv_pgs_subtitle', 'dvd_subtitle', '
 
 export interface TranscodeRequest {
   input: string;
+  format: 'mp4' | 'webm';
   start: number;
   /** Absolute ffprobe stream index of the audio track, or null for none/default. */
   audioStream: number | null;
@@ -199,13 +200,12 @@ export interface TranscodeRequest {
 }
 
 /**
- * ffmpeg arguments that write fragmented MP4 to stdout. Fragmented MP4 needs no seekable output,
- * so the browser can start playing as soon as the first fragment arrives.
+ * Write fragmented MP4 or live WebM to stdout so playback can start during conversion.
  */
 export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[] {
   const args = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
   const encodeVideo = !req.copyVideo;
-  const hw = encodeVideo ? cfg.hwAccel : 'none';
+  const hw = encodeVideo && req.format === 'mp4' ? cfg.hwAccel : 'none';
 
   if (hw === 'vaapi') args.push('-vaapi_device', cfg.vaapiDevice);
   if (req.start > 0) args.push('-ss', req.start.toFixed(3));
@@ -227,6 +227,8 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
   if (req.copyVideo) {
     args.push('-c:v', 'copy');
     if (req.hevcTag) args.push('-tag:v', 'hvc1');
+  } else if (req.format === 'webm') {
+    args.push('-c:v', 'libvpx', '-deadline', 'realtime', '-cpu-used', '5', '-b:v', `${req.videoKbps}k`, '-g', '48');
   } else {
     const kbps = req.videoKbps;
     const rate = ['-b:v', `${kbps}k`, '-maxrate', `${Math.round(kbps * 1.5)}k`, '-bufsize', `${kbps * 2}k`];
@@ -254,13 +256,15 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
   }
 
   if (req.copyAudio) args.push('-c:a', 'copy');
+  else if (req.format === 'webm') args.push('-c:a', 'libopus', '-b:a', '128k', '-ac', '2');
   else args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2');
 
   args.push(
     '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
     '-avoid_negative_ts', 'make_zero',
-    '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
-    '-f', 'mp4', 'pipe:1',
   );
+  if (req.format === 'webm') args.push('-live', '1', '-cluster_time_limit', '1000');
+  else args.push('-movflags', 'frag_keyframe+empty_moov+default_base_moof');
+  args.push('-f', req.format, 'pipe:1');
   return args;
 }

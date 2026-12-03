@@ -22,14 +22,19 @@ function capabilities() {
   const vc = [['h264', 'avc1.640028'], ['hevc', 'hvc1.1.6.L120.90'], ['vp9', 'vp09.00.40.08'], ['av1', 'av01.0.08M.08']]
     .filter(([, c]) => can(`video/mp4; codecs="${c}"`))
     .map(([n]) => n);
-  if (!vc.includes('h264')) vc.unshift('h264');
   const ac = [['aac', 'mp4a.40.2'], ['mp3', 'mp4a.6B'], ['opus', 'opus'], ['flac', 'flac'], ['ac3', 'ac-3'], ['eac3', 'ec-3']]
     .filter(([, c]) => can(`audio/mp4; codecs="${c}"`))
     .map(([n]) => n);
-  if (!ac.includes('aac')) ac.unshift('aac');
   const containers = ['mp4'];
   if (can('video/webm; codecs="vp9, opus"')) containers.push('webm');
-  return { vc, ac, containers };
+  const webm = can('video/webm; codecs="vp8, opus"') ? {
+    vc: [['vp8', 'vp8'], ['vp9', 'vp9'], ['av1', 'av01.0.08M.08']]
+      .filter(([, c]) => can(`video/webm; codecs="${c}"`))
+      .map(([n]) => n),
+    ac: ['opus', 'vorbis'].filter((c) => can(`audio/webm; codecs="${c}"`)),
+    containers: ['webm'],
+  } : null;
+  return { mp4: { vc, ac, containers }, webm };
 }
 
 export async function playerView({ params, query }) {
@@ -38,6 +43,7 @@ export async function playerView({ params, query }) {
   const duration = it.duration || 0;
   const audioTracks = it.media.audio;
   const subTracks = it.media.subtitles;
+  const canPlayConvertedMp4 = caps.mp4.vc.includes('h264') && (!audioTracks.length || caps.mp4.ac.includes('aac'));
 
   const opts = {
     audio: pickAudio(audioTracks),
@@ -45,6 +51,7 @@ export async function playerView({ params, query }) {
     noDirect: false,
     force: false,
     burn: null,
+    format: caps.webm && !canPlayConvertedMp4 ? 'webm' : 'mp4',
   };
   let plan = null;
   let offset = 0;
@@ -138,10 +145,12 @@ export async function playerView({ params, query }) {
     pendingSeek = at;
     spinner.hidden = false;
     errorBox.hidden = true;
+    const { vc, ac, containers } = caps[opts.format];
     const q = new URLSearchParams({
-      vc: caps.vc.join(','),
-      ac: caps.ac.join(','),
-      containers: opts.noDirect ? '' : caps.containers.join(','),
+      format: opts.format,
+      vc: vc.join(','),
+      ac: ac.join(','),
+      containers: opts.noDirect ? '' : containers.join(','),
       maxHeight: String(opts.maxHeight || 4320),
       start: at.toFixed(2),
     });
@@ -271,7 +280,13 @@ export async function playerView({ params, query }) {
       opts.force = true;
       return load(at);
     }
-    fail('The browser could not decode the stream. Check the server log for ffmpeg errors, or set Conversion to Processor in Settings → Server.');
+    if (opts.format === 'mp4' && caps.webm) {
+      opts.format = 'webm';
+      return load(at);
+    }
+    fail(opts.format === 'webm'
+      ? 'The browser could not play the WebM stream. Check the server log for ffmpeg errors.'
+      : 'The browser could not decode the stream. Check the server log for ffmpeg errors, or set Conversion to Processor in Settings → Server.');
   });
   video.addEventListener('ended', () => {
     if (destroyed || planning || !errorBox.hidden) return;

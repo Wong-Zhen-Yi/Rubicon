@@ -201,6 +201,27 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     await encoded.arrayBuffer();
   });
 
+  await t.test('a browser without H.264 and AAC can stream WebM from a playback plan', async () => {
+    const caps = 'format=webm&vc=vp8,vp9&ac=opus&containers=webm&start=2';
+    const plan = await (await call(`/api/items/${movieId}/plan?${caps}`, { cookie: deviceCookie })).json();
+    assert.equal(plan.mode, 'transcode');
+    assert.equal(plan.start, 2);
+    assert.equal(plan.copyVideo, false);
+    assert.equal(plan.copyAudio, false);
+
+    const head = await call(plan.url, { method: 'HEAD', cookie: deviceCookie });
+    assert.equal(head.headers.get('content-type'), 'video/webm');
+    const res = await call(plan.url, { cookie: deviceCookie });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'video/webm');
+    const probe = spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', 'pipe:0'], {
+      input: Buffer.from(await res.arrayBuffer()),
+      encoding: 'utf8',
+    });
+    assert.equal(probe.status, 0, probe.stderr);
+    assert.deepEqual(probe.stdout.trim().split(/\r?\n/), ['vp8', 'opus']);
+  });
+
   await t.test('subtitles are served as WebVTT', async () => {
     const res = await call(`/api/items/${movieId}/subtitles/x0.vtt`, { cookie: deviceCookie });
     assert.equal(res.status, 200);
