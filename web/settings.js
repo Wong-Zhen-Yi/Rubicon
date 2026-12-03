@@ -271,15 +271,16 @@ async function devicesTab() {
   // Kept in this browser, not on the server: each device chooses for itself.
   const thisDevice = () => h('section', { style: { display: 'grid', gap: '8px' } },
     h('h2', 'On this device'),
-    h('label.check',
-      h('input', {
-        type: 'checkbox',
-        checked: store.get('splash', true),
-        onchange: (e) => store.set('splash', e.target.checked),
-      }),
-      'Show the privacy screen when Rubicon opens'),
-    h('p.muted.small', { style: { margin: 0 } }, 'Nothing from your library appears until you choose to go in, even in a tab the browser reopens on its own.'),
-    matchMedia('(hover: none) and (pointer: coarse)').matches ? homeShortcutHelp() : null,
+    matchMedia('(hover: none) and (pointer: coarse)').matches ? homeShortcutHelp() : [
+      h('label.check',
+        h('input', {
+          type: 'checkbox',
+          checked: store.get('splash', true),
+          onchange: (e) => store.set('splash', e.target.checked),
+        }),
+        'Show the privacy screen when Rubicon opens'),
+      h('p.muted.small', { style: { margin: 0 } }, 'Nothing from your library appears until you choose to go in, even in a tab the browser reopens on its own.'),
+    ],
   );
 
   const remove = async (d) => {

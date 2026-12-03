@@ -349,6 +349,7 @@ async function finishPairing(me) {
     h('button.btn.primary.large', { type: 'button', onclick: () => start(me) }, 'Open library'),
     homeShortcutHelp({ atHome: true }),
   )));
+  store.set('mobileSplashSeen', true);
   title.focus();
 }
 
@@ -392,7 +393,8 @@ async function boot() {
       throw err;
     });
     if (!me) return showPairScreen();
-    if (store.get('splash', true)) return showSplash(me);
+    const splashSeen = touchDevice.matches && store.get('mobileSplashSeen', false);
+    if (!splashSeen && store.get('splash', true)) return showSplash(me);
     await start(me);
   } catch (err) {
     fill(app, h('div.auth', h('div.auth-card', h('h1', 'Cannot reach the server'), h('p', err.message), h('button.btn', { onclick: boot }, 'Try again'))));
@@ -400,9 +402,8 @@ async function boot() {
 }
 
 /**
- * A plain screen in front of the library each time Rubicon opens, so a tab the browser restores or a window
- * opened in company shows nothing until the user chooses to go in. Nothing from the library is requested
- * before then: not the rail's library names, not artwork. Turned off per device in Settings → Devices.
+ * On touch devices the splash is shown once. On desktop it is a privacy screen
+ * controlled by Settings → Devices.
  */
 function showSplash(me) {
   document.title = 'Rubicon';
@@ -416,6 +417,7 @@ function showSplash(me) {
       ),
     ),
   );
+  if (touchDevice.matches) store.set('mobileSplashSeen', true);
   enter.focus();
 }
 
@@ -428,8 +430,8 @@ export function emptyState(title, text, ...actions) {
 
 const IMAGE_RETRY_MS = [2000, 6000, 15000];
 
-function art(src, label, { wide = false, progress = 0, watched = false, badge = null, playable = false, eager = false } = {}) {
-  const img = h('img', { alt: '', loading: eager ? 'eager' : 'lazy', decoding: 'async' });
+function art(src, label, { wide = false, progress = 0, watched = false, badge = null, playable = false, eager = false, deferImage } = {}) {
+  const img = h('img', { alt: '', loading: eager || deferImage ? 'eager' : 'lazy', decoding: 'async' });
   img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
   // The server makes a thumbnail the first time it is asked for one, which can take a while on a slow disk
   // with a page full of cards waiting, and a phone drops requests when it locks or switches apps. Try again
@@ -441,7 +443,8 @@ function art(src, label, { wide = false, progress = 0, watched = false, badge = 
       if (img.isConnected) img.src = `${src}${src.includes('?') ? '&' : '?'}retry=${tries}`;
     }, IMAGE_RETRY_MS[tries++]);
   });
-  img.src = src;
+  if (deferImage) deferImage(img, src);
+  else img.src = src;
   return h('div.art', { class: wide ? 'wide' : undefined },
     h('div.fallback', label),
     img,
@@ -452,18 +455,18 @@ function art(src, label, { wide = false, progress = 0, watched = false, badge = 
   );
 }
 
-export function movieCard(m) {
+export function movieCard(m, deferImage) {
   return h('a.card', { href: `#/item/${m.id}` },
-    art(m.image, m.title, { progress: m.duration ? m.position / m.duration : 0, watched: m.watched }),
+    art(m.image, m.title, { progress: m.duration ? m.position / m.duration : 0, watched: m.watched, deferImage }),
     h('div.card-title', m.title),
     h('div.card-meta', m.year ?? '\u00a0'),
   );
 }
 
-export function seriesCard(s) {
+export function seriesCard(s, deferImage) {
   const left = s.episodes - s.watched;
   return h('a.card', { href: `#/series/${s.id}` },
-    art(s.image, s.title, { watched: left === 0 && s.episodes > 0, badge: left > 0 && s.watched > 0 ? left : null }),
+    art(s.image, s.title, { watched: left === 0 && s.episodes > 0, badge: left > 0 && s.watched > 0 ? left : null, deferImage }),
     h('div.card-title', s.title),
     h('div.card-meta', [s.year, `${s.episodes} episode${s.episodes === 1 ? '' : 's'}`].filter(Boolean).join(', ')),
   );
@@ -596,7 +599,7 @@ async function homeView() {
   if (rest(data.continueWatching).length) el.append(shelf('Continue watching', null, rest(data.continueWatching).map((x) => frameCard(x)), true));
   if (rest(data.nextUp).length) el.append(shelf('Next up', null, rest(data.nextUp).map((x) => frameCard(x)), true));
   for (const r of data.recent) {
-    const cards = r.items ? r.items.map(movieCard) : r.series.map(seriesCard);
+    const cards = r.items ? r.items.map((item) => movieCard(item)) : r.series.map((series) => seriesCard(series));
     if (!cards.length) continue;
     el.append(shelf(`Recently added to ${r.library.name}`, `#/library/${r.library.id}?sort=added`, cards));
   }
@@ -696,15 +699,31 @@ async function libraryView({ params, query }) {
   const sortKey = `sort.${lib.id}`;
   const saved = store.get(sortKey, null);
   const wanted = ['sort', 'order', 'seed'].some((k) => query.has(k))
-    ? { sort: query.get('sort'), order: query.get('order') }
+    ? { sort: query.get('sort'), order: query.get('order'), seed: query.get('seed') }
     : saved && typeof saved === 'object' ? saved : {};
   let spec = sorts.find((s) => s.key === wanted.sort) ?? sorts[0];
   let dir = ['asc', 'desc'].includes(wanted.order) ? wanted.order : spec.dir;
-  const urlSeed = Number(query.get('seed'));
-  let seed = Number.isInteger(urlSeed) && urlSeed >= 0 && urlSeed < 2 ** 32 ? urlSeed : newSeed();
+  const savedSeed = wanted.seed == null || wanted.seed === '' ? NaN : Number(wanted.seed);
+  let seed = Number.isInteger(savedSeed) && savedSeed >= 0 && savedSeed < 2 ** 32 ? savedSeed : newSeed();
+
+  // Start requests as cards approach the viewport, including when a shuffle moves new cards into it.
+  const pendingImages = new WeakMap();
+  const artworkObserver = new IntersectionObserver((changes) => {
+    for (const { target, isIntersecting } of changes) {
+      if (!isIntersecting || !target.isConnected || !pendingImages.has(target)) continue;
+      artworkObserver.unobserve(target);
+      target.src = pendingImages.get(target);
+      pendingImages.delete(target);
+    }
+  }, { rootMargin: '300px 0px' });
+  const deferImage = (img, src) => {
+    pendingImages.set(img, src);
+    artworkObserver.observe(img);
+  };
 
   // Each card is built once. Sorting and filtering move the cards, so artwork already shown stays loaded.
-  const entries = (data.items ?? data.series).map((x, rank) => ({ x, rank, title: x.title.toLowerCase(), node: (isMovies ? movieCard : seriesCard)(x) }));
+  const card = isMovies ? movieCard : seriesCard;
+  const entries = (data.items ?? data.series).map((x, rank) => ({ x, rank, title: x.title.toLowerCase(), node: card(x, deferImage) }));
   let sorted = sortEntries(entries, spec, dir, seed);
 
   const grid = h('div.grid');
@@ -746,8 +765,7 @@ async function libraryView({ params, query }) {
     if (spec.shuffle) qs.set('seed', String(seed));
     else if (dir !== spec.dir) qs.set('order', dir);
     updateEntry({}, `#/library/${lib.id}${qs.toString() ? `?${qs}` : ''}`);
-    // And remember it for next time. A shuffle's seed isn't kept: a new visit gets a new shuffle.
-    store.set(sortKey, { sort: spec.key, order: dir });
+    store.set(sortKey, { sort: spec.key, order: dir, seed: spec.shuffle ? seed : undefined });
     announce(spec.shuffle
       ? `Shuffled, ${n} ${noun(n)}`
       : `Sorted by ${spec.label.toLowerCase()}, ${spec.orders[dir === spec.dir ? 0 : 1].toLowerCase()}, ${n} ${noun(n)}`);
@@ -775,7 +793,7 @@ async function libraryView({ params, query }) {
       ? grid
       : emptyState('This library is empty', lib.lastScanAt ? 'No videos were found in its folders.' : 'The first scan has not finished yet.', h('a.btn', { href: '#/settings/libraries' }, 'Check library folders')),
   );
-  return { el };
+  return { el, cleanup: () => artworkObserver.disconnect() };
 }
 
 // ---------- Series ----------
@@ -975,8 +993,8 @@ async function searchView({ query }) {
     const data = await api(`/api/search?q=${encodeURIComponent(term)}`);
     if (term !== input.value.trim()) return;
     const parts = [];
-    if (data.movies.length) parts.push(gridSection('Movies', data.movies.map(movieCard)));
-    if (data.series.length) parts.push(gridSection('Shows', data.series.map(seriesCard)));
+    if (data.movies.length) parts.push(gridSection('Movies', data.movies.map((item) => movieCard(item))));
+    if (data.series.length) parts.push(gridSection('Shows', data.series.map((series) => seriesCard(series))));
     if (data.episodes.length) parts.push(gridSection('Episodes', data.episodes.map((e) => frameCard(e, { play: false })), true));
     const total = data.movies.length + data.series.length + data.episodes.length;
     fill(results, ...(parts.length ? parts : [emptyState(`Nothing matches “${term}”`, 'Check the spelling, or try part of the title.')]));
