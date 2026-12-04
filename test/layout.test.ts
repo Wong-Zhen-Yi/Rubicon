@@ -11,8 +11,11 @@ import { once } from 'node:events';
 const chrome = [process.env.RUBICON_TEST_CHROME, 'google-chrome', 'chromium']
   .find((bin) => bin && spawnSync(bin, ['--version'], { timeout: 3000 }).status === 0);
 
-/** Runs `script` in a page that loads the app's stylesheet and the shell markup, inside a frame of the given size. */
-async function runLayout(script: string, width: number, height: number) {
+/**
+ * Runs `script` in a page that loads the app's stylesheet and a copy of the phone shell markup
+ * (keep it in step with ensureShell and renderRail in web/app.js), inside a frame of the given size.
+ */
+async function runInShellFixture(script: string, width: number, height: number) {
   const profile = await mkdtemp(path.join(os.tmpdir(), 'rubicon-layout-test-'));
   let complete!: (error: string) => void;
   const result = new Promise<string>((resolve) => { complete = resolve; });
@@ -74,7 +77,7 @@ async function runLayout(script: string, width: number, height: number) {
 }
 
 test('the phone nav bar keeps its height on pages shorter than the screen', { skip: !chrome }, async () => {
-  await runLayout(`
+  await runInShellFixture(`
     const rail = document.querySelector('.rail');
     const short = rail.getBoundingClientRect().height;
     const tall = document.createElement('div');
@@ -83,5 +86,5 @@ test('the phone nav bar keeps its height on pages shorter than the screen', { sk
     await frame();
     const long = rail.getBoundingClientRect().height;
     if (short !== long) throw new Error('Nav bar is ' + short + 'px on a short page but ' + long + 'px on a long one');
-  `, 390, 760);
+  `, 390, 700);
 });
