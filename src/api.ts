@@ -86,20 +86,28 @@ export function registerRoutes(r: Router, d: Deps) {
   r.post('/api/pair/redeem', async (ctx) => {
     const body = await ctx.body();
     const name = pairing.redeem(body.code, ctx.req.headers['user-agent']);
-    if (ctx.device && ctx.token) auth.forget(ctx.token); // Pairing again replaces this browser's old entry.
+    if (ctx.device && ctx.token) {
+      auth.forget(ctx.token); // Pairing again replaces this browser's old entry.
+      await media.revokeOwner(ctx.token);
+    }
     const { token, device } = auth.pairDevice(name);
     ctx.res.setHeader('Set-Cookie', sessionCookie(ctx, token, DEVICE_COOKIE_AGE));
     return { device: { id: device.id, name: device.name }, token };
   });
 
   r.get('/api/devices', (ctx) => auth.devices().map((d) => ({ ...d, current: d.id === ctx.device?.id })));
-  r.delete('/api/devices/:id', (ctx) => {
-    if (!auth.removeDevice(intParam(ctx, 'id'))) throw new HttpError(404, 'That device is not paired.');
+  r.delete('/api/devices/:id', async (ctx) => {
+    const removedToken = auth.removeDevice(intParam(ctx, 'id'));
+    if (!removedToken) throw new HttpError(404, 'That device is not paired.');
+    await media.revokeOwner(removedToken);
     return { ok: true };
   });
   /** Unpairs the browser making the request. */
-  r.post('/api/devices/forget', (ctx) => {
-    if (ctx.device && ctx.token) auth.forget(ctx.token);
+  r.post('/api/devices/forget', async (ctx) => {
+    if (ctx.device && ctx.token) {
+      auth.forget(ctx.token);
+      await media.revokeOwner(ctx.token);
+    }
     ctx.res.setHeader('Set-Cookie', sessionCookie(ctx, '', 0));
     return { ok: true };
   });
@@ -200,8 +208,17 @@ export function registerRoutes(r: Router, d: Deps) {
   });
 
   // ---- Media delivery ---------------------------------------------------------------------
+  r.post('/api/items/:id/play', async (ctx) =>
+    media.createPlaySession(media.item(intParam(ctx, 'id')), await ctx.body(), ctx.local ? null : (ctx.token ?? null)),
+  );
+  r.get('/api/play/:sid/status', (ctx) => media.playStatus(ctx.params.sid));
+  r.get('/api/play/:sid/:file', (ctx) => media.playFile(ctx.req, ctx.res, ctx.params.sid, ctx.params.file));
+  r.delete('/api/play/:sid', async (ctx) => {
+    await media.stopSession(ctx.params.sid);
+    return { ok: true };
+  });
   r.get('/api/items/:id/direct', (ctx) => media.direct(ctx.req, ctx.res, media.item(intParam(ctx, 'id'))));
-  r.get('/api/items/:id/plan', (ctx) => media.plan(media.item(intParam(ctx, 'id')), ctx.query));
+  r.get('/api/items/:id/plan', (ctx) => media.plan(media.item(intParam(ctx, 'id')), ctx.query, ctx.local ? null : (ctx.token ?? null)));
   r.get('/api/items/:id/transcode', (ctx) => media.transcode(ctx.req, ctx.res, media.item(intParam(ctx, 'id')), ctx.query));
   r.get('/api/hls/:sid/:file', (ctx) => media.hlsFile(ctx.req, ctx.res, ctx.params.sid, ctx.params.file));
   r.delete('/api/hls/:sid', async (ctx) => {

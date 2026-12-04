@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Catalog } from '../src/catalog.ts';
 import { ConfigStore } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
-import { FFmpeg, buildTranscodeArgs } from '../src/ffmpeg.ts';
+import { FFmpeg, buildTranscodeArgs, extractInitCodecs } from '../src/ffmpeg.ts';
 import { MediaService } from '../src/media.ts';
 import { Scanner } from '../src/scanner.ts';
 
@@ -140,6 +141,61 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
         { encoding: 'utf8' },
       ).trim();
       assert.equal(dims, '640,360');
+    });
+
+    await t.test('extractInitCodecs reads H.264/AAC and video-only fMP4 init segments accurately', async () => {
+      const tsItem = itemByPath(tsFile);
+      const d = media.decide(tsItem, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4'), 'mse');
+      assert.equal(d.copyVideo, true);
+      assert.equal(d.copyAudio, true);
+      const hlsDir = path.join(root, 'hls-codecs');
+      fs.mkdirSync(hlsDir, { recursive: true });
+      runFfmpeg(buildTranscodeArgs({ input: tsItem.path, ...d, hlsDir }, store.config));
+      const parsed = extractInitCodecs(fs.readFileSync(path.join(hlsDir, 'init.mp4')));
+      assert.match(parsed.video ?? '', /^avc1\.[0-9a-f]{6}$/);
+      assert.match(parsed.audio ?? '', /^mp4a\.40\.\d+$/);
+      assert.equal(parsed.codecs.length, 2);
+
+      // MSE HLS only stream-copies H.264+AAC; AC3/Opus audio is transcoded to AAC.
+      const opusItem = itemByPath(opusFile);
+      const mse = media.decide(opusItem, new URLSearchParams('format=hls&vc=h264,hevc&ac=aac,ac3,opus'), 'mse');
+      assert.equal(mse.copyVideo, false);
+      assert.equal(mse.copyAudio, false);
+    });
+
+    await t.test('HLS automatically falls back to CPU when a hardware encoder fails at runtime', async () => {
+      const oddItem = itemByPath(oddFile);
+      const prevHw = store.config.hwAccel;
+      const origUsable = ff.usableHwAccel.bind(ff);
+      store.update({ hwAccel: 'amf' });
+      // Simulate an encoder that passed startup checks but fails on a real video (e.g. NVENC session limit or unsupported input).
+      ff.usableHwAccel = async () => 'amf';
+      let sessionId = '';
+      try {
+        const plan = await media.createPlaySession(oddItem, {
+          transport: 'hls-mse', format: 'hls', vc: ['h264'], ac: ['aac'], containers: ['mp4'], forceTranscode: true,
+        }, null);
+        sessionId = plan.sessionId;
+        const chunks: Buffer[] = [];
+        let statusCode = 0;
+        const fakeReq = { method: 'GET', headers: {} } as http.IncomingMessage;
+        const fakeRes = {
+          writeHead(code: number) { statusCode = code; return this; },
+          end(body?: string | Buffer) { if (body) chunks.push(Buffer.isBuffer(body) ? body : Buffer.from(body)); },
+        } as unknown as http.ServerResponse;
+        await media.playFile(fakeReq, fakeRes, sessionId, 'index.m3u8');
+        assert.equal(statusCode, 200);
+        const playlist = Buffer.concat(chunks).toString('utf8');
+        assert.match(playlist, /#EXTINF:/);
+        const status = media.playStatus(sessionId);
+        assert.equal(status.hwFallback, true);
+        assert.equal(status.hwAccel, 'none');
+        assert.equal(status.error, null);
+      } finally {
+        if (sessionId) await media.stopSession(sessionId);
+        ff.usableHwAccel = origUsable;
+        store.update({ hwAccel: prevHw });
+      }
     });
   } finally {
     await media.stopAll();

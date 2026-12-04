@@ -39,7 +39,9 @@ export interface MediaInfo {
   video: {
     index: number;
     codec: string | null;
+    codecTag: string | null;
     profile: string | null;
+    level: number | null;
     width: number | null;
     height: number | null;
     pixFmt: string | null;
@@ -266,7 +268,16 @@ export function mediaInfo(item: Pick<ItemRow, 'container' | 'duration' | 'size' 
     size: item.size,
     bitrate: item.bitrate,
     video: video
-      ? { index: video.index, codec: video.codec_name ?? null, profile: video.profile ?? null, width: video.width ?? null, height: video.height ?? null, pixFmt: video.pix_fmt ?? null }
+      ? {
+          index: video.index,
+          codec: video.codec_name ?? null,
+          codecTag: video.codec_tag_string ?? null,
+          profile: video.profile ?? null,
+          level: video.level ?? null,
+          width: video.width ?? null,
+          height: video.height ?? null,
+          pixFmt: video.pix_fmt ?? null,
+        }
       : null,
     audio,
     subtitles,
@@ -330,7 +341,9 @@ function slimStream(s: ProbeStream) {
     index: s.index,
     codec_type: s.codec_type,
     codec_name: s.codec_name,
+    codec_tag_string: s.codec_tag_string,
     profile: s.profile,
+    level: s.level,
     width: s.width,
     height: s.height,
     pix_fmt: s.pix_fmt,

@@ -48,7 +48,9 @@ export interface ProbeStream {
   index: number;
   codec_type: 'video' | 'audio' | 'subtitle' | 'attachment' | 'data';
   codec_name?: string;
+  codec_tag_string?: string;
   profile?: string;
+  level?: number;
   width?: number;
   height?: number;
   pix_fmt?: string;
@@ -85,7 +87,8 @@ export class FFmpeg {
 
   /**
    * Whether this ffmpeg can encode H.264 with a graphics encoder on this computer: built with it, and the
-   * card and driver are there. Checked once by encoding a single blank frame.
+   * card and driver are there. Checked once by encoding a single blank frame with the same encoder options
+   * used for real streams.
    */
   encoderWorks(hw: HwAccel, vaapiDevice = this.cfg().vaapiDevice): Promise<boolean> {
     if (hw === 'none') return Promise.resolve(true);
@@ -96,7 +99,8 @@ export class FFmpeg {
       if (hw === 'vaapi') args.push('-vaapi_device', vaapiDevice);
       args.push('-f', 'lavfi', '-i', 'color=c=black:s=256x144:r=24', '-frames:v', '1');
       if (hw === 'vaapi') args.push('-vf', 'format=nv12,hwupload');
-      args.push('-c:v', `h264_${hw}`, '-f', 'null', '-');
+      else args.push('-vf', 'format=yuv420p');
+      args.push(...h264EncoderArgs(hw, 1000, 144), '-f', 'null', '-');
       check = run(this.ffmpeg, args, { timeoutMs: 15000 }).then((r) => r.code === 0, () => false);
       this.encoderChecks.set(key, check);
     }
@@ -239,9 +243,32 @@ export interface TranscodeRequest {
   aacAdtsToAsc?: boolean;
 }
 
+export const HLS_SEGMENT_SECONDS = 4;
+
+function h264EncoderArgs(hw: HwAccel, kbps: number, maxHeight: number): string[] {
+  const rate = ['-b:v', `${kbps}k`, '-maxrate', `${Math.round(kbps * 1.5)}k`, '-bufsize', `${kbps * 2}k`];
+  switch (hw) {
+    case 'nvenc':
+      return ['-c:v', 'h264_nvenc', '-preset', 'p4', '-profile:v', 'high', ...rate];
+    case 'qsv':
+      return ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-profile:v', 'high', ...rate];
+    case 'vaapi':
+      return ['-c:v', 'h264_vaapi', '-profile:v', 'high', ...rate];
+    case 'amf':
+      return ['-c:v', 'h264_amf', '-quality', 'speed', '-profile:v', 'high', ...rate];
+    case 'videotoolbox':
+      return ['-c:v', 'h264_videotoolbox', '-profile:v', 'high', ...rate];
+    default:
+      return [
+        '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'high',
+        '-level:v', maxHeight > 1080 ? '5.1' : '4.2', '-crf', '21', ...rate,
+      ];
+  }
+}
+
 /**
  * Write fragmented MP4 or live WebM to stdout so playback can start during conversion, or an HLS playlist
- * that grows as segments are written (for Apple's browsers, which won't play a stream without byte ranges).
+ * that grows as segments are written.
  */
 export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[] {
   const args = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
@@ -272,36 +299,22 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
   } else if (req.format === 'webm') {
     args.push('-c:v', 'libvpx', '-deadline', 'realtime', '-cpu-used', '5', '-b:v', `${req.videoKbps}k`, '-g', '48');
   } else {
-    const kbps = req.videoKbps;
-    const rate = ['-b:v', `${kbps}k`, '-maxrate', `${Math.round(kbps * 1.5)}k`, '-bufsize', `${kbps * 2}k`];
-    switch (hw) {
-      case 'nvenc':
-        args.push('-c:v', 'h264_nvenc', '-preset', 'p4', '-profile:v', 'high', ...rate);
-        break;
-      case 'qsv':
-        args.push('-c:v', 'h264_qsv', '-preset', 'veryfast', '-profile:v', 'high', ...rate);
-        break;
-      case 'vaapi':
-        args.push('-c:v', 'h264_vaapi', '-profile:v', 'high', ...rate);
-        break;
-      case 'amf':
-        args.push('-c:v', 'h264_amf', '-quality', 'speed', '-profile:v', 'high', ...rate);
-        break;
-      case 'videotoolbox':
-        args.push('-c:v', 'h264_videotoolbox', '-profile:v', 'high', ...rate);
-        break;
-      default:
-        args.push('-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'high', '-crf', '21', ...rate);
+    args.push(...h264EncoderArgs(hw, req.videoKbps, req.maxHeight));
+    if (req.format === 'hls') {
+      // Align keyframes to HLS segment boundaries regardless of frame rate or VFR.
+      args.push('-force_key_frames', `expr:gte(t,n_forced*${HLS_SEGMENT_SECONDS})`);
+      if (hw === 'none') args.push('-sc_threshold', '0');
+    } else {
+      // Keyframe every ~2s keeps progressive fragments small so playback starts quickly.
+      args.push('-g', '48', '-keyint_min', '24');
     }
-    // Keyframe every ~2s keeps fragments small so playback starts quickly.
-    args.push('-g', '48', '-keyint_min', '24');
   }
 
   if (req.copyAudio) {
     args.push('-c:a', 'copy');
     if (req.aacAdtsToAsc) args.push('-bsf:a', 'aac_adtstoasc');
   } else if (req.format === 'webm') args.push('-c:a', 'libopus', '-b:a', '128k', '-ac', '2');
-  else args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2');
+  else args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000');
 
   args.push(
     '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
@@ -310,10 +323,10 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
   if (req.format === 'hls') {
     const dir = req.hlsDir!;
     args.push(
-      '-f', 'hls', '-hls_time', '4', '-hls_list_size', '0', '-hls_playlist_type', 'event',
+      '-f', 'hls', '-hls_time', String(HLS_SEGMENT_SECONDS), '-hls_list_size', '0', '-hls_playlist_type', 'event',
       '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4',
       // temp_file: the playlist only ever lists finished segments.
-      '-hls_flags', 'temp_file+independent_segments',
+      '-hls_flags', encodeVideo ? 'temp_file+independent_segments' : 'temp_file',
       '-hls_segment_filename', path.join(dir, 'seg%05d.m4s'), path.join(dir, 'index.m3u8'),
     );
     return args;
@@ -322,4 +335,171 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
   else args.push('-movflags', 'frag_keyframe+empty_moov+default_base_moof');
   args.push('-f', req.format, 'pipe:1');
   return args;
+}
+
+/**
+ * Read RFC 6381 codec strings (e.g. avc1.640029, mp4a.40.2) from an fMP4 init segment.
+ * Used to advertise accurate CODECS in HLS master playlists and MSE SourceBuffers.
+ */
+export function extractInitCodecs(buf: Buffer): { video: string | null; audio: string | null; codecs: string[]; mimeType: string | null } {
+  let video: string | null = null;
+  let audio: string | null = null;
+
+  const boxType = (off: number) => buf.subarray(off + 4, off + 8).toString('latin1');
+  const boxEnd = (off: number, limit: number) => {
+    if (off + 8 > limit) return -1;
+    let size = buf.readUInt32BE(off);
+    let header = 8;
+    if (size === 1) {
+      if (off + 16 > limit) return -1;
+      size = Number(buf.readBigUInt64BE(off + 8));
+      header = 16;
+    } else if (size === 0) {
+      size = limit - off;
+    }
+    if (size < header || off + size > limit) return -1;
+    return off + size;
+  };
+  const boxHeader = (off: number) => (buf.readUInt32BE(off) === 1 ? 16 : 8);
+
+  const findChild = (start: number, end: number, target: string): [number, number] | null => {
+    for (let pos = start; pos + 8 <= end; ) {
+      const next = boxEnd(pos, end);
+      if (next < 0) break;
+      if (boxType(pos) === target) return [pos + boxHeader(pos), next];
+      pos = next;
+    }
+    return null;
+  };
+
+  const hex2 = (n: number) => n.toString(16).padStart(2, '0');
+  const parseSampleEntry = (entryStart: number, entryEnd: number) => {
+    const type = boxType(entryStart);
+    const body = entryStart + boxHeader(entryStart);
+    if (type === 'avc1' || type === 'avc3') {
+      const avcC = findChild(body + 78, entryEnd, 'avcC');
+      if (avcC && avcC[0] + 4 <= avcC[1]) {
+        const p = buf[avcC[0] + 1];
+        const c = buf[avcC[0] + 2];
+        const l = buf[avcC[0] + 3];
+        video ??= `${type}.${hex2(p)}${hex2(c)}${hex2(l)}`;
+      } else {
+        video ??= 'avc1.640028';
+      }
+    } else if (type === 'hvc1' || type === 'hev1') {
+      const hvcC = findChild(body + 78, entryEnd, 'hvcC');
+      if (hvcC && hvcC[0] + 13 <= hvcC[1]) {
+        const b1 = buf[hvcC[0] + 1];
+        const space = ['', 'A', 'B', 'C'][(b1 >> 6) & 0x3];
+        const tier = (b1 >> 5) & 0x1 ? 'H' : 'L';
+        const profile = b1 & 0x1f;
+        const compat = reverseBits32(buf.readUInt32BE(hvcC[0] + 2)).toString(16);
+        const level = buf[hvcC[0] + 12];
+        video ??= `${type}.${space}${profile}.${compat}.${tier}${level}.90`;
+      } else {
+        video ??= 'hvc1.1.6.L120.90';
+      }
+    } else if (type === 'vp09') {
+      video ??= 'vp09.00.40.08';
+    } else if (type === 'av01') {
+      video ??= 'av01.0.08M.08';
+    } else if (type === 'mp4a') {
+      audio ??= parseMp4aCodec(buf, body + 28, entryEnd) ?? 'mp4a.40.2';
+    } else if (type === 'ac-3' || type === 'ec-3') {
+      audio ??= type;
+    } else if (type === 'Opus') {
+      audio ??= 'opus';
+    } else if (type === 'fLaC') {
+      audio ??= 'flac';
+    }
+  };
+
+  const moov = findChild(0, buf.length, 'moov');
+  if (moov) {
+    for (let pos = moov[0]; pos + 8 <= moov[1]; ) {
+      const next = boxEnd(pos, moov[1]);
+      if (next < 0) break;
+      if (boxType(pos) === 'trak') {
+        const mdia = findChild(pos + boxHeader(pos), next, 'mdia');
+        const minf = mdia ? findChild(mdia[0], mdia[1], 'minf') : null;
+        const stbl = minf ? findChild(minf[0], minf[1], 'stbl') : null;
+        const stsd = stbl ? findChild(stbl[0], stbl[1], 'stsd') : null;
+        if (stsd && stsd[0] + 8 <= stsd[1]) {
+          const count = buf.readUInt32BE(stsd[0] + 4);
+          let cur = stsd[0] + 8;
+          for (let i = 0; i < count && cur + 8 <= stsd[1]; i++) {
+            const entryNext = boxEnd(cur, stsd[1]);
+            if (entryNext < 0) break;
+            parseSampleEntry(cur, entryNext);
+            cur = entryNext;
+          }
+        }
+      }
+      pos = next;
+    }
+  }
+
+  const codecs = [video, audio].filter((c): c is string => !!c);
+  return {
+    video,
+    audio,
+    codecs,
+    mimeType: codecs.length ? `video/mp4; codecs="${codecs.join(', ')}"` : null,
+  };
+}
+
+function reverseBits32(v: number): number {
+  let out = 0;
+  for (let i = 0; i < 32; i++) out = (out << 1) | ((v >>> i) & 1);
+  return out >>> 0;
+}
+
+/** Extract mp4a objectTypeIndication (and AAC audioObjectType) from an esds box when present. */
+function parseMp4aCodec(buf: Buffer, start: number, end: number): string | null {
+  for (let pos = start; pos + 8 <= end; ) {
+    const size = buf.readUInt32BE(pos);
+    if (size < 8 || pos + size > end) break;
+    if (buf.subarray(pos + 4, pos + 8).toString('latin1') === 'esds') {
+      // Walk MPEG-4 descriptors inside esds (skipping 4-byte fullbox header).
+      let p = pos + 12;
+      const limit = pos + size;
+      while (p + 2 < limit) {
+        const tag = buf[p++];
+        let len = 0;
+        for (let i = 0; i < 4 && p < limit; i++) {
+          const b = buf[p++];
+          len = (len << 7) | (b & 0x7f);
+          if (!(b & 0x80)) break;
+        }
+        if (tag === 0x03) {
+          // ES_Descriptor: skip ES_ID (2) + flags (1) + optional fields.
+          if (p + 3 > limit) break;
+          const flags = buf[p + 2];
+          p += 3;
+          if (flags & 0x80) p += 2;
+          if (flags & 0x40 && p < limit) p += 1 + buf[p];
+          if (flags & 0x20) p += 2;
+        } else if (tag === 0x04) {
+          // DecoderConfigDescriptor: first byte is objectTypeIndication.
+          if (p >= limit) break;
+          const oti = buf[p];
+          if (oti === 0x40) {
+            // Skip DecoderConfigDescriptor fixed header (13 bytes) to reach DecoderSpecificInfo (0x05).
+            p += 13;
+            continue;
+          }
+          return `mp4a.${oti.toString(16)}`;
+        } else if (tag === 0x05) {
+          // DecoderSpecificInfo: top 5 bits are audioObjectType (2 = AAC-LC, 5 = HE-AAC).
+          if (p >= limit) break;
+          const aot = (buf[p] >> 3) & 0x1f;
+          return `mp4a.40.${aot || 2}`;
+        } else {
+          p += len;
+        }
+      }
+    }
+    pos += size;
+  }
+  return null;
 }

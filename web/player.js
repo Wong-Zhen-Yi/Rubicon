@@ -1,5 +1,6 @@
-import { api, fill, clock, episodeCode, h, icon, languageName, store, toast } from './lib.js';
+import { api, ApiError, fill, clock, episodeCode, h, icon, languageName, store, toast } from './lib.js';
 import { canGoBack, go } from './app.js';
+import { attachHlsMse, supportsMseHls } from './hls.js';
 
 /**
  * A stream that hasn't produced its first frame by now is treated as broken. Some browsers (Apple's engine
@@ -16,8 +17,8 @@ const QUALITIES = [
   [360, '360p'],
 ];
 
-/** What this browser can decode, so the server only converts what it must. */
-function capabilities() {
+/** What this browser can decode and which streaming transport it supports best. */
+function capabilities(hasAudio = true) {
   const v = document.createElement('video');
   const can = (t) => {
     try {
@@ -41,19 +42,41 @@ function capabilities() {
     ac: ['opus', 'vorbis'].filter((c) => can(`audio/webm; codecs="${c}"`)),
     containers: ['webm'],
   } : null;
-  // Apple's engine (Safari, and every browser on iPhone and iPad) only plays a progressive stream when the
-  // server answers byte-range requests, which a conversion in progress can't. It gets conversions as HLS.
-  const hls = navigator.vendor === 'Apple Computer, Inc.' && can('application/vnd.apple.mpegurl') ? { vc, ac, containers } : null;
-  return { mp4: { vc, ac, containers }, webm, hls };
+
+  const isApple = navigator.vendor === 'Apple Computer, Inc.'
+    || /iPad|iPhone|iPod/.test(navigator.userAgent)
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const canNativeHls = can('application/vnd.apple.mpegurl');
+  const canMseHls = supportsMseHls(hasAudio);
+  return {
+    mp4: { vc, ac, containers },
+    webm,
+    isApple,
+    canNativeHls,
+    canMseHls,
+  };
+}
+
+function defaultTransport(caps, hasAudio) {
+  const canPlayMp4 = caps.mp4.vc.includes('h264') && (!hasAudio || caps.mp4.ac.includes('aac'));
+  // Apple's engine (Safari, and every iPhone/iPad browser) plays native HLS with AirPlay, fullscreen and hardware decode.
+  if (caps.isApple && caps.canNativeHls) return { transport: 'hls-native', format: 'hls' };
+  // Android Chrome/Firefox, Samsung Internet, and desktop browsers use segmented fMP4-HLS via MediaSource Extensions:
+  // resilient to mobile network blips, free of duplicate ffmpeg probe spawns, and exposes real HTTP errors.
+  if (caps.canMseHls) return { transport: 'hls-mse', format: 'hls' };
+  if (caps.canNativeHls) return { transport: 'hls-native', format: 'hls' };
+  if (caps.webm && !canPlayMp4) return { transport: 'progressive', format: 'webm' };
+  return { transport: 'progressive', format: 'mp4' };
 }
 
 export async function playerView({ params, query, stallMs = STALL_MS }) {
   const it = await api(`/api/items/${params[0]}`);
-  const caps = capabilities();
   const duration = it.duration || 0;
   const audioTracks = it.media.audio;
   const subTracks = it.media.subtitles;
-  const canPlayConvertedMp4 = caps.mp4.vc.includes('h264') && (!audioTracks.length || caps.mp4.ac.includes('aac'));
+  const hasAudio = audioTracks.length > 0;
+  const caps = capabilities(hasAudio);
+  const initial = defaultTransport(caps, hasAudio);
 
   const opts = {
     audio: pickAudio(audioTracks),
@@ -61,17 +84,22 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     noDirect: false,
     force: false,
     burn: null,
-    format: caps.hls ? 'hls' : caps.webm && !canPlayConvertedMp4 ? 'webm' : 'mp4',
+    transport: initial.transport,
+    format: initial.format,
+    triedFallbackTransport: false,
   };
   let plan = null;
-  let stoppingHls = null;
+  let stoppingSession = null;
+  let hlsController = null;
   let offset = 0;
   let subCues = [];
   let subKey = null;
   let destroyed = false;
   let loadId = 0;
   let planning = false;
+  let awaitingGesture = false;
   let retries = 0;
+  let expiredRetries = 0;
   let lastReport = 0;
   let wanted = Math.max(0, Number(query.get('t')) || 0);
   let pendingSeek = null;
@@ -158,68 +186,118 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     return duration ? Math.min(t, duration) : t;
   }
 
+  function detachMedia() {
+    if (hlsController) {
+      hlsController.destroy();
+      hlsController = null;
+    }
+    video.onloadedmetadata = null;
+    video.removeAttribute('src');
+    video.load();
+  }
+
+  function stopSession(p) {
+    if (!p?.stopUrl) return null;
+    return api(p.stopUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
+  }
+
+  function attemptPlay(id) {
+    return video.play().catch((err) => {
+      if (id !== loadId || destroyed) return;
+      if (err?.name === 'NotAllowedError') {
+        // Mobile browsers block playback with sound until a tap. Stop spinning and wait for Play.
+        awaitingGesture = true;
+        clearStall();
+        spinner.hidden = true;
+        showControls();
+      }
+    });
+  }
+
+  function stallBudget(p) {
+    return p?.copyVideo ? stallMs : stallMs * 3;
+  }
+
   async function load(at) {
     const id = ++loadId;
     planning = true;
+    awaitingGesture = false;
+    clearStall();
     at = Math.max(0, Math.min(at, Math.max(0, duration - 2)));
     pendingSeek = at;
     spinner.hidden = false;
     errorBox.hidden = true;
-    const { vc, ac, containers } = caps[opts.format];
-    const q = new URLSearchParams({
+
+    const codecSet = opts.format === 'webm' && caps.webm ? caps.webm : caps.mp4;
+    const body = {
+      transport: opts.transport,
       format: opts.format,
-      vc: vc.join(','),
-      ac: ac.join(','),
-      containers: opts.noDirect ? '' : containers.join(','),
-      maxHeight: String(opts.maxHeight || 4320),
-      start: at.toFixed(2),
-    });
-    if (opts.audio !== null) q.set('audio', String(opts.audio));
-    if (opts.burn) q.set('burn', opts.burn);
-    if (opts.force) q.set('forceTranscode', '1');
+      vc: codecSet.vc,
+      ac: codecSet.ac,
+      containers: opts.noDirect ? [] : codecSet.containers,
+      maxHeight: opts.maxHeight || 4320,
+      start: Number(at.toFixed(2)),
+      noDirect: opts.noDirect,
+      forceTranscode: opts.force,
+    };
+    if (opts.audio !== null) body.audio = opts.audio;
+    if (opts.burn) body.burn = opts.burn;
+
     try {
-      if (isHls(plan)) {
-        // Release the slot before requesting another conversion. Rapid seeks share the pending deletion.
-        if (!stoppingHls) {
-          video.removeAttribute('src');
-          video.load();
-          stoppingHls = stopHls(plan);
+      // Release any previous playback session first so transcode slots are freed before requesting its replacement.
+      if (plan?.stopUrl) {
+        if (!stoppingSession) {
+          detachMedia();
+          stoppingSession = stopSession(plan);
         }
-        await stoppingHls;
+        await stoppingSession;
         if (destroyed || id !== loadId) return;
+      } else {
+        detachMedia();
       }
-      const next = await api(`/api/items/${it.id}/plan?${q}`);
+
+      const next = await api(`/api/items/${it.id}/play`, { method: 'POST', body });
       if (destroyed || id !== loadId) {
-        stopHls(next);
+        stopSession(next);
         return;
       }
       plan = next;
-      stoppingHls = null;
+      stoppingSession = null;
     } catch (err) {
       if (destroyed || id !== loadId) return;
       planning = false;
+      if (err instanceof ApiError && err.status === 401) return;
       if (err instanceof TypeError) return connectionLost(at);
-      return fail(err.message);
+      return fail(err.message, { retryAction: 'retry' });
     }
+
     planning = false;
     offset = plan.start;
     modeLabel.textContent = describeMode(plan);
-    // Drop the old stream first so the server can stop its conversion.
-    video.removeAttribute('src');
-    video.load();
+
+    if (plan.transport === 'hls-mse') {
+      watchForStall(stallBudget(plan));
+      hlsController = attachHlsMse(video, plan.url, {
+        fallbackMime: plan.mimeType,
+        onReady: () => {
+          if (destroyed || id !== loadId) return;
+          if (video.paused && !awaitingGesture) void attemptPlay(id);
+        },
+        onError: (info) => {
+          if (destroyed || id !== loadId || !errorBox.hidden) return;
+          void recover(info);
+        },
+      });
+      void attemptPlay(id);
+      return;
+    }
+
     video.onloadedmetadata = plan.mode === 'direct' && at > 0
       ? () => { if (id === loadId) video.currentTime = at; }
       : null;
     video.src = plan.url;
-    watchForStall(plan.copyVideo ? stallMs : stallMs * 3);
-    video.play().catch((err) => {
-      if (id !== loadId || destroyed || err?.name !== 'NotAllowedError') return;
-      // iPhones block playback with sound until a tap, and won't load the stream before it plays.
-      // That isn't a broken stream: stop the spinner and let the Play button start it.
-      clearStall();
-      spinner.hidden = true;
-      showControls();
-    });
+    watchForStall(stallBudget(plan));
+    void attemptPlay(id);
   }
 
   function clearStall() {
@@ -232,21 +310,10 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     const id = loadId;
     stallTimer = setTimeout(() => {
       stallTimer = 0;
-      if (destroyed || planning || id !== loadId || !errorBox.hidden) return;
+      if (destroyed || planning || awaitingGesture || id !== loadId || !errorBox.hidden) return;
       if (video.readyState >= HTMLMediaElement.HAVE_METADATA) return;
-      recover();
+      void recover({ kind: 'stall' });
     }, ms);
-  }
-
-  function isHls(p) {
-    return p?.url.startsWith('/api/hls/');
-  }
-
-  /** An HLS conversion runs in its own folder on the server until it is told to stop. */
-  function stopHls(p) {
-    if (isHls(p)) {
-      return api(p.url.replace(/\/index\.m3u8$/, ''), { method: 'DELETE', keepalive: true }).catch(() => {});
-    }
   }
 
   function seekTo(t) {
@@ -269,27 +336,56 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
 
   function togglePlay() {
     if (!plan || !errorBox.hidden) return;
-    if (video.paused) video.play().catch(() => {});
-    else video.pause();
+    if (video.paused) {
+      awaitingGesture = false;
+      if (video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+        spinner.hidden = false;
+        watchForStall(stallBudget(plan));
+      }
+      video.play().catch((err) => {
+        if (destroyed || err?.name === 'AbortError') return;
+        if (err?.name === 'NotAllowedError') {
+          awaitingGesture = true;
+          clearStall();
+          spinner.hidden = true;
+          showControls();
+        }
+      });
+    } else {
+      video.pause();
+    }
   }
 
   function connectionLost(at = position()) {
     pendingSeek = at;
+    clearStall();
+    if (hlsController) {
+      hlsController.destroy();
+      hlsController = null;
+    }
     video.pause();
-    fail('Check that you’re on a network that can reach Rubicon, then resume from your place.', true);
+    fail('Check that you’re on a network that can reach Rubicon, then resume from your place.', { connection: true });
   }
 
-  function fail(message, connection = false) {
+  function fail(message, { connection = false, retryAction = 'convert' } = {}) {
+    clearStall();
+    if (hlsController) {
+      hlsController.destroy();
+      hlsController = null;
+    }
     spinner.hidden = true;
     errorBox.hidden = false;
-    fill(errorBox, 
+    const primary = connection
+      ? h('button.btn.primary', { type: 'button', onclick: () => load(position()) }, 'Reconnect and resume')
+      : retryAction === 'retry'
+        ? h('button.btn.primary', { type: 'button', onclick: () => load(position()) }, 'Try again')
+        : h('button.btn.primary', { type: 'button', onclick: () => { opts.force = true; opts.noDirect = true; load(position()); } }, 'Try converting it');
+    fill(errorBox,
       h('div',
         h('h2', connection ? 'Connection lost' : 'This video will not play'),
         h('p.muted', { style: { margin: 0 } }, message),
         h('div.actions',
-          connection
-            ? h('button.btn.primary', { type: 'button', onclick: () => load(position()) }, 'Reconnect and resume')
-            : h('button.btn.primary', { type: 'button', onclick: () => { opts.force = true; opts.noDirect = true; load(position()); } }, 'Try converting it'),
+          primary,
           h('button.btn', { type: 'button', onclick: leave }, 'Go back'),
         ),
       ),
@@ -299,9 +395,12 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
 
   video.addEventListener('playing', () => {
     if (planning || !errorBox.hidden) return;
+    awaitingGesture = false;
     pendingSeek = null;
     spinner.hidden = true;
     retries = 0;
+    expiredRetries = 0;
+    clearStall();
     fill(playBtn, icon('pause'));
     playBtn.setAttribute('aria-label', 'Pause');
     kickIdle();
@@ -340,29 +439,100 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   video.addEventListener('loadedmetadata', clearStall);
   video.addEventListener('error', () => {
     if (destroyed || planning || !errorBox.hidden || !video.getAttribute('src')) return;
-    recover();
+    void recover({ kind: 'video-error' });
   });
-  /** The stream failed or never started: try the next way of playing it, or say it won't play. */
-  function recover() {
+
+  async function inspectServerStatus(activePlan, id) {
+    if (!activePlan?.statusUrl) return null;
+    try {
+      const st = await api(activePlan.statusUrl);
+      if (destroyed || id !== loadId) return null;
+      return st;
+    } catch (err) {
+      if (destroyed || id !== loadId) return null;
+      if (err instanceof ApiError) return { errorStatus: err.status, error: err.message };
+      if (err instanceof TypeError) return { networkError: true };
+      return null;
+    }
+  }
+
+  /** The stream failed or never started: inspect server status, try the next transport or codec mode, or explain why. */
+  async function recover(hint = null) {
     clearStall();
+    const id = loadId;
+    const activePlan = plan;
     const at = position();
-    if (!navigator.onLine || video.error?.code === MediaError.MEDIA_ERR_NETWORK) return connectionLost(at);
-    if (plan?.mode === 'direct') {
+    if (!navigator.onLine || hint?.kind === 'network' || video.error?.code === MediaError.MEDIA_ERR_NETWORK) {
+      return connectionLost(at);
+    }
+
+    // Check explicit HTTP errors from MSE or ask the server why a native <video> stream failed.
+    let status = hint?.kind === 'http' ? hint.status : null;
+    let serverMessage = hint?.kind === 'http' ? hint.message : null;
+    if (status === null && activePlan?.statusUrl) {
+      const st = await inspectServerStatus(activePlan, id);
+      if (destroyed || id !== loadId || !errorBox.hidden) return;
+      if (st?.networkError) return connectionLost(at);
+      if (st?.errorStatus) status = st.errorStatus;
+      if (st?.error) serverMessage = st.error;
+    }
+
+    if (status === 401) {
+      if (hint?.kind === 'http') window.dispatchEvent(new CustomEvent('rubicon:signed-out'));
+      return;
+    }
+    if (status === 503 || status === 507) {
+      return fail(serverMessage || 'The server is busy right now. Try again in a moment.', { retryAction: 'retry' });
+    }
+    if (status === 404 && expiredRetries < 1) {
+      expiredRetries++;
+      return load(at);
+    }
+
+    if (activePlan?.mode === 'direct') {
       opts.noDirect = true;
       return load(at);
     }
-    if ((plan?.copyVideo || plan?.copyAudio) && !opts.force) {
+    if (hint?.kind === 'unsupported' && opts.transport === 'hls-mse') {
+      opts.triedFallbackTransport = true;
+      if (caps.canNativeHls) {
+        opts.transport = 'hls-native';
+        opts.format = 'hls';
+      } else {
+        opts.transport = 'progressive';
+        opts.format = caps.webm && !caps.mp4.vc.includes('h264') ? 'webm' : 'mp4';
+      }
+      return load(at);
+    }
+    if ((activePlan?.copyVideo || activePlan?.copyAudio) && !opts.force) {
       opts.force = true;
       return load(at);
     }
+    if (opts.transport === 'hls-mse' && !opts.triedFallbackTransport) {
+      opts.triedFallbackTransport = true;
+      if (caps.canNativeHls) {
+        opts.transport = 'hls-native';
+        opts.format = 'hls';
+      } else {
+        opts.transport = 'progressive';
+        opts.format = 'mp4';
+      }
+      return load(at);
+    }
     if (opts.format === 'mp4' && caps.webm) {
+      opts.transport = 'progressive';
       opts.format = 'webm';
       return load(at);
     }
+
+    if (serverMessage) {
+      return fail(serverMessage, { retryAction: 'retry' });
+    }
     fail(opts.format === 'webm'
-      ? 'The browser could not play the WebM stream. Check the server log for ffmpeg errors.'
-      : 'The browser could not decode the stream. Check the server log for ffmpeg errors, or set Conversion to Processor in Settings → Server.');
+      ? 'This browser could not play the WebM stream. Check the server log for ffmpeg errors.'
+      : 'This browser could not play the converted stream. Check the server log for details, or try a lower quality.', { retryAction: 'retry' });
   }
+
   video.addEventListener('ended', () => {
     if (destroyed || planning || !errorBox.hidden) return;
     const at = position();
@@ -573,7 +743,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     const count = h('span');
     const draw = () => (count.textContent = `Starts in ${left} s`);
     draw();
-    fill(upNextHost, 
+    fill(upNextHost,
       h('div.up-next', { role: 'dialog', 'aria-label': 'Up next' },
         h('div.muted.small', 'Up next'),
         h('div', { style: { fontWeight: 600 } }, [episodeCode(n), n.title].filter(Boolean).join('  ')),
@@ -693,11 +863,6 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   }
   // Leaving full screen is how a phone viewer says "back", so it goes straight to the page they came from
   // instead of stopping at the windowed player first.
-  // - iPhone plays full screen in the system player, which this page can't add a button to. Its Done (✕)
-  //   button ends full screen, and that is the way back.
-  // - Android's back button leaves full screen itself and the page never sees a navigation.
-  // An exit the player asked for (its button, F, a double tap) doesn't count. Neither do exits the viewer
-  // didn't choose: the video ending (the next episode takes over), picture-in-picture, or switching apps.
   const androidBack = /Android/i.test(navigator.userAgent);
   let exitingFs = false;
   let hiddenAt = -Infinity;
@@ -749,6 +914,12 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     onFs();
     if (!asked) exitedFullscreen(true);
   });
+
+  const onPageHide = () => {
+    report();
+    if (!stoppingSession) stopSession(plan);
+  };
+  window.addEventListener('pagehide', onPageHide);
 
   const onKey = (e) => {
     if (e.target instanceof HTMLInputElement && e.target.type !== 'range') return;
@@ -815,14 +986,14 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     document.removeEventListener('visibilitychange', markHidden);
     window.removeEventListener('blur', markBlur);
     window.removeEventListener('offline', onOffline);
+    window.removeEventListener('pagehide', onPageHide);
     clearTimeout(fsBackTimer);
     if (fullscreenElement()) exitFullscreen();
     if (videoFs) video.webkitExitFullscreen?.();
     unlockOrientation();
     video.pause();
-    video.removeAttribute('src');
-    video.load();
-    if (!stoppingHls) stopHls(plan);
+    detachMedia();
+    if (!stoppingSession) stopSession(plan);
   };
   return { el: root, cleanup, title: it.title };
 }

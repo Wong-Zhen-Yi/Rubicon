@@ -341,6 +341,98 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     assert.equal((await call(plan.url, { cookie: deviceCookie })).status, 404);
   });
 
+  await t.test('paired mobile playback sessions work without cookies on media requests and revoke on unpair', async () => {
+    // Pair a dedicated mobile device so we can test revocation without disturbing deviceCookie.
+    const pair = await (await call('/api/control/pair', { method: 'POST', headers: TRAY })).json();
+    const mobileCookie = (await call('/api/pair/redeem', {
+      method: 'POST',
+      body: { code: pair.code },
+      headers: { 'User-Agent': IPHONE },
+    })).headers.get('set-cookie')!.split(';')[0];
+
+    // 1. Direct play session streams byte ranges without a Cookie header.
+    const directRes = await call(`/api/items/${movieId}/play`, {
+      method: 'POST',
+      cookie: mobileCookie,
+      body: { transport: 'hls-native', format: 'hls', vc: ['h264'], ac: ['aac'], containers: ['mp4'] },
+    });
+    assert.equal(directRes.status, 200);
+    const direct = await directRes.json();
+    assert.equal(direct.mode, 'direct');
+    assert.equal(direct.transport, 'direct');
+    assert.match(direct.url, /^\/api\/play\/[A-Za-z0-9_-]{32}\/direct$/);
+
+    const directRange = await call(direct.url, { headers: { Range: 'bytes=0-63' } });
+    assert.equal(directRange.status, 206, 'direct session streams without cookies');
+    assert.equal((await directRange.arrayBuffer()).byteLength, 64);
+    assert.equal((await call(direct.url, { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403, 'cross-site embeds stay blocked');
+    assert.equal((await call('/api/play/not-a-real-session/direct')).status, 401, 'unknown session IDs are rejected');
+
+    // 2. Native HLS session serves a multivariant master playlist + segments without cookies.
+    const hlsRes = await call(`/api/items/${ep1}/play`, {
+      method: 'POST',
+      cookie: mobileCookie,
+      body: { transport: 'hls-native', format: 'hls', vc: ['h264'], ac: ['aac'], containers: ['mp4'], start: 1 },
+    });
+    assert.equal(hlsRes.status, 200);
+    const hls = await hlsRes.json();
+    assert.equal(hls.mode, 'transcode');
+    assert.equal(hls.transport, 'hls-native');
+    assert.match(hls.url, /^\/api\/play\/[A-Za-z0-9_-]{32}\/master\.m3u8$/);
+
+    const masterRes = await call(hls.url); // No cookie!
+    assert.equal(masterRes.status, 200);
+    const master = await masterRes.text();
+    assert.match(master, /^#EXTM3U/);
+    assert.match(master, /#EXT-X-STREAM-INF:.*CODECS="avc1\.[0-9a-f]{6},mp4a\.40\.\d+"/);
+    assert.match(master, /RESOLUTION=320x240/);
+    assert.match(master, /\nindex\.m3u8\n/);
+
+    // ffprobe decodes the entire master playlist -> media playlist -> init.mp4 -> segments with NO Cookie header.
+    const { stdout } = await promisify(execFile)('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', base + hls.url]);
+    assert.deepEqual([...new Set(stdout.split(/\r?\n/).filter(Boolean))].sort(), ['aac', 'h264']);
+
+    // Status endpoint reports healthy session details when authenticated, and rejects cookie-free callers.
+    assert.equal((await call(hls.statusUrl)).status, 401);
+    const st = await (await call(hls.statusUrl, { cookie: mobileCookie })).json();
+    assert.ok(st.state === 'ready' || st.state === 'done', `unexpected state ${st.state}`);
+    assert.ok(st.segmentsReady >= 1);
+    assert.equal(st.error, null);
+
+    // 3. Unpairing the mobile device immediately revokes its active playback session URLs.
+    const devices = await (await call('/api/devices', { cookie: mobileCookie })).json();
+    const mobileDevice = devices.find((d: any) => d.current);
+    assert.ok(mobileDevice);
+    assert.equal((await call(`/api/devices/${mobileDevice.id}`, { method: 'DELETE', cookie: deviceCookie })).status, 200);
+    assert.equal((await call(direct.url)).status, 401, 'revoked device direct URL stops working immediately');
+    assert.equal((await call(hls.url)).status, 401, 'revoked device HLS URL stops working immediately');
+  });
+
+  await t.test('MSE HLS session converts AC3 audio to AAC and serves playlist without cookies', async () => {
+    const res = await call(`/api/items/${ep1}/play`, {
+      method: 'POST',
+      cookie: deviceCookie,
+      body: { transport: 'hls-mse', format: 'hls', vc: ['h264', 'hevc'], ac: ['aac', 'ac3'], containers: ['mp4'] },
+    });
+    assert.equal(res.status, 200);
+    const plan = await res.json();
+    assert.equal(plan.mode, 'transcode');
+    assert.equal(plan.transport, 'hls-mse');
+    assert.equal(plan.copyVideo, true);
+    assert.equal(plan.copyAudio, false, 'AC3 is converted to AAC for MSE playback');
+    assert.match(plan.url, /^\/api\/play\/[A-Za-z0-9_-]{32}\/index\.m3u8$/);
+    try {
+      const playlistRes = await call(plan.url);
+      assert.equal(playlistRes.status, 200);
+      const playlist = await playlistRes.text();
+      assert.match(playlist, /#EXT-X-START:TIME-OFFSET=0\n/);
+      assert.doesNotMatch(playlist, /PRECISE=YES/);
+      assert.match(playlist, /#EXT-X-MAP:URI="init\.mp4"/);
+    } finally {
+      await (await call(plan.stopUrl, { method: 'DELETE', cookie: deviceCookie })).arrayBuffer();
+    }
+  });
+
   await t.test('subtitles are served as WebVTT', async () => {
     const res = await call(`/api/items/${movieId}/subtitles/x0.vtt`, { cookie: deviceCookie });
     assert.equal(res.status, 200);

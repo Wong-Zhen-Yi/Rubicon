@@ -80,8 +80,11 @@ export class Auth {
     return rows.map((r) => ({ id: r.id, name: r.device ?? 'A device', pairedAt: r.created_at, lastSeen: r.last_seen }));
   }
 
-  removeDevice(id: number): boolean {
-    return Number(this.db.prepare('DELETE FROM sessions WHERE rowid = ?').run(id).changes) > 0;
+  removeDevice(id: number): string | null {
+    const row = this.db.prepare('SELECT token FROM sessions WHERE rowid = ?').get(id) as { token: string } | undefined;
+    if (!row) return null;
+    this.db.prepare('DELETE FROM sessions WHERE rowid = ?').run(id);
+    return row.token;
   }
 
   forget(token: string) {

@@ -10,7 +10,7 @@ import { Catalog } from './catalog.ts';
 import { openDb } from './db.ts';
 import { FFmpeg } from './ffmpeg.ts';
 import { HttpError, Router, parseCookies, readJson, sendJson, serveStatic, type Ctx } from './http.ts';
-import { MediaService } from './media.ts';
+import { isHlsMediaFile, isPlayMediaFile, MediaService } from './media.ts';
 import { isOwnAddress, networkAddresses } from './network.ts';
 import { Pairing } from './pairing.ts';
 import { Scanner } from './scanner.ts';
@@ -84,12 +84,20 @@ export async function startServer(opts: StartOptions = {}) {
       // No accounts: this computer is trusted, and other devices are trusted once paired.
       const local = isLocalRequest(req, store.config.trustLocal);
       const device = local ? null : auth.deviceForToken(token);
-      const user = local || device ? auth.household : null;
+      let user = local || device ? auth.household : null;
       const routeKey = `${method} ${url.pathname}`;
       if (url.pathname.startsWith('/api/control/')) {
         if (!controlToken || !bearer || !sameSecret(bearer, controlToken)) throw new HttpError(401, 'Control token required.');
       } else if (!user && !PUBLIC_ROUTES.has(routeKey)) {
-        throw new HttpError(401, 'Pair this device to continue.');
+        // Native mobile media engines (iOS AVPlayer, WKWebView, Android WebView) often omit session cookies
+        // when fetching <video> URLs and HLS segments. Authorize media requests by their unguessable 192-bit
+        // playback session ID, while still checking that the owning paired device has not been revoked.
+        const sid = (method === 'GET' || method === 'HEAD') ? sessionMediaId(url.pathname) : null;
+        if (sid && media.authorizePlaySession(sid, auth) === 'ok') {
+          user = auth.household;
+        } else {
+          throw new HttpError(401, 'Pair this device to continue.');
+        }
       }
       // Cookie sessions need a custom header on writes; browsers will not add one cross-site without CORS.
       if (!bearer && method !== 'GET' && method !== 'HEAD' && !req.headers['x-requested-with']) {
@@ -178,6 +186,14 @@ const SECURITY_HEADERS: [string, string][] = [
   ['X-Content-Type-Options', 'nosniff'],
   ['Referrer-Policy', 'same-origin'],
 ];
+
+function sessionMediaId(pathname: string): string | null {
+  const play = /^\/api\/play\/([^/]+)\/([^/]+)$/.exec(pathname);
+  if (play && isPlayMediaFile(play[2])) return play[1];
+  const hls = /^\/api\/hls\/([^/]+)\/([^/]+)$/.exec(pathname);
+  if (hls && isHlsMediaFile(hls[2])) return hls[1];
+  return null;
+}
 
 function sameSecret(a: string, b: string) {
   const x = crypto.createHash('sha256').update(a).digest();

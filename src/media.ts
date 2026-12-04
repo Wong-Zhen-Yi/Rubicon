@@ -1,12 +1,13 @@
 import type { ChildProcess } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Config, ConfigStore } from './config.ts';
+import type { Auth } from './auth.ts';
+import type { Config, ConfigStore, HwAccel } from './config.ts';
 import { mediaInfo, parseExternalSubs, type Catalog, type ImageSource } from './catalog.ts';
 import type { ItemRow } from './db.ts';
-import { buildTranscodeArgs, type FFmpeg, type TranscodeRequest } from './ffmpeg.ts';
+import { buildTranscodeArgs, extractInitCodecs, HLS_SEGMENT_SECONDS, type FFmpeg, type TranscodeRequest } from './ffmpeg.ts';
 import { HttpError, sendFile } from './http.ts';
 
 /** Limits concurrent ffmpeg helper jobs (thumbnails, subtitle extraction) and dedupes identical ones. */
@@ -45,28 +46,77 @@ const DIRECT_TYPES: Record<string, string> = { mp4: 'video/mp4', m4v: 'video/mp4
 const WEBM_VIDEO = new Set(['vp8', 'vp9', 'av1']);
 const WEBM_AUDIO = new Set(['opus', 'vorbis']);
 /** Codecs Apple's native HLS fMP4 player reliably decodes when stream-copied. */
-const HLS_VIDEO = new Set(['h264', 'hevc']);
-const HLS_AUDIO = new Set(['aac', 'ac3', 'eac3']);
+const HLS_NATIVE_VIDEO = new Set(['h264', 'hevc']);
+const HLS_NATIVE_AUDIO = new Set(['aac', 'ac3', 'eac3']);
+/** Codecs universally supported by MediaSource Extensions fMP4 playback on Android and desktop browsers. */
+const HLS_MSE_VIDEO = new Set(['h264']);
+const HLS_MSE_AUDIO = new Set(['aac']);
 
-interface HlsSession {
-  dir: string;
-  request: TranscodeRequest;
+export type PlayTransport = 'direct' | 'hls-native' | 'hls-mse' | 'progressive';
+
+export interface PlaySessionOptions {
+  /** Preferred delivery transport when conversion is needed. */
+  transport?: 'hls-native' | 'hls-mse' | 'progressive';
+  format?: 'hls' | 'mp4' | 'webm';
+  vc?: string[];
+  ac?: string[];
+  containers?: string[];
+  audio?: number | null;
+  burn?: string | null;
+  maxHeight?: number;
+  start?: number;
+  noDirect?: boolean;
+  forceTranscode?: boolean;
+}
+
+interface PlaySession {
+  id: string;
   itemId: number;
+  itemPath: string;
+  itemContainer: string | null;
+  /** Paired device token that created this session, or null for local sessions. */
+  ownerToken: string | null;
+  mode: 'direct' | 'transcode';
+  transport: PlayTransport;
+  width: number | null;
+  height: number | null;
+  duration: number | null;
+  videoKbps: number;
+  request: TranscodeRequest | null;
+  dir: string | null;
   child: ChildProcess | null;
+  starting: Promise<void> | null;
+  hwAccelUsed: HwAccel;
+  hwFallback: boolean;
   done: boolean;
   error: string | null;
+  errorStatus: number | null;
   lastUsed: number;
   disposal?: Promise<void>;
   cacheFull?: boolean;
 }
+
 /** An HLS conversion nobody has asked for anything from in this long is stopped and its files deleted. */
 const HLS_IDLE_MS = 15 * 60_000;
+/** Direct-play tokens use no disk or CPU, so keep them alive for a long pause. */
+const DIRECT_IDLE_MS = 4 * 60 * 60_000;
 const HLS_FIRST_SEGMENT_MS = 60_000;
 const HLS_CACHE_FULL = 'The temporary HLS cache is full. Try a lower quality or stop another stream.';
 
 const BITRATE_BY_HEIGHT: [number, number][] = [
   [2160, 20000], [1440, 12000], [1080, 8000], [720, 4000], [480, 1800], [360, 1000], [0, 700],
 ];
+
+const PLAY_MEDIA_FILE = /^(direct|master\.m3u8|index\.m3u8|init\.mp4|seg\d{5}\.m4s|stream)$/;
+const HLS_MEDIA_FILE = /^(master\.m3u8|index\.m3u8|init\.mp4|seg\d{5}\.m4s)$/;
+
+export function isPlayMediaFile(file: string): boolean {
+  return PLAY_MEDIA_FILE.test(file);
+}
+
+export function isHlsMediaFile(file: string): boolean {
+  return HLS_MEDIA_FILE.test(file);
+}
 
 export class MediaService {
   private catalog: Catalog;
@@ -77,7 +127,7 @@ export class MediaService {
   private posterJobs = new JobPool(1);
   private posterFailures = new Set<string>();
   readonly transcodes = new Set<ChildProcess>();
-  private hls = new Map<string, HlsSession>();
+  private sessions = new Map<string, PlaySession>();
   private warnedHw = new Set<string>();
   private hlsReaper: NodeJS.Timeout;
   private hlsBudgetCheck: NodeJS.Timeout;
@@ -89,7 +139,11 @@ export class MediaService {
     // Conversions left behind when the server last stopped.
     fs.rmSync(store.path('cache', 'hls'), { recursive: true, force: true });
     this.hlsReaper = setInterval(() => {
-      for (const [id, sess] of this.hls) if (Date.now() - sess.lastUsed > HLS_IDLE_MS) this.stopHls(id);
+      const now = Date.now();
+      for (const [id, sess] of this.sessions) {
+        const ttl = sess.mode === 'direct' ? DIRECT_IDLE_MS : HLS_IDLE_MS;
+        if (now - sess.lastUsed > ttl) void this.stopSession(id);
+      }
     }, 60_000);
     this.hlsReaper.unref();
     this.hlsBudgetCheck = setInterval(() => this.enforceHlsBudget(), 1000).unref();
@@ -108,8 +162,35 @@ export class MediaService {
   }
 
   direct(req: IncomingMessage, res: ServerResponse, item: ItemRow) {
-    const type = DIRECT_TYPES[item.container ?? ''] ?? 'application/octet-stream';
-    sendFile(req, res, item.path, { type, cache: 'private, max-age=3600' });
+    this.sendDirectFile(req, res, item.path, item.container);
+  }
+
+  private sendDirectFile(req: IncomingMessage, res: ServerResponse, filePath: string, container: string | null) {
+    const type = DIRECT_TYPES[container ?? ''] ?? 'application/octet-stream';
+    sendFile(req, res, filePath, { type, cache: 'private, max-age=3600' });
+  }
+
+  /**
+   * Verify a playback session token for cookie-free media requests (iOS AVPlayer, WKWebView, Android WebView).
+   * Returns 'ok' when the session exists and its owning device (if paired) is still paired.
+   */
+  authorizePlaySession(sid: string, auth: Auth): 'ok' | 'missing' | 'revoked' {
+    const sess = this.sessions.get(sid);
+    if (!sess) return 'missing';
+    if (sess.ownerToken && !auth.deviceForToken(sess.ownerToken)) {
+      void this.stopSession(sid);
+      return 'revoked';
+    }
+    return 'ok';
+  }
+
+  /** Immediately revoke and stop all playback sessions created by an unpaired device. */
+  async revokeOwner(ownerToken: string) {
+    const ids: string[] = [];
+    for (const [id, sess] of this.sessions) {
+      if (sess.ownerToken === ownerToken) ids.push(id);
+    }
+    await Promise.all(ids.map((id) => this.stopSession(id)));
   }
 
   /**
@@ -121,7 +202,7 @@ export class MediaService {
    *   maxHeight, start, forceTranscode
    * The same inputs always give the same decision, so /plan and /transcode agree.
    */
-  decide(item: ItemRow, q: URLSearchParams) {
+  decide(item: ItemRow, q: URLSearchParams, hlsMode: 'native' | 'mse' = 'native') {
     const info = mediaInfo(item);
     const start = clamp(Number(q.get('start')) || 0, 0, Math.max(0, (item.duration ?? 0) - 1));
     const maxHeight = clamp(Math.round(Number(q.get('maxHeight')) || 1080), 144, 4320);
@@ -144,24 +225,30 @@ export class MediaService {
 
     const v = info.video;
     if (!v) throw new HttpError(415, 'This file has no video stream.');
-    const h264UnsupportedPixFmt = v.codec === 'h264' && !!v.pixFmt && !/^yuvj?420p$/.test(v.pixFmt);
+    const h264UnsupportedPixFmt =
+      v.codec === 'h264' &&
+      ((!!v.pixFmt && !/^yuvj?420p$/.test(v.pixFmt)) || (!!v.profile && /\b(10|4:2:2|4:4:4|422|444)\b/i.test(v.profile)));
     const videoOk = !!v.codec && videoCodecs.has(v.codec) && (v.height ?? 0) <= maxHeight && !h264UnsupportedPixFmt;
     const audioOk = !audio || (!!audio.codec && audioCodecs.has(audio.codec));
 
     // Direct play streams the file untouched. Browsers ignore extra audio tracks, so only the first one qualifies.
+    // Apple/mobile browsers also reject HEVC MP4s tagged as hev1 rather than hvc1; remuxing adds the hvc1 tag.
     const container = item.container ?? '';
+    const hevcDirectUnsafe = v.codec === 'hevc' && v.codecTag?.toLowerCase() === 'hev1';
     const directContainer =
-      (['mp4', 'm4v', 'mov'].includes(container) && containers.has('mp4')) ||
+      (['mp4', 'm4v', 'mov'].includes(container) && containers.has('mp4') && !hevcDirectUnsafe) ||
       (container === 'webm' && containers.has('webm') && WEBM_VIDEO.has(v.codec ?? ''));
     const directAudio = !audio || audio.index === info.audio[0]?.index;
     const direct = !force && !burn && directContainer && videoOk && audioOk && directAudio;
 
+    const hlsVideoAllowed = hlsMode === 'mse' ? HLS_MSE_VIDEO : HLS_NATIVE_VIDEO;
+    const hlsAudioAllowed = hlsMode === 'mse' ? HLS_MSE_AUDIO : HLS_NATIVE_AUDIO;
     const copyVideo = !force && !burn && videoOk
       && (format !== 'webm' || WEBM_VIDEO.has(v.codec ?? ''))
-      && (format !== 'hls' || HLS_VIDEO.has(v.codec ?? ''));
+      && (format !== 'hls' || hlsVideoAllowed.has(v.codec ?? ''));
     const copyAudio = !force && audioOk
       && (format !== 'webm' || !audio || WEBM_AUDIO.has(audio.codec ?? ''))
-      && (format !== 'hls' || !audio || HLS_AUDIO.has(audio.codec ?? ''));
+      && (format !== 'hls' || !audio || hlsAudioAllowed.has(audio.codec ?? ''));
     const target = Math.min(maxHeight, v.height ?? maxHeight);
     const videoKbps = BITRATE_BY_HEIGHT.find(([h]) => target >= h)![1];
     return {
@@ -171,20 +258,194 @@ export class MediaService {
       burnSubtitle: burn ? Number(burn.key.slice(1)) : null,
       hevcTag: copyVideo && v.codec === 'hevc',
       aacAdtsToAsc: copyAudio && format !== 'webm' && audio?.codec === 'aac',
+      hasAudio: !!audio,
+      width: v.width,
+      height: v.height,
     };
   }
 
-  async plan(item: ItemRow, q: URLSearchParams) {
+  /**
+   * Create a tokenized playback session for web and mobile players.
+   * Media URLs carry an unguessable 192-bit session ID so OS media engines (iOS AVPlayer,
+   * WKWebView, Android WebView) never fail with 401 when they omit browser cookies.
+   */
+  async createPlaySession(item: ItemRow, opts: PlaySessionOptions, ownerToken: string | null) {
+    const transportPref = opts.transport ?? (opts.format === 'hls' ? 'hls-native' : 'progressive');
+    const format: TranscodeRequest['format'] =
+      opts.format ?? (transportPref === 'hls-native' || transportPref === 'hls-mse' ? 'hls' : 'mp4');
+    const hlsMode = transportPref === 'hls-mse' ? 'mse' : 'native';
+
+    const q = new URLSearchParams();
+    q.set('format', format);
+    if (opts.vc) q.set('vc', opts.vc.join(','));
+    if (opts.ac) q.set('ac', opts.ac.join(','));
+    q.set('containers', opts.noDirect ? '' : (opts.containers ?? []).join(','));
+    if (opts.maxHeight) q.set('maxHeight', String(opts.maxHeight));
+    if (opts.start) q.set('start', String(opts.start));
+    if (opts.audio !== undefined && opts.audio !== null) q.set('audio', String(opts.audio));
+    if (opts.burn) q.set('burn', opts.burn);
+    if (opts.forceTranscode) q.set('forceTranscode', '1');
+
+    const d = this.decide(item, q, hlsMode);
+    const id = randomBytes(24).toString('base64url');
+
+    if (d.direct) {
+      const sess: PlaySession = {
+        id,
+        itemId: item.id,
+        itemPath: item.path,
+        itemContainer: item.container,
+        ownerToken,
+        mode: 'direct',
+        transport: 'direct',
+        width: d.width,
+        height: d.height,
+        duration: item.duration,
+        videoKbps: d.videoKbps,
+        request: null,
+        dir: null,
+        child: null,
+        starting: null,
+        hwAccelUsed: 'none',
+        hwFallback: false,
+        done: true,
+        error: null,
+        errorStatus: null,
+        lastUsed: Date.now(),
+      };
+      this.sessions.set(id, sess);
+      return {
+        sessionId: id,
+        mode: 'direct' as const,
+        transport: 'direct' as const,
+        url: `/api/play/${id}/direct`,
+        statusUrl: `/api/play/${id}/status`,
+        stopUrl: `/api/play/${id}`,
+        start: 0,
+        duration: item.duration ?? 0,
+        copyVideo: true,
+        copyAudio: true,
+        mimeType: DIRECT_TYPES[item.container ?? ''] ?? 'video/mp4',
+      };
+    }
+
+    const start = d.copyVideo ? await this.ff.keyframeAtOrBefore(item.path, d.start, d.videoStream) : d.start;
+    const isHls = d.format === 'hls';
+    const dir = isHls ? this.store.path('cache', 'hls', id) : null;
+    const transport: PlayTransport = isHls ? (transportPref === 'hls-mse' ? 'hls-mse' : 'hls-native') : 'progressive';
+
+    const sess: PlaySession = {
+      id,
+      itemId: item.id,
+      itemPath: item.path,
+      itemContainer: item.container,
+      ownerToken,
+      mode: 'transcode',
+      transport,
+      width: d.width,
+      height: d.height,
+      duration: item.duration,
+      videoKbps: d.videoKbps,
+      request: {
+        input: item.path,
+        format: d.format,
+        hlsDir: dir ?? undefined,
+        start,
+        videoStream: d.videoStream,
+        audioStream: d.audioStream,
+        burnSubtitle: d.burnSubtitle,
+        copyVideo: d.copyVideo,
+        copyAudio: d.copyAudio,
+        maxHeight: d.maxHeight,
+        videoKbps: d.videoKbps,
+        hevcTag: d.hevcTag,
+        aacAdtsToAsc: d.aacAdtsToAsc,
+      },
+      dir,
+      child: null,
+      starting: null,
+      hwAccelUsed: 'none',
+      hwFallback: false,
+      done: false,
+      error: null,
+      errorStatus: null,
+      lastUsed: Date.now(),
+    };
+    this.sessions.set(id, sess);
+
+    const url = transport === 'hls-native'
+      ? `/api/play/${id}/master.m3u8`
+      : transport === 'hls-mse'
+        ? `/api/play/${id}/index.m3u8`
+        : `/api/play/${id}/stream`;
+
+    const mimeType = d.format === 'webm'
+      ? 'video/webm; codecs="vp8, opus"'
+      : d.hasAudio
+        ? 'video/mp4; codecs="avc1.640029, mp4a.40.2"'
+        : 'video/mp4; codecs="avc1.640029"';
+
+    return {
+      sessionId: id,
+      mode: 'transcode' as const,
+      transport,
+      url,
+      playlistUrl: isHls ? `/api/play/${id}/index.m3u8` : undefined,
+      statusUrl: `/api/play/${id}/status`,
+      stopUrl: `/api/play/${id}`,
+      start,
+      duration: item.duration ?? 0,
+      copyVideo: d.copyVideo,
+      copyAudio: d.copyAudio,
+      mimeType,
+    };
+  }
+
+  /** Legacy GET /api/items/:id/plan endpoint, kept for existing clients and CLI tools. */
+  async plan(item: ItemRow, q: URLSearchParams, ownerToken: string | null = null) {
     const d = this.decide(item, q);
     if (d.direct) return { mode: 'direct' as const, url: `/api/items/${item.id}/direct`, start: 0, copyVideo: true, copyAudio: true };
     // A copied video stream can only begin on a keyframe; report where it really starts.
     const start = d.copyVideo ? await this.ff.keyframeAtOrBefore(item.path, d.start, d.videoStream) : d.start;
     if (d.format === 'hls') {
-      const id = randomUUID();
+      const id = randomBytes(24).toString('base64url');
       const dir = this.store.path('cache', 'hls', id);
-      this.hls.set(id, {
-        dir, request: { input: item.path, ...d, start, hlsDir: dir }, itemId: item.id,
-        child: null, done: false, error: null, lastUsed: Date.now(),
+      this.sessions.set(id, {
+        id,
+        itemId: item.id,
+        itemPath: item.path,
+        itemContainer: item.container,
+        ownerToken,
+        mode: 'transcode',
+        transport: 'hls-native',
+        width: d.width,
+        height: d.height,
+        duration: item.duration,
+        videoKbps: d.videoKbps,
+        request: {
+          input: item.path,
+          format: 'hls',
+          hlsDir: dir,
+          start,
+          videoStream: d.videoStream,
+          audioStream: d.audioStream,
+          burnSubtitle: d.burnSubtitle,
+          copyVideo: d.copyVideo,
+          copyAudio: d.copyAudio,
+          maxHeight: d.maxHeight,
+          videoKbps: d.videoKbps,
+          hevcTag: d.hevcTag,
+          aacAdtsToAsc: d.aacAdtsToAsc,
+        },
+        dir,
+        child: null,
+        starting: null,
+        hwAccelUsed: 'none',
+        hwFallback: false,
+        done: false,
+        error: null,
+        errorStatus: null,
+        lastUsed: Date.now(),
       });
       return { mode: 'transcode' as const, url: `/api/hls/${id}/index.m3u8`, start, copyVideo: d.copyVideo, copyAudio: d.copyAudio };
     }
@@ -201,56 +462,136 @@ export class MediaService {
 
   async transcode(req: IncomingMessage, res: ServerResponse, item: ItemRow, q: URLSearchParams) {
     if (q.get('format') === 'hls') throw new HttpError(400, 'Request HLS through the playback plan.');
-    const encodeCfg = req.method === 'HEAD' ? this.store.config : await this.encodeConfig();
-    if (this.transcodes.size >= this.store.config.maxTranscodes) {
-      throw new HttpError(503, 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.');
-    }
     const d = this.decide(item, q);
-    const { copyVideo, copyAudio } = d;
+    const request: TranscodeRequest = {
+      input: item.path,
+      format: d.format,
+      start: d.start,
+      videoStream: d.videoStream,
+      audioStream: d.audioStream,
+      burnSubtitle: d.burnSubtitle,
+      copyVideo: d.copyVideo,
+      copyAudio: d.copyAudio,
+      maxHeight: d.maxHeight,
+      videoKbps: d.videoKbps,
+      hevcTag: d.hevcTag,
+      aacAdtsToAsc: d.aacAdtsToAsc,
+    };
+    await this.streamProgressive(req, res, item.id, request, null);
+  }
+
+  /**
+   * Stream progressive MP4 or WebM. Waits for the first output bytes before committing HTTP 200,
+   * and automatically falls back from hardware encoding to CPU if the hardware encoder fails on startup.
+   */
+  private async streamProgressive(
+    req: IncomingMessage,
+    res: ServerResponse,
+    itemId: number,
+    request: TranscodeRequest,
+    sess: PlaySession | null,
+  ) {
     const headers = {
-      'Content-Type': `video/${d.format}`,
+      'Content-Type': `video/${request.format}`,
       'Cache-Control': 'no-store',
-      'X-Transcode-Video': copyVideo ? 'copy' : 'encode',
-      'X-Transcode-Audio': copyAudio ? 'copy' : 'encode',
+      'X-Transcode-Video': request.copyVideo ? 'copy' : 'encode',
+      'X-Transcode-Audio': request.copyAudio ? 'copy' : 'encode',
     };
     if (req.method === 'HEAD') {
+      if (this.transcodes.size >= this.store.config.maxTranscodes) {
+        throw new HttpError(503, 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.');
+      }
       res.writeHead(200, headers);
       res.end();
       return;
     }
-    const args = buildTranscodeArgs({ input: item.path, ...d }, encodeCfg);
+    const encodeCfg = await this.encodeConfig();
+    if (this.transcodes.size >= this.store.config.maxTranscodes) {
+      if (sess) {
+        sess.errorStatus = 503;
+        sess.error = 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.';
+      }
+      throw new HttpError(503, 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.');
+    }
 
-    const child = this.ff.spawnStream(args);
-    this.transcodes.add(child);
-    let stderr = '';
-    child.stderr!.on('data', (d: Buffer) => {
-      stderr = (stderr + d.toString()).slice(-4000);
-    });
-    const stop = () => {
-      if (child.exitCode === null && !child.killed) child.kill('SIGKILL');
-    };
-    child.on('error', (err) => {
-      this.transcodes.delete(child);
-      console.error(`[transcode] could not start ffmpeg: ${err.message}`);
-      if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'text/plain' });
-      res.end();
-    });
-    child.on('close', (code) => {
-      this.transcodes.delete(child);
-      if (code && code !== 255 && !res.destroyed) console.error(`[transcode] ffmpeg exited with ${code} for item ${item.id}: ${stderr.replaceAll(item.path, '<file>').trim()}`);
-      res.end();
-    });
-    res.on('close', stop);
+    const runAttempt = (cfg: Config) => new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
+      if (sess) sess.hwAccelUsed = !request.copyVideo && request.format !== 'webm' ? cfg.hwAccel : 'none';
+      const child = this.ff.spawnStream(buildTranscodeArgs(request, cfg));
+      this.transcodes.add(child);
+      if (sess) sess.child = child;
+      let stderr = '';
+      let started = false;
+      let settled = false;
+      const done = (result: { ok: true } | { ok: false; error: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
+      child.stderr!.on('data', (chunk: Buffer) => {
+        stderr = (stderr + chunk.toString()).slice(-4000);
+      });
+      const stop = () => {
+        if (child.exitCode === null && !child.killed) child.kill('SIGKILL');
+      };
+      res.once('close', stop);
 
-    res.writeHead(200, headers);
-    child.stdout!.pipe(res);
+      child.stdout!.once('data', (firstChunk: Buffer) => {
+        if (res.destroyed) {
+          stop();
+          return done({ ok: true });
+        }
+        started = true;
+        res.writeHead(200, headers);
+        res.write(firstChunk);
+        child.stdout!.pipe(res);
+        done({ ok: true });
+      });
+
+      child.on('error', (err) => {
+        this.transcodes.delete(child);
+        res.off('close', stop);
+        console.error(`[transcode] could not start ffmpeg: ${err.message}`);
+        if (started) {
+          if (!res.writableEnded) res.end();
+        } else {
+          done({ ok: false, error: `could not start ffmpeg: ${err.message}` });
+        }
+      });
+
+      child.on('close', (code) => {
+        this.transcodes.delete(child);
+        res.off('close', stop);
+        if (started) {
+          if (code && code !== 255 && !res.destroyed) {
+            console.error(`[transcode] ffmpeg exited with ${code} for item ${itemId}: ${stderr.replaceAll(request.input, '<file>').trim()}`);
+          }
+          if (!res.writableEnded) res.end();
+        } else if (res.destroyed) {
+          done({ ok: true });
+        } else {
+          const detail = stderr.replaceAll(request.input, '<file>').trim();
+          done({ ok: false, error: `ffmpeg exited with ${code}: ${detail}` });
+        }
+      });
+    });
+
+    let result = await runAttempt(encodeCfg);
+    if (!result.ok && !request.copyVideo && request.format !== 'webm' && encodeCfg.hwAccel !== 'none' && !res.destroyed) {
+      console.error(`[transcode] ${encodeCfg.hwAccel} failed for item ${itemId}; retrying with processor.`);
+      if (sess) sess.hwFallback = true;
+      result = await runAttempt({ ...encodeCfg, hwAccel: 'none' });
+    }
+    if (!result.ok && !res.destroyed) {
+      console.error(`[transcode] progressive conversion of item ${itemId} failed: ${result.error}`);
+      if (sess) {
+        sess.done = true;
+        sess.errorStatus = 500;
+        sess.error = 'The server could not convert this video. Check the server log for ffmpeg errors.';
+      }
+      throw new HttpError(500, 'The server could not convert this video. Check the server log for ffmpeg errors.');
+    }
   }
 
-  /**
-   * Start converting to HLS in a folder of its own. Apple's browsers (Safari, and every iPhone browser, which
-   * all use Apple's engine) only play a progressive stream the server can answer byte-range requests for, which
-   * a conversion in progress can't do. HLS gives them a playlist of finished segments instead.
-   */
   /** Settings for a conversion, with the graphics encoder swapped for the processor when it can't run here. */
   private async encodeConfig() {
     const cfg = this.store.config;
@@ -262,12 +603,20 @@ export class MediaService {
     return { ...cfg, hwAccel };
   }
 
-  private startHls(sess: HlsSession, cfg: Config) {
+  private startHlsProcess(sess: PlaySession, cfg: Config) {
     if (this.transcodes.size >= this.store.config.maxTranscodes) {
-      throw new HttpError(503, 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.');
+      sess.errorStatus = 503;
+      sess.error = 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.';
+      throw new HttpError(503, sess.error);
     }
-    fs.mkdirSync(sess.dir, { recursive: true });
-    const child = this.ff.spawnStream(buildTranscodeArgs(sess.request, cfg));
+    const dir = sess.dir!;
+    const req = sess.request!;
+    fs.mkdirSync(dir, { recursive: true });
+    sess.hwAccelUsed = req.copyVideo ? 'none' : cfg.hwAccel;
+    sess.done = false;
+    sess.error = null;
+    sess.errorStatus = null;
+    const child = this.ff.spawnStream(buildTranscodeArgs(req, cfg));
     sess.child = child;
     this.transcodes.add(child);
     let stderr = '';
@@ -276,72 +625,225 @@ export class MediaService {
     });
     const finish = (error: string | null) => {
       this.transcodes.delete(child);
+      if (sess.child !== child) return;
       sess.done = true;
       sess.error = error;
-      if (error) console.error(`[transcode] HLS conversion of item ${sess.itemId} failed: ${error}`);
+      if (error) {
+        sess.errorStatus = 500;
+        console.error(`[transcode] HLS conversion of item ${sess.itemId} failed: ${error}`);
+      }
     };
     child.on('error', (err) => finish(`could not start ffmpeg: ${err.message}`));
     child.on('close', (code, signal) => {
-      if (sess.done) return;
-      finish(code && !signal ? `ffmpeg exited with ${code}: ${stderr.replaceAll(sess.request.input, '<file>').trim()}` : null);
+      if (sess.done || sess.child !== child) return;
+      finish(code && !signal ? `ffmpeg exited with ${code}: ${stderr.replaceAll(req.input, '<file>').trim()}` : null);
     });
   }
 
+  private async waitForFirstHlsSegment(sess: PlaySession, deadline: number): Promise<string> {
+    const playlistPath = path.join(sess.dir!, 'index.m3u8');
+    const initPath = path.join(sess.dir!, 'init.mp4');
+    let text = '';
+    for (;;) {
+      try {
+        text = fs.readFileSync(playlistPath, 'utf8');
+      } catch {}
+      if (
+        (text.includes('#EXTINF') && fs.existsSync(initPath)) ||
+        !this.sessions.has(sess.id) ||
+        sess.cacheFull ||
+        sess.done ||
+        Date.now() > deadline
+      ) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return text;
+  }
+
+  /**
+   * Ensure an HLS session has started ffmpeg and produced init.mp4 + its first segment.
+   * Coalesces concurrent playlist requests and automatically retries with CPU if a hardware
+   * encoder fails before producing playable output.
+   */
+  private async ensureHlsReady(sess: PlaySession): Promise<string> {
+    const playlistPath = path.join(sess.dir!, 'index.m3u8');
+    if (sess.starting) {
+      await sess.starting;
+    } else if (!sess.child) {
+      const startPromise = (async () => {
+        const cfg = await this.encodeConfig();
+        if (!this.sessions.has(sess.id) || sess.disposal) return;
+        this.startHlsProcess(sess, cfg);
+        const deadline = Date.now() + HLS_FIRST_SEGMENT_MS;
+        let text = await this.waitForFirstHlsSegment(sess, deadline);
+        // Automatic runtime fallback: if a hardware encoder failed before producing the first segment,
+        // retry seamlessly on CPU so the viewer never has to touch server conversion settings.
+        if (
+          !text.includes('#EXTINF') &&
+          sess.done &&
+          sess.error &&
+          !sess.request!.copyVideo &&
+          cfg.hwAccel !== 'none' &&
+          this.sessions.has(sess.id) &&
+          !sess.disposal &&
+          !sess.cacheFull
+        ) {
+          console.error(`[transcode] ${cfg.hwAccel} failed for item ${sess.itemId}; retrying with processor.`);
+          sess.hwFallback = true;
+          sess.child = null;
+          try {
+            fs.rmSync(sess.dir!, { recursive: true, force: true });
+          } catch {}
+          this.startHlsProcess(sess, { ...cfg, hwAccel: 'none' });
+          await this.waitForFirstHlsSegment(sess, Date.now() + HLS_FIRST_SEGMENT_MS);
+        }
+        this.enforceHlsBudget();
+      })().finally(() => {
+        sess.starting = null;
+      });
+      sess.starting = startPromise;
+      await startPromise;
+    }
+
+    if (!this.sessions.has(sess.id)) throw new HttpError(404, 'That stream has ended.');
+    if (sess.cacheFull) throw new HttpError(507, HLS_CACHE_FULL);
+
+    let text = '';
+    try {
+      text = fs.readFileSync(playlistPath, 'utf8');
+    } catch {}
+    if (!text.includes('#EXTINF')) {
+      const msg = sess.error
+        ? 'The server could not convert this video. Check the server log for ffmpeg errors.'
+        : 'The conversion is taking too long to start.';
+      sess.errorStatus = sess.errorStatus ?? 500;
+      throw new HttpError(sess.errorStatus, msg);
+    }
+    return text;
+  }
+
+  private formatEventPlaylist(sess: PlaySession, raw: string): string {
+    let text = raw.replace(/\r\n/g, '\n');
+    // RFC 8216 requires EXT-X-TARGETDURATION not to change across playlist reloads.
+    // While ffmpeg is still writing segments, raise small target durations to a stable floor.
+    if (!text.includes('#EXT-X-ENDLIST')) {
+      const minTarget = sess.request?.copyVideo ? 12 : HLS_SEGMENT_SECONDS + 2;
+      text = text.replace(/#EXT-X-TARGETDURATION:(\d+)/, (_, n) => `#EXT-X-TARGETDURATION:${Math.max(Number(n), minTarget)}`);
+    }
+    // Until it is finished the playlist has no end, and Apple AVPlayer would join near the live edge.
+    // Omit PRECISE=YES so slight B-frame/copy PTS offsets at segment 0 never stall playback.
+    if (!text.includes('#EXT-X-START:')) {
+      text = text.replace(/^#EXTM3U\n/, '#EXTM3U\n#EXT-X-START:TIME-OFFSET=0\n');
+    }
+    return text;
+  }
+
+  private buildMasterPlaylist(sess: PlaySession): string {
+    const initPath = path.join(sess.dir!, 'init.mp4');
+    let codecs: string[] = [];
+    try {
+      codecs = extractInitCodecs(fs.readFileSync(initPath)).codecs;
+    } catch {}
+    const bandwidth = (sess.videoKbps + 192) * 1000;
+    const attrs = [`BANDWIDTH=${bandwidth}`];
+    if (sess.width && sess.height && sess.request) {
+      const h = Math.min(sess.height, sess.request.maxHeight);
+      const w = Math.max(2, Math.round((sess.width * h) / sess.height / 2) * 2);
+      const outH = Math.max(2, Math.floor(h / 2) * 2);
+      attrs.push(`RESOLUTION=${w}x${outH}`);
+    }
+    if (codecs.length) attrs.push(`CODECS="${codecs.join(',')}"`);
+    const lines = ['#EXTM3U', '#EXT-X-VERSION:7'];
+    if (sess.request && !sess.request.copyVideo) lines.push('#EXT-X-INDEPENDENT-SEGMENTS');
+    lines.push(`#EXT-X-STREAM-INF:${attrs.join(',')}`, 'index.m3u8', '');
+    return lines.join('\n');
+  }
+
   private enforceHlsBudget() {
-    const sessions: { sess: HlsSession; bytes: number }[] = [];
+    const active: { sess: PlaySession; bytes: number }[] = [];
     let total = 0;
-    for (const sess of this.hls.values()) {
-      if (!sess.child || sess.disposal) continue;
+    for (const sess of this.sessions.values()) {
+      if (!sess.dir || !sess.child || sess.disposal) continue;
       let bytes = 0;
       try {
         for (const name of fs.readdirSync(sess.dir)) {
           bytes += fs.statSync(path.join(sess.dir, name), { throwIfNoEntry: false })?.size ?? 0;
         }
       } catch {
-        // The conversion directory can be removed while stopping.
         continue;
       }
       total += bytes;
-      sessions.push({ sess, bytes });
+      active.push({ sess, bytes });
     }
     const limit = this.store.config.maxHlsCacheBytes;
     if (total <= limit) return;
-    // Free the most space per cancelled stream. Count unfinished segment files too.
-    sessions.sort((a, b) => b.bytes - a.bytes);
-    for (const { sess, bytes } of sessions) {
+    active.sort((a, b) => b.bytes - a.bytes);
+    for (const { sess, bytes } of active) {
       sess.cacheFull = true;
-      void this.disposeHlsFiles(sess);
+      sess.errorStatus = 507;
+      sess.error = HLS_CACHE_FULL;
+      void this.disposeSessionFiles(sess);
       total -= bytes;
       if (total <= limit) break;
     }
   }
 
-  private disposeHlsFiles(sess: HlsSession): Promise<void> {
+  private disposeSessionFiles(sess: PlaySession): Promise<void> {
     return sess.disposal ??= (async () => {
       const child = sess.child;
-      if (!child) return;
-      if (!sess.done) {
+      if (child && !sess.done) {
         await new Promise<void>((resolve) => {
           child.once('close', () => resolve());
           if (child.exitCode === null && !child.killed) child.kill('SIGKILL');
         });
       }
-      try {
-        await fs.promises.rm(sess.dir, { recursive: true, force: true, maxRetries: 3 });
-      } catch {
-        console.error('[transcode] Could not remove temporary HLS files.');
+      if (sess.dir) {
+        try {
+          await fs.promises.rm(sess.dir, { recursive: true, force: true, maxRetries: 3 });
+        } catch {
+          console.error('[transcode] Could not remove temporary HLS files.');
+        }
       }
     })();
   }
 
-  /** Serve a file of an HLS conversion: its playlist, init segment or a media segment. */
-  async hlsFile(req: IncomingMessage, res: ServerResponse, id: string, file: string) {
-    const sess = this.hls.get(id);
-    if (!sess || !/^(index\.m3u8|init\.mp4|seg\d{5}\.m4s)$/.test(file)) throw new HttpError(404, 'That stream has ended.');
-    if (sess.cacheFull) throw new HttpError(507, HLS_CACHE_FULL);
+  /** Serve a file belonging to a tokenized playback session: direct, master/event HLS, segments or progressive stream. */
+  async playFile(req: IncomingMessage, res: ServerResponse, id: string, file: string) {
+    const sess = this.sessions.get(id);
+    if (!sess || !isPlayMediaFile(file)) throw new HttpError(404, 'That stream has ended.');
     sess.lastUsed = Date.now();
-    const p = path.join(sess.dir, file);
-    if (file !== 'index.m3u8') return sendFile(req, res, p, { type: 'video/mp4', cache: 'private, max-age=3600' });
+
+    if (file === 'direct') {
+      if (sess.mode !== 'direct') throw new HttpError(404, 'That stream has ended.');
+      return this.sendDirectFile(req, res, sess.itemPath, sess.itemContainer);
+    }
+
+    if (file === 'stream') {
+      if (sess.transport !== 'progressive' || !sess.request) throw new HttpError(404, 'That stream has ended.');
+      return this.streamProgressive(req, res, sess.itemId, sess.request, sess);
+    }
+
+    return this.serveHlsSessionFile(req, res, sess, file);
+  }
+
+  /** Serve a file of a legacy /api/hls/:sid/:file session. */
+  async hlsFile(req: IncomingMessage, res: ServerResponse, id: string, file: string) {
+    const sess = this.sessions.get(id);
+    if (!sess || !isHlsMediaFile(file)) throw new HttpError(404, 'That stream has ended.');
+    sess.lastUsed = Date.now();
+    return this.serveHlsSessionFile(req, res, sess, file);
+  }
+
+  private async serveHlsSessionFile(req: IncomingMessage, res: ServerResponse, sess: PlaySession, file: string) {
+    if (!sess.dir || !sess.request) throw new HttpError(404, 'That stream has ended.');
+    if (sess.cacheFull) throw new HttpError(507, HLS_CACHE_FULL);
+
+    if (file !== 'index.m3u8' && file !== 'master.m3u8') {
+      const p = path.join(sess.dir, file);
+      return sendFile(req, res, p, { type: 'video/mp4', cache: 'private, max-age=3600' });
+    }
 
     const headers = { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' };
     if (req.method === 'HEAD') {
@@ -349,39 +851,59 @@ export class MediaService {
       res.end();
       return;
     }
-    const cfg = sess.child ? null : await this.encodeConfig();
-    if (!this.hls.has(id)) throw new HttpError(404, 'That stream has ended.');
-    const starting = !sess.child;
-    // cfg is set whenever there was no conversion yet, and nothing ran in between to start one.
-    if (starting) this.startHls(sess, cfg!);
 
-    // The first segment takes a moment to appear. Hold the first request until there is something to play.
-    const deadline = Date.now() + HLS_FIRST_SEGMENT_MS;
-    let text = '';
-    for (;;) {
-      try {
-        text = fs.readFileSync(p, 'utf8');
-      } catch {}
-      if (text.includes('#EXTINF') || !this.hls.has(id) || sess.cacheFull || sess.done || Date.now() > deadline || res.destroyed) break;
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    if (!this.hls.has(id)) throw new HttpError(404, 'That stream has ended.');
-    if (starting) this.enforceHlsBudget();
-    if (sess.cacheFull) throw new HttpError(507, HLS_CACHE_FULL);
-    if (!text.includes('#EXTINF')) {
-      throw new HttpError(500, sess.error ? 'The server could not convert this video. Check the server log for ffmpeg errors.' : 'The conversion is taking too long to start.');
-    }
-    // Until it is finished the playlist has no end, and Safari would treat it as live and join near the end.
-    text = text.replace('#EXTM3U\n', '#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n');
+    const raw = await this.ensureHlsReady(sess);
+    const body = file === 'master.m3u8' ? this.buildMasterPlaylist(sess) : this.formatEventPlaylist(sess, raw);
     res.writeHead(200, headers);
-    res.end(text);
+    res.end(body);
+  }
+
+  /** Diagnostic status for a playback session, so the client can surface real server errors instead of guessing. */
+  playStatus(id: string) {
+    const sess = this.sessions.get(id);
+    if (!sess) throw new HttpError(404, 'That stream has ended.');
+    sess.lastUsed = Date.now();
+    let segmentsReady = 0;
+    if (sess.dir) {
+      try {
+        for (const name of fs.readdirSync(sess.dir)) {
+          if (/^seg\d{5}\.m4s$/.test(name)) segmentsReady++;
+        }
+      } catch {}
+    }
+    const state = sess.cacheFull || sess.error
+      ? 'error'
+      : sess.mode === 'direct'
+        ? 'ready'
+        : sess.done
+          ? 'done'
+          : segmentsReady > 0
+            ? 'ready'
+            : sess.child || sess.starting
+              ? 'starting'
+              : 'idle';
+    return {
+      state,
+      mode: sess.mode,
+      transport: sess.transport,
+      hwAccel: sess.hwAccelUsed,
+      hwFallback: sess.hwFallback,
+      segmentsReady,
+      done: sess.done,
+      error: sess.cacheFull ? HLS_CACHE_FULL : sess.error ? 'The server could not convert this video. Check the server log for ffmpeg errors.' : null,
+      errorStatus: sess.errorStatus,
+    };
+  }
+
+  async stopSession(id: string) {
+    const sess = this.sessions.get(id);
+    if (!sess) return;
+    this.sessions.delete(id);
+    await this.disposeSessionFiles(sess);
   }
 
   async stopHls(id: string) {
-    const sess = this.hls.get(id);
-    if (!sess) return;
-    this.hls.delete(id);
-    await this.disposeHlsFiles(sess);
+    return this.stopSession(id);
   }
 
   async subtitle(req: IncomingMessage, res: ServerResponse, item: ItemRow, key: string) {
@@ -463,9 +985,9 @@ export class MediaService {
   async stopAll() {
     clearInterval(this.hlsReaper);
     clearInterval(this.hlsBudgetCheck);
-    const hlsChildren = new Set([...this.hls.values()].map((sess) => sess.child));
-    for (const c of this.transcodes) if (!hlsChildren.has(c)) c.kill('SIGKILL');
-    await Promise.all([...this.hls.keys()].map((id) => this.stopHls(id)));
+    const sessionChildren = new Set([...this.sessions.values()].map((sess) => sess.child));
+    for (const c of this.transcodes) if (!sessionChildren.has(c)) c.kill('SIGKILL');
+    await Promise.all([...this.sessions.keys()].map((id) => this.stopSession(id)));
   }
 }
 

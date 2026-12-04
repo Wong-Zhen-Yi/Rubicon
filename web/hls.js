@@ -1,0 +1,433 @@
+// Zero-dependency fMP4-HLS playback over MediaSource Extensions (MSE).
+// Used on Android Chrome/Firefox, Samsung Internet, and desktop browsers that support MSE,
+// giving segmented playback, clean HTTP error reporting, buffer eviction, and automatic network retries.
+
+const BUFFER_AHEAD_TARGET_S = 28;
+const BUFFER_BEHIND_KEEP_S = 30;
+const RETRY_DELAYS_MS = [400, 1000, 2000, 4000];
+
+/** Whether this browser can decode H.264/AAC fMP4 segments through MediaSource Extensions. */
+export function supportsMseHls(hasAudio = true) {
+  if (typeof MediaSource === 'undefined' || typeof MediaSource.isTypeSupported !== 'function') return false;
+  const candidates = hasAudio
+    ? ['video/mp4; codecs="avc1.640029, mp4a.40.2"', 'video/mp4; codecs="avc1.640028, mp4a.40.2"', 'video/mp4; codecs="avc1.4d401f, mp4a.40.2"']
+    : ['video/mp4; codecs="avc1.640029"', 'video/mp4; codecs="avc1.640028"', 'video/mp4; codecs="avc1.4d401f"'];
+  return candidates.some((mime) => {
+    try {
+      return MediaSource.isTypeSupported(mime);
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** Parse an HLS media playlist into its init segment URI, ordered media segments, and end flag. */
+export function parseM3u8(text, baseUrl) {
+  const resolve = (uri) => new URL(uri, new URL(baseUrl, location.href)).href;
+  let initUrl = null;
+  const segments = [];
+  let pendingDur = 4;
+  let ended = false;
+  for (const raw of text.replace(/\r/g, '').split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXT-X-MAP:')) {
+      const m = /URI="([^"]+)"/.exec(line);
+      if (m) initUrl = resolve(m[1]);
+    } else if (line.startsWith('#EXTINF:')) {
+      const d = parseFloat(line.slice(8));
+      pendingDur = Number.isFinite(d) && d > 0 ? d : 4;
+    } else if (line === '#EXT-X-ENDLIST') {
+      ended = true;
+    } else if (!line.startsWith('#')) {
+      segments.push({ uri: resolve(line), duration: pendingDur });
+    }
+  }
+  return { initUrl, segments, ended };
+}
+
+/** Read RFC 6381 codec strings from an fMP4 init segment so MSE gets the exact codecs and track layout. */
+export function extractInitMime(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const len = bytes.byteLength;
+  const boxType = (off) => String.fromCharCode(bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]);
+  const boxHeader = (off) => (view.getUint32(off) === 1 ? 16 : 8);
+  const boxEnd = (off, limit) => {
+    if (off + 8 > limit) return -1;
+    let size = view.getUint32(off);
+    let header = 8;
+    if (size === 1) {
+      if (off + 16 > limit) return -1;
+      size = Number(view.getBigUint64(off + 8));
+      header = 16;
+    } else if (size === 0) {
+      size = limit - off;
+    }
+    if (size < header || off + size > limit) return -1;
+    return off + size;
+  };
+  const findChild = (start, end, target) => {
+    for (let pos = start; pos + 8 <= end; ) {
+      const next = boxEnd(pos, end);
+      if (next < 0) break;
+      if (boxType(pos) === target) return [pos + boxHeader(pos), next];
+      pos = next;
+    }
+    return null;
+  };
+  const hex2 = (n) => n.toString(16).padStart(2, '0');
+
+  let video = null;
+  let audio = null;
+  const moov = findChild(0, len, 'moov');
+  if (moov) {
+    for (let pos = moov[0]; pos + 8 <= moov[1]; ) {
+      const next = boxEnd(pos, moov[1]);
+      if (next < 0) break;
+      if (boxType(pos) === 'trak') {
+        const mdia = findChild(pos + boxHeader(pos), next, 'mdia');
+        const minf = mdia ? findChild(mdia[0], mdia[1], 'minf') : null;
+        const stbl = minf ? findChild(minf[0], minf[1], 'stbl') : null;
+        const stsd = stbl ? findChild(stbl[0], stbl[1], 'stsd') : null;
+        if (stsd && stsd[0] + 8 <= stsd[1]) {
+          const count = view.getUint32(stsd[0] + 4);
+          let cur = stsd[0] + 8;
+          for (let i = 0; i < count && cur + 8 <= stsd[1]; i++) {
+            const entryNext = boxEnd(cur, stsd[1]);
+            if (entryNext < 0) break;
+            const type = boxType(cur);
+            const body = cur + boxHeader(cur);
+            if (type === 'avc1' || type === 'avc3') {
+              const avcC = findChild(body + 78, entryNext, 'avcC');
+              if (avcC && avcC[0] + 4 <= avcC[1]) {
+                video ??= `${type}.${hex2(bytes[avcC[0] + 1])}${hex2(bytes[avcC[0] + 2])}${hex2(bytes[avcC[0] + 3])}`;
+              } else {
+                video ??= 'avc1.640028';
+              }
+            } else if (type === 'hvc1' || type === 'hev1') {
+              video ??= 'hvc1.1.6.L120.90';
+            } else if (type === 'vp09') {
+              video ??= 'vp09.00.40.08';
+            } else if (type === 'av01') {
+              video ??= 'av01.0.08M.08';
+            } else if (type === 'mp4a') {
+              audio ??= 'mp4a.40.2';
+            } else if (type === 'ac-3' || type === 'ec-3') {
+              audio ??= type;
+            } else if (type === 'Opus') {
+              audio ??= 'opus';
+            } else if (type === 'fLaC') {
+              audio ??= 'flac';
+            }
+            cur = entryNext;
+          }
+        }
+      }
+      pos = next;
+    }
+  }
+  const codecs = [video, audio].filter(Boolean);
+  return codecs.length ? `video/mp4; codecs="${codecs.join(', ')}"` : null;
+}
+
+class HlsHttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/**
+ * Attach an fMP4-HLS playlist to a <video> element through MediaSource Extensions.
+ * Returns a controller with destroy() to abort fetches and release buffers.
+ */
+export function attachHlsMse(video, playlistUrl, { fallbackMime, onError, onReady } = {}) {
+  const abort = new AbortController();
+  let closed = false;
+  let pumping = false;
+  let pollTimer = 0;
+  let objectUrl = null;
+  let ms = null;
+  let sb = null;
+  let playlist = { initUrl: null, segments: [], ended: false };
+  let nextIndex = 0;
+  let appendedFirst = false;
+
+  const fail = (info) => {
+    if (closed) return;
+    destroy();
+    onError?.(info);
+  };
+
+  const sleep = (msWait) => new Promise((resolve) => {
+    if (closed) return resolve();
+    const t = setTimeout(resolve, msWait);
+    abort.signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+  });
+
+  async function fetchChecked(url, asBinary) {
+    let lastErr = null;
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+      if (closed) throw new DOMException('Aborted', 'AbortError');
+      try {
+        const res = await fetch(url, { credentials: 'same-origin', signal: abort.signal });
+        if (!res.ok) {
+          let message = `Request failed (${res.status}).`;
+          try {
+            const j = await res.json();
+            if (j?.error) message = j.error;
+          } catch {}
+          // Do not retry client/server HTTP errors (401, 404, 500, 503, 507); surface them right away.
+          throw new HlsHttpError(res.status, message);
+        }
+        return asBinary ? new Uint8Array(await res.arrayBuffer()) : await res.text();
+      } catch (err) {
+        if (closed || err?.name === 'AbortError' || err instanceof HlsHttpError) throw err;
+        lastErr = err;
+        if (attempt < RETRY_DELAYS_MS.length) await sleep(RETRY_DELAYS_MS[attempt]);
+      }
+    }
+    throw lastErr ?? new TypeError('Network error');
+  }
+
+  function runBufferOp(op) {
+    return new Promise((resolve, reject) => {
+      if (closed || !sb || ms?.readyState !== 'open') return resolve();
+      const finish = () => {
+        sb.removeEventListener('updateend', onEnd);
+        sb.removeEventListener('error', onErr);
+        sb.removeEventListener('abort', onEnd);
+      };
+      const onEnd = () => { finish(); resolve(); };
+      const onErr = () => { finish(); reject(new Error('SourceBuffer error')); };
+      sb.addEventListener('updateend', onEnd);
+      sb.addEventListener('error', onErr);
+      sb.addEventListener('abort', onEnd);
+      try {
+        op(sb);
+      } catch (err) {
+        finish();
+        reject(err);
+      }
+    });
+  }
+
+  function bufferedAhead() {
+    if (!sb || !sb.buffered.length) return 0;
+    const t = video.currentTime || 0;
+    for (let i = 0; i < sb.buffered.length; i++) {
+      if (t >= sb.buffered.start(i) - 0.5 && t <= sb.buffered.end(i)) {
+        return Math.max(0, sb.buffered.end(i) - t);
+      }
+    }
+    // Before playback starts, count from the first buffered range if currentTime hasn't reached it yet.
+    if (t < sb.buffered.start(0) && sb.buffered.start(0) < 2) {
+      return sb.buffered.end(0) - sb.buffered.start(0);
+    }
+    return 0;
+  }
+
+  async function evictBehind(keepSeconds) {
+    if (closed || !sb || ms?.readyState !== 'open' || !sb.buffered.length) return;
+    const cutoff = (video.currentTime || 0) - keepSeconds;
+    const start = sb.buffered.start(0);
+    if (cutoff > start + 2) {
+      try {
+        await runBufferOp((buf) => buf.remove(start, cutoff));
+      } catch {}
+    }
+  }
+
+  async function appendSegment(bytes) {
+    try {
+      await runBufferOp((buf) => buf.appendBuffer(bytes));
+    } catch (err) {
+      if (err?.name !== 'QuotaExceededError') throw err;
+      await evictBehind(4);
+      await runBufferOp((buf) => buf.appendBuffer(bytes));
+    }
+  }
+
+  function nudgeGap() {
+    if (closed || !sb || !sb.buffered.length) return;
+    const t = video.currentTime;
+    for (let i = 0; i < sb.buffered.length; i++) {
+      const s = sb.buffered.start(i);
+      const e = sb.buffered.end(i);
+      if (t >= s && t < e - 0.05) return;
+      if (s > t && s - t < 1.5) {
+        try {
+          video.currentTime = s + 0.01;
+        } catch {}
+        return;
+      }
+    }
+  }
+
+  function schedulePump(delayMs = 0) {
+    if (closed) return;
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(() => { void pump(); }, delayMs);
+  }
+
+  async function pump() {
+    if (closed || pumping || !sb || ms?.readyState !== 'open') return;
+    pumping = true;
+    try {
+      while (!closed && ms?.readyState === 'open') {
+        await evictBehind(BUFFER_BEHIND_KEEP_S);
+        if (closed || ms?.readyState !== 'open') break;
+
+        if (nextIndex < playlist.segments.length) {
+          if (appendedFirst && bufferedAhead() >= BUFFER_AHEAD_TARGET_S) {
+            schedulePump(1000);
+            break;
+          }
+          const seg = playlist.segments[nextIndex];
+          const bytes = await fetchChecked(seg.uri, true);
+          if (closed || ms?.readyState !== 'open') break;
+          await appendSegment(bytes);
+          nextIndex++;
+          if (!appendedFirst) {
+            appendedFirst = true;
+            if (sb.buffered.length && video.currentTime < sb.buffered.start(0) && sb.buffered.start(0) < 5) {
+              try {
+                video.currentTime = sb.buffered.start(0);
+              } catch {}
+            }
+            onReady?.();
+          }
+          continue;
+        }
+
+        if (playlist.ended) {
+          if (ms.readyState === 'open' && !sb.updating) {
+            try {
+              ms.endOfStream();
+            } catch {}
+          }
+          break;
+        }
+
+        // More segments are still being written by ffmpeg; wait briefly then refresh the event playlist.
+        const waitMs = bufferedAhead() < 8 ? 500 : 1400;
+        await sleep(waitMs);
+        if (closed) break;
+        const text = await fetchChecked(playlistUrl, false);
+        if (closed) break;
+        playlist = parseM3u8(text, playlistUrl);
+      }
+    } catch (err) {
+      if (closed || err?.name === 'AbortError') return;
+      if (err instanceof HlsHttpError) {
+        return fail({ kind: 'http', status: err.status, message: err.message });
+      }
+      if (err instanceof TypeError || !navigator.onLine) {
+        return fail({ kind: 'network', message: 'Connection lost while loading the video stream.' });
+      }
+      return fail({ kind: 'decode', message: err?.message || 'Could not append video segment.' });
+    } finally {
+      pumping = false;
+    }
+  }
+
+  const onTimeUpdate = () => {
+    if (!closed && !pumping && nextIndex < playlist.segments.length && bufferedAhead() < BUFFER_AHEAD_TARGET_S) {
+      schedulePump(0);
+    }
+  };
+  const onWaiting = () => {
+    nudgeGap();
+    if (!closed && !pumping) schedulePump(0);
+  };
+  video.addEventListener('timeupdate', onTimeUpdate);
+  video.addEventListener('waiting', onWaiting);
+
+  (async () => {
+    try {
+      const text = await fetchChecked(playlistUrl, false);
+      if (closed) return;
+      playlist = parseM3u8(text, playlistUrl);
+      if (!playlist.initUrl || !playlist.segments.length) {
+        return fail({ kind: 'decode', message: 'The playlist did not contain any playable segments.' });
+      }
+      const initBytes = await fetchChecked(playlist.initUrl, true);
+      if (closed) return;
+
+      const detectedMime = extractInitMime(initBytes);
+      const mimeCandidates = [
+        detectedMime,
+        fallbackMime,
+        'video/mp4; codecs="avc1.640029, mp4a.40.2"',
+        'video/mp4; codecs="avc1.640028, mp4a.40.2"',
+        'video/mp4; codecs="avc1.640028"',
+      ].filter(Boolean);
+      const mime = mimeCandidates.find((m) => {
+        try {
+          return MediaSource.isTypeSupported(m);
+        } catch {
+          return false;
+        }
+      });
+      if (!mime) {
+        return fail({ kind: 'unsupported', message: 'This browser cannot decode the fMP4 stream via MediaSource.' });
+      }
+
+      ms = new MediaSource();
+      objectUrl = URL.createObjectURL(ms);
+      await new Promise((resolve, reject) => {
+        if (closed) return resolve();
+        const onOpen = () => {
+          ms.removeEventListener('sourceopen', onOpen);
+          resolve();
+        };
+        ms.addEventListener('sourceopen', onOpen);
+        abort.signal.addEventListener('abort', () => {
+          ms.removeEventListener('sourceopen', onOpen);
+          resolve();
+        }, { once: true });
+        try {
+          video.src = objectUrl;
+        } catch (err) {
+          reject(err);
+        }
+      });
+      if (closed || ms.readyState !== 'open') return;
+      sb = ms.addSourceBuffer(mime);
+      await runBufferOp((buf) => buf.appendBuffer(initBytes));
+      if (closed) return;
+      await pump();
+    } catch (err) {
+      if (closed || err?.name === 'AbortError') return;
+      if (err instanceof HlsHttpError) {
+        return fail({ kind: 'http', status: err.status, message: err.message });
+      }
+      if (err instanceof TypeError || !navigator.onLine) {
+        return fail({ kind: 'network', message: 'Connection lost while starting the video stream.' });
+      }
+      return fail({ kind: 'decode', message: err?.message || 'Could not start HLS playback.' });
+    }
+  })();
+
+  function destroy() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(pollTimer);
+    abort.abort();
+    video.removeEventListener('timeupdate', onTimeUpdate);
+    video.removeEventListener('waiting', onWaiting);
+    if (ms && ms.readyState === 'open') {
+      try {
+        if (sb && !sb.updating) ms.endOfStream();
+      } catch {}
+    }
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
+      objectUrl = null;
+    }
+    sb = null;
+    ms = null;
+  }
+
+  return { destroy };
+}
