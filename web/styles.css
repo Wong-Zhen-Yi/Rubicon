@@ -65,7 +65,7 @@ h3 { font-size: 17px; }
 
 @media (max-width: 760px) {
   html { scroll-padding-top: calc(68px + env(safe-area-inset-top)); }
-  .shell { grid-template-columns: 1fr; }
+  .shell { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   .rail {
     z-index: 5; height: auto; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
     align-items: stretch; overflow: visible;
