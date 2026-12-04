@@ -25,14 +25,15 @@ export interface Config {
   trustLocal: boolean;
 }
 
-export const HW_ACCELS: HwAccel[] = ['none', 'nvenc', 'qsv', 'vaapi', 'amf', 'videotoolbox'];
+/** NVIDIA comes first: it's the default, and conversions fall back to the processor when it isn't there. */
+export const HW_ACCELS: HwAccel[] = ['nvenc', 'none', 'qsv', 'vaapi', 'amf', 'videotoolbox'];
 
 const DEFAULTS: Config = {
   host: '0.0.0.0',
   port: 8420,
   ffmpegPath: '',
   ffprobePath: '',
-  hwAccel: 'none',
+  hwAccel: 'nvenc',
   vaapiDevice: '/dev/dri/renderD128',
   maxTranscodes: 4,
   maxHlsCacheBytes: 4 * 1024 ** 3,
@@ -124,7 +125,7 @@ export class ConfigStore {
 
 function sanitize(c: Config): Config {
   const out = { ...c };
-  if (!HW_ACCELS.includes(out.hwAccel)) out.hwAccel = 'none';
+  if (!HW_ACCELS.includes(out.hwAccel)) out.hwAccel = DEFAULTS.hwAccel;
   out.port = clampInt(out.port, 1, 65535, DEFAULTS.port);
   out.maxTranscodes = clampInt(out.maxTranscodes, 1, 64, DEFAULTS.maxTranscodes);
   out.maxHlsCacheBytes = clampInt(out.maxHlsCacheBytes, 1024, 64 * 1024 ** 3, DEFAULTS.maxHlsCacheBytes);

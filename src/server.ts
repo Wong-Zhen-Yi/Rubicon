@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { registerRoutes } from './api.ts';
 import { Auth } from './auth.ts';
 import { ConfigStore } from './config.ts';
+import { Catalog } from './catalog.ts';
 import { openDb } from './db.ts';
 import { FFmpeg } from './ffmpeg.ts';
 import { HttpError, Router, parseCookies, readJson, sendJson, serveStatic, type Ctx } from './http.ts';
@@ -38,8 +39,9 @@ export async function startServer(opts: StartOptions = {}) {
   const host = opts.host ?? cfg.host;
   const controlToken = opts.controlToken ?? process.env.RUBICON_CONTROL_TOKEN ?? '';
   delete process.env.RUBICON_CONTROL_TOKEN; // Keep it out of ffmpeg's environment.
-  const scanner = new Scanner(db, ff);
-  const media = new MediaService(db, ff, store);
+  const catalog = new Catalog(db);
+  const scanner = new Scanner(catalog, ff);
+  const media = new MediaService(catalog, ff, store);
   const log = opts.quiet ? () => {} : opts.log ?? console.log;
 
   let scanTimer: NodeJS.Timeout | undefined;
@@ -51,7 +53,7 @@ export async function startServer(opts: StartOptions = {}) {
 
   const router = new Router();
   registerRoutes(router, {
-    db, auth, pairing, store, ff, scanner, media, host,
+    catalog, auth, pairing, store, ff, scanner, media, host,
     onConfigChange: () => {
       ff.refreshPaths();
       scheduleScans();

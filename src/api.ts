@@ -1,19 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
 import type { Auth } from './auth.ts';
+import type { Catalog } from './catalog.ts';
 import { HW_ACCELS, type Config, type ConfigStore } from './config.ts';
-import { now, type ItemRow, type LibraryRow, type SeriesRow } from './db.ts';
 import type { FFmpeg } from './ffmpeg.ts';
 import { HttpError, type Ctx, type Router } from './http.ts';
-import { mediaInfo, type MediaService } from './media.ts';
+import type { MediaService } from './media.ts';
 import { isLoopbackHost, networkAddresses } from './network.ts';
 import { formatCode, type Pairing, type PairingCode } from './pairing.ts';
 import { qrRows, qrSvg } from './qr.ts';
 import type { Scanner } from './scanner.ts';
 
 export interface Deps {
-  db: DatabaseSync;
+  catalog: Catalog;
   auth: Auth;
   pairing: Pairing;
   /** The address the server listens on (config, or the override it was started with). */
@@ -28,104 +27,6 @@ export interface Deps {
 const SESSION_COOKIE = 'rubicon_session';
 // Browsers cap cookies at 400 days; the server forgets a device after 90 days unused (auth.ts).
 const DEVICE_COOKIE_AGE = 60 * 60 * 24 * 400;
-
-type Progress = { p_position: number | null; p_watched: number | null; p_updated: number | null; series_title?: string };
-type SummaryRow = Pick<ItemRow, 'id' | 'kind' | 'library_id' | 'series_id' | 'title' | 'year' | 'season' | 'episode' | 'duration' | 'height' | 'size' | 'added_at'> & Progress;
-type ItemWithProgress = ItemRow & Progress;
-
-const PROGRESS_JOIN = `
-  LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?
-  LEFT JOIN series s ON s.id = i.series_id`;
-
-/** Everything about one item, for its own page. */
-const ITEM_SELECT = `
-  SELECT i.*, p.position AS p_position, p.watched AS p_watched, p.updated_at AS p_updated, s.title AS series_title
-  FROM items i ${PROGRESS_JOIN}`;
-
-/** Just what a card needs. Lists skip the probe data, which is most of a row's size. */
-const SUMMARY_SELECT = `
-  SELECT i.id, i.kind, i.library_id, i.series_id, i.title, i.year, i.season, i.episode, i.duration, i.height, i.size, i.added_at,
-         p.position AS p_position, p.watched AS p_watched, p.updated_at AS p_updated, s.title AS series_title
-  FROM items i ${PROGRESS_JOIN}`;
-
-const EPISODE_ORDER = 'ORDER BY i.season IS NULL, i.season, i.episode IS NULL, i.episode, i.sort_title';
-
-/** When the item was last played or marked watched. Marking it unwatched clears this. */
-const ITEM_LAST_WATCHED = 'CASE WHEN p.watched = 1 OR p.position > 0 THEN p.updated_at END';
-
-type SeriesListRow = Pick<SeriesRow, 'id' | 'library_id' | 'title' | 'year'> & {
-  episodes: number; watched: number | null; last_added: number; seasons: number; last_watched: number | null;
-};
-
-/**
- * One row per series with its episode counts; callers add WHERE, GROUP BY s.id and ORDER BY.
- * ORDER BY may name these aliases, except `watched`: inside an expression SQLite reads that as p.watched.
- */
-const WATCHED_COUNT = 'SUM(CASE WHEN p.watched = 1 THEN 1 ELSE 0 END)';
-const SERIES_SELECT = `
-  SELECT s.id, s.library_id, s.title, s.year, COUNT(i.id) AS episodes, ${WATCHED_COUNT} AS watched,
-         COUNT(i.id) - ${WATCHED_COUNT} AS unwatched_count,
-         MAX(i.added_at) AS last_added, COUNT(DISTINCT i.season) AS seasons, MAX(${ITEM_LAST_WATCHED}) AS last_watched
-  FROM series s JOIN items i ON i.series_id = s.id
-  LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?`;
-
-/**
- * Library sort keys: the columns to sort by and their natural direction. `order=asc|desc` reverses it.
- * Items missing the value (no year, never watched) go last either way. `random` ignores `order`. The web client
- * mirrors these in app.js, with a seeded shuffle so a random order survives going back to the page.
- */
-type SortSpec = { cols: string[]; dir: 'ASC' | 'DESC' };
-const MOVIE_SORTS: Record<string, SortSpec> = {
-  title: { cols: ['i.sort_title'], dir: 'ASC' },
-  added: { cols: ['i.added_at', 'i.id'], dir: 'DESC' },
-  year: { cols: ['i.year'], dir: 'DESC' },
-  watched: { cols: [ITEM_LAST_WATCHED], dir: 'DESC' },
-  duration: { cols: ['i.duration'], dir: 'DESC' },
-  resolution: { cols: ['i.height'], dir: 'DESC' },
-  size: { cols: ['i.size'], dir: 'DESC' },
-  random: { cols: ['random()'], dir: 'ASC' },
-};
-const SERIES_SORTS: Record<string, SortSpec> = {
-  title: { cols: ['s.sort_title'], dir: 'ASC' },
-  added: { cols: ['last_added'], dir: 'DESC' },
-  year: { cols: ['s.year'], dir: 'DESC' },
-  watched: { cols: ['last_watched'], dir: 'DESC' },
-  episodes: { cols: ['episodes'], dir: 'DESC' },
-  unwatched: { cols: ['unwatched_count'], dir: 'DESC' },
-  random: { cols: ['random()'], dir: 'ASC' },
-};
-
-function orderBy(sorts: Record<string, SortSpec>, key: string | null, order: string | null, tiebreak: string) {
-  const { cols, dir: natural } = key && Object.hasOwn(sorts, key) ? sorts[key] : sorts.title;
-  const dir = order === 'asc' ? 'ASC' : order === 'desc' ? 'DESC' : natural;
-  return `ORDER BY (${cols[0]}) IS NULL, ${cols.map((c) => `${c} ${dir}`).join(', ')}, ${tiebreak}`;
-}
-
-function itemSummary(r: SummaryRow) {
-  return {
-    id: r.id,
-    kind: r.kind,
-    libraryId: r.library_id,
-    title: r.title,
-    year: r.year,
-    seriesId: r.series_id,
-    seriesTitle: r.series_title ?? null,
-    season: r.season,
-    episode: r.episode,
-    duration: r.duration,
-    height: r.height,
-    size: r.size,
-    addedAt: r.added_at,
-    image: `/api/items/${r.id}/image`,
-    position: r.p_position ?? 0,
-    watched: !!r.p_watched,
-    lastWatchedAt: r.p_watched || r.p_position ? r.p_updated : null,
-  };
-}
-
-function libraryOut(l: LibraryRow) {
-  return { id: l.id, name: l.name, type: l.type, lastScanAt: l.last_scan_at, paths: JSON.parse(l.paths) };
-}
 
 function intParam(ctx: Ctx, key: string): number {
   const n = Number(ctx.params[key]);
@@ -143,7 +44,7 @@ function sessionCookie(ctx: Ctx, token: string, maxAge: number) {
 const LOCAL_ONLY_SETTINGS: (keyof Config)[] = ['ffmpegPath', 'ffprobePath'];
 
 export function registerRoutes(r: Router, d: Deps) {
-  const { db, auth, pairing, store, scanner, media } = d;
+  const { catalog, auth, pairing, store, scanner, media } = d;
 
   // ---- Access: this computer is trusted; other devices pair by scanning a QR code ---------
   r.get('/api/me', (ctx) => ({
@@ -252,189 +153,51 @@ export function registerRoutes(r: Router, d: Deps) {
   }
 
   // ---- Browsing ---------------------------------------------------------------------------
-  r.get('/api/libraries', (ctx) => {
-    const rows = db.prepare('SELECT * FROM libraries ORDER BY name COLLATE NOCASE').all() as unknown as LibraryRow[];
-    const tally = (sql: string) => new Map((db.prepare(sql).all() as { id: number; n: number }[]).map((r) => [r.id, r.n]));
-    const items = tally('SELECT library_id AS id, COUNT(*) AS n FROM items GROUP BY library_id');
-    const series = tally('SELECT library_id AS id, COUNT(*) AS n FROM series GROUP BY library_id');
-    return rows.map((l) => ({ ...libraryOut(l), count: (l.type === 'movies' ? items : series).get(l.id) ?? 0 }));
-  });
+  r.get('/api/libraries', () => catalog.listLibraries());
 
   r.get('/api/libraries/:id', (ctx) => {
-    const lib = db.prepare('SELECT * FROM libraries WHERE id = ?').get(intParam(ctx, 'id')) as LibraryRow | undefined;
-    if (!lib) throw new HttpError(404, 'Library not found.');
-    const sort = ctx.query.get('sort');
-    const order = ctx.query.get('order');
-    const uid = ctx.user!.id;
-    if (lib.type === 'movies') {
-      const items = db
-        .prepare(`${SUMMARY_SELECT} WHERE i.library_id = ? ${orderBy(MOVIE_SORTS, sort, order, 'i.sort_title, i.id')}`)
-        .all(uid, lib.id) as unknown as SummaryRow[];
-      return { library: libraryOut(lib), items: items.map(itemSummary) };
-    }
-    const series = db
-      .prepare(`${SERIES_SELECT} WHERE s.library_id = ? GROUP BY s.id ${orderBy(SERIES_SORTS, sort, order, 's.sort_title')}`)
-      .all(uid, lib.id) as unknown as SeriesListRow[];
-    return { library: libraryOut(lib), series: series.map(seriesSummary) };
+    const out = catalog.browseLibrary(ctx.user!.id, intParam(ctx, 'id'), ctx.query.get('sort'), ctx.query.get('order'));
+    if (!out) throw new HttpError(404, 'Library not found.');
+    return out;
   });
-
-  function seriesSummary(s: SeriesListRow) {
-    return {
-      id: s.id,
-      libraryId: s.library_id,
-      title: s.title,
-      year: s.year,
-      episodes: s.episodes,
-      seasons: s.seasons,
-      watched: s.watched ?? 0,
-      addedAt: s.last_added,
-      lastWatchedAt: s.last_watched,
-      image: `/api/series/${s.id}/image`,
-    };
-  }
-
-  function episodesOf(uid: number, seriesId: number) {
-    return (db.prepare(`${SUMMARY_SELECT} WHERE i.series_id = ? ${EPISODE_ORDER}`).all(uid, seriesId) as unknown as SummaryRow[]).map(itemSummary);
-  }
 
   r.get('/api/series/:id', (ctx) => {
-    const id = intParam(ctx, 'id');
-    const s = db.prepare('SELECT * FROM series WHERE id = ?').get(id) as SeriesRow | undefined;
-    if (!s) throw new HttpError(404, 'Series not found.');
-    const episodes = episodesOf(ctx.user!.id, id);
-    return {
-      series: { id: s.id, libraryId: s.library_id, title: s.title, year: s.year, image: `/api/series/${s.id}/image` },
-      episodes,
-      nextUp: nextEpisode(episodes),
-    };
+    const out = catalog.getSeriesDetail(ctx.user!.id, intParam(ctx, 'id'));
+    if (!out) throw new HttpError(404, 'Series not found.');
+    return out;
   });
-
-  /** First episode after the last one watched, or the first unwatched one. */
-  function nextEpisode<T extends { watched: boolean; position: number }>(eps: T[]): T | null {
-    const inProgress = eps.find((e) => !e.watched && e.position > 0);
-    if (inProgress) return inProgress;
-    let last = -1;
-    eps.forEach((e, i) => e.watched && (last = i));
-    return eps.slice(last + 1).find((e) => !e.watched) ?? null;
-  }
 
   r.get('/api/items/:id', (ctx) => {
-    const id = intParam(ctx, 'id');
-    const row = db.prepare(`${ITEM_SELECT} WHERE i.id = ?`).get(ctx.user!.id, id) as ItemWithProgress | undefined;
-    if (!row) throw new HttpError(404, 'That item is no longer in the library.');
-    let next = null;
-    let previous = null;
-    if (row.series_id) {
-      const eps = episodesOf(ctx.user!.id, row.series_id);
-      const i = eps.findIndex((e) => e.id === id);
-      next = eps[i + 1] ?? null;
-      previous = i > 0 ? eps[i - 1] : null;
-    }
-    return {
-      ...itemSummary(row),
-      fileName: path.basename(row.path),
-      path: row.path,
-      media: mediaInfo(row),
-      next,
-      previous,
-    };
+    const out = catalog.getItemDetail(ctx.user!.id, intParam(ctx, 'id'));
+    if (!out) throw new HttpError(404, 'That item is no longer in the library.');
+    return out;
   });
 
-  r.get('/api/home', (ctx) => {
-    const uid = ctx.user!.id;
-    const continueRows = db
-      .prepare(`${SUMMARY_SELECT} WHERE p.watched = 0 AND p.position > 0 ORDER BY p.updated_at DESC LIMIT 20`)
-      .all(uid) as unknown as SummaryRow[];
-    const continueIds = new Set(continueRows.map((r) => r.id));
+  r.get('/api/home', (ctx) => catalog.getHome(ctx.user!.id));
 
-    // Next up: series watched recently whose next episode is not already in "continue".
-    const recentSeries = db
-      .prepare(
-        `SELECT i.series_id AS id, MAX(p.updated_at) AS t FROM progress p JOIN items i ON i.id = p.item_id
-         WHERE p.user_id = ? AND i.series_id IS NOT NULL GROUP BY i.series_id ORDER BY t DESC LIMIT 20`,
-      )
-      .all(uid) as { id: number }[];
-    const nextUp = [];
-    for (const s of recentSeries) {
-      const eps = episodesOf(uid, s.id);
-      const n = nextEpisode(eps);
-      if (n && !continueIds.has(n.id) && eps.some((e) => e.watched)) nextUp.push(n);
-    }
-
-    const libs = db.prepare('SELECT * FROM libraries ORDER BY name COLLATE NOCASE').all() as unknown as LibraryRow[];
-    const recent = libs.map((l) => {
-      if (l.type === 'movies') {
-        const items = db
-          .prepare(`${SUMMARY_SELECT} WHERE i.library_id = ? ORDER BY i.added_at DESC, i.id DESC LIMIT 20`)
-          .all(uid, l.id) as unknown as SummaryRow[];
-        return { library: libraryOut(l), items: items.map(itemSummary) };
-      }
-      const series = db
-        .prepare(`${SERIES_SELECT} WHERE s.library_id = ? GROUP BY s.id ORDER BY last_added DESC LIMIT 20`)
-        .all(uid, l.id) as unknown as SeriesListRow[];
-      return { library: libraryOut(l), series: series.map(seriesSummary) };
-    });
-    return { continueWatching: continueRows.map(itemSummary), nextUp, recent };
-  });
-
-  r.get('/api/search', (ctx) => {
-    const q = (ctx.query.get('q') ?? '').trim();
-    if (!q) return { movies: [], series: [], episodes: [] };
-    const like = `%${q.replace(/[\\%_]/g, (c) => '\\' + c)}%`;
-    const uid = ctx.user!.id;
-    const movies = db
-      .prepare(`${SUMMARY_SELECT} WHERE i.kind = 'movie' AND i.title LIKE ? ESCAPE '\\' ORDER BY i.sort_title LIMIT 40`)
-      .all(uid, like) as unknown as SummaryRow[];
-    const episodes = db
-      .prepare(`${SUMMARY_SELECT} WHERE i.kind = 'episode' AND i.title LIKE ? ESCAPE '\\' ORDER BY s.sort_title, i.season, i.episode LIMIT 40`)
-      .all(uid, like) as unknown as SummaryRow[];
-    const series = db
-      .prepare(`${SERIES_SELECT} WHERE s.title LIKE ? ESCAPE '\\' GROUP BY s.id ORDER BY s.sort_title LIMIT 40`)
-      .all(uid, like) as unknown as SeriesListRow[];
-    return { movies: movies.map(itemSummary), series: series.map(seriesSummary), episodes: episodes.map(itemSummary) };
-  });
+  r.get('/api/search', (ctx) => catalog.search(ctx.user!.id, ctx.query.get('q') ?? ''));
 
   // ---- Watch state ------------------------------------------------------------------------
   r.post('/api/items/:id/progress', async (ctx) => {
-    const item = media.item(intParam(ctx, 'id'));
+    const id = intParam(ctx, 'id');
     const body = await ctx.body();
-    const position = Math.max(0, Number(body.position) || 0);
-    const duration = item.duration || Number(body.duration) || 0;
-    const finished = duration > 0 && position / duration >= 0.9;
-    db.prepare(
-      `INSERT INTO progress (user_id, item_id, position, watched, updated_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (user_id, item_id) DO UPDATE SET position = excluded.position, watched = excluded.watched, updated_at = excluded.updated_at`,
-    ).run(ctx.user!.id, item.id, finished ? 0 : position, finished ? 1 : 0, now());
-    return { watched: finished, position: finished ? 0 : position };
+    const out = catalog.recordProgress(ctx.user!.id, id, body.position, body.duration);
+    if (!out) throw new HttpError(404, 'That item is no longer in the library.');
+    return out;
   });
 
   r.post('/api/items/:id/watched', async (ctx) => {
-    const item = media.item(intParam(ctx, 'id'));
-    const watched = !!(await ctx.body()).watched;
-    setWatched(ctx.user!.id, [item.id], watched);
-    return { watched };
+    const id = intParam(ctx, 'id');
+    const out = catalog.setItemWatched(ctx.user!.id, id, !!(await ctx.body()).watched);
+    if (!out) throw new HttpError(404, 'That item is no longer in the library.');
+    return out;
   });
 
   r.post('/api/series/:id/watched', async (ctx) => {
     const id = intParam(ctx, 'id');
     const body = await ctx.body();
-    const watched = !!body.watched;
-    const season = body.season;
-    const ids = (season === undefined
-      ? db.prepare('SELECT id FROM items WHERE series_id = ?').all(id)
-      : db.prepare('SELECT id FROM items WHERE series_id = ? AND season IS ?').all(id, season)) as { id: number }[];
-    setWatched(ctx.user!.id, ids.map((r) => r.id), watched);
-    return { watched, count: ids.length };
+    return catalog.setSeriesWatched(ctx.user!.id, id, !!body.watched, body.season);
   });
-
-  function setWatched(uid: number, ids: number[], watched: boolean) {
-    const stmt = db.prepare(
-      `INSERT INTO progress (user_id, item_id, position, watched, updated_at) VALUES (?, ?, 0, ?, ?)
-       ON CONFLICT (user_id, item_id) DO UPDATE SET position = 0, watched = excluded.watched, updated_at = excluded.updated_at`,
-    );
-    const t = now();
-    for (const id of ids) stmt.run(uid, id, watched ? 1 : 0, t);
-  }
 
   // ---- Media delivery ---------------------------------------------------------------------
   r.get('/api/items/:id/direct', (ctx) => media.direct(ctx.req, ctx.res, media.item(intParam(ctx, 'id'))));
@@ -456,26 +219,25 @@ export function registerRoutes(r: Router, d: Deps) {
   // ---- Administration ---------------------------------------------------------------------
   r.post('/api/libraries', async (ctx) => {
     const { name, type, paths } = validateLibrary(await ctx.body());
-    const res = db.prepare('INSERT INTO libraries (name, type, paths, created_at) VALUES (?, ?, ?, ?)').run(name, type, JSON.stringify(paths), now());
-    const id = Number(res.lastInsertRowid);
-    scanner.enqueue([id]);
-    return libraryOut(db.prepare('SELECT * FROM libraries WHERE id = ?').get(id) as unknown as LibraryRow);
+    const lib = catalog.createLibrary(name, type, paths);
+    scanner.enqueue([lib.id]);
+    return lib;
   });
 
   r.put('/api/libraries/:id', async (ctx) => {
     const id = intParam(ctx, 'id');
-    const lib = db.prepare('SELECT * FROM libraries WHERE id = ?').get(id) as LibraryRow | undefined;
+    const lib = catalog.getLibrary(id);
     if (!lib) throw new HttpError(404, 'Library not found.');
     const { name, paths } = validateLibrary({ ...(await ctx.body()), type: lib.type });
-    db.prepare('UPDATE libraries SET name = ?, paths = ? WHERE id = ?').run(name, JSON.stringify(paths), id);
+    const out = catalog.updateLibrary(id, name, paths)!;
     scanner.enqueue([id]);
-    return libraryOut(db.prepare('SELECT * FROM libraries WHERE id = ?').get(id) as unknown as LibraryRow);
+    return out;
   });
 
   r.delete('/api/libraries/:id', (ctx) => {
     const id = intParam(ctx, 'id');
     if (scanner.status.running && scanner.status.libraryId === id) throw new HttpError(409, 'This library is being scanned. Delete it when the scan finishes.');
-    db.prepare('DELETE FROM libraries WHERE id = ?').run(id);
+    catalog.deleteLibrary(id);
     return { ok: true };
   });
 
@@ -502,6 +264,7 @@ export function registerRoutes(r: Router, d: Deps) {
       versions: await d.ff.version(),
       activeTranscodes: media.transcodes.size,
       hwAccelOptions: HW_ACCELS,
+      hwAccelActive: await d.ff.usableHwAccel(),
       canChangePrograms: ctx.local,
     };
   });

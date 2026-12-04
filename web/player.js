@@ -1,6 +1,13 @@
 import { api, fill, clock, episodeCode, h, icon, languageName, store, toast } from './lib.js';
 import { canGoBack, go } from './app.js';
 
+/**
+ * A stream that hasn't produced its first frame by now is treated as broken. Some browsers (Apple's engine
+ * given a stream it can't use, for one) neither play nor report an error, which would leave the spinner up.
+ * Conversions that re-encode the video get longer, since a slow computer can take a while on the first segment.
+ */
+const STALL_MS = 25_000;
+
 const QUALITIES = [
   [0, 'Original'],
   [1080, '1080p'],
@@ -40,7 +47,7 @@ function capabilities() {
   return { mp4: { vc, ac, containers }, webm, hls };
 }
 
-export async function playerView({ params, query }) {
+export async function playerView({ params, query, stallMs = STALL_MS }) {
   const it = await api(`/api/items/${params[0]}`);
   const caps = capabilities();
   const duration = it.duration || 0;
@@ -68,6 +75,7 @@ export async function playerView({ params, query }) {
   let lastReport = 0;
   let wanted = Math.max(0, Number(query.get('t')) || 0);
   let pendingSeek = null;
+  let stallTimer = 0;
 
   // ---------- DOM ----------
   const video = h('video', { playsInline: true, preload: 'auto' });
@@ -203,7 +211,31 @@ export async function playerView({ params, query }) {
       ? () => { if (id === loadId) video.currentTime = at; }
       : null;
     video.src = plan.url;
-    video.play().catch(() => {});
+    watchForStall(plan.copyVideo ? stallMs : stallMs * 3);
+    video.play().catch((err) => {
+      if (id !== loadId || destroyed || err?.name !== 'NotAllowedError') return;
+      // iPhones block playback with sound until a tap, and won't load the stream before it plays.
+      // That isn't a broken stream: stop the spinner and let the Play button start it.
+      clearStall();
+      spinner.hidden = true;
+      showControls();
+    });
+  }
+
+  function clearStall() {
+    clearTimeout(stallTimer);
+    stallTimer = 0;
+  }
+
+  function watchForStall(ms) {
+    clearStall();
+    const id = loadId;
+    stallTimer = setTimeout(() => {
+      stallTimer = 0;
+      if (destroyed || planning || id !== loadId || !errorBox.hidden) return;
+      if (video.readyState >= HTMLMediaElement.HAVE_METADATA) return;
+      recover();
+    }, ms);
   }
 
   function isHls(p) {
@@ -305,15 +337,21 @@ export async function playerView({ params, query }) {
     store.set('volume', video.volume);
     store.set('muted', video.muted);
   });
+  video.addEventListener('loadedmetadata', clearStall);
   video.addEventListener('error', () => {
     if (destroyed || planning || !errorBox.hidden || !video.getAttribute('src')) return;
+    recover();
+  });
+  /** The stream failed or never started: try the next way of playing it, or say it won't play. */
+  function recover() {
+    clearStall();
     const at = position();
     if (!navigator.onLine || video.error?.code === MediaError.MEDIA_ERR_NETWORK) return connectionLost(at);
     if (plan?.mode === 'direct') {
       opts.noDirect = true;
       return load(at);
     }
-    if (plan?.copyVideo && !opts.force) {
+    if ((plan?.copyVideo || plan?.copyAudio) && !opts.force) {
       opts.force = true;
       return load(at);
     }
@@ -324,7 +362,7 @@ export async function playerView({ params, query }) {
     fail(opts.format === 'webm'
       ? 'The browser could not play the WebM stream. Check the server log for ffmpeg errors.'
       : 'The browser could not decode the stream. Check the server log for ffmpeg errors, or set Conversion to Processor in Settings → Server.');
-  });
+  }
   video.addEventListener('ended', () => {
     if (destroyed || planning || !errorBox.hidden) return;
     const at = position();
@@ -765,6 +803,7 @@ export async function playerView({ params, query }) {
 
   const cleanup = () => {
     destroyed = true;
+    clearStall();
     controlsSize.disconnect();
     report();
     cancelAnimationFrame(raf);

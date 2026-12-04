@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
-import { now, tx, type ItemRow, type LibraryRow, type LibraryType } from './db.ts';
+import { primaryVideoStream, type CatalogStore, type ExternalSubtitle, type LibraryInfo } from './catalog.ts';
+import { now, type LibraryType } from './db.ts';
 import type { FFmpeg, ProbeResult } from './ffmpeg.ts';
 import {
   IMAGE_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS,
@@ -34,11 +34,11 @@ interface FoundFile {
 export class Scanner {
   status: ScanStatus = blankStatus();
   private queue: number[] = [];
-  private db: DatabaseSync;
+  private catalog: CatalogStore;
   private ff: FFmpeg;
 
-  constructor(db: DatabaseSync, ff: FFmpeg) {
-    this.db = db;
+  constructor(catalog: CatalogStore, ff: FFmpeg) {
+    this.catalog = catalog;
     this.ff = ff;
   }
 
@@ -49,8 +49,7 @@ export class Scanner {
   }
 
   enqueueAll() {
-    const ids = (this.db.prepare('SELECT id FROM libraries').all() as { id: number }[]).map((r) => r.id);
-    this.enqueue(ids);
+    this.enqueue(this.catalog.listLibraryIds());
   }
 
   /** Resolves when the queue is empty. Mostly for tests. */
@@ -62,7 +61,7 @@ export class Scanner {
     this.status = { ...blankStatus(), running: true, startedAt: now() };
     while (this.queue.length) {
       const id = this.queue.shift()!;
-      const lib = this.db.prepare('SELECT * FROM libraries WHERE id = ?').get(id) as LibraryRow | undefined;
+      const lib = this.catalog.getLibrary(id);
       if (!lib) continue;
       this.status.libraryId = lib.id;
       this.status.libraryName = lib.name;
@@ -77,8 +76,8 @@ export class Scanner {
     this.status.finishedAt = now();
   }
 
-  private async scanLibrary(lib: LibraryRow) {
-    const roots = JSON.parse(lib.paths) as string[];
+  private async scanLibrary(lib: LibraryInfo) {
+    const roots = lib.paths;
     const found: FoundFile[] = [];
     const reachableRoots: string[] = [];
     for (const root of roots) {
@@ -94,10 +93,7 @@ export class Scanner {
     }
     this.status.found += found.length;
 
-    const existing = new Map<string, Pick<ItemRow, 'id' | 'size' | 'mtime'>>();
-    for (const row of this.db.prepare('SELECT id, path, size, mtime FROM items WHERE library_id = ?').all(lib.id) as any[]) {
-      existing.set(row.path, row);
-    }
+    const existing = this.catalog.listLibraryFiles(lib.id);
     const seen = new Set<string>();
 
     // Probe a few files at once; ffprobe is mostly I/O bound.
@@ -123,91 +119,74 @@ export class Scanner {
     };
     await Promise.all(Array.from({ length: 4 }, worker));
 
-    tx(this.db, () => {
-      const del = this.db.prepare('DELETE FROM items WHERE id = ?');
-      for (const [file, row] of existing) {
-        if (seen.has(file)) continue;
-        if (!reachableRoots.some((r) => isInside(r, file))) continue;
-        del.run(row.id);
-        this.status.removed++;
-      }
-      this.db.exec('DELETE FROM series WHERE id NOT IN (SELECT DISTINCT series_id FROM items WHERE series_id IS NOT NULL)');
-      this.db.prepare('UPDATE libraries SET last_scan_at = ? WHERE id = ?').run(now(), lib.id);
-    });
+    const removeIds: number[] = [];
+    for (const [file, row] of existing) {
+      if (seen.has(file)) continue;
+      if (!reachableRoots.some((r) => isInside(r, file))) continue;
+      removeIds.push(row.id);
+    }
+    this.catalog.finalizeLibraryScan(lib.id, removeIds);
+    this.status.removed += removeIds.length;
   }
 
-  private upsert(lib: LibraryRow, f: FoundFile, probe: ProbeResult, existingId: number | undefined) {
-    const video = probe.streams.find((s) => s.codec_type === 'video' && !s.disposition?.attached_pic);
+  private upsert(lib: LibraryInfo, f: FoundFile, probe: ProbeResult, existingId: number | undefined) {
+    const video = primaryVideoStream(probe.streams);
     const audio = probe.streams.find((s) => s.codec_type === 'audio');
-    const duration = Number(probe.format.duration) || null;
-    const container = path.extname(f.file).slice(1).toLowerCase();
     const meta = describe(lib.type, f);
-    const seriesId = meta.kind === 'episode' ? this.ensureSeries(lib.id, meta.series!, meta.seriesYear, meta.seriesFolder) : null;
-    const values = {
-      library_id: lib.id,
-      series_id: seriesId,
-      kind: meta.kind,
-      path: f.file,
-      size: f.size,
-      mtime: f.mtime,
-      title: meta.title,
-      sort_title: meta.kind === 'episode' ? sortTitle(path.basename(f.file)) : sortTitle(meta.title),
-      year: meta.year,
-      season: meta.season,
-      episode: meta.episode,
-      duration,
-      container,
-      video_codec: video?.codec_name ?? null,
-      audio_codec: audio?.codec_name ?? null,
-      width: video?.width ?? null,
-      height: video?.height ?? null,
-      bitrate: Number(probe.format.bit_rate) || null,
-      probe_json: JSON.stringify({ streams: probe.streams.map(slimStream), format: { format_name: probe.format.format_name } }),
-      external_subs: JSON.stringify(findSubtitles(f)),
-      poster_path: findPoster(f, lib.type),
-    };
-    const cols = Object.keys(values);
-    if (existingId) {
-      this.db
-        .prepare(`UPDATE items SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`)
-        .run(...(Object.values(values) as any[]), existingId);
-    } else {
-      this.db
-        .prepare(`INSERT INTO items (${cols.join(', ')}, added_at) VALUES (${cols.map(() => '?').join(', ')}, ?)`)
-        .run(...(Object.values(values) as any[]), now());
-    }
+    this.catalog.upsertScannedItem(
+      {
+        libraryId: lib.id,
+        seriesId: this.seriesFor(lib, meta),
+        kind: meta.kind,
+        path: f.file,
+        size: f.size,
+        mtime: f.mtime,
+        title: meta.title,
+        sortTitle: itemSortTitle(meta, f),
+        year: meta.year,
+        season: meta.season,
+        episode: meta.episode,
+        duration: Number(probe.format.duration) || null,
+        container: path.extname(f.file).slice(1).toLowerCase(),
+        videoCodec: video?.codec_name ?? null,
+        audioCodec: audio?.codec_name ?? null,
+        width: video?.width ?? null,
+        height: video?.height ?? null,
+        bitrate: Number(probe.format.bit_rate) || null,
+        probeStreams: probe.streams,
+        formatName: probe.format.format_name,
+        externalSubs: findSubtitles(f),
+        posterPath: findPoster(f, lib.type),
+      },
+      existingId,
+    );
   }
 
   /** Cheap refresh for unchanged media: names, folders and sidecar files, without re-probing. */
-  private refreshSidecars(id: number, f: FoundFile, lib: LibraryRow) {
+  private refreshSidecars(id: number, f: FoundFile, lib: LibraryInfo) {
     const meta = describe(lib.type, f);
-    const seriesId = meta.kind === 'episode' ? this.ensureSeries(lib.id, meta.series!, meta.seriesYear, meta.seriesFolder) : null;
-    this.db
-      .prepare(
-        `UPDATE items SET external_subs = ?, poster_path = ?, title = ?, year = ?, season = ?, episode = ?, series_id = ?,
-           sort_title = ? WHERE id = ?`,
-      )
-      .run(
-        JSON.stringify(findSubtitles(f)), findPoster(f, lib.type), meta.title, meta.year, meta.season, meta.episode, seriesId,
-        meta.kind === 'episode' ? sortTitle(path.basename(f.file)) : sortTitle(meta.title), id,
-      );
+    this.catalog.refreshItemSidecars(id, {
+      seriesId: this.seriesFor(lib, meta),
+      title: meta.title,
+      sortTitle: itemSortTitle(meta, f),
+      year: meta.year,
+      season: meta.season,
+      episode: meta.episode,
+      externalSubs: findSubtitles(f),
+      posterPath: findPoster(f, lib.type),
+    });
   }
 
-  private ensureSeries(libraryId: number, title: string, year: number | null, folder: string | null): number {
-    const key = sortTitle(title);
-    const row = this.db.prepare('SELECT id, poster_path FROM series WHERE library_id = ? AND sort_title = ?').get(libraryId, key) as
-      | { id: number; poster_path: string | null }
-      | undefined;
-    const poster = folder ? findImage(folder, ['poster', 'folder', 'cover', 'show']) : null;
-    if (row) {
-      if (poster !== row.poster_path) this.db.prepare('UPDATE series SET poster_path = ? WHERE id = ?').run(poster, row.id);
-      return row.id;
-    }
-    const r = this.db
-      .prepare('INSERT INTO series (library_id, title, sort_title, year, folder, poster_path, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(libraryId, title, key, year, folder, poster, now());
-    return Number(r.lastInsertRowid);
+  private seriesFor(lib: LibraryInfo, meta: Described): number | null {
+    if (meta.kind !== 'episode') return null;
+    const poster = meta.seriesFolder ? findImage(meta.seriesFolder, ['poster', 'folder', 'cover', 'show']) : null;
+    return this.catalog.ensureSeries(lib.id, meta.series!, sortTitle(meta.series!), meta.seriesYear, meta.seriesFolder, poster);
   }
+}
+
+/** Episodes sort by file name within a season; movies by title. */
+function itemSortTitle(meta: Described, f: FoundFile) {
+  return meta.kind === 'episode' ? sortTitle(path.basename(f.file)) : sortTitle(meta.title);
 }
 
 function blankStatus(): ScanStatus {
@@ -297,7 +276,7 @@ export function describe(type: LibraryType, f: { root: string; file: string }): 
 
 function findSubtitles(f: FoundFile) {
   const base = stripExt(path.basename(f.file));
-  const subs: { path: string; lang: string | null; forced: boolean; format: string }[] = [];
+  const subs: ExternalSubtitle[] = [];
   for (const name of f.siblings) {
     const ext = path.extname(name).toLowerCase();
     if (!SUBTITLE_EXTENSIONS.has(ext) || ext === '.sub') continue;
@@ -333,22 +312,6 @@ function findImage(dir: string, bases: string[]): string | null {
     }
   }
   return null;
-}
-
-function slimStream(s: ProbeResult['streams'][number]) {
-  return {
-    index: s.index,
-    codec_type: s.codec_type,
-    codec_name: s.codec_name,
-    profile: s.profile,
-    width: s.width,
-    height: s.height,
-    pix_fmt: s.pix_fmt,
-    channels: s.channels,
-    channel_layout: s.channel_layout,
-    disposition: s.disposition ? { default: s.disposition.default, forced: s.disposition.forced, attached_pic: s.disposition.attached_pic } : undefined,
-    tags: s.tags ? { language: s.tags.language, title: s.tags.title } : undefined,
-  };
 }
 
 export function isInside(root: string, file: string) {

@@ -1,0 +1,156 @@
+// Catalog and scanner without ffmpeg: synthetic empty files, a fake probe and a scratch database.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { Catalog } from '../src/catalog.ts';
+import { openDb } from '../src/db.ts';
+import type { FFmpeg, ProbeResult } from '../src/ffmpeg.ts';
+import { Scanner } from '../src/scanner.ts';
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-catalog-'));
+after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+const PROBE: ProbeResult = {
+  format: { duration: '100', bit_rate: '1000', format_name: 'matroska' },
+  streams: [
+    { index: 0, codec_type: 'video', codec_name: 'h264', width: 1920, height: 1080 },
+    { index: 1, codec_type: 'audio', codec_name: 'aac', channels: 2, tags: { language: 'eng' } },
+  ],
+} as ProbeResult;
+const fakeFfmpeg = { probe: async () => PROBE } as unknown as FFmpeg;
+
+function touch(...parts: string[]) {
+  const file = path.join(...parts);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '');
+  return file;
+}
+
+function setup(name: string) {
+  const dir = path.join(tmp, name);
+  fs.mkdirSync(dir, { recursive: true });
+  const db = openDb(path.join(dir, 'library.db'));
+  const user = Number(db.prepare("INSERT INTO users (username, password_hash, created_at) VALUES ('household', '!', 0)").run().lastInsertRowid);
+  const catalog = new Catalog(db);
+  const scanner = new Scanner(catalog, fakeFfmpeg);
+  const scan = async (id: number) => {
+    scanner.enqueue([id]);
+    await scanner.idle();
+    return scanner.status;
+  };
+  return { dir, db, user, catalog, scanner, scan };
+}
+
+test('episodes, next up and series artwork use one episode order', async () => {
+  const { dir, user, catalog, scan } = setup('order');
+  const show = path.join(dir, 'Shows', 'Test Show (2001)');
+  touch(show, 'Season 1', 'Test Show S01E02.mkv');
+  touch(show, 'Season 1', 'Test Show S01E01.mkv');
+  touch(show, 'Season 1', 'Test Show - Behind the Scenes.mkv'); // season from the folder, no episode number
+  touch(show, 'Season 2', 'Test Show S02E01.mkv');
+
+  const lib = catalog.createLibrary('Shows', 'shows', [path.join(dir, 'Shows')]);
+  const status = await scan(lib.id);
+  assert.deepEqual(status.errors, []);
+  assert.equal(status.added, 4);
+
+  const browse = catalog.browseLibrary(user, lib.id)!;
+  assert.equal(browse.series!.length, 1);
+  const seriesId = browse.series![0].id;
+  assert.equal(browse.series![0].seasons, 2);
+
+  const detail = catalog.getSeriesDetail(user, seriesId)!;
+  const codes = detail.episodes.map((e) => `${e.season}x${e.episode}`);
+  assert.deepEqual(codes, ['1x1', '1x2', '1xnull', '2x1']);
+  assert.equal(detail.nextUp?.id, detail.episodes[0].id);
+
+  // Artwork falls back to the first episode in that same order, not the unnumbered extra.
+  const art = catalog.findSeriesImageSource(seriesId)!;
+  assert.equal(art.posterPath, null);
+  assert.equal(art.firstEpisode?.id, detail.episodes[0].id);
+  assert.equal(catalog.findSeriesImageSource(seriesId + 999), null);
+
+  const item = catalog.getItemDetail(user, detail.episodes[1].id)!;
+  assert.equal(item.previous?.id, detail.episodes[0].id);
+  assert.equal(item.next?.id, detail.episodes[2].id);
+  assert.equal(item.media.video?.height, 1080);
+  assert.equal(item.media.audio[0].language, 'eng');
+});
+
+test('progress, continue watching, next up and watched state', async () => {
+  const { dir, user, catalog, scan } = setup('watch');
+  const show = path.join(dir, 'Shows', 'Test Show');
+  touch(show, 'Season 1', 'Test Show S01E01.mkv');
+  touch(show, 'Season 1', 'Test Show S01E02.mkv');
+  touch(show, 'Season 2', 'Test Show S02E01.mkv');
+  const lib = catalog.createLibrary('Shows', 'shows', [path.join(dir, 'Shows')]);
+  await scan(lib.id);
+  const seriesId = catalog.browseLibrary(user, lib.id)!.series![0].id;
+  const [e1, e2, e3] = catalog.episodesOf(user, seriesId);
+
+  assert.deepEqual(catalog.recordProgress(user, e1.id, 30), { watched: false, position: 30 });
+  assert.deepEqual(catalog.getHome(user).continueWatching.map((i) => i.id), [e1.id]);
+
+  // 90% through counts as finished and leaves Continue Watching for Next Up.
+  assert.deepEqual(catalog.recordProgress(user, e1.id, 95), { watched: true, position: 0 });
+  let home = catalog.getHome(user);
+  assert.deepEqual(home.continueWatching, []);
+  assert.deepEqual(home.nextUp.map((i) => i.id), [e2.id]);
+
+  assert.deepEqual(catalog.setSeriesWatched(user, seriesId, true, 1), { watched: true, count: 2 });
+  home = catalog.getHome(user);
+  assert.deepEqual(home.nextUp.map((i) => i.id), [e3.id]);
+  assert.equal(catalog.browseLibrary(user, lib.id, 'unwatched')!.series![0].watched, 2);
+
+  // Next up follows the last watched episode, so unmarking an earlier one doesn't send you back.
+  assert.deepEqual(catalog.setItemWatched(user, e1.id, false), { watched: false });
+  assert.equal(catalog.getSeriesDetail(user, seriesId)!.nextUp?.id, e3.id);
+  catalog.setSeriesWatched(user, seriesId, false);
+  assert.equal(catalog.getSeriesDetail(user, seriesId)!.nextUp?.id, e1.id);
+
+  assert.equal(catalog.recordProgress(user, 9999, 10), null);
+  assert.equal(catalog.setItemWatched(user, 9999, true), null);
+});
+
+test('a rescan keeps items on an unplugged drive and drops files deleted from reachable ones', async () => {
+  const { dir, user, catalog, scan } = setup('offline');
+  const driveA = path.join(dir, 'DriveA');
+  const driveB = path.join(dir, 'DriveB');
+  touch(driveA, 'Test Movie (2001)', 'Test Movie (2001).mkv');
+  const gone = touch(driveA, 'Other Movie (2002)', 'Other Movie (2002).mkv');
+  touch(driveB, 'Third Movie (2003)', 'Third Movie (2003).mkv');
+  const lib = catalog.createLibrary('Movies', 'movies', [driveA, driveB]);
+  await scan(lib.id);
+  assert.equal(catalog.browseLibrary(user, lib.id)!.items!.length, 3);
+
+  fs.rmSync(gone);
+  fs.rmSync(driveB, { recursive: true });
+  const status = await scan(lib.id);
+  assert.equal(status.removed, 1);
+  assert.equal(status.errors.length, 1); // DriveB could not be opened
+  const titles = catalog.browseLibrary(user, lib.id)!.items!.map((i) => i.title).sort();
+  assert.deepEqual(titles, ['Test Movie', 'Third Movie']);
+  assert.ok(catalog.getLibrary(lib.id)!.lastScanAt);
+});
+
+test('series with no episodes left are removed, and sidecar subtitles refresh without a re-probe', async () => {
+  const { dir, user, catalog, scan } = setup('sidecars');
+  const root = path.join(dir, 'Shows');
+  const ep = touch(root, 'Test Show', 'Test Show S01E01.mkv');
+  const other = touch(root, 'Old Show', 'Old Show S01E01.mkv');
+  const lib = catalog.createLibrary('Shows', 'shows', [root]);
+  await scan(lib.id);
+  assert.equal(catalog.listLibraries()[0].count, 2);
+
+  fs.rmSync(path.dirname(other), { recursive: true });
+  touch(root, 'Test Show', 'Test Show S01E01.en.srt');
+  await scan(lib.id);
+  assert.equal(catalog.listLibraries()[0].count, 1);
+  const id = catalog.search(user, 'Test Show').series[0].id;
+  const [only] = catalog.episodesOf(user, id);
+  const subs = catalog.getItemDetail(user, only.id)!.media.subtitles;
+  assert.deepEqual(subs.map((s) => [s.key, s.language, s.external]), [['x0', 'en', true]]);
+  assert.equal(catalog.findItem(only.id)!.path, ep);
+});

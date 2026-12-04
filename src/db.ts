@@ -43,7 +43,7 @@ export interface ItemRow {
   height: number | null;
   bitrate: number | null;
   probe_json: string | null;
-  external_subs: string; // JSON array of {path, lang, title}
+  external_subs: string; // JSON array of {path, lang, forced, format}
   poster_path: string | null;
   added_at: number;
 }

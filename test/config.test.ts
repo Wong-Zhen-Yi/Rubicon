@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { adoptLegacyDataDir } from '../src/config.ts';
+import { ConfigStore, HW_ACCELS, adoptLegacyDataDir } from '../src/config.ts';
 
 function scratch(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-config-'));
@@ -35,4 +35,9 @@ test('uses the new name when there is no old folder', () => {
   const dir = path.join(root, 'Rubicon');
   assert.equal(adoptLegacyDataDir(dir, path.join(root, 'OpenVideoStream')), dir);
   assert.ok(!fs.existsSync(dir));
+});
+
+test('new installs convert with NVIDIA graphics first, and list it first', () => {
+  assert.equal(new ConfigStore(scratch()).config.hwAccel, 'nvenc');
+  assert.equal(HW_ACCELS[0], 'nvenc');
 });

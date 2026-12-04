@@ -202,6 +202,23 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     await encoded.arrayBuffer();
   });
 
+  await t.test('conversion falls back to the processor when the chosen graphics encoder is not available', async () => {
+    // AMF is Windows-only, so ffmpeg on this machine can't use it. Conversions must still work.
+    const before = app.store.config.hwAccel;
+    app.store.update({ hwAccel: 'amf' });
+    try {
+      const res = await call(`/api/items/${ep1}/transcode?vc=none&maxHeight=144`, { cookie: deviceCookie });
+      assert.equal(res.headers.get('x-transcode-video'), 'encode');
+      const buf = Buffer.from(await res.arrayBuffer());
+      assert.equal(buf.subarray(4, 8).toString(), 'ftyp');
+      assert.ok(buf.length > 10_000, `got ${buf.length} bytes`);
+      const settings = await (await call('/api/settings', { cookie: deviceCookie })).json();
+      assert.equal(settings.hwAccelActive, 'none');
+    } finally {
+      app.store.update({ hwAccel: before });
+    }
+  });
+
   await t.test('a browser without H.264 and AAC can stream WebM from a playback plan', async () => {
     const caps = 'format=webm&vc=vp8,vp9&ac=opus&containers=webm&start=2';
     const plan = await (await call(`/api/items/${movieId}/plan?${caps}`, { cookie: deviceCookie })).json();

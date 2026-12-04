@@ -61,9 +61,9 @@ async function runPlayer(script: string, width?: number) {
               return network(url, options);
             };
           };
-          const mount = async () => {
+          const mount = async (extra = {}) => {
             const { playerView } = await import('/player.js');
-            const view = await playerView({ params: [1], query: new URLSearchParams() });
+            const view = await playerView({ params: [1], query: new URLSearchParams(), ...extra });
             document.body.append(view.el);
             return view;
           };
@@ -175,5 +175,78 @@ test('leaving during planning releases the HLS session when its response arrives
     finishPlan();
     await until(() => released);
     if (view.el.querySelector('video').hasAttribute('src')) throw new Error('An unused playlist was attached');
+  `);
+});
+
+test('a playback error retries with full conversion when audio was copied', { skip: !chrome }, async () => {
+  await runPlayer(`
+    const planUrls = [];
+    respond(async (url) => {
+      if (url.includes('/plan?')) {
+        planUrls.push(url);
+        const forced = url.includes('forceTranscode=1');
+        return json({ ...playlist(forced ? 'forced' : 'copy-audio'), copyVideo: false, copyAudio: !forced });
+      }
+      return json({});
+    });
+    const view = await mount();
+    const video = view.el.querySelector('video');
+    await until(() => video.src.endsWith('/copy-audio/index.m3u8'));
+    video.dispatchEvent(new Event('error'));
+    await until(() => video.src.endsWith('/forced/index.m3u8'));
+    if (!planUrls.some((u) => u.includes('forceTranscode=1'))) throw new Error('Expected forceTranscode retry');
+    view.cleanup();
+  `);
+});
+
+test('a stream that never starts loading retries with full conversion instead of spinning forever', { skip: !chrome }, async () => {
+  await runPlayer(`
+    // The harness never answers HLS requests, like a browser that silently stalls on a stream it cannot use.
+    const planUrls = [];
+    respond(async (url) => {
+      if (url.includes('/plan?')) {
+        planUrls.push(url);
+        const forced = url.includes('forceTranscode=1');
+        return json({ ...playlist(forced ? 'forced' : 'copied'), copyVideo: !forced, copyAudio: !forced });
+      }
+      return json({});
+    });
+    const view = await mount({ stallMs: 100 });
+    const video = view.el.querySelector('video');
+    await until(() => video.src.endsWith('/copied/index.m3u8'));
+    await until(() => video.src.endsWith('/forced/index.m3u8'));
+    if (!planUrls.some((u) => u.includes('forceTranscode=1'))) throw new Error('Expected forceTranscode retry');
+    view.cleanup();
+  `);
+});
+
+test('a stalled stream that has run out of fallbacks shows an error instead of a spinner', { skip: !chrome }, async () => {
+  await runPlayer(`
+    respond(async (url) => url.includes('/plan?') ? json({ ...playlist('enc'), copyVideo: false, copyAudio: false }) : json({}));
+    const view = await mount({ stallMs: 50 });
+    const box = view.el.querySelector('.player-error');
+    await until(() => !box.hidden);
+    if (!view.el.querySelector('.spinner').hidden) throw new Error('Spinner still showing');
+    view.cleanup();
+  `);
+});
+
+test('when the browser blocks autoplay, the player stops spinning and waits for a tap on Play', { skip: !chrome }, async () => {
+  await runPlayer(`
+    HTMLMediaElement.prototype.play = async () => { throw new DOMException('needs a gesture', 'NotAllowedError'); };
+    const planUrls = [];
+    respond(async (url) => {
+      if (url.includes('/plan?')) { planUrls.push(url); return json({ ...playlist('copied'), copyVideo: true, copyAudio: true }); }
+      return json({});
+    });
+    const view = await mount({ stallMs: 100 });
+    const video = view.el.querySelector('video');
+    await until(() => video.src.endsWith('/copied/index.m3u8'));
+    await until(() => view.el.querySelector('.spinner').hidden);
+    await new Promise((r) => setTimeout(r, 400));
+    if (planUrls.length !== 1) throw new Error('A blocked autoplay must not be treated as a broken stream');
+    if (!view.el.querySelector('.player-error').hidden) throw new Error('Unexpected error box');
+    if (!view.el.querySelector('button[aria-label="Play"]')) throw new Error('Play button missing');
+    view.cleanup();
   `);
 });

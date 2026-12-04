@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Config } from './config.ts';
+import type { Config, HwAccel } from './config.ts';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EXE = process.platform === 'win32' ? '.exe' : '';
@@ -78,6 +78,35 @@ export class FFmpeg {
   refreshPaths() {
     this.ffmpeg = resolveBinary(this.cfg().ffmpegPath, 'ffmpeg');
     this.ffprobe = resolveBinary(this.cfg().ffprobePath, 'ffprobe');
+    this.encoderChecks.clear();
+  }
+
+  private encoderChecks = new Map<string, Promise<boolean>>();
+
+  /**
+   * Whether this ffmpeg can encode H.264 with a graphics encoder on this computer: built with it, and the
+   * card and driver are there. Checked once by encoding a single blank frame.
+   */
+  encoderWorks(hw: HwAccel, vaapiDevice = this.cfg().vaapiDevice): Promise<boolean> {
+    if (hw === 'none') return Promise.resolve(true);
+    const key = `${this.ffmpeg}\n${hw}\n${hw === 'vaapi' ? vaapiDevice : ''}`;
+    let check = this.encoderChecks.get(key);
+    if (!check) {
+      const args = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
+      if (hw === 'vaapi') args.push('-vaapi_device', vaapiDevice);
+      args.push('-f', 'lavfi', '-i', 'color=c=black:s=256x144:r=24', '-frames:v', '1');
+      if (hw === 'vaapi') args.push('-vf', 'format=nv12,hwupload');
+      args.push('-c:v', `h264_${hw}`, '-f', 'null', '-');
+      check = run(this.ffmpeg, args, { timeoutMs: 15000 }).then((r) => r.code === 0, () => false);
+      this.encoderChecks.set(key, check);
+    }
+    return check;
+  }
+
+  /** The configured graphics encoder, or the processor when that encoder can't run here. */
+  async usableHwAccel(): Promise<HwAccel> {
+    const { hwAccel } = this.cfg();
+    return (await this.encoderWorks(hwAccel)) ? hwAccel : 'none';
   }
 
   async version(): Promise<{ ffmpeg: string | null; ffprobe: string | null }> {
@@ -107,11 +136,12 @@ export class FFmpeg {
    * Time of the video keyframe at or before `t`. When the video is copied rather than re-encoded,
    * ffmpeg can only start there, so the player needs this to keep its clock accurate.
    */
-  async keyframeAtOrBefore(file: string, t: number): Promise<number> {
+  async keyframeAtOrBefore(file: string, t: number, videoStream: number | null = null): Promise<number> {
     if (t <= 0) return 0;
+    const select = videoStream !== null ? String(videoStream) : 'V:0';
     const r = await run(
       this.ffprobe,
-      ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time,flags:format=start_time',
+      ['-v', 'error', '-select_streams', select, '-show_entries', 'packet=pts_time,flags:format=start_time',
         '-read_intervals', `${t.toFixed(3)}%+#1`, '-of', 'json', file],
       { timeoutMs: 20000 },
     );
@@ -128,18 +158,21 @@ export class FFmpeg {
     }
   }
 
-  /** Grab a single frame as a JPEG. */
+  /** Grab a single frame as a JPEG. Falls back to the start when input seeking finds no frame. */
   async thumbnail(file: string, atSeconds: number, out: string, width = 640): Promise<void> {
     const tmp = out + '.tmp.jpg';
-    const r = await run(
-      this.ffmpeg,
-      [
-        '-hide_banner', '-loglevel', 'error', '-y',
-        '-ss', String(Math.max(0, atSeconds)), '-i', file,
-        '-frames:v', '1', '-vf', `scale=${width}:-2`, '-q:v', '4', tmp,
-      ],
-      { timeoutMs: 60000 },
-    );
+    const grab = (at: number) => {
+      const args = ['-hide_banner', '-loglevel', 'error', '-y'];
+      if (at > 0) args.push('-ss', String(at));
+      args.push('-i', file, '-map', '0:V:0', '-frames:v', '1', '-vf', `scale=${width}:-2`, '-q:v', '4', tmp);
+      return run(this.ffmpeg, args, { timeoutMs: 60000 });
+    };
+    const at = Math.max(0, atSeconds);
+    let r = await grab(at);
+    if ((r.code !== 0 || !fs.existsSync(tmp)) && at > 0) {
+      fs.rmSync(tmp, { force: true });
+      r = await grab(0);
+    }
     if (r.code !== 0 || !fs.existsSync(tmp)) {
       fs.rmSync(tmp, { force: true });
       throw new Error(`thumbnail failed: ${r.stderr.trim().split('\n').pop()}`);
@@ -190,6 +223,8 @@ export interface TranscodeRequest {
   format: 'mp4' | 'webm' | 'hls';
   hlsDir?: string;
   start: number;
+  /** Absolute ffprobe stream index of the primary video track, or null for first non-attached video. */
+  videoStream?: number | null;
   /** Absolute ffprobe stream index of the audio track, or null for none/default. */
   audioStream: number | null;
   /** Absolute ffprobe stream index of a bitmap subtitle to burn in. */
@@ -200,6 +235,8 @@ export interface TranscodeRequest {
   /** Target video bitrate in kbit/s when encoding. */
   videoKbps: number;
   hevcTag: boolean;
+  /** Apply aac_adtstoasc when copying AAC into MP4/fMP4 (fixes ADTS AAC from MPEG-TS, etc.). */
+  aacAdtsToAsc?: boolean;
 }
 
 /**
@@ -215,15 +252,16 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
   if (req.start > 0) args.push('-ss', req.start.toFixed(3));
   args.push('-i', req.input);
 
-  // Scale down only, keep aspect, keep even dimensions.
-  const scale = `scale=-2:'min(${req.maxHeight},ih)'`;
+  // Scale down only, keep aspect, keep even dimensions (including when source height is odd).
+  const scale = `scale=-2:'max(2,trunc(min(${req.maxHeight},ih)/2)*2)'`;
+  const vIn = req.videoStream != null ? `0:${req.videoStream}` : '0:V:0';
   if (encodeVideo) {
-    let chain = req.burnSubtitle !== null ? `[0:v:0][0:${req.burnSubtitle}]overlay` : '[0:v:0]';
+    let chain = req.burnSubtitle !== null ? `[${vIn}][0:${req.burnSubtitle}]overlay` : `[${vIn}]`;
     chain += (req.burnSubtitle !== null ? ',' : '') + scale + ',format=yuv420p';
     if (hw === 'vaapi') chain += ',format=nv12,hwupload';
     args.push('-filter_complex', chain + '[v]', '-map', '[v]');
   } else {
-    args.push('-map', '0:v:0');
+    args.push('-map', vIn);
   }
   if (req.audioStream !== null) args.push('-map', `0:${req.audioStream}`);
   else args.push('-map', '0:a:0?');
@@ -259,8 +297,10 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
     args.push('-g', '48', '-keyint_min', '24');
   }
 
-  if (req.copyAudio) args.push('-c:a', 'copy');
-  else if (req.format === 'webm') args.push('-c:a', 'libopus', '-b:a', '128k', '-ac', '2');
+  if (req.copyAudio) {
+    args.push('-c:a', 'copy');
+    if (req.aacAdtsToAsc) args.push('-bsf:a', 'aac_adtstoasc');
+  } else if (req.format === 'webm') args.push('-c:a', 'libopus', '-b:a', '128k', '-ac', '2');
   else args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2');
 
   args.push(

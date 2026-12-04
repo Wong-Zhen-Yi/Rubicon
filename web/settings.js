@@ -367,6 +367,9 @@ async function serverTab() {
       h('dl.kv',
         h('dt', 'ffmpeg'), h('dd', s.versions.ffmpeg ? h('span.ok', s.versions.ffmpeg) : h('span.bad', `Not found at “${s.ffmpegResolved.ffmpeg}”`)),
         h('dt', 'ffprobe'), h('dd', s.versions.ffprobe ? h('span.ok', s.versions.ffprobe) : h('span.bad', `Not found at “${s.ffmpegResolved.ffprobe}”`)),
+        h('dt', 'Converting with'), h('dd', s.hwAccelActive === c.hwAccel
+          ? h('span.ok', HW_LABELS[s.hwAccelActive] ?? s.hwAccelActive)
+          : h('span.bad', `${HW_LABELS.none}: ${HW_LABELS[c.hwAccel] ?? c.hwAccel} is not available on this computer`)),
         h('dt', 'Streams converting now'), h('dd', `${s.activeTranscodes} of ${c.maxTranscodes}`),
         h('dt', 'Platform'), h('dd', `${s.platform}, Node ${s.node}`),
         h('dt', 'Data folder'), h('dd', s.dataDir),
@@ -395,7 +398,7 @@ async function serverTab() {
       },
     },
       h('h2', 'Conversion'),
-      h('p.muted', { style: { margin: 0 } }, 'Videos the browser cannot play as they are get converted on the fly. A graphics card makes this much lighter on the processor. Test playback after changing it; if videos fail to start, switch back to Processor.'),
+      h('p.muted', { style: { margin: 0 } }, 'Videos the browser cannot play as they are get converted on the fly. A graphics card makes this much lighter on the processor. NVIDIA is used by default; when the chosen graphics card is not available, Rubicon converts with the processor instead.'),
       h('div.form-row', h('label.field', 'Convert with', hw), vaapiRow),
       h('div.form-row', h('label.field', 'Most streams converting at once', maxT), h('label.field', 'Rescan libraries every (minutes, 0 = never)', interval)),
       h('h2', { style: { marginTop: '10px' } }, 'ffmpeg location'),
