@@ -75,7 +75,7 @@ class RubiconGroup(click.Group):
 
 @click.group(cls=RubiconGroup, invoke_without_command=True)
 @click.option("--port", type=click.IntRange(1, 65535), help="Port of the local fixture server.")
-@click.option("--fixture-dir", type=FOLDER, help="RUBICON_DATA_DIR of the fixture server, checked before each session.")
+@click.option("--fixture-dir", type=FOLDER, help="RUBICON_DATA_DIR of the fixture server, checked before each command.")
 @click.option("--json", "json_output", is_flag=True, help="Emit compact JSON.")
 @click.option("--dry-run", is_flag=True, help="Describe mutations and exports without sending them.")
 @click.pass_context

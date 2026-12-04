@@ -1,5 +1,6 @@
 """Save a direct stream from Rubicon."""
 
+import contextlib
 import os
 import tempfile
 from http.client import HTTPException
@@ -29,10 +30,12 @@ def export_original(backend, item_id, destination):
             raise BackendError(f"Could not publish the output: {_reason(exc)}. "
                                "Use a new path on a filesystem that supports hard links.") from exc
     except OSError as exc:
-        raise BackendError(f"Could not write the output: {_reason(exc)}.") from exc
+        raise BackendError(f"Could not write {destination}: {_reason(exc)}.") from exc
     finally:
         if temp_path is not None:
-            os.unlink(temp_path)
+            # A failed cleanup must not hide the error that led here.
+            with contextlib.suppress(OSError):
+                os.unlink(temp_path)
     return {"output": str(destination), "bytes": size}
 
 

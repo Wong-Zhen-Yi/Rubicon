@@ -51,9 +51,9 @@ directory at a new scratch location. Stop the fixture server with Ctrl+C.
 Put global options before the command. `--port` selects the local fixture
 server and `--fixture-dir` names its `RUBICON_DATA_DIR`. Before sending any
 request, the CLI checks that the server on that port stores its data in that
-directory, and refuses it otherwise. `--json` emits compact JSON, and `--dry-run` prints proposed mutations
-and exports without making those requests. Add `--help` to any command or group
-to see its arguments.
+directory, and refuses it otherwise. `--json` emits compact JSON, and
+`--dry-run` prints proposed mutations and exports without making those
+requests. Add `--help` to any command or group to see its arguments.
 
 | Command | Purpose |
 | --- | --- |
@@ -101,8 +101,8 @@ the Python command. Tests generate media in temporary directories and start
 their own loopback instance. See [test plan and results](tests/TEST.md).
 
 The client needs a server that trusts local requests. Keep fixture data and
-command output local. The CLI compares the server's data directory with
-`--fixture-dir` once per session before any request. Export needs a destination
+command output local. Each command compares the server's data directory
+with `--fixture-dir` before its first request. Export needs a destination
 filesystem with hard-link support to publish a complete file without
 overwriting an existing one. Playback planning and original-file export
 are supported. Interactive video playback, transcoded export, pairing,

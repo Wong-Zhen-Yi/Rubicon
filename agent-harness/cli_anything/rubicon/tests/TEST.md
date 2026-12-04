@@ -19,7 +19,7 @@ Linux, Node.js 26.13.1, Python 3.14.4. All 16 tests passed using the installed c
 ```text
 ============================= test session starts ==============================
 platform linux -- Python 3.14.4, pytest-9.2.0, pluggy-1.7.0
-rootdir: /home/wong2014/Documents/GitHub/Open Video Stream/agent-harness
+rootdir: agent-harness
 configfile: pyproject.toml
 collecting ... collected 16 items
 
@@ -36,7 +36,7 @@ agent-harness/cli_anything/rubicon/tests/test_core.py::test_refuses_server_with_
 agent-harness/cli_anything/rubicon/tests/test_core.py::test_accepts_server_with_fixture_data_dir PASSED [ 69%]
 agent-harness/cli_anything/rubicon/tests/test_core.py::test_fixture_dir_required PASSED [ 75%]
 agent-harness/cli_anything/rubicon/tests/test_core.py::test_windows_repl_keeps_backslashes PASSED [ 81%]
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_export_write_failure_names_output PASSED [ 88%]
+agent-harness/cli_anything/rubicon/tests/test_core.py::test_export_write_failure_names_destination_and_reason PASSED [ 88%]
 agent-harness/cli_anything/rubicon/tests/test_full_e2e.py::TestCLISubprocess::test_help PASSED [ 94%]
 agent-harness/cli_anything/rubicon/tests/test_full_e2e.py::TestCLISubprocess::test_movie_and_series_workflow PASSED [100%]
 

@@ -147,7 +147,7 @@ def test_windows_repl_keeps_backslashes():
     assert split_command(r"search Harness\ Film", windows=False) == ["search", "Harness Film"]
 
 
-def test_export_write_failure_names_output(tmp_path, monkeypatch):
+def test_export_write_failure_names_destination_and_reason(tmp_path, monkeypatch):
     import errno
     import tempfile
 
@@ -172,6 +172,7 @@ def test_export_write_failure_names_output(tmp_path, monkeypatch):
     with pytest.raises(BackendError) as caught:
         export_original(RubiconBackend(18000, tmp_path), 7, tmp_path / "fixture.mp4")
     message = str(caught.value)
+    assert str(tmp_path / "fixture.mp4") in message
     assert "No space left on device" in message
     assert "fixture server" not in message
     assert not [p for p in tmp_path.iterdir() if p.is_file()]
