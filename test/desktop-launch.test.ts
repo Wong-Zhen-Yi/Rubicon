@@ -34,7 +34,7 @@ async function desktopInstall(t: TestContext) {
     BROWSER: browser,
     RUBICON_LAUNCH_TEST_DIR: scratch,
     RUBICON_AUTO_UPDATE: '0',
-    RUBICON_DATA_DIR: data,
+    RUBICON_DATA_DIR: path.basename(data),
     RUBICON_HOST: '127.0.0.1',
     RUBICON_PORT: '0',
     RUBICON_FFMPEG: path.join(scratch, 'missing-ffmpeg'),
@@ -44,6 +44,7 @@ async function desktopInstall(t: TestContext) {
     desktop,
     browserOpened: path.join(scratch, 'browser-opened'),
     electronArgs: path.join(scratch, 'electron-args.json'),
+    profile: path.join(data, 'desktop-profile-created'),
     setElectron: (source: string) => writeFile(path.join(dist, 'electron'), `#!/usr/bin/env node\n${source}\n`, { mode: 0o755 }),
     launch: () => exec(launcher, ['--no-update'], { env, timeout: 10_000 }),
   };
@@ -55,6 +56,7 @@ test('rubicon opens Electron at its running server address without opening a bro
     const fs = require('node:fs');
     const path = require('node:path');
     fs.writeFileSync(path.join(process.env.RUBICON_LAUNCH_TEST_DIR, 'electron-args.json'), JSON.stringify(process.argv.slice(2)));
+    fs.writeFileSync(path.join(process.env.RUBICON_DATA_DIR, 'desktop-profile-created'), 'profile');
     console.log('Rubicon desktop ready');
   `);
 
@@ -66,6 +68,7 @@ test('rubicon opens Electron at its running server address without opening a bro
   assert.ok(url);
   assert.notEqual(new URL(url).port, '8420');
   assert.equal((await fetch(new URL('/api/me', url))).status, 200);
+  assert.equal(await readFile(app.profile, 'utf8'), 'profile');
   await assert.rejects(readFile(app.browserOpened), { code: 'ENOENT' });
 
   await rm(app.electronArgs);
@@ -78,6 +81,15 @@ test('rubicon reports a missing Electron installation without opening a browser'
   const app = await desktopInstall(t);
   await assert.rejects(app.launch(), { code: 1, stderr: /could not open Electron.*install-runtime/i });
   await assert.rejects(readFile(app.browserOpened), { code: 'ENOENT' });
+});
+
+test('simultaneous desktop launches share one background server', { skip: process.platform !== 'linux' }, async (t) => {
+  const app = await desktopInstall(t);
+  await app.setElectron("console.log('Rubicon desktop ready');");
+
+  const results = await Promise.all([app.launch(), app.launch()]);
+  const startups = results.filter(({ stdout }) => stdout.includes('Rubicon is running in the background'));
+  assert.equal(startups.length, 1);
 });
 
 test('rubicon reports an Electron startup failure without opening a browser', { skip: process.platform !== 'linux' }, async (t) => {

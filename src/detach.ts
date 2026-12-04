@@ -1,7 +1,11 @@
 import { fork, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { access } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const args = process.argv.slice(2);
@@ -22,7 +26,10 @@ if (desktop) {
   try {
     const { defaultDataDir } = await import('./config.ts');
     const { detachedServerAddress } = await import('./restart.ts');
-    const url = await detachedServerAddress(defaultDataDir());
+    const dataDir = defaultDataDir();
+    process.env.RUBICON_DATA_DIR = dataDir;
+    if (process.platform === 'linux') await waitForDesktopLauncher(dataDir);
+    const url = await detachedServerAddress(dataDir);
     if (url) {
       await openDesktop(url);
       process.exit(0);
@@ -83,6 +90,27 @@ child.once('error', reportFailure);
 child.once('disconnect', reportFailure);
 child.unref(); // The IPC channel keeps this launcher alive until startup finishes.
 
+async function waitForDesktopLauncher(dataDir: string) {
+  // An abstract socket is released by the kernel when the launcher exits, even if it crashes.
+  const key = createHash('sha256').update(dataDir).digest('hex');
+  const address = `\0rubicon-launch-${process.getuid?.()}-${key}`;
+  const deadline = Date.now() + 20_000;
+  while (true) {
+    const lock = createServer((socket) => socket.destroy());
+    const listening = once(lock, 'listening');
+    lock.listen(address);
+    try {
+      await listening;
+      lock.unref();
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw err;
+      if (Date.now() >= deadline) throw new Error('Another Rubicon launch is still in progress.');
+      await delay(100);
+    }
+  }
+}
+
 async function openDesktop(url: string) {
   const { ELECTRON_RUN_AS_NODE: _runAsNode, ...env } = process.env;
   const window = spawn(electron, [desktopDir, url, '--notify-launcher'], {
@@ -93,12 +121,12 @@ async function openDesktop(url: string) {
     await new Promise<void>((resolve, reject) => {
       timer = setTimeout(() => reject(new Error('The window did not open in time.')), 15_000);
       window.once('error', reject);
-      window.once('exit', (code, signal) => reject(new Error(`Electron exited before opening a window (${signal ?? code}).`)));
+      window.once('close', (code, signal) => reject(new Error(`Electron exited before opening a window (${signal ?? code}).`)));
       window.stdout.setEncoding('utf8');
       let output = '';
       window.stdout.on('data', (chunk: string) => {
         output += chunk;
-        if (output.includes('Rubicon desktop ready\n')) resolve();
+        if (output.includes('Rubicon desktop ready\n') || output.includes('Rubicon desktop request forwarded\n')) resolve();
       });
     });
   } catch (err) {

@@ -41,6 +41,8 @@ rubicon
 
 Add `~/.local/bin` to your `PATH` if needed. `rubicon` starts or reuses the background server and opens Rubicon in Electron. Use `rubicon serve` for background server startup on its own, `rubicon restart` to replace the background server, or `./start.sh` for foreground server logs. The commands accept `--no-update`.
 
+After upgrading, if an older Rubicon background server is still running, use `rubicon restart` once before opening the desktop app.
+
 To watch from another device, pair it or open `http://<server-ip>:8420` in its browser.
 
 On the computer running the server there's nothing to set up: open the page and add a library from **Settings → Libraries**. The folder picker browses the server's disks (drive letters on Windows). Other devices need pairing first (below).
@@ -147,7 +149,7 @@ For VAAPI or Quick Sync, the service user needs access to `/dev/dri` (the unit a
 `Rubicon.exe` (built by `tray\build.cmd`) runs the server hidden and puts an icon in the notification area. The play triangle is gold while the server runs and grey when it's stopped.
 
 - **Click the icon** for the control window. It shows status, the addresses to open on other devices, Start/Stop/Restart, the data folder, and the live server log.
-- **Open Rubicon** opens the [desktop window](#desktop-window) if it's installed, and your browser if not. **Exit** closes the window too.
+- **Open Rubicon** opens the [desktop window](#desktop-window). **Exit** closes the window too.
 - **Right-click the icon** for Open Rubicon, Pair a device, Start/Stop/Restart, Start with Windows, and Exit.
 - **Pair a device** shows a QR code that lets a phone, tablet or TV watch. The tray app proves it's allowed with a secret it gives the server each time it starts it.
 - **Closing the window** leaves the server running in the tray. **Exit** stops the server cleanly; if it doesn't stop within 8 seconds, it's killed along with any ffmpeg it started.

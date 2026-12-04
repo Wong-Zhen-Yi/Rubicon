@@ -11,6 +11,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -83,6 +84,7 @@ namespace Rubicon
         static readonly Regex AddressLine = new Regex(@"^\s*Open (https?://\S+)\s*$");
 
         readonly string appDir;
+        readonly string dataDir;
         readonly string logPath;
         readonly LogFile logFile;
         readonly Icon iconRunning;
@@ -104,7 +106,8 @@ namespace Rubicon
         public TrayApp(string appDir, bool background, WaitHandle showSignal, WaitHandle exitSignal)
         {
             this.appDir = appDir;
-            logPath = Path.Combine(AppPaths.DataDir(), "server.log");
+            dataDir = AppPaths.DataDir(appDir);
+            logPath = Path.Combine(dataDir, "server.log");
             logFile = new LogFile(logPath);
             iconRunning = TrayIcon(true);
             iconStopped = TrayIcon(false);
@@ -192,7 +195,7 @@ namespace Rubicon
             Log("Starting the server with Node.js " + version + " (" + node + ")");
             try
             {
-                server.Start(node, appDir);
+                server.Start(node, appDir, dataDir);
             }
             catch (Exception ex)
             {
@@ -214,7 +217,11 @@ namespace Rubicon
         void ToggleServer()
         {
             if (state == ServerState.Stopped) StartServer();
-            else StopServer();
+            else
+            {
+                openAppWhenReady = false;
+                StopServer();
+            }
         }
 
         void RestartServer()
@@ -342,22 +349,55 @@ namespace Rubicon
             var p = new Process();
             try
             {
-                var psi = new ProcessStartInfo(electron, "\"" + desktopDir + "\" " + url);
+                var psi = new ProcessStartInfo(electron, "\"" + desktopDir + "\" " + url + " --notify-launcher");
                 psi.UseShellExecute = false;
                 psi.WorkingDirectory = desktopDir;
+                psi.RedirectStandardOutput = true;
+                psi.EnvironmentVariables["RUBICON_DATA_DIR"] = dataDir;
                 psi.EnvironmentVariables.Remove("ELECTRON_RUN_AS_NODE");
                 p.StartInfo = psi;
-                p.EnableRaisingEvents = true;
-                p.Exited += delegate { Post(delegate { OnDesktopExited(p); }); };
                 if (!p.Start()) throw new InvalidOperationException("Electron did not start.");
                 // A second launch just hands its address to the window already open and quits; keep the first.
                 if (appWindow == null || HasExited(appWindow)) appWindow = p;
+                WatchDesktopStart(p);
             }
             catch (Exception ex)
             {
                 p.Dispose();
                 ShowDesktopError(ex.Message);
             }
+        }
+
+        async void WatchDesktopStart(Process p)
+        {
+            try
+            {
+                Task<bool> ready = ReadDesktopReady(p.StandardOutput);
+                Task completed = await Task.WhenAny(ready, Task.Delay(15000));
+                if (exiting) { p.Dispose(); return; }
+                if (completed != ready)
+                {
+                    if (!HasExited(p)) p.Kill();
+                    throw new InvalidOperationException("The Electron window did not open in time.");
+                }
+                if (!await ready) throw new InvalidOperationException("Electron exited before opening a window.");
+                p.Exited += delegate { Post(delegate { OnDesktopExited(p); }); };
+                p.EnableRaisingEvents = true;
+            }
+            catch (Exception ex)
+            {
+                if (appWindow == p) appWindow = null;
+                p.Dispose();
+                if (!exiting) ShowDesktopError(ex.Message);
+            }
+        }
+
+        static async Task<bool> ReadDesktopReady(StreamReader output)
+        {
+            string line;
+            while ((line = await output.ReadLineAsync().ConfigureAwait(false)) != null)
+                if (line == "Rubicon desktop ready" || line == "Rubicon desktop request forwarded") return true;
+            return false;
         }
 
         void OnDesktopExited(Process p)
@@ -385,7 +425,7 @@ namespace Rubicon
         void CloseAppWindow()
         {
             if (appWindow == null) return;
-            try { if (!appWindow.HasExited) appWindow.CloseMainWindow(); }
+            try { if (!appWindow.HasExited && !appWindow.CloseMainWindow()) appWindow.Kill(); }
             catch (Exception) { }
             appWindow.Dispose();
             appWindow = null;
@@ -401,7 +441,7 @@ namespace Rubicon
                 return;
             }
             // Use the address the server printed, with localhost spelled as IPv4: it listens on 0.0.0.0, not ::1.
-            string baseUrl = addresses.Count > 0 ? addresses[0] : "http://localhost:" + AppPaths.ConfiguredPort();
+            string baseUrl = addresses.Count > 0 ? addresses[0] : "http://localhost:" + AppPaths.ConfiguredPort(dataDir);
             baseUrl = baseUrl.Replace("://localhost", "://127.0.0.1");
             pairForm = new PairForm(baseUrl, server.ControlToken, AppIcon());
             pairForm.FormClosed += delegate { pairForm = null; };
@@ -410,9 +450,8 @@ namespace Rubicon
 
         void OpenDataFolder()
         {
-            string dir = AppPaths.DataDir();
-            Directory.CreateDirectory(dir);
-            Shell(dir);
+            Directory.CreateDirectory(dataDir);
+            Shell(dataDir);
         }
 
         void OpenLogFile()
@@ -532,7 +571,7 @@ namespace Rubicon
         public event Action<string, bool> Output;
         public event Action<int> Exited;
 
-        public void Start(string node, string appDir)
+        public void Start(string node, string appDir, string dataDir)
         {
             var psi = new ProcessStartInfo(node, "src\\main.ts");
             psi.WorkingDirectory = appDir;
@@ -544,6 +583,7 @@ namespace Rubicon
             psi.StandardOutputEncoding = new UTF8Encoding(false);
             psi.StandardErrorEncoding = new UTF8Encoding(false);
             psi.EnvironmentVariables["PATH"] = EnvPath.Fresh();
+            psi.EnvironmentVariables["RUBICON_DATA_DIR"] = dataDir;
             psi.EnvironmentVariables["RUBICON_SHUTDOWN_ON_STDIN_CLOSE"] = "1";
             ControlToken = NewToken();
             psi.EnvironmentVariables["RUBICON_CONTROL_TOKEN"] = ControlToken;
@@ -818,10 +858,10 @@ namespace Rubicon
         }
 
         /// <summary>Same rule as defaultDataDir() in src/config.ts.</summary>
-        public static string DataDir()
+        public static string DataDir(string appDir)
         {
             string env = Environment.GetEnvironmentVariable("RUBICON_DATA_DIR");
-            if (!string.IsNullOrEmpty(env)) return Path.GetFullPath(env);
+            if (!string.IsNullOrEmpty(env)) return Path.GetFullPath(Path.Combine(appDir, env));
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             string dir = Path.Combine(appData, "Rubicon");
             string legacy = Path.Combine(appData, "OpenVideoStream");
@@ -835,13 +875,13 @@ namespace Rubicon
             catch (Exception) { return legacy; }
         }
 
-        public static int ConfiguredPort()
+        public static int ConfiguredPort(string dataDir)
         {
             int port;
             if (int.TryParse(Environment.GetEnvironmentVariable("RUBICON_PORT"), out port)) return port;
             try
             {
-                string json = File.ReadAllText(Path.Combine(DataDir(), "config.json"));
+                string json = File.ReadAllText(Path.Combine(dataDir, "config.json"));
                 Match m = Regex.Match(json, "\"port\"\\s*:\\s*(\\d+)");
                 if (m.Success && int.TryParse(m.Groups[1].Value, out port)) return port;
             }

@@ -40,12 +40,12 @@ function serverUrl(argv) {
 let win = null;
 let target = serverUrl(process.argv);
 let retryTimer = null;
-const notifyLauncher = () => {
-  if (process.argv.includes('--notify-launcher')) process.stdout.write('Rubicon desktop ready\n');
+const notifyLauncher = (message) => {
+  if (process.argv.includes('--notify-launcher')) process.stdout.write(`${message}\n`);
 };
 
 if (!app.requestSingleInstanceLock()) {
-  notifyLauncher();
+  notifyLauncher('Rubicon desktop request forwarded');
   app.quit(); // The window already open gets our address through 'second-instance'.
 } else {
   app.on('second-instance', (_event, argv) => {
@@ -92,7 +92,7 @@ function createWindow() {
   if (bounds?.maximized) win.maximize();
   win.once('ready-to-show', () => {
     win.show();
-    notifyLauncher();
+    notifyLauncher('Rubicon desktop ready');
   });
   win.on('close', () => saveBounds());
   win.on('closed', () => {
