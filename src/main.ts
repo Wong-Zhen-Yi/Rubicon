@@ -17,9 +17,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
 
   const send = process.send?.bind(process);
   const logs: string[] = [];
-  const reportStartup = async (error?: string) => {
+  const reportStartup = async (error?: string, desktopUrl?: string) => {
     if (!send || !process.connected) return;
-    await new Promise<void>((resolve) => send({ logs, error }, () => resolve()));
+    await new Promise<void>((resolve) => send({ logs, error, desktopUrl }, () => resolve()));
     if (process.connected) process.disconnect?.();
   };
 
@@ -55,19 +55,26 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.stdin.on('close', shutdown);
     process.stdin.resume();
   }
+  let desktopUrl: string | undefined;
   if (send && process.platform !== 'win32') {
+    const endpoint = app.server.address();
+    if (endpoint && typeof endpoint !== 'string') {
+      const { address, family, port } = endpoint;
+      const host = address === '0.0.0.0' ? '127.0.0.1' : address === '::' ? '[::1]' : family === 'IPv6' ? `[${address}]` : address;
+      desktopUrl = `http://${host}:${port}`;
+    }
     try {
       const { listenForRestart } = await import('./restart.ts');
       closeRestart = await listenForRestart(app.store.dataDir, async () => {
         if (stopping) throw new Error('Rubicon is already shutting down.');
         stopping = true;
         await close();
-      });
+      }, desktopUrl);
     } catch {
       await close();
       await reportStartup('Rubicon could not set up the local restart socket.');
       process.exit(1);
     }
   }
-  await reportStartup();
+  await reportStartup(undefined, desktopUrl);
 }

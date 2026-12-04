@@ -8,7 +8,7 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 - **Audio track switching, subtitles** (embedded or `.srt`/`.ass`/`.vtt` files next to the video), and burned-in picture subtitles (PGS/VobSub)
 - **Resume, continue watching, next up**, and watched state, shared across your devices: start on the TV, finish on your phone
 - **No accounts or passwords.** The computer running the server is trusted; other devices get in by scanning a QR code shown on it
-- **No dependencies beyond Node.js and ffmpeg.** Nothing to `npm install` for the server; the database is SQLite, built into Node. The optional desktop window uses Electron.
+- **A lightweight server and a desktop app.** The server uses Node.js, ffmpeg, and Node's built-in SQLite. The desktop app uses Electron. Paired devices can still use a browser.
 
 ## Requirements
 
@@ -22,9 +22,8 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 
 1. Install Node.js 24+ from nodejs.org.
 2. Get ffmpeg (for example the "release essentials" build from gyan.dev). Either add its `bin` folder to your PATH, or copy `ffmpeg.exe` and `ffprobe.exe` into this project's `bin` folder.
-3. Double-click `tray\build.cmd` once. It builds `Rubicon.exe` in this folder with the C# compiler built into Windows, so there's nothing else to install.
-4. Run `Rubicon.exe`. It starts the server and opens a control window (see [Windows tray app](#windows-tray-app)). Allow Node.js through Windows Firewall when asked if you want other devices to connect.
-5. Optional: for Rubicon in its own window instead of a browser tab, run `npm install` in the `desktop` folder once. **Open Rubicon** in the tray app then opens that window (see [Desktop window](#desktop-window)); without it, it opens your browser at <http://localhost:8420>.
+3. Double-click `tray\build.cmd` once. It installs Electron and builds `Rubicon.exe` with the C# compiler built into Windows.
+4. Run `Rubicon.exe`. It starts the server and opens Rubicon in its Electron window. Allow Node.js through Windows Firewall when asked if you want other devices to connect. Use the tray icon to open server controls.
 
 To run the server in a console window instead, double-click `start.cmd`.
 
@@ -33,14 +32,16 @@ To run the server in a console window instead, double-click `start.cmd`.
 ```sh
 sudo apt install ffmpeg        # or dnf/pacman/etc.
 # Node 24+: use your distro, nodesource, or nvm
+npm ci --prefix desktop --include=dev
+npm run --prefix desktop install-runtime
 mkdir -p ~/.local/bin
 ln -s "$PWD/start.sh" ~/.local/bin/rubicon  # run once from the checkout
 rubicon
 ```
 
-Add `~/.local/bin` to your `PATH` if needed. `rubicon` returns the terminal prompt once the server is ready. Use `rubicon restart` to replace the background server for the current data folder, or start it if it is stopped. The command also accepts `--no-update`. If your server was launched before this command was added, stop it once with `kill PID` using the process ID printed at startup. To run in the foreground and see runtime logs, use `./start.sh` from the checkout.
+Add `~/.local/bin` to your `PATH` if needed. `rubicon` starts or reuses the background server and opens Rubicon in Electron. Use `rubicon serve` for background server startup on its own, `rubicon restart` to replace the background server, or `./start.sh` for foreground server logs. The commands accept `--no-update`.
 
-Then open <http://localhost:8420>, or `http://<server-ip>:8420` from another device.
+To watch from another device, pair it or open `http://<server-ip>:8420` in its browser.
 
 On the computer running the server there's nothing to set up: open the page and add a library from **Settings → Libraries**. The folder picker browses the server's disks (drive letters on Windows). Other devices need pairing first (below).
 
@@ -52,7 +53,7 @@ The `rubicon` command checks Node.js, applies any available update, then starts 
 
 For a server that runs continuously, restart it to check for updates. If Rubicon runs as a service, its service user needs write access to the checkout. Set `RUBICON_AUTO_UPDATE=0` in the server's environment to turn off the check. `npm run dev` also skips it.
 
-The Windows tray executable and optional Electron dependencies are installed separately. If an update changes the tray app, rebuild it with `tray\build.cmd`. If it changes the Electron dependency, run `npm install` in `desktop` again.
+If an update changes the Windows tray app, rebuild it with `tray\build.cmd`. If it changes the Electron dependency, repeat the two `npm` commands from the Linux quick start to refresh the desktop app on either platform.
 
 ## Pairing devices
 
@@ -158,17 +159,16 @@ Keep the exe in the project folder, because it runs `src\main.ts` from there. If
 
 ### Desktop window
 
-`desktop/` is a small [Electron](https://www.electronjs.org) app that shows Rubicon in its own window rather than a browser tab. It only displays the page; the server still runs on its own (from the tray app, `start.cmd`, `start.sh` or the service).
+`desktop/` is the [Electron](https://www.electronjs.org) app used by the normal desktop launcher. It can also connect to a server you started separately.
 
 ```sh
 cd desktop
-npm install      # once: downloads Electron (about 100 MB)
 npm start        # opens http://127.0.0.1:8420, or RUBICON_PORT
 npm start -- http://127.0.0.1:9000   # or any address
 ```
 
-- On Windows the tray app's **Open Rubicon** uses it automatically once it's installed.
 - It opens a single window; opening it again brings that window forward. Size and position are remembered.
+- If Electron cannot start, the desktop launcher reports the startup error. On Linux, Electron requires a working Chromium sandbox on the host.
 - While the server is stopped or starting, it shows a waiting page and connects as soon as the server answers.
 - Links to other sites open in your browser. F11 toggles full screen, F5 or Ctrl+R reloads, Ctrl+plus/minus/0 zooms, and F12 opens the developer tools.
 - Its browser profile (cache, cookies, window size) is kept in `desktop` inside the data folder.
@@ -204,7 +204,7 @@ Node runs the TypeScript in `src/` directly (type stripping), so there is no bui
 | `src/auth.ts`, `src/db.ts`, `src/config.ts` | Paired devices and the shared profile, SQLite schema, config file |
 | `src/pairing.ts`, `src/qr.ts`, `src/network.ts` | Expiring pairing codes, the QR encoder, which addresses to offer |
 | `web/` | Browser client: `app.js` (views), `player.js`, `settings.js` |
-| `desktop/` | Optional Electron window that shows the web client (`main.js`) |
+| `desktop/` | Electron desktop app that shows the web client (`main.js`) |
 | `tray/` | Windows tray app (C# 5 / WinForms, built by `build.ps1` with the in-box `csc.exe`) |
 
 ## Known limitations

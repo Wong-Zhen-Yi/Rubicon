@@ -50,7 +50,7 @@ namespace Rubicon
             {
                 if (!firstInstance)
                 {
-                    // Already running: bring its window up instead of starting a second server.
+                    // Already running: open its desktop client instead of starting a second server.
                     if (!background) showSignal.Set();
                     return 0;
                 }
@@ -99,7 +99,7 @@ namespace Rubicon
         string nodeVersion = "";
         string lastError;
         Process appWindow;
-        bool ffmpegMissing, exiting, shutDown, restartPending, toldAboutTray, toldAboutDesktop;
+        bool ffmpegMissing, exiting, shutDown, restartPending, toldAboutTray, openAppWhenReady;
 
         public TrayApp(string appDir, bool background, WaitHandle showSignal, WaitHandle exitSignal)
         {
@@ -131,13 +131,13 @@ namespace Rubicon
 
             server.Output += delegate(string line, bool isError) { Post(delegate { OnServerLine(line, isError); }); };
             server.Exited += delegate(int code) { Post(delegate { OnServerExited(code); }); };
-            ThreadPool.RegisterWaitForSingleObject(showSignal, delegate { Post(ShowWindow); }, null, -1, false);
+            ThreadPool.RegisterWaitForSingleObject(showSignal, delegate { Post(OpenFromLauncher); }, null, -1, false);
             ThreadPool.RegisterWaitForSingleObject(exitSignal, delegate { Post(ExitApp); }, null, -1, true);
             onSessionEnding = delegate { server.StopAndWait(4000); };
             SystemEvents.SessionEnding += onSessionEnding;
 
-            StartServer();
-            if (!background) ShowWindow();
+            if (background) StartServer();
+            else OpenFromLauncher();
         }
 
         ContextMenuStrip BuildMenu()
@@ -245,6 +245,7 @@ namespace Rubicon
             {
                 SetState(ServerState.Running, RunningDetail(), true);
             }
+            if (openAppWhenReady && state == ServerState.Running && addresses.Count > 0) OpenApp();
         }
 
         string RunningDetail()
@@ -265,13 +266,18 @@ namespace Rubicon
             if (expected)
             {
                 SetState(ServerState.Stopped, "", false);
-                if (restartPending) { restartPending = false; StartServer(); }
+                if (restartPending || openAppWhenReady) { restartPending = false; StartServer(); }
                 return;
             }
             restartPending = false;
             string why = lastError ?? ("Exit code " + code + ".");
             SetState(ServerState.Stopped, why, true);
             Notify("Rubicon stopped", why, ToolTipIcon.Warning);
+            if (openAppWhenReady)
+            {
+                openAppWhenReady = false;
+                ShowWindow();
+            }
         }
 
         void SetState(ServerState next, string detail, bool isError)
@@ -305,41 +311,68 @@ namespace Rubicon
             form.BringToFront();
         }
 
-        /// <summary>Rubicon in its own Electron window (desktop\), or in the browser if that isn't installed.</summary>
+        void OpenFromLauncher()
+        {
+            openAppWhenReady = true;
+            if (state == ServerState.Stopped) StartServer();
+            if (state == ServerState.Stopped)
+            {
+                openAppWhenReady = false;
+                ShowWindow();
+                return;
+            }
+            if (state == ServerState.Running) OpenApp();
+        }
+
+        /// <summary>Open Rubicon in its own Electron window.</summary>
         void OpenApp()
         {
+            openAppWhenReady = addresses.Count == 0;
+            if (openAppWhenReady) return;
             // Localhost as IPv4: the server listens on 0.0.0.0, not ::1.
-            string url = addresses.Count > 0 ? addresses[0] : "http://localhost:" + AppPaths.ConfiguredPort();
-            url = url.Replace("://localhost", "://127.0.0.1");
+            string url = addresses[0].Replace("://localhost", "://127.0.0.1");
 
             string desktopDir = Path.Combine(appDir, "desktop");
             string electron = Path.Combine(desktopDir, "node_modules", "electron", "dist", "electron.exe");
             if (!File.Exists(electron))
             {
-                if (!toldAboutDesktop)
-                {
-                    toldAboutDesktop = true;
-                    Log("Opening in the browser. To use Rubicon's own window instead, run \"npm install\" in " + desktopDir + ".");
-                }
-                Shell(url);
+                ShowDesktopError("Electron is missing. Run tray\\build.cmd to install it, then open Rubicon again.");
                 return;
             }
+            var p = new Process();
             try
             {
                 var psi = new ProcessStartInfo(electron, "\"" + desktopDir + "\" " + url);
                 psi.UseShellExecute = false;
                 psi.WorkingDirectory = desktopDir;
                 psi.EnvironmentVariables.Remove("ELECTRON_RUN_AS_NODE");
-                Process p = Process.Start(psi);
+                p.StartInfo = psi;
+                p.EnableRaisingEvents = true;
+                p.Exited += delegate { Post(delegate { OnDesktopExited(p); }); };
+                if (!p.Start()) throw new InvalidOperationException("Electron did not start.");
                 // A second launch just hands its address to the window already open and quits; keep the first.
                 if (appWindow == null || HasExited(appWindow)) appWindow = p;
-                else p.Dispose();
             }
             catch (Exception ex)
             {
-                Log("Couldn't open Rubicon's window (" + ex.Message + "), so opening the browser instead.");
-                Shell(url);
+                p.Dispose();
+                ShowDesktopError(ex.Message);
             }
+        }
+
+        void OnDesktopExited(Process p)
+        {
+            if (exiting) { p.Dispose(); return; }
+            int code = p.ExitCode;
+            if (appWindow == p) appWindow = null;
+            p.Dispose();
+            if (code != 0) ShowDesktopError("Electron exited with code " + code + ".");
+        }
+
+        void ShowDesktopError(string detail)
+        {
+            Log("Couldn't open Rubicon's window. " + detail);
+            MessageBox.Show(detail, "Couldn't open Rubicon", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
 
         static bool HasExited(Process p)

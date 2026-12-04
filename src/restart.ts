@@ -4,21 +4,34 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 const socketRecord = (dataDir: string) => path.join(dataDir, 'restart-socket');
+const launcherSocket = 'launcher.sock';
 
-/** A private local socket lets the launcher stop the owning server without trusting a saved PID. */
-export async function listenForRestart(dataDir: string, shutdown: () => Promise<void>) {
+/** The private socket gives the launcher the live server address and can shut the server down. */
+export async function listenForRestart(dataDir: string, shutdown: () => Promise<void>, desktopUrl: string | undefined) {
   const dir = await mkdtemp(path.join(tmpdir(), 'rubicon-'));
-  const socketPath = path.join(dir, 'restart.sock');
+  const socketPath = path.join(dir, launcherSocket);
   const record = socketRecord(dataDir);
   const pendingRecord = `${record}.${process.pid}.tmp`;
-  const server = createServer((socket) => {
+  const server = createServer({ allowHalfOpen: true }, (socket) => {
     socket.on('error', () => {});
-    if (!server.listening) return socket.end();
-    server.close();
-    void shutdown().then(
-      () => socket.end('stopped', () => process.exit(0)),
-      () => process.exit(1),
-    );
+    socket.setEncoding('utf8');
+    socket.setTimeout(1_000, () => socket.destroy());
+    let request = '';
+    socket.on('data', (chunk: string) => {
+      request += chunk;
+      if (request.length > 'address'.length) socket.destroy();
+    });
+    socket.once('end', () => {
+      if (!server.listening) return socket.end();
+      if (request === 'address') return socket.end(desktopUrl ?? '');
+      if (request !== 'stop') return socket.end();
+      socket.setTimeout(0);
+      server.close();
+      void shutdown().then(
+        () => socket.end('stopped', () => process.exit(0)),
+        () => process.exit(1),
+      );
+    });
   });
   const cleanup = () => rm(dir, { recursive: true, force: true });
   try {
@@ -40,22 +53,33 @@ export async function listenForRestart(dataDir: string, shutdown: () => Promise<
 }
 
 export async function stopDetachedServer(dataDir: string) {
+  const reply = await requestDetachedServer(dataDir, 'stop');
+  if (reply !== undefined && reply !== 'stopped') throw new Error('Rubicon did not confirm shutdown.');
+}
+
+export async function detachedServerAddress(dataDir: string) {
+  return requestDetachedServer(dataDir, 'address');
+}
+
+async function requestDetachedServer(dataDir: string, request: 'stop' | 'address') {
   const ignoreMissing = (err: NodeJS.ErrnoException) => {
     if (err.code !== 'ENOENT' && err.code !== 'ECONNREFUSED') throw err;
   };
   const socketPath = await readFile(socketRecord(dataDir), 'utf8').catch(ignoreMissing);
   if (!socketPath) return;
+  // Older servers shut down on any connection, so only ask a new socket for its address.
+  const supportsRequests = path.basename(socketPath) === launcherSocket;
+  if (request === 'address' && !supportsRequests) return;
 
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<string>((resolve, reject) => {
     const socket = createConnection(socketPath);
+    if (supportsRequests) socket.end(request);
     let reply = '';
     socket.setEncoding('utf8');
-    socket.setTimeout(30_000, () => socket.destroy(new Error('Timed out waiting for Rubicon to stop.')));
+    socket.setTimeout(request === 'stop' ? 30_000 : 2_000,
+      () => socket.destroy(new Error('Timed out waiting for the background server.')));
     socket.on('data', (chunk) => { reply += chunk; });
-    socket.once('end', () => {
-      if (reply === 'stopped') resolve();
-      else reject(new Error('Rubicon did not confirm shutdown.'));
-    });
+    socket.once('end', () => resolve(reply));
     socket.once('error', reject);
   }).catch(ignoreMissing);
 }

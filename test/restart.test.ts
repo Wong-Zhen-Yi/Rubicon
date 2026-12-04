@@ -31,7 +31,7 @@ test('rubicon restart replaces the detached server and waits for it to listen', 
   const address = (port: number) => `http://127.0.0.1:${port}/api/me`;
   try {
     await symlink(fileURLToPath(new URL('../start.sh', import.meta.url)), command);
-    const first = await run();
+    const first = await run('serve');
     const second = await run('restart', '--no-update');
     assert.notEqual(second.pid, first.pid);
     await assert.rejects(fetch(address(first.port)), TypeError);

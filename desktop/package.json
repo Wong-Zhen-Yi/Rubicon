@@ -6,6 +6,7 @@
   "private": true,
   "main": "main.js",
   "scripts": {
+    "install-runtime": "install-electron",
     "start": "electron ."
   },
   "devDependencies": {

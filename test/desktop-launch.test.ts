@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { promisify } from 'node:util';
+import { stopDetachedServer } from '../src/restart.ts';
+
+const exec = promisify(execFile);
+
+async function desktopInstall(t: TestContext) {
+  const scratch = await mkdtemp(path.join(os.tmpdir(), 'rubicon-launch-test-'));
+  const data = path.join(scratch, 'data');
+  t.after(async () => {
+    try {
+      await stopDetachedServer(data);
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  });
+  const desktop = path.join(scratch, 'desktop');
+  const dist = path.join(desktop, 'node_modules', 'electron', 'dist');
+  const browser = path.join(scratch, 'xdg-open');
+  await mkdir(dist, { recursive: true });
+  await cp(new URL('../src', import.meta.url), path.join(scratch, 'src'), { recursive: true });
+  await cp(new URL('../start.sh', import.meta.url), path.join(scratch, 'start.sh'));
+  const launcher = path.join(scratch, 'rubicon');
+  await symlink('start.sh', launcher);
+  await writeFile(browser, '#!/bin/sh\ntouch "$RUBICON_LAUNCH_TEST_DIR/browser-opened"\n', { mode: 0o755 });
+  const env = {
+    ...process.env,
+    PATH: [scratch, path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
+    BROWSER: browser,
+    RUBICON_LAUNCH_TEST_DIR: scratch,
+    RUBICON_AUTO_UPDATE: '0',
+    RUBICON_DATA_DIR: data,
+    RUBICON_HOST: '127.0.0.1',
+    RUBICON_PORT: '0',
+    RUBICON_FFMPEG: path.join(scratch, 'missing-ffmpeg'),
+    RUBICON_FFPROBE: path.join(scratch, 'missing-ffprobe'),
+  };
+  return {
+    desktop,
+    browserOpened: path.join(scratch, 'browser-opened'),
+    electronArgs: path.join(scratch, 'electron-args.json'),
+    setElectron: (source: string) => writeFile(path.join(dist, 'electron'), `#!/usr/bin/env node\n${source}\n`, { mode: 0o755 }),
+    launch: () => exec(launcher, ['--no-update'], { env, timeout: 10_000 }),
+  };
+}
+
+test('rubicon opens Electron at its running server address without opening a browser', { skip: process.platform !== 'linux' }, async (t) => {
+  const app = await desktopInstall(t);
+  await app.setElectron(`
+    const fs = require('node:fs');
+    const path = require('node:path');
+    fs.writeFileSync(path.join(process.env.RUBICON_LAUNCH_TEST_DIR, 'electron-args.json'), JSON.stringify(process.argv.slice(2)));
+    console.log('Rubicon desktop ready');
+  `);
+
+  await app.launch();
+
+  const args: string[] = JSON.parse(await readFile(app.electronArgs, 'utf8'));
+  assert.ok(args.includes(app.desktop));
+  const url = args.find((arg) => arg.startsWith('http://127.0.0.1:'));
+  assert.ok(url);
+  assert.notEqual(new URL(url).port, '8420');
+  assert.equal((await fetch(new URL('/api/me', url))).status, 200);
+  await assert.rejects(readFile(app.browserOpened), { code: 'ENOENT' });
+
+  await rm(app.electronArgs);
+  await app.launch();
+  const secondLaunch: string[] = JSON.parse(await readFile(app.electronArgs, 'utf8'));
+  assert.ok(secondLaunch.includes(url), 'reopening Rubicon uses the server already running');
+});
+
+test('rubicon reports a missing Electron installation without opening a browser', { skip: process.platform !== 'linux' }, async (t) => {
+  const app = await desktopInstall(t);
+  await assert.rejects(app.launch(), { code: 1, stderr: /could not open Electron.*install-runtime/i });
+  await assert.rejects(readFile(app.browserOpened), { code: 'ENOENT' });
+});
+
+test('rubicon reports an Electron startup failure without opening a browser', { skip: process.platform !== 'linux' }, async (t) => {
+  const app = await desktopInstall(t);
+  await app.setElectron('process.exit(42);');
+  await assert.rejects(app.launch(), { code: 1, stderr: /Electron exited before opening a window \(42\)/ });
+  await assert.rejects(readFile(app.browserOpened), { code: 'ENOENT' });
+});

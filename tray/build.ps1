@@ -1,5 +1,5 @@
 # Builds Rubicon.exe, the Windows tray app, into the project folder.
-# Uses the C# compiler that ships with Windows (.NET Framework 4.x), so there is nothing to install.
+# Uses the C# compiler that ships with Windows (.NET Framework 4.x).
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $root = Split-Path $here -Parent
@@ -9,6 +9,15 @@ $ico = Join-Path $here 'icon.ico'
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
 if (-not (Test-Path $csc)) { throw 'The .NET Framework 4 C# compiler (csc.exe) was not found.' }
+
+$desktop = Join-Path $root 'desktop'
+$electron = Join-Path $desktop 'node_modules\electron\dist\electron.exe'
+if (-not (Test-Path $electron)) {
+    & npm.cmd --prefix $desktop ci --include=dev
+    if ($LASTEXITCODE -ne 0) { throw 'Installing the Rubicon desktop dependencies failed.' }
+    & npm.cmd --prefix $desktop run install-runtime
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $electron)) { throw 'Installing the Electron runtime failed.' }
+}
 
 # A running copy locks Rubicon.exe. Ask it to exit the same way the tray's Exit does (the server stops
 # cleanly), then start the new build afterwards so the old one isn't left behind as the running version.

@@ -79,7 +79,7 @@ test('terminal launcher runs the updated entry point through a PATH symlink', { 
   const cwd = path.dirname(local);
   const launcher = path.join(cwd, 'rubicon');
   fs.symlinkSync(path.join(path.basename(local), 'start.sh'), launcher);
-  const launch = (...args: string[]) => execFileSync('rubicon', args, {
+  const launch = (...args: string[]) => execFileSync('rubicon', ['serve', ...args], {
     cwd, encoding: 'utf8', timeout: 15_000,
     env: { ...process.env, PATH: [cwd, path.dirname(process.execPath), process.env.PATH].join(path.delimiter), RUBICON_AUTO_UPDATE: '1' },
   });
@@ -91,7 +91,7 @@ test('terminal launcher runs the updated entry point through a PATH symlink', { 
   assert.match(launch(), /^updated main\n/);
 });
 
-test('rubicon returns after startup and leaves the server running', { skip: process.platform === 'win32' }, async (t) => {
+test('rubicon serve returns after startup and leaves the server running', { skip: process.platform === 'win32' }, async (t) => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-detach-'));
   const launcher = path.join(cwd, 'rubicon');
   fs.symlinkSync(new URL('../start.sh', import.meta.url), launcher);
@@ -100,7 +100,7 @@ test('rubicon returns after startup and leaves the server running', { skip: proc
     if (pid) process.kill(pid, 'SIGTERM');
     fs.rmSync(cwd, { recursive: true, force: true });
   });
-  const launch = (port: string) => execFileSync(launcher, ['--no-update'], {
+  const launch = (port: string) => execFileSync(launcher, ['serve', '--no-update'], {
     cwd, encoding: 'utf8', timeout: 5_000,
     env: {
       ...process.env,
