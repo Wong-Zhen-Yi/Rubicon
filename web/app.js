@@ -1,6 +1,6 @@
 import { ApiError, announce, api, fill, clock, episodeCode, h, icon, languageName, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
 import { homeShortcutHelp, openPairDialog } from './pair.js';
-import { closeMiniplayer, playerView } from './player.js';
+import { playerView } from './player.js';
 import { settingsView } from './settings.js';
 
 const app = document.getElementById('app');
@@ -19,10 +19,14 @@ const routes = [
 
 let cleanup = null;
 let renderSeq = 0;
-let guideCollapsed = store.get('guideCollapsed', false);
 const compactNavigation = matchMedia('(max-width: 760px)');
 compactNavigation.addEventListener('change', renderRail);
 
+/**
+ * Every history entry the app renders carries `idx`, how many app pages lie behind it, and `scrollY`, where
+ * the page was scrolled to. `idx` tells the player whether history.back() stays inside the app, and
+ * `scrollY` puts a page back where it was when the user returns to it with Back.
+ */
 if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
 let entryIdx = -1;
 let replacing = false;
@@ -48,11 +52,15 @@ export function canGoBack() {
 export function updateEntry(patch, url) {
   try {
     history.replaceState({ ...history.state, ...patch }, '', url);
-  } catch {}
+  } catch {
+    // Safari throttles replaceState; losing one update is harmless.
+  }
 }
 
+// Remember the scroll position on the entry itself, so Back (including Android's back button) restores it.
+// The player and the loading placeholder aren't the page the entry belongs to, so their scroll isn't kept.
 function saveScroll() {
-  if (document.querySelector('.main > .watch-page, .main > .player, .main > .skeleton')) return;
+  if (document.querySelector('.main > .player, .main > .skeleton')) return;
   updateEntry({ scrollY: Math.round(window.scrollY) });
 }
 let scrollTimer = 0;
@@ -64,10 +72,12 @@ window.addEventListener('scroll', () => {
   }, 150);
 }, { passive: true });
 document.addEventListener('click', (e) => {
-  for (const menu of document.querySelectorAll('.rail details[open], .ep-options[open], .card-menu[open]')) {
+  for (const menu of document.querySelectorAll('.rail details[open], .ep-options[open]')) {
     if (!menu.contains(e.target)) menu.open = false;
   }
 }, true);
+// Following a link saves at once, before the page changes. A tap soon after scrolling would otherwise
+// leave the save above still waiting, and it gives up once the address has changed.
 document.addEventListener('click', (e) => {
   const link = e.target.closest?.('a[href^="#"]');
   if (!link || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -83,12 +93,18 @@ function currentRoute() {
 
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
+/**
+ * Swap the main view. Where supported, the change cross-fades and a clicked poster grows into the
+ * title page's artwork (both carry view-transition-name: hero-art).
+ */
 function swapView(update) {
   if (!document.startViewTransition || reducedMotion.matches || document.hidden) {
     update();
     return Promise.resolve();
   }
   const t = document.startViewTransition(update);
+  // A newer navigation skips this transition, which rejects `ready` (and `finished` if the
+  // update threw). The view still swaps, so swallow those to avoid unhandled rejections.
   t.ready.catch(() => {});
   t.finished.catch(() => {}).finally(clearHeroMarks);
   return t.updateCallbackDone.catch(() => {});
@@ -98,13 +114,15 @@ function clearHeroMarks() {
   for (const el of document.querySelectorAll('.card .art[style*="view-transition-name"]')) el.style.viewTransitionName = '';
 }
 
+// Mark the poster the user clicked so the view transition can morph it into the title page artwork.
 document.addEventListener('click', (e) => {
   const card = e.target.closest?.('a.card');
   if (!card || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   clearHeroMarks();
+  // Only title pages have a matching element, and a name must be unique on both sides.
   if (!/^#\/(item|series)\//.test(card.getAttribute('href') ?? '') || document.querySelector('.title-layout > .art')) return;
-  const artEl = card.querySelector('.art');
-  if (artEl) artEl.style.viewTransitionName = 'hero-art';
+  const art = card.querySelector('.art');
+  if (art) art.style.viewTransitionName = 'hero-art';
 });
 
 let busyTimer = 0;
@@ -114,6 +132,7 @@ function setBusy(on) {
   const main = document.querySelector('.main');
   if (on) {
     main?.setAttribute('aria-busy', 'true');
+    // Only show the bar for loads slow enough to notice.
     busyTimer = setTimeout(() => bar?.classList.add('on'), 150);
   } else {
     main?.removeAttribute('aria-busy');
@@ -121,6 +140,7 @@ function setBusy(on) {
   }
 }
 
+/** After a navigation, put focus somewhere sensible so keyboard and screen reader users keep their place. */
 function routeFocus(main) {
   if (main.contains(document.activeElement) && document.activeElement !== main) return;
   const target = main.querySelector('[autofocus]') ?? main.querySelector('h1');
@@ -145,6 +165,7 @@ async function render() {
   const entry = history.state;
   if (Number.isInteger(entry?.idx)) entryIdx = entry.idx;
   else {
+    // A new entry: one deeper than the page it came from, or the same depth when it replaced that page.
     entryIdx = replacing ? Math.max(0, entryIdx) : entryIdx + 1;
     updateEntry({ idx: entryIdx });
   }
@@ -152,25 +173,23 @@ async function render() {
   const restoreY = Number(entry?.scrollY) || 0;
   const hit = routes.map(([re, view]) => [path.match(re), view]).find(([m]) => m);
   ensureShell();
-  const shell = document.querySelector('.shell');
-  const isWatch = /^\/watch\//.test(path);
-  shell?.classList.toggle('is-watch', isWatch);
-  syncTopSearch(path, query);
   markRail(path);
   const main = document.querySelector('.main');
-  if (!main.hasChildNodes() || main.querySelector('.watch-page, .player')) fill(main, skeleton());
+  // Keep the previous page on screen while the next one loads; only an empty shell gets a placeholder.
+  if (!main.hasChildNodes() || main.querySelector('.player')) fill(main, skeleton());
   const show = async (el) => {
     const initial = firstRender;
     firstRender = false;
     await (initial ? (fn) => fn() : swapView)(async () => {
       fill(main, el);
-      window.scrollTo(0, isWatch ? 0 : restoreY);
+      window.scrollTo(0, restoreY);
+      // Let the title artwork decode (briefly) so the poster doesn't morph into an empty box.
       const hero = main.querySelector('.title-layout > .art img');
       if (hero && document.startViewTransition) {
         await Promise.race([hero.decode().catch(() => {}), new Promise((r) => setTimeout(r, 250))]);
       }
     });
-    if (!initial && !isWatch) routeFocus(main);
+    if (!initial) routeFocus(main);
   };
   if (!hit) {
     await show(emptyState('This page does not exist', 'Head back to your library.', h('a.btn', { href: '#/' }, 'Go home')));
@@ -202,98 +221,32 @@ async function render() {
 }
 
 function skeleton() {
-  const cards = Array.from({ length: 8 }, () =>
-    h('div.yt-card',
-      h('div.art.wide.skel'),
-      h('div.yt-card-body',
-        h('div.yt-avatar.skel'),
-        h('div.yt-card-text', h('div.skel.skel-line'), h('div.skel.skel-line.short')),
-      ),
-    ),
+  const block = (n, frames) => h('section.shelf', { 'aria-hidden': 'true' },
+    h('div.shelf-head', h('div.skel.skel-line')),
+    h('div.row', { class: frames ? 'frames' : undefined }, Array.from({ length: n }, () =>
+      h('div.card', h('div.art.skel', { class: frames ? 'wide' : undefined }), h('div.skel.skel-line.short')))),
   );
-  return h('div.skeleton', h('p.visually-hidden', { role: 'status' }, 'Loading'), h('div.yt-grid', cards));
+  return h('div.skeleton', h('p.visually-hidden', { role: 'status' }, 'Loading'), block(5, true), block(8, false));
 }
 
 window.addEventListener('hashchange', render);
 window.addEventListener('rubicon:signed-out', () => {
-  closeMiniplayer();
   state.me = null;
   showPairScreen('This device isn’t paired any more. Pair it again to keep watching.');
 });
 
-// ---------- Shell (YouTube Topbar + Collapsible Guide / Mobile Bottom Bar) ----------
-let topSearchInput = null;
-
+// ---------- Shell ----------
 function ensureShell() {
   if (document.querySelector('.shell')) return;
-  topSearchInput = h('input', {
-    type: 'search',
-    placeholder: 'Search',
-    'aria-label': 'Search library',
-    enterKeyHint: 'search',
-  });
-  const searchForm = h('form.yt-search-form', {
-    onsubmit(e) {
-      e.preventDefault();
-      const q = topSearchInput.value.trim();
-      go(q ? `/search?q=${encodeURIComponent(q)}` : '/search');
-    },
-  },
-    topSearchInput,
-    h('button.yt-search-submit', { type: 'submit', 'aria-label': 'Search' }, icon('search')),
-  );
-
-  const menuToggle = h('button.icon-btn.yt-menu-btn', {
-    type: 'button',
-    'aria-label': 'Toggle navigation guide',
-    onclick() {
-      guideCollapsed = !guideCollapsed;
-      store.set('guideCollapsed', guideCollapsed);
-      document.querySelector('.shell')?.classList.toggle('guide-mini', guideCollapsed);
-    },
-  }, icon('menu'));
-
-  const pairHeaderBtn = state.me?.local
-    ? h('button.icon-btn.yt-top-action', {
-        type: 'button',
-        'aria-label': 'Pair a device',
-        title: 'Pair a device',
-        onclick: () => openPairDialog(),
-      }, icon('qr'))
-    : null;
-
-  const topbar = h('header.yt-topbar',
-    h('div.yt-top-left',
-      menuToggle,
-      h('a.yt-brand', { href: '#/' }, h('img', { src: '/icon.svg', alt: '' }), h('span', 'Rubicon')),
-    ),
-    h('div.yt-top-center', searchForm),
-    h('div.yt-top-right',
-      h('a.icon-btn.yt-mobile-search-btn', { href: '#/search', 'aria-label': 'Search' }, icon('search')),
-      pairHeaderBtn,
-      h('a.icon-btn.yt-top-action', { href: '#/settings', 'aria-label': 'Settings', title: 'Settings' }, icon('gear')),
-    ),
-  );
-
-  const shell = h('div.shell', { class: guideCollapsed ? 'guide-mini' : undefined },
-    topbar,
-    h('nav.rail', { 'aria-label': 'Main' }),
-    h('main.main', { id: 'main' }),
-  );
   fill(app,
     h('a.skip-link', { href: '#main', onclick: (e) => { e.preventDefault(); routeFocus(document.querySelector('.main')); } }, 'Skip to content'),
     h('div.loadbar', { 'aria-hidden': 'true' }),
-    shell,
+    h('div.shell',
+      h('nav.rail', { 'aria-label': 'Main' }),
+      h('main.main', { id: 'main' }),
+    ),
   );
   renderRail();
-}
-
-function syncTopSearch(path, query) {
-  if (!topSearchInput) return;
-  if (path === '/search') {
-    const q = query.get('q') ?? '';
-    if (document.activeElement !== topSearchInput) topSearchInput.value = q;
-  }
 }
 
 export async function refreshLibraries() {
@@ -305,19 +258,16 @@ function renderRail() {
   const rail = document.querySelector('.rail');
   if (!rail) return;
   const primary = [
-    h('a', { href: '#/', 'data-path': '/' }, icon('home'), h('span.rail-label', 'Home')),
-    h('a', { href: '#/search', 'data-path': '/search' }, icon('search'), h('span.rail-label', 'Search')),
+    h('a', { href: '#/', 'data-path': '/' }, icon('home'), 'Home'),
+    h('a', { href: '#/search', 'data-path': '/search' }, icon('search'), 'Search'),
   ];
   const libraries = state.libraries.map((l) =>
-    h('a', { href: `#/library/${l.id}`, 'data-path': `/library/${l.id}` },
-      icon(l.type === 'movies' ? 'film' : 'tv'),
-      h('span.rail-label', l.name),
-      h('span.count', String(l.count)),
-    ),
+    h('a', { href: `#/library/${l.id}`, 'data-path': `/library/${l.id}` }, icon(l.type === 'movies' ? 'film' : 'tv'), l.name, h('span.count', String(l.count))),
   );
-  const settings = h('a', { href: '#/settings', 'data-path': '/settings' }, icon('gear'), h('span.rail-label', 'Settings'));
+  const settings = h('a', { href: '#/settings', 'data-path': '/settings' }, icon('gear'), 'Settings');
+  // Only the computer running the server can let new devices in.
   const pair = state.me?.local
-    ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); openPairDialog(); } }, icon('qr'), h('span.rail-label', 'Pair a device'))
+    ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); openPairDialog(); } }, icon('qr'), 'Pair a device')
     : null;
 
   if (compactNavigation.matches) {
@@ -327,20 +277,17 @@ function renderRail() {
     );
   } else {
     fill(rail,
+      h('a.brand', { href: '#/' }, h('img', { src: '/icon.svg', alt: '' }), 'Rubicon'),
       primary,
-      libraries.length ? h('div.rail-divider') : null,
       libraries.length ? h('div.rail-group', 'Libraries') : null,
-      libraries,
-      h('div.rail-divider'),
-      pair,
-      settings,
+      libraries, h('div.spacer'), pair, settings,
     );
   }
   markRail(currentRoute().path);
 }
 
 function railDisclosure(label, glyph, links) {
-  const trigger = h('summary', icon(glyph), h('span.rail-label', label));
+  const trigger = h('summary', icon(glyph), label);
   const panel = h('div.rail-menu', {
     onclick(e) {
       if (!e.target.closest('a') || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -373,6 +320,7 @@ function markRail(path) {
 }
 
 // ---------- Pairing this device ----------
+// There are no accounts. The computer running the server is trusted; other browsers pair with its link or code.
 function showPairScreen(notice = '') {
   if (cleanup) {
     try { cleanup(); } catch {}
@@ -418,13 +366,13 @@ function showPairScreen(notice = '') {
   fill(app,
     h('div.auth',
       h('div.auth-card',
-        h('img', { src: '/icon.svg', alt: '', width: 52, height: 52 }),
+        h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }),
         h('div', { style: { display: 'grid', gap: '8px' } },
           h('h1', 'Pair this browser'),
           h('p', 'Connect to the computer running Rubicon to watch here.'),
         ),
         h('ol.pair-steps',
-          h('li', 'On that computer, choose ', h('strong', 'Pair a device'), ' in Rubicon’s top bar, sidebar, or Windows tray menu.'),
+          h('li', 'On that computer, choose ', h('strong', 'Pair a device'), ' in Rubicon’s sidebar or Windows tray menu.'),
           h('li', 'Enter the 8-character code below, or open the pairing link in this browser.'),
         ),
         form,
@@ -445,12 +393,13 @@ async function finishPairing(me) {
     return;
   }
 
+  // A browser bookmark or Home Screen shortcut should open the reusable address.
   history.replaceState(null, '', location.pathname);
   state.me = null;
   document.title = 'Rubicon';
   const title = h('h1', { tabIndex: -1 }, 'Pairing complete');
   fill(app, h('div.auth', h('div.auth-card',
-    h('img', { src: '/icon.svg', alt: '', width: 52, height: 52 }),
+    h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }),
     title,
     h('p', 'Open Rubicon at this address or reuse your permanent pairing link in this browser next time.'),
     h('button.btn.primary.large', { type: 'button', onclick: () => start(me) }, 'Open library'),
@@ -460,13 +409,15 @@ async function finishPairing(me) {
   title.focus();
 }
 
+/** Arriving from a copied pairing link or a scanned QR code. */
 let redeeming = false;
 async function redeemPairing(code) {
   if (redeeming) return;
   redeeming = true;
+  // Keep the pairing code out of the address bar and history.
   history.replaceState(null, '', location.pathname);
   document.title = 'Rubicon';
-  fill(app, h('div.auth', h('div.auth-card', h('img', { src: '/icon.svg', alt: '', width: 52, height: 52 }), h('h1', 'Pairing…'))));
+  fill(app, h('div.auth', h('div.auth-card', h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }), h('h1', 'Pairing…'))));
   try {
     await api('/api/pair/redeem', { method: 'POST', body: { code } });
     await finishPairing(await api('/api/me'));
@@ -477,11 +428,13 @@ async function redeemPairing(code) {
   }
 }
 
+/** Settles once the rail's library list has loaded. Pages that name a library wait for it. */
 let librariesReady = Promise.resolve();
 
 async function start(me) {
   state.me = me;
   fill(app);
+  // Load the library list and the first page at the same time rather than one after the other.
   librariesReady = refreshLibraries();
   render();
   await librariesReady;
@@ -504,6 +457,10 @@ async function boot() {
   }
 }
 
+/**
+ * On touch devices the splash is shown once. On desktop it is a privacy screen
+ * controlled by Settings → Devices.
+ */
 function showSplash(me) {
   document.title = 'Rubicon';
   const enter = h('button.btn.primary.large', { type: 'button', onclick: () => start(me) }, 'Open library');
@@ -522,7 +479,7 @@ function showSplash(me) {
 
 const touchDevice = matchMedia('(hover: none) and (pointer: coarse)');
 
-// ---------- Shared YouTube-Style Media Components ----------
+// ---------- Shared pieces ----------
 export function emptyState(title, text, ...actions) {
   return h('div.empty', h('h2', title), text ? h('p', { style: { margin: 0 } }, text) : null, ...actions);
 }
@@ -530,9 +487,12 @@ export function emptyState(title, text, ...actions) {
 const IMAGE_RETRY_MS = [2000, 6000, 15000];
 const LIBRARY_ARTWORK_CONCURRENCY = 2;
 
-function art(src, label, { wide = true, progress = 0, watched = false, badge = null, durBadge = null, playable = false, eager = false, deferImage } = {}) {
+function art(src, label, { wide = false, progress = 0, watched = false, badge = null, playable = false, eager = false, deferImage } = {}) {
   const img = h('img', { alt: '', loading: eager || deferImage ? 'eager' : 'lazy', decoding: 'async' });
   img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
+  // The server makes a thumbnail the first time it is asked for one, which can take a while on a slow disk
+  // with a page full of cards waiting, and a phone drops requests when it locks or switches apps. Try again
+  // a few times before settling for the title card. A changed address makes the browser really refetch.
   let tries = 0;
   let retryNumber = 0;
   const retry = () => {
@@ -558,111 +518,37 @@ function art(src, label, { wide = true, progress = 0, watched = false, badge = n
     playable ? h('span.play-hint', { 'aria-hidden': 'true' }, icon('play')) : null,
     watched ? h('span.seen', { title: 'Watched' }, icon('check')) : null,
     badge ? h('span.badge-count', { title: `${badge} unwatched` }, String(badge)) : null,
-    durBadge ? h('span.yt-dur', durBadge) : null,
     progress > 0 && progress < 1 ? h('div.bar', h('i', { style: { width: `${(progress * 100).toFixed(1)}%` } })) : null,
   );
 }
 
-function avatarColor(name) {
-  const palette = ['#c0392b', '#2980b9', '#27ae60', '#8e44ad', '#d35400', '#16a085', '#2c3e50', '#b83280'];
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) hash = ((hash << 5) - hash + name.charCodeAt(i)) | 0;
-  return palette[Math.abs(hash) % palette.length];
-}
-
-function ytAvatar(name) {
-  const label = (name || 'R').trim();
-  return h('span.yt-avatar', { style: { background: avatarColor(label) }, 'aria-hidden': 'true' }, label.charAt(0).toUpperCase());
-}
-
-/** YouTube-style 16:9 video card with duration pill, red watch progress bar, circular avatar, and 2-line title. */
-export function movieCard(m, deferImage, { playDirect = true, libraryLabel = null } = {}) {
-  const href = playDirect ? watchHref(m) : `#/item/${m.id}`;
-  const subParts = [libraryLabel || libraryName(m.libraryId), m.year, resolutionLabel(m.height)].filter(Boolean);
-  const progress = m.duration ? m.position / m.duration : 0;
-  const left = m.duration && m.position && !m.watched ? `${clock(m.duration - m.position)} left` : null;
-  if (left) subParts.push(left);
-  return h('div.yt-card-wrap',
-    h('a.card.yt-card', { href },
-      art(m.image, m.title, {
-        wide: true,
-        progress,
-        watched: m.watched,
-        durBadge: m.duration ? clock(m.duration) : null,
-        playable: true,
-        deferImage,
-      }),
-      h('div.yt-card-body',
-        ytAvatar(libraryLabel || m.title),
-        h('div.yt-card-text',
-          h('div.card-title', m.title),
-          h('div.card-meta', subParts.join(' • ') || '\u00a0'),
-        ),
-      ),
-    ),
-    h('details.card-menu', { onkeydown: dismissDisclosureOnEscape },
-      h('summary', { 'aria-label': `More options for ${m.title}` }, icon('dots')),
-      h('div.yt-card-popover',
-        h('a', { href: watchHref(m) }, icon('play'), m.position && !m.watched ? 'Resume' : 'Play'),
-        h('a', { href: `#/item/${m.id}` }, icon('info'), 'Video details'),
-      ),
-    ),
+export function movieCard(m, deferImage) {
+  return h('a.card', { href: `#/item/${m.id}` },
+    art(m.image, m.title, { progress: m.duration ? m.position / m.duration : 0, watched: m.watched, deferImage }),
+    h('div.card-title', m.title),
+    h('div.card-meta', m.year ?? '\u00a0'),
   );
 }
 
-/** YouTube playlist-style card for TV Series. */
 export function seriesCard(s, deferImage) {
   const left = s.episodes - s.watched;
-  const durBadge = `${s.episodes} ep${s.episodes === 1 ? '' : 's'}`;
-  return h('a.card.yt-card', { href: `#/series/${s.id}` },
-    art(s.image, s.title, {
-      wide: true,
-      watched: left === 0 && s.episodes > 0,
-      badge: left > 0 && s.watched > 0 ? left : null,
-      durBadge,
-      deferImage,
-    }),
-    h('div.yt-card-body',
-      ytAvatar(s.title),
-      h('div.yt-card-text',
-        h('div.card-title', s.title),
-        h('div.card-meta', [s.year, `${s.seasons || 1} season${(s.seasons || 1) === 1 ? '' : 's'}`, `${s.episodes} episode${s.episodes === 1 ? '' : 's'}`].filter(Boolean).join(' • ')),
-      ),
-    ),
+  return h('a.card', { href: `#/series/${s.id}` },
+    art(s.image, s.title, { watched: left === 0 && s.episodes > 0, badge: left > 0 && s.watched > 0 ? left : null, deferImage }),
+    h('div.card-title', s.title),
+    h('div.card-meta', [s.year, `${s.episodes} episode${s.episodes === 1 ? '' : 's'}`].filter(Boolean).join(', ')),
   );
 }
 
-/** 16:9 YouTube card for continue watching, next up, and episodes. */
+/** 16:9 card that plays straight away: used for continue watching, next up and episodes. */
 export function frameCard(it, { play = true } = {}) {
   const isEp = it.kind === 'episode';
-  const title = isEp ? (it.seriesTitle ? `${it.seriesTitle}: ${it.title}` : it.title) : it.title;
-  const metaParts = isEp
-    ? [episodeCode(it), it.duration && it.position && !it.watched ? `${clock(it.duration - it.position)} left` : runtime(it.duration)]
-    : [it.year, resolutionLabel(it.height), it.duration && it.position && !it.watched ? `${clock(it.duration - it.position)} left` : runtime(it.duration)];
-  return h('div.yt-card-wrap',
-    h('a.card.yt-card', { href: play ? watchHref(it) : `#/item/${it.id}` },
-      art(it.image, title, {
-        wide: true,
-        progress: it.duration ? it.position / it.duration : 0,
-        watched: it.watched,
-        durBadge: it.duration ? clock(it.duration) : null,
-        playable: play,
-      }),
-      h('div.yt-card-body',
-        ytAvatar(isEp ? (it.seriesTitle || it.title) : it.title),
-        h('div.yt-card-text',
-          h('div.card-title', title),
-          h('div.card-meta', metaParts.filter(Boolean).join(' • ')),
-        ),
-      ),
-    ),
-    h('details.card-menu', { onkeydown: dismissDisclosureOnEscape },
-      h('summary', { 'aria-label': `More options for ${title}` }, icon('dots')),
-      h('div.yt-card-popover',
-        h('a', { href: watchHref(it) }, icon('play'), it.position && !it.watched ? 'Resume' : 'Play'),
-        h('a', { href: isEp && it.seriesId ? `#/series/${it.seriesId}` : `#/item/${it.id}` }, icon('info'), isEp ? 'Open series' : 'Video details'),
-      ),
-    ),
+  const title = isEp ? it.seriesTitle ?? it.title : it.title;
+  const meta = isEp ? [episodeCode(it), it.title].filter(Boolean).join('  ') : [it.year, runtime(it.duration)].filter(Boolean).join(', ');
+  const left = it.duration && it.position ? `${clock(it.duration - it.position)} left` : null;
+  return h('a.card', { href: play ? watchHref(it) : `#/item/${it.id}` },
+    art(it.image, title, { wide: true, progress: it.duration ? it.position / it.duration : 0, watched: it.watched, playable: play }),
+    h('div.card-title', title),
+    h('div.card-meta', [meta, left].filter(Boolean).join(', ')),
   );
 }
 
@@ -671,14 +557,17 @@ function watchHref(it) {
 }
 
 let shelfSeq = 0;
-function shelf(title, link, cards, cleanups = null) {
+/** A horizontal row of cards with Previous and Next buttons. The row itself stays natively scrollable. */
+function shelf(title, link, cards, frames = false, cleanups = null) {
   const headingId = `shelf-${++shelfSeq}`;
-  const track = h('div.row.frames', { role: 'list', 'aria-labelledby': headingId });
+  const track = h('div.row', { class: frames ? 'frames' : undefined, role: 'list', 'aria-labelledby': headingId });
+  // Wrap rather than set role on the card itself, which would hide that it is a link.
   for (const c of cards) track.append(h('div.slot', { role: 'listitem' }, c));
   const prev = h('button.shelf-btn', { type: 'button', 'aria-label': `Previous: ${title}`, disabled: true, onclick: () => page(-1) }, icon('left'));
   const next = h('button.shelf-btn', { type: 'button', 'aria-label': `Next: ${title}`, onclick: () => page(1) }, icon('right'));
   const nav = h('div.shelf-nav', prev, next);
 
+  // Scroll to the first card that is cut off, measured from the cards themselves rather than a fixed width.
   function page(dir) {
     const box = track.getBoundingClientRect();
     const items = [...track.children];
@@ -699,6 +588,7 @@ function shelf(title, link, cards, cleanups = null) {
     nav.hidden = max <= 1;
     track.classList.toggle('fade-start', !atStart);
     track.classList.toggle('fade-end', !atEnd && max > 1);
+    // A button that disables under focus would drop focus to the page; hand it to its partner.
     if (atStart && document.activeElement === prev) next.focus();
     if (atEnd && document.activeElement === next) prev.focus();
     prev.disabled = atStart;
@@ -716,17 +606,53 @@ function shelf(title, link, cards, cleanups = null) {
   return h('section.shelf',
     h('div.shelf-head',
       h('h2', { id: headingId }, title),
-      h('div.shelf-tools', link ? h('a.see-all', { href: link }, 'View all') : null, nav),
+      h('div.shelf-tools', link ? h('a.see-all', { href: link }, 'See all') : null, nav),
     ),
     track,
   );
 }
 
-// ---------- Home (YouTube Feed + Category Chips) ----------
+/** A heading over a wrapping grid of cards, laid out like a library page. Used for search results. */
+function gridSection(title, cards, frames = false) {
+  return h('section.shelf',
+    h('div.shelf-head', h('h2', title)),
+    h('div.grid', { class: frames ? 'frames' : undefined }, cards),
+  );
+}
+
+/** The large panel at the top of Home: whatever the viewer is most likely to want next. */
+function spotlight(it, eyebrow) {
+  const isEp = it.kind === 'episode';
+  const title = isEp ? it.seriesTitle ?? it.title : it.title;
+  const sub = isEp ? [episodeCode(it), it.title].filter(Boolean).join('  ') : [it.year, runtime(it.duration)].filter(Boolean).join(', ');
+  const progress = it.duration && it.position ? Math.min(1, it.position / it.duration) : 0;
+  const resume = progress > 0 && !it.watched;
+  return h('section.spotlight', { 'aria-label': eyebrow },
+    h('div.backdrop', h('img', { src: it.image, alt: '' })),
+    h('div.spotlight-info',
+      h('div.eyebrow', eyebrow),
+      h('h2.spotlight-title', title),
+      sub ? h('div.spotlight-sub', sub) : null,
+      resume
+        ? h('div.spotlight-progress',
+            h('div.meter', { role: 'img', 'aria-label': `${Math.round(progress * 100)}% watched` }, h('i', { style: { width: `${(progress * 100).toFixed(1)}%` } })),
+            h('span', `${clock(it.duration - it.position)} left`))
+        : null,
+      h('div.actions',
+        h('a.btn.primary.large', { href: watchHref(it) }, icon('play'), resume ? 'Resume' : 'Play'),
+        h('a.btn.large.glass', { href: isEp && it.seriesId ? `#/series/${it.seriesId}` : `#/item/${it.id}` }, icon('info'), isEp ? 'Show details' : 'Details'),
+      ),
+    ),
+    h('a.spotlight-art', { href: watchHref(it), tabIndex: -1, 'aria-hidden': 'true' }, art(it.image, title, { wide: true, playable: true, eager: true })),
+  );
+}
+
+// ---------- Home ----------
 async function homeView() {
   const data = await api('/api/home');
-  const el = h('div.yt-home');
+  const el = h('div');
 
+  // `recent` has an entry for every library, so this doesn't need to wait for the library list.
   if (!data.recent.length) {
     el.append(
       h('div.page-head', h('h1', 'Home')),
@@ -735,93 +661,33 @@ async function homeView() {
     return { el };
   }
 
+  const featured = data.continueWatching[0] ? [data.continueWatching[0], 'Continue watching'] : data.nextUp[0] ? [data.nextUp[0], 'Next up'] : null;
+  // With a spotlight the page heading is for screen readers only; the panel is the visual header.
+  el.append(featured ? h('h1.visually-hidden', 'Home') : h('div.page-head', h('h1', 'Home')));
+  if (featured) el.append(spotlight(...featured));
+
+  // The featured item is already on screen in the spotlight, so leave it out of its shelf.
   const cleanups = [];
-  let activeChip = 'all';
-
-  const chips = [
-    { key: 'all', label: 'All' },
-    ...(data.continueWatching.length ? [{ key: 'continue', label: 'Continue watching' }] : []),
-    ...(data.nextUp.length ? [{ key: 'next', label: 'Next up' }] : []),
-    ...data.recent.map((r) => ({ key: `lib:${r.library.id}`, label: r.library.name })),
-  ];
-
-  const chipBar = h('div.yt-chips', { role: 'tablist', 'aria-label': 'Filter feed' });
-  const feedHost = h('div.yt-feed');
-
-  function renderFeed() {
-    while (cleanups.length) cleanups.pop()();
-    fill(chipBar, ...chips.map((c) =>
-      h('button.yt-chip', {
-        type: 'button',
-        role: 'tab',
-        'aria-selected': String(c.key === activeChip),
-        class: c.key === activeChip ? 'active' : undefined,
-        onclick: () => {
-          activeChip = c.key;
-          renderFeed();
-        },
-      }, c.label),
-    ));
-
-    const parts = [];
-    if (activeChip === 'continue') {
-      parts.push(h('div.yt-grid', data.continueWatching.map((x) => frameCard(x))));
-    } else if (activeChip === 'next') {
-      parts.push(h('div.yt-grid', data.nextUp.map((x) => frameCard(x))));
-    } else if (activeChip.startsWith('lib:')) {
-      const id = Number(activeChip.slice(4));
-      const r = data.recent.find((x) => x.library.id === id);
-      if (r) {
-        const cards = r.items
-          ? r.items.map((item) => movieCard(item, undefined, { libraryLabel: r.library.name }))
-          : r.series.map((series) => seriesCard(series));
-        parts.push(
-          h('div.shelf-head',
-            h('h2', r.library.name),
-            h('a.see-all', { href: `#/library/${r.library.id}` }, 'Browse full library'),
-          ),
-          cards.length ? h('div.yt-grid', cards) : emptyState('Nothing here yet', 'This library has no indexed videos.'),
-        );
-      }
-    } else {
-      if (data.continueWatching.length) {
-        parts.push(shelf('Continue watching', null, data.continueWatching.map((x) => frameCard(x)), cleanups));
-      }
-      if (data.nextUp.length) {
-        parts.push(shelf('Next up', null, data.nextUp.map((x) => frameCard(x)), cleanups));
-      }
-      // YouTube-style unified multi-column feed of recently added videos across all libraries.
-      const feedCards = [];
-      for (const r of data.recent) {
-        if (r.items) {
-          for (const item of r.items) feedCards.push({ addedAt: item.addedAt ?? 0, el: movieCard(item, undefined, { libraryLabel: r.library.name }) });
-        } else if (r.series) {
-          for (const series of r.series) feedCards.push({ addedAt: series.addedAt ?? 0, el: seriesCard(series) });
-        }
-      }
-      feedCards.sort((a, b) => b.addedAt - a.addedAt);
-      if (feedCards.length) {
-        parts.push(
-          h('section.shelf',
-            h('div.shelf-head', h('h2', 'Recently added')),
-            h('div.yt-grid', feedCards.map((c) => c.el)),
-          ),
-        );
-      }
-    }
-
-    if (!parts.length) {
-      parts.push(emptyState('Your libraries are empty', 'Scanning may still be running. Check Settings → Libraries for progress.', h('a.btn', { href: '#/settings/libraries' }, 'Open libraries')));
-    }
-    fill(feedHost, ...parts);
+  const rest = (list) => list.filter((x) => x !== featured?.[0]);
+  if (rest(data.continueWatching).length) el.append(shelf('Continue watching', null, rest(data.continueWatching).map((x) => frameCard(x)), true, cleanups));
+  if (rest(data.nextUp).length) el.append(shelf('Next up', null, rest(data.nextUp).map((x) => frameCard(x)), true, cleanups));
+  for (const r of data.recent) {
+    const cards = r.items ? r.items.map((item) => movieCard(item)) : r.series.map((series) => seriesCard(series));
+    if (!cards.length) continue;
+    el.append(shelf(`Recently added to ${r.library.name}`, `#/library/${r.library.id}?sort=added`, cards, false, cleanups));
   }
-
-  el.append(h('h1.visually-hidden', 'Home'), chipBar, feedHost);
-  renderFeed();
-  return { el, cleanup: () => { while (cleanups.length) cleanups.pop()(); } };
+  if (!featured && !el.querySelector('.shelf')) {
+    el.append(emptyState('Your libraries are empty', 'Scanning may still be running. Check Settings → Libraries for progress.', h('a.btn', { href: '#/settings/libraries' }, 'Open libraries')));
+  }
+  return { el, cleanup: () => cleanups.forEach((fn) => fn()) };
 }
 
 // ---------- Library ----------
+/**
+ * Sort options for library pages. `dir` is the natural direction and `orders` names both directions,
+ * natural first. Titles without the value (no year, never watched) go last either way. `shuffle` sorts
+ * have no direction. The server accepts the same keys (MOVIE_SORTS and SERIES_SORTS in api.ts).
+ */
 const NEWEST = ['Newest first', 'Oldest first'];
 const TITLE_SORT = { key: 'title', label: 'Title', dir: 'asc', orders: ['A to Z', 'Z to A'] };
 const RANDOM_SORT = { key: 'random', label: 'Random', shuffle: true };
@@ -849,6 +715,10 @@ const LIBRARY_SORTS = {
 
 const newSeed = () => Math.floor(Math.random() * 2 ** 32);
 
+/**
+ * Shuffle with a seeded generator (mulberry32), so the same seed and library give the same order.
+ * The seed goes in the address, so coming back from a title keeps the shuffle you were browsing.
+ */
 function shuffled(entries, seed) {
   let s = seed >>> 0;
   const rand = () => {
@@ -865,6 +735,7 @@ function shuffled(entries, seed) {
   return out;
 }
 
+/** Entries carry `rank`, their place in title order, which also breaks ties. */
 function sortEntries(entries, spec, dir, seed) {
   if (spec.shuffle) return shuffled(entries, seed);
   const sign = dir === 'asc' ? 1 : -1;
@@ -879,9 +750,11 @@ function sortEntries(entries, spec, dir, seed) {
   });
 }
 
+/** Put `nodes` in `container` in this order, moving existing elements rather than recreating them. */
 function reorder(container, nodes) {
   const keep = new Set(nodes);
   for (const el of [...container.children]) if (!keep.has(el)) el.remove();
+  // moveBefore keeps focus and loaded images untouched; it only works within a page that is on screen.
   const canMove = typeof container.moveBefore === 'function' && container.isConnected;
   for (const n of nodes) {
     if (canMove && n.parentNode === container) container.moveBefore(n, null);
@@ -890,10 +763,12 @@ function reorder(container, nodes) {
 }
 
 async function libraryView({ params, query }) {
+  // Always fetched in title order. Sorting happens here, so changing it is instant and needs no reload.
   const data = await api(`/api/libraries/${params[0]}`);
   const lib = data.library;
   const isMovies = lib.type === 'movies';
   const sorts = LIBRARY_SORTS[lib.type];
+  // A sort in the address (a "See all" link, or Back to this page) wins; otherwise use the last one chosen here.
   const sortKey = `sort.${lib.id}`;
   const saved = store.get(sortKey, null);
   const wanted = ['sort', 'order', 'seed'].some((k) => query.has(k))
@@ -904,12 +779,15 @@ async function libraryView({ params, query }) {
   const savedSeed = wanted.seed == null || wanted.seed === '' ? NaN : Number(wanted.seed);
   let seed = Number.isInteger(savedSeed) && savedSeed >= 0 && savedSeed < 2 ** 32 ? savedSeed : newSeed();
 
+  // Start requests and retries as cards approach the viewport. Keep exhausted retries available for the next redraw.
   const pendingImages = new WeakMap();
   const failedImages = new Map();
   const nearbyImages = new Set();
   const loadingImages = new Set();
   let active = true;
 
+  // A shuffle can expose a fresh batch of uncached artwork. Leave connections free for navigation
+  // and playback even while the server is still generating thumbnails.
   const loadNearbyImages = () => {
     if (!active) return;
     for (const img of nearbyImages) {
@@ -949,19 +827,16 @@ async function libraryView({ params, query }) {
     artworkObserver.observe(img);
   };
 
-  const entries = (data.items ?? data.series).map((x, rank) => ({
-    x,
-    rank,
-    title: x.title.toLowerCase(),
-    node: isMovies ? movieCard(x, deferImage, { libraryLabel: lib.name }) : seriesCard(x, deferImage),
-  }));
+  // Each card is built once. Sorting and filtering move the cards, so artwork already shown stays loaded.
+  const card = isMovies ? movieCard : seriesCard;
+  const entries = (data.items ?? data.series).map((x, rank) => ({ x, rank, title: x.title.toLowerCase(), node: card(x, deferImage) }));
   let sorted = sortEntries(entries, spec, dir, seed);
 
-  const grid = h('div.yt-grid');
+  const grid = h('div.grid');
   const noMatches = emptyState('No matches', 'Clear the filter to see the whole library.');
   noMatches.hidden = true;
   const count = h('div.sub');
-  const noun = (n) => (isMovies ? (n === 1 ? 'video' : 'videos') : n === 1 ? 'show' : 'shows');
+  const noun = (n) => (isMovies ? (n === 1 ? 'movie' : 'movies') : n === 1 ? 'show' : 'shows');
   const filter = h('input', { type: 'search', placeholder: `Filter ${lib.name}`, 'aria-label': `Filter ${lib.name}` });
   const draw = () => {
     const q = filter.value.trim().toLowerCase();
@@ -985,6 +860,7 @@ async function libraryView({ params, query }) {
 
   const sortBy = h('select', { 'aria-label': 'Sort by' }, sorts.map((s) => h('option', { value: s.key, selected: s === spec }, s.label)));
   const order = h('select', { 'aria-label': 'Order' });
+  // A random order has no direction, so the order menu gives way to a button that shuffles again.
   const reshuffle = h('button.btn', {
     type: 'button',
     onclick() {
@@ -1002,6 +878,7 @@ async function libraryView({ params, query }) {
   const resort = () => {
     sorted = sortEntries(entries, spec, dir, seed);
     const n = draw();
+    // Keep the choice in the address, so going back to this page restores it. replaceState doesn't reload the page.
     const qs = new URLSearchParams();
     if (spec !== sorts[0]) qs.set('sort', spec.key);
     if (spec.shuffle) qs.set('seed', String(seed));
@@ -1028,10 +905,7 @@ async function libraryView({ params, query }) {
 
   const el = h('div',
     h('div.page-head',
-      h('div.yt-lib-head',
-        ytAvatar(lib.name),
-        h('div', h('h1', lib.name), count),
-      ),
+      h('div', h('h1', lib.name), count),
       h('div.toolbar', h('label.search-field.compact', icon('search'), filter), sortBy, order, reshuffle),
     ),
     entries.length
@@ -1049,7 +923,7 @@ async function libraryView({ params, query }) {
   } };
 }
 
-// ---------- Series (YouTube Playlist Style) ----------
+// ---------- Series ----------
 async function seriesView({ params, query }) {
   const [data] = await Promise.all([api(`/api/series/${params[0]}`), librariesReady.catch(() => {})]);
   const s = data.series;
@@ -1060,7 +934,7 @@ async function seriesView({ params, query }) {
   const list = h('div.episodes');
   const tabs = h('div.seasons', { role: 'group', 'aria-label': 'Seasons' });
   const drawSeason = () => {
-    fill(tabs,
+    fill(tabs, 
       ...seasons.map((n) =>
         h('button', { type: 'button', 'aria-pressed': String(n === current), onclick: () => { current = n; drawSeason(); } }, seasonName(n)),
       ),
@@ -1079,7 +953,7 @@ async function seriesView({ params, query }) {
   const drawActions = () => {
     const n = data.nextUp;
     const allWatched = data.episodes.every((e) => e.watched);
-    fill(actions,
+    fill(actions, 
       n
         ? h('a.btn.primary', { href: `#/watch/${n.id}${n.position ? `?t=${Math.floor(n.position)}` : ''}` }, icon('play'),
             `${n.position ? 'Resume' : 'Play'} ${episodeCode(n)}`.trim())
@@ -1102,8 +976,8 @@ async function seriesView({ params, query }) {
     h('section.title-page',
       h('div.backdrop', h('img', { src: s.image, alt: '' })),
       backButton(`/library/${s.libraryId}`),
-      h('div.title-layout.wide-art',
-        art(s.image, s.title, { wide: true }),
+      h('div.title-layout',
+        art(s.image, s.title),
         h('div.title-info',
           h('a.crumb', { href: `#/library/${s.libraryId}` }, libraryName(s.libraryId)),
           h('h1', s.title),
@@ -1117,7 +991,7 @@ async function seriesView({ params, query }) {
         ),
       ),
     ),
-    seasons.length > 1 ? tabs : h('div', { style: { height: '24px' } }),
+    seasons.length > 1 ? tabs : h('div', { style: { height: '28px' } }),
     list,
   );
   return { el };
@@ -1133,7 +1007,7 @@ function episodeRow(e, onChange) {
   const watching = e.position > 0 && !e.watched;
   const detailsHref = `#/item/${e.id}`;
   const watchedAction = e.watched ? 'Mark unwatched' : 'Mark watched';
-  const metadata = [episodeCode(e), runtime(e.duration), watching ? `${clock(e.duration - e.position)} left` : null].filter(Boolean).join(' • ');
+  const metadata = [episodeCode(e), runtime(e.duration), watching ? `${clock(e.duration - e.position)} left` : null].filter(Boolean).join(', ');
   const episodeInfo = () => [
     h('div.ep-title', e.title),
     h('div.muted.small', metadata),
@@ -1146,24 +1020,18 @@ function episodeRow(e, onChange) {
     type: 'button',
     title: watchedAction,
     'aria-label': `${watchedAction}: ${e.title}`,
-    style: { color: e.watched ? 'var(--ok)' : 'var(--dim)' },
+    style: { color: e.watched ? 'var(--lamp)' : 'var(--dim)' },
     onclick: setWatched,
   }, icon('check'));
   return h('div.episode',
     h('div.num', e.episode ?? '–'),
     h('a.ep-play', { href: watchHref(e), 'aria-label': `${watching ? 'Resume' : 'Play'} ${e.title}` },
-      art(e.image, episodeCode(e) || e.title, {
-        wide: true,
-        progress: e.duration ? e.position / e.duration : 0,
-        watched: e.watched,
-        durBadge: e.duration ? clock(e.duration) : null,
-        playable: true,
-      }),
+      art(e.image, episodeCode(e) || e.title, { wide: true, progress: e.duration ? e.position / e.duration : 0, watched: e.watched, playable: true }),
       h('div.ep-compact-info', episodeInfo()),
     ),
-    h('a.ep-details', { href: watchHref(e) }, episodeInfo()),
+    h('a.ep-details', { href: detailsHref }, episodeInfo()),
     h('details.ep-options', { onkeydown: dismissDisclosureOnEscape },
-      h('summary', { 'aria-label': `Options for ${e.title}` }, icon('dots')),
+      h('summary', { 'aria-label': `Options for ${e.title}` }, icon('gear')),
       h('div.ep-menu',
         h('a', { href: detailsHref }, 'Episode details'),
         h('button', { type: 'button', onclick: setWatched }, watchedAction),
@@ -1173,6 +1041,11 @@ function episodeRow(e, onChange) {
   );
 }
 
+/**
+ * Back, for title pages. iPhone has no back button, and a home-screen app has no browser toolbar either, so
+ * the page needs its own. It goes back through history, so the page before comes back scrolled to where it
+ * was. Opened from a link or bookmark, it goes up to `fallback` instead of leaving the app.
+ */
 function backButton(fallback) {
   return h('button.btn.glass.page-back', {
     type: 'button',
@@ -1184,7 +1057,7 @@ function libraryName(id) {
   return state.libraries.find((l) => l.id === id)?.name ?? 'Library';
 }
 
-// ---------- Item Details ----------
+// ---------- Item ----------
 async function itemView({ params }) {
   const [it] = await Promise.all([api(`/api/items/${params[0]}`), librariesReady.catch(() => {})]);
   const m = it.media;
@@ -1211,8 +1084,8 @@ async function itemView({ params }) {
     h('section.title-page',
       h('div.backdrop', h('img', { src: it.image, alt: '' })),
       backButton(isEp && it.seriesId ? `/series/${it.seriesId}` : `/library/${it.libraryId}`),
-      h('div.title-layout.wide-art',
-        art(it.image, it.title, { wide: true, durBadge: it.duration ? clock(it.duration) : null }),
+      h('div.title-layout', { class: isEp ? 'wide-art' : undefined },
+        art(it.image, it.title, { wide: isEp }),
         h('div.title-info',
           isEp
             ? h('a.crumb', { href: `#/series/${it.seriesId}?season=${it.season ?? ''}` }, [it.seriesTitle, episodeCode(it)].filter(Boolean).join('  '))
@@ -1252,64 +1125,37 @@ function channels(n) {
   return { 1: 'mono', 2: 'stereo', 6: '5.1', 8: '7.1' }[n] ?? `${n} ch`;
 }
 
-// ---------- Search (YouTube Search Results List) ----------
-function searchResultRow(item, kind) {
-  const isSeries = kind === 'series';
-  const href = isSeries ? `#/series/${item.id}` : watchHref(item);
-  const title = kind === 'episode' && item.seriesTitle ? `${item.seriesTitle} — ${item.title}` : item.title;
-  const meta = isSeries
-    ? [item.year, `${item.episodes} episode${item.episodes === 1 ? '' : 's'}`, `${item.seasons || 1} season${(item.seasons || 1) === 1 ? '' : 's'}`]
-    : [kind === 'episode' ? episodeCode(item) : libraryName(item.libraryId), item.year, runtime(item.duration), resolutionLabel(item.height)];
-  return h('a.yt-search-row', { href },
-    art(item.image, title, {
-      wide: true,
-      progress: !isSeries && item.duration ? item.position / item.duration : 0,
-      watched: isSeries ? item.watched >= item.episodes && item.episodes > 0 : item.watched,
-      durBadge: isSeries ? `${item.episodes} eps` : (item.duration ? clock(item.duration) : null),
-      playable: !isSeries,
-    }),
-    h('div.yt-search-info',
-      h('div.yt-search-title', title),
-      h('div.yt-search-meta', meta.filter(Boolean).join(' • ')),
-      h('div.yt-search-channel', ytAvatar(isSeries ? item.title : (item.seriesTitle || libraryName(item.libraryId))),
-        h('span', isSeries ? 'TV Series' : (item.seriesTitle || libraryName(item.libraryId)))),
-    ),
-  );
-}
-
+// ---------- Search ----------
 async function searchView({ query }) {
   const q = query.get('q') ?? '';
-  const input = h('input', { type: 'search', value: q, placeholder: 'Search movies, shows, or episodes', 'aria-label': 'Search', autofocus: true, enterKeyHint: 'search' });
+  const input = h('input', { type: 'search', value: q, placeholder: 'Movies, shows or episodes', 'aria-label': 'Search', autofocus: true, enterKeyHint: 'search' });
   const results = h('div');
   const hint = () => h('p.muted.search-hint', 'Search by title across every library.');
   let timer;
   const run = async () => {
     const term = input.value.trim();
-    if (topSearchInput && document.activeElement !== topSearchInput) topSearchInput.value = term;
     updateEntry({}, `#/search${term ? `?q=${encodeURIComponent(term)}` : ''}`);
     if (!term) return fill(results, hint());
     const data = await api(`/api/search?q=${encodeURIComponent(term)}`);
     if (term !== input.value.trim()) return;
-    const rows = [
-      ...data.movies.map((m) => searchResultRow(m, 'movie')),
-      ...data.series.map((s) => searchResultRow(s, 'series')),
-      ...data.episodes.map((e) => searchResultRow(e, 'episode')),
-    ];
-    const total = rows.length;
-    fill(results, total
-      ? h('div.yt-search-list', rows)
-      : emptyState(`Nothing matches “${term}”`, 'Check the spelling, or try part of the title.'));
+    const parts = [];
+    if (data.movies.length) parts.push(gridSection('Movies', data.movies.map((item) => movieCard(item))));
+    if (data.series.length) parts.push(gridSection('Shows', data.series.map((series) => seriesCard(series))));
+    if (data.episodes.length) parts.push(gridSection('Episodes', data.episodes.map((e) => frameCard(e, { play: false })), true));
+    const total = data.movies.length + data.series.length + data.episodes.length;
+    fill(results, ...(parts.length ? parts : [emptyState(`Nothing matches “${term}”`, 'Check the spelling, or try part of the title.')]));
     announce(total ? `${total} result${total === 1 ? '' : 's'}` : 'No results');
   };
   input.addEventListener('input', () => {
     clearTimeout(timer);
     timer = setTimeout(run, 200);
   });
-  const el = h('div.yt-search-page',
+  const el = h('div',
     h('div.page-head', h('h1', 'Search')),
     h('label.search-field', icon('search'), input),
     results,
   );
+  // Wait for the first results, so returning here with Back can restore the scroll position.
   if (q) await run();
   else fill(results, hint());
   return { el, cleanup: () => clearTimeout(timer) };
