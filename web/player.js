@@ -35,6 +35,14 @@ export function hasMiniplayer() {
   return !!activeMini;
 }
 
+export function isMiniplayerActive() {
+  return !!activeMini?.isMinimized?.();
+}
+
+export function activeMiniplayerId() {
+  return activeMini ? String(activeMini.itemId) : null;
+}
+
 export function closeMiniplayer() {
   if (!activeMini) return;
   const mini = activeMini;
@@ -450,8 +458,82 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     queueList,
   );
 
+  const miniTitleText = it.kind === 'episode' && it.seriesTitle
+    ? `${it.seriesTitle} • ${episodeCode(it)} ${it.title}`.trim()
+    : it.title;
+  const miniBarFill = h('i', { style: { width: '0%' } });
+  const miniSubEl = h('div.yt-mini-sub');
+  const miniPlayBtn = h('button.icon-btn', {
+    type: 'button',
+    'aria-label': 'Play',
+    onclick: (e) => {
+      e.stopPropagation();
+      togglePlay();
+    },
+  }, icon('play'));
+  const miniPipBtn = h('button.icon-btn', {
+    type: 'button',
+    'aria-label': 'Picture in picture',
+    title: 'Picture in picture',
+    'aria-pressed': 'false',
+    onclick: (e) => { e.stopPropagation(); void togglePiP(); },
+  }, icon('pip'));
+  const miniExpandBtn = h('button.icon-btn.yt-mini-expand', {
+    type: 'button',
+    'aria-label': 'Expand player',
+    title: 'Expand player',
+    onclick: (e) => { e.stopPropagation(); expandFromMiniplayer(); },
+  }, icon('expand'));
+  const miniChrome = h('div.yt-mini-chrome', { role: 'region', 'aria-label': 'Miniplayer' },
+    h('div.yt-mini-footer',
+      h('button.yt-mini-info', { type: 'button', onclick: expandFromMiniplayer },
+        h('div.yt-mini-title', miniTitleText),
+        miniSubEl,
+      ),
+      h('div.yt-mini-actions',
+        miniPlayBtn,
+        miniPipBtn,
+        miniExpandBtn,
+        h('button.icon-btn', { type: 'button', 'aria-label': 'Close miniplayer', onclick: (e) => { e.stopPropagation(); closeMiniplayer(); } }, icon('close')),
+      ),
+    ),
+    h('div.yt-mini-bar', miniBarFill),
+  );
+  const miniPipBadge = h('div.yt-mini-pip-badge', { 'aria-hidden': 'true' }, icon('pip'), h('span', 'PiP'));
+  root.append(miniPipBadge);
+
   const watchPrimary = h('div.watch-primary', stage, watchMeta);
-  const page = h('div.watch-page', { class: theaterOn ? 'theater' : undefined }, watchPrimary, watchSidebar);
+  const page = h('div.watch-page', { class: theaterOn ? 'theater' : undefined }, watchPrimary, watchSidebar, miniChrome);
+
+  // Touch swipe down or sideways on the mobile miniplayer dismisses it smoothly without touching <video>.
+  let miniDragStart = null;
+  page.addEventListener('pointerdown', (e) => {
+    if (!minimized || e.pointerType === 'mouse' || e.target.closest('button')) return;
+    miniDragStart = { x: e.clientX, y: e.clientY };
+  });
+  page.addEventListener('pointermove', (e) => {
+    if (!minimized || !miniDragStart) return;
+    const dx = e.clientX - miniDragStart.x;
+    const dy = Math.max(0, e.clientY - miniDragStart.y);
+    if (Math.abs(dx) > 12 || dy > 12) {
+      page.style.transform = dy > Math.abs(dx) ? `translateY(${dy}px)` : `translateX(${dx}px)`;
+      page.style.opacity = String(Math.max(0.25, 1 - Math.max(dy / 110, Math.abs(dx) / 220)));
+    }
+  });
+  const endMiniDrag = (e) => {
+    if (!miniDragStart) return;
+    const dx = e.clientX - miniDragStart.x;
+    const dy = e.clientY - miniDragStart.y;
+    miniDragStart = null;
+    if (minimized && (dy > 55 || Math.abs(dx) > 110)) {
+      closeMiniplayer();
+    } else {
+      page.style.transform = '';
+      page.style.opacity = '';
+    }
+  };
+  page.addEventListener('pointerup', endMiniDrag);
+  page.addEventListener('pointercancel', endMiniDrag);
 
   function syncAmbient() {
     ambientGlow.hidden = !ambientOn;
@@ -869,7 +951,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     );
   }
 
-  // ---------- Picture-in-Picture & Persistent Miniplayer ----------
+  // ---------- Picture-in-Picture & Persistent Zero-Detach Miniplayer ----------
   function isNativePiP() {
     return document.pictureInPictureElement === video || video.webkitPresentationMode === 'picture-in-picture';
   }
@@ -881,17 +963,16 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     pipPill.classList.toggle('active', active);
     pipPill.setAttribute('aria-pressed', String(active));
     pipOverlay.hidden = !active;
-    miniEl?.classList.toggle('pip-active', active);
-    if (miniPipBtn) {
-      miniPipBtn.classList.toggle('active', active);
-      miniPipBtn.setAttribute('aria-pressed', String(active));
-    }
+    page.classList.toggle('pip-active', active);
+    miniPipBtn.classList.toggle('active', active);
+    miniPipBtn.setAttribute('aria-pressed', String(active));
     syncMiniSubtitle();
   }
 
   /**
-   * Toggle Picture-in-Picture. When entered from the watch page, automatically docks into the
-   * persistent miniplayer and navigates back so the viewer can browse other videos right away.
+   * Toggle Picture-in-Picture. Entering PiP keeps <video> mounted in place (never detaching it from DOM,
+   * so browsers never pause playback or close PiP), shrinks the watch page into the floating miniplayer,
+   * and navigates back so the viewer can browse other videos immediately.
    */
   async function togglePiP() {
     let entered = false;
@@ -928,14 +1009,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   video.addEventListener('leavepictureinpicture', syncPiPButtons);
   video.addEventListener('webkitpresentationmodechanged', syncPiPButtons);
 
-  let miniEl = null;
-  let miniBarFill = null;
-  let miniPlayBtn = null;
-  let miniSubEl = null;
-  let miniPipBtn = null;
-
   function syncMiniSubtitle() {
-    if (!miniSubEl) return;
     const t = clock(position());
     const tot = duration ? clock(duration) : '';
     const timeStr = tot ? `${t} / ${tot}` : t;
@@ -949,108 +1023,26 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     closeMenu(false);
     minimized = true;
 
-    const videoSlot = h('div.yt-mini-video', { onclick: expandFromMiniplayer },
-      h('div.yt-mini-pip-badge', icon('pip'), h('span', 'PiP')),
-      h('div.yt-mini-hover',
-        h('button.icon-btn', {
-          type: 'button',
-          'aria-label': 'Expand player',
-          title: 'Expand player',
-          onclick: (e) => { e.stopPropagation(); expandFromMiniplayer(); },
-        }, icon('expand')),
-      ),
-    );
-    videoSlot.prepend(video);
-
-    miniBarFill = h('i', { style: { width: duration ? `${Math.min(100, (position() / duration) * 100).toFixed(1)}%` : '0%' } });
-    miniPlayBtn = h('button.icon-btn', {
-      type: 'button',
-      'aria-label': video.paused ? 'Play' : 'Pause',
-      onclick: (e) => {
-        e.stopPropagation();
-        togglePlay();
-      },
-    }, icon(video.paused ? 'play' : 'pause'));
-    miniPipBtn = h('button.icon-btn', {
-      type: 'button',
-      'aria-label': 'Picture in picture',
-      title: 'Picture in picture',
-      'aria-pressed': String(isNativePiP()),
-      class: isNativePiP() ? 'active' : undefined,
-      onclick: (e) => { e.stopPropagation(); void togglePiP(); },
-    }, icon('pip'));
-
-    const miniTitle = it.kind === 'episode' && it.seriesTitle
-      ? `${it.seriesTitle} • ${episodeCode(it)} ${it.title}`.trim()
-      : it.title;
-    miniSubEl = h('div.yt-mini-sub');
-    syncMiniSubtitle();
-
-    miniEl = h('div.yt-miniplayer', {
-      role: 'region',
-      'aria-label': 'Miniplayer',
-      class: isNativePiP() ? 'pip-active' : undefined,
-    },
-      videoSlot,
-      h('div.yt-mini-footer',
-        h('button.yt-mini-info', { type: 'button', onclick: expandFromMiniplayer },
-          h('div.yt-mini-title', miniTitle),
-          miniSubEl,
-        ),
-        h('div.yt-mini-actions',
-          miniPlayBtn,
-          miniPipBtn,
-          h('button.icon-btn', { type: 'button', 'aria-label': 'Close miniplayer', onclick: (e) => { e.stopPropagation(); closeMiniplayer(); } }, icon('close')),
-        ),
-      ),
-      h('div.yt-mini-bar', miniBarFill),
-    );
-
-    // Touch swipe down or sideways on the mobile miniplayer dismisses it smoothly.
-    let dragStart = null;
-    miniEl.addEventListener('pointerdown', (e) => {
-      if (e.pointerType === 'mouse' || e.target.closest('button')) return;
-      dragStart = { x: e.clientX, y: e.clientY };
-    });
-    miniEl.addEventListener('pointermove', (e) => {
-      if (!dragStart) return;
-      const dx = e.clientX - dragStart.x;
-      const dy = Math.max(0, e.clientY - dragStart.y);
-      if (Math.abs(dx) > 12 || dy > 12) {
-        miniEl.style.transform = dy > Math.abs(dx) ? `translateY(${dy}px)` : `translateX(${dx}px)`;
-        miniEl.style.opacity = String(Math.max(0.25, 1 - Math.max(dy / 110, Math.abs(dx) / 220)));
-      }
-    });
-    const endMiniDrag = (e) => {
-      if (!dragStart) return;
-      const dx = e.clientX - dragStart.x;
-      const dy = e.clientY - dragStart.y;
-      dragStart = null;
-      if (dy > 55 || Math.abs(dx) > 110) {
-        closeMiniplayer();
-      } else if (miniEl) {
-        miniEl.style.transform = '';
-        miniEl.style.opacity = '';
-      }
-    };
-    miniEl.addEventListener('pointerup', endMiniDrag);
-    miniEl.addEventListener('pointercancel', endMiniDrag);
-
-    document.body.append(miniEl);
+    // Keep <video> in place inside `page` and flip CSS to `.is-mini` so playback and native PiP never interrupt.
+    page.classList.add('is-mini');
+    page.classList.toggle('pip-active', isNativePiP());
+    page.closest('#watch-layer')?.classList.add('is-mini');
     document.body.classList.add('has-miniplayer');
+    fill(miniPlayBtn, icon(video.paused ? 'play' : 'pause'));
+    miniPlayBtn.setAttribute('aria-label', video.paused ? 'Play' : 'Pause');
+    syncMiniSubtitle();
+    syncUi(true);
 
     activeMini = {
       itemId: it.id,
       item: it,
+      isMinimized: () => minimized,
       restore: () => {
         minimized = false;
-        root.prepend(video);
-        miniEl?.remove();
-        miniEl = null;
-        miniBarFill = null;
-        miniPlayBtn = null;
-        miniSubEl = null;
-        miniPipBtn = null;
+        page.classList.remove('is-mini');
+        page.style.transform = '';
+        page.style.opacity = '';
+        page.closest('#watch-layer')?.classList.remove('is-mini');
         document.body.classList.remove('has-miniplayer');
         syncPiPButtons();
         syncUi(true);
@@ -1059,14 +1051,13 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       },
       destroy: () => {
         minimized = false;
-        miniEl?.remove();
-        miniEl = null;
-        miniBarFill = null;
-        miniPlayBtn = null;
-        miniSubEl = null;
-        miniPipBtn = null;
+        page.classList.remove('is-mini');
+        page.style.transform = '';
+        page.style.opacity = '';
+        page.closest('#watch-layer')?.classList.remove('is-mini');
         document.body.classList.remove('has-miniplayer');
         fullCleanup();
+        page.remove();
       },
     };
 
@@ -1907,6 +1898,11 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   }, true);
 
   video.addEventListener('click', (e) => {
+    if (minimized) {
+      e.stopPropagation();
+      expandFromMiniplayer();
+      return;
+    }
     if (suppressNextClick) {
       suppressNextClick = false;
       return;

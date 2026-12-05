@@ -1,6 +1,6 @@
 import { ApiError, announce, api, fill, clock, episodeCode, h, icon, languageName, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
 import { homeShortcutHelp, openPairDialog } from './pair.js';
-import { closeMiniplayer, playerView } from './player.js';
+import { activeMiniplayerId, closeMiniplayer, isMiniplayerActive, playerView } from './player.js';
 import { settingsView } from './settings.js';
 
 const app = document.getElementById('app');
@@ -17,7 +17,12 @@ const routes = [
   [/^\/settings(?:\/(\w+))?$/, settingsView],
 ];
 
-let cleanup = null;
+let mainCleanup = null;
+let mainRouteKey = null;
+let mainTitle = '';
+let watchCleanup = null;
+let watchRouteId = null;
+let watchTitle = '';
 let renderSeq = 0;
 let guideCollapsed = store.get('guideCollapsed', false);
 let mobileTileCols = store.get('mobileCols', 2) === 1 ? 1 : 2;
@@ -94,7 +99,7 @@ export function updateEntry(patch, url) {
 }
 
 function saveScroll() {
-  if (document.querySelector('.main > .watch-page, .main > .player, .main > .skeleton')) return;
+  if (document.querySelector('.shell.is-watch, .main > .skeleton')) return;
   updateEntry({ scrollY: Math.round(window.scrollY) });
 }
 let scrollTimer = 0;
@@ -126,7 +131,8 @@ function currentRoute() {
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 function swapView(update) {
-  if (!document.startViewTransition || reducedMotion.matches || document.hidden) {
+  // Skip view transitions while a live miniplayer or PiP is active so the playing video never flickers.
+  if (!document.startViewTransition || reducedMotion.matches || document.hidden || isMiniplayerActive()) {
     update();
     return Promise.resolve();
   }
@@ -171,18 +177,31 @@ function routeFocus(main) {
   target.focus({ preventScroll: true });
 }
 
+function closeWatchLayer() {
+  closeMiniplayer();
+  if (watchCleanup) {
+    try { watchCleanup(); } catch {}
+    watchCleanup = null;
+  }
+  watchRouteId = null;
+  watchTitle = '';
+  const layer = document.getElementById('watch-layer');
+  if (layer) {
+    layer.classList.remove('is-mini');
+    layer.hidden = true;
+    fill(layer);
+  }
+}
+
 let firstRender = true;
 async function render() {
   const seq = ++renderSeq;
-  if (cleanup) {
-    try {
-      cleanup();
-    } catch {}
-    cleanup = null;
-  }
   const { path, query } = currentRoute();
   const pairing = pairingCodeIn(path);
-  if (pairing) return redeemPairing(pairing);
+  if (pairing) {
+    closeWatchLayer();
+    return redeemPairing(pairing);
+  }
   if (!state.me) return;
   const entry = history.state;
   if (Number.isInteger(entry?.idx)) entryIdx = entry.idx;
@@ -195,26 +214,105 @@ async function render() {
   const hit = routes.map(([re, view]) => [path.match(re), view]).find(([m]) => m);
   ensureShell();
   const shell = document.querySelector('.shell');
+  const main = document.querySelector('.main');
+  const watchLayer = document.getElementById('watch-layer');
   const isWatch = /^\/watch\//.test(path);
-  shell?.classList.toggle('is-watch', isWatch);
   syncTopSearch(path, query);
   markRail(path);
-  const main = document.querySelector('.main');
-  if (!main.hasChildNodes() || main.querySelector('.watch-page, .player')) fill(main, skeleton());
+
+  // ---- Watch route: render into persistent #watch-layer while keeping <main> intact (zero refresh on back/PiP) ----
+  if (isWatch && hit) {
+    const [m, view] = hit;
+    const itemId = m[1];
+    shell.classList.add('is-watch');
+
+    // Re-expanding the currently minimized / PiP video: flip CSS in place with zero reload or DOM detach.
+    if (watchRouteId === itemId && activeMiniplayerId() === itemId && watchLayer.firstElementChild) {
+      const out = await view({ params: m.slice(1), query, main: watchLayer });
+      watchCleanup = out?.cleanup ?? watchCleanup;
+      watchLayer.hidden = false;
+      watchLayer.classList.remove('is-mini');
+      window.scrollTo(0, 0);
+      if (watchTitle) document.title = `${watchTitle} – Rubicon`;
+      return;
+    }
+
+    closeWatchLayer();
+    watchLayer.hidden = false;
+    watchLayer.classList.remove('is-mini');
+    fill(watchLayer, skeleton());
+    setBusy(true);
+    try {
+      const out = await view({ params: m.slice(1), query, main: watchLayer });
+      if (seq !== renderSeq) {
+        out?.cleanup?.();
+        return;
+      }
+      watchRouteId = itemId;
+      watchCleanup = out?.cleanup ?? null;
+      watchTitle = out?.title ?? '';
+      setBusy(false);
+      if (out?.el) {
+        fill(watchLayer, out.el);
+        window.scrollTo(0, 0);
+      }
+      if (watchTitle) document.title = `${watchTitle} – Rubicon`;
+    } catch (err) {
+      if (seq !== renderSeq) return;
+      setBusy(false);
+      if (err instanceof ApiError && err.status === 401) return;
+      fill(watchLayer, emptyState('Something went wrong', err.message, h('button.btn', { onclick: render }, 'Try again')));
+    }
+    return;
+  }
+
+  // ---- Browse route: unhide <main> and keep #watch-layer alive if minimized or in native PiP ----
+  shell.classList.remove('is-watch');
+  if (watchCleanup) {
+    try { watchCleanup(); } catch {}
+    if (isMiniplayerActive()) {
+      watchLayer.hidden = false;
+      watchLayer.classList.add('is-mini');
+    } else {
+      watchCleanup = null;
+      watchRouteId = null;
+      watchTitle = '';
+      watchLayer.classList.remove('is-mini');
+      watchLayer.hidden = true;
+      fill(watchLayer);
+    }
+  } else if (!isMiniplayerActive()) {
+    watchLayer.hidden = true;
+  }
+
+  const routeKey = `${path}?${query.toString()}`;
+  // Returning to the exact browse page we came from (e.g. clicking PiP or Back): reveal it immediately with zero refresh.
+  if (mainRouteKey === routeKey && main.hasChildNodes() && !main.querySelector('.skeleton')) {
+    window.scrollTo(0, restoreY);
+    if (mainTitle) document.title = `${mainTitle} – Rubicon`;
+    return;
+  }
+
+  if (mainCleanup) {
+    try { mainCleanup(); } catch {}
+    mainCleanup = null;
+  }
+  if (!main.hasChildNodes()) fill(main, skeleton());
   const show = async (el) => {
     const initial = firstRender;
     firstRender = false;
     await (initial ? (fn) => fn() : swapView)(async () => {
       fill(main, el);
-      window.scrollTo(0, isWatch ? 0 : restoreY);
+      window.scrollTo(0, restoreY);
       const hero = main.querySelector('.title-layout > .art img');
       if (hero && document.startViewTransition) {
         await Promise.race([hero.decode().catch(() => {}), new Promise((r) => setTimeout(r, 250))]);
       }
     });
-    if (!initial && !isWatch) routeFocus(main);
+    if (!initial) routeFocus(main);
   };
   if (!hit) {
+    mainRouteKey = null;
     await show(emptyState('This page does not exist', 'Head back to your library.', h('a.btn', { href: '#/' }, 'Go home')));
     return;
   }
@@ -226,18 +324,21 @@ async function render() {
       out?.cleanup?.();
       return;
     }
-    cleanup = out?.cleanup ?? null;
+    mainCleanup = out?.cleanup ?? null;
+    mainRouteKey = routeKey;
     setBusy(false);
     if (out?.el) await show(out.el);
     if (seq !== renderSeq) return;
     const heading = main.querySelector('h1');
     const title = out?.title ?? heading?.textContent;
     if (title) {
+      mainTitle = title;
       document.title = `${title} – Rubicon`;
     }
   } catch (err) {
     if (seq !== renderSeq) return;
     setBusy(false);
+    mainRouteKey = null;
     if (err instanceof ApiError && err.status === 401) return;
     await show(emptyState('Something went wrong', err.message, h('button.btn', { onclick: render }, 'Try again')));
   }
@@ -334,6 +435,7 @@ function ensureShell() {
     topbar,
     h('nav.rail', { 'aria-label': 'Main' }),
     h('main.main', { id: 'main' }),
+    h('div.watch-layer', { id: 'watch-layer', hidden: true }),
   );
   fill(app,
     h('a.skip-link', { href: '#main', onclick: (e) => { e.preventDefault(); routeFocus(document.querySelector('.main')); } }, 'Skip to content'),
@@ -429,10 +531,12 @@ function markRail(path) {
 
 // ---------- Pairing this device ----------
 function showPairScreen(notice = '') {
-  if (cleanup) {
-    try { cleanup(); } catch {}
-    cleanup = null;
+  closeWatchLayer();
+  if (mainCleanup) {
+    try { mainCleanup(); } catch {}
+    mainCleanup = null;
   }
+  mainRouteKey = null;
   const error = h('p.error-text', { id: 'pair-error', role: 'alert' }, notice);
   const code = h('input.code-input', {
     type: 'text', name: 'code', autocomplete: 'one-time-code', autocapitalize: 'characters', autocorrect: 'off',

@@ -440,14 +440,15 @@ test('YouTube mobile features: PiP, persistent miniplayer, playback speed, lock 
     view.el.querySelector('button[aria-label="Unlock screen"]').click();
     if (view.el.querySelector('.player').classList.contains('locked')) throw new Error('Player did not unlock');
 
-    // 3. Clicking PiP triggers native requestPictureInPicture AND docks into the persistent miniplayer
-    //    while navigating back so the viewer can browse other videos uninterrupted.
+    // 3. Clicking PiP triggers native requestPictureInPicture AND switches to in-place miniplayer
+    //    WITHOUT ever detaching <video> from the DOM (which would pause playback or exit PiP).
+    const origParent = video.parentNode;
     const pipPill = [...view.el.querySelectorAll('.yt-pill')].find((b) => b.textContent.includes('PiP'));
     if (!pipPill) throw new Error('PiP action pill missing');
     pipPill.click();
-    await until(() => pipCalled && document.querySelector('.yt-miniplayer'));
-    const mini = document.querySelector('.yt-miniplayer');
-    if (!mini.contains(video)) throw new Error('Live video element was not moved into miniplayer');
+    await until(() => pipCalled && view.el.classList.contains('is-mini'));
+    if (video.parentNode !== origParent) throw new Error('Video element must stay mounted in place (no DOM reparenting)');
+    if (!video.isConnected) throw new Error('Video element was detached from DOM during PiP');
     if (location.hash !== '#/') throw new Error('PiP should navigate back to browse, got ' + location.hash);
     view.cleanup();
     if (deleted) throw new Error('Cleanup while in PiP/miniplayer must NOT stop the active playback session');
@@ -455,8 +456,8 @@ test('YouTube mobile features: PiP, persistent miniplayer, playback speed, lock 
     // 4. Re-mounting playerView for the same item seamlessly restores the active miniplayer without a new /play call.
     const restored = await mount();
     if (playCalls !== 1) throw new Error('Restoring from miniplayer must reuse the active session, got ' + playCalls + ' calls');
-    if (document.querySelector('.yt-miniplayer')) throw new Error('Miniplayer should close when expanded back to watch page');
-    if (!restored.el.querySelector('.player').contains(video)) throw new Error('Restored watch page did not adopt live video');
+    if (restored.el.classList.contains('is-mini')) throw new Error('Miniplayer class should clear when expanded back to watch page');
+    if (video.parentNode !== origParent) throw new Error('Restored watch page should keep the exact same mounted video node');
 
     // 5. Remaining time toggle flips timestamp format.
     const timeBtn = restored.el.querySelector('.p-controls .time');
@@ -599,6 +600,12 @@ test('MSE HLS plays a real transcoded MKV video from a paired server in headless
         if (btn) { btn.click(); return false; }
         return document.querySelector('.shell');
       });
+      // Navigate to the library folder first, then open watch, then enter PiP/miniplayer and verify:
+      // 1) returns to the exact same folder DOM node with ZERO refresh,
+      // 2) <video> stays playing and keeps advancing without pausing or detaching.
+      location.hash = '#/library/1';
+      await wait(() => document.querySelector('.main h1')?.textContent === 'Movies' && document.querySelector('.main .yt-grid .card'));
+      const folderGrid = document.querySelector('.main .yt-grid');
       location.hash = '#/watch/${itemId}';
       const video = await wait(() => document.querySelector('.player video'));
       await wait(() => {
@@ -606,13 +613,21 @@ test('MSE HLS plays a real transcoded MKV video from a paired server in headless
         if (errBox && !errBox.hidden) throw new Error('Player showed error: ' + errBox.textContent);
         return video.readyState >= 2 && video.videoWidth > 0 && video.currentTime > 0.2;
       }, 20000);
+      const timeBeforeMini = video.currentTime;
+      document.querySelector('button[aria-label="Miniplayer"]').click();
+      await wait(() => document.querySelector('.watch-page.is-mini') && !document.querySelector('.shell.is-watch'));
+      const sameFolderGrid = document.querySelector('.main .yt-grid') === folderGrid;
+      await wait(() => !video.paused && video.currentTime > timeBeforeMini + 0.25, 6000);
       const result = {
         width: video.videoWidth,
         height: video.videoHeight,
         currentTime: video.currentTime,
         src: video.src,
         mode: document.querySelector('.p-mode')?.textContent,
+        sameFolderGrid,
+        stayedPlayingInMini: !video.paused,
       };
+      document.querySelector('button[aria-label="Close miniplayer"]')?.click();
       location.hash = '#/';
       return result;
     })()`);
@@ -623,6 +638,8 @@ test('MSE HLS plays a real transcoded MKV video from a paired server in headless
     assert.ok(playback.currentTime > 0.2, `expected video to advance, got ${playback.currentTime}`);
     assert.match(playback.src, /^blob:/, 'Chrome plays transcoded MKV via MSE HLS blob URL');
     assert.equal(playback.mode, 'Converting audio');
+    assert.equal(playback.sameFolderGrid, true, 'returning to folder via PiP/miniplayer must not refresh the folder');
+    assert.equal(playback.stayedPlayingInMini, true, 'video must stay playing without pausing when minimized');
   } finally {
     clearTimeout(timer);
     browser?.kill();
