@@ -69,9 +69,10 @@ function defaultTransport(caps, hasAudio) {
   return { transport: 'progressive', format: 'mp4' };
 }
 
-export async function playerView({ params, query, stallMs = STALL_MS }) {
+export async function playerView({ params, query, stallMs = STALL_MS, mini: initialMini = false, onMinimize, onExpand, onClose, onPlayItem }) {
   const it = await api(`/api/items/${params[0]}`);
   const duration = it.duration || 0;
+  const fallbackPath = it.kind === 'episode' && it.seriesId ? `/series/${it.seriesId}` : `/item/${it.id}`;
   const audioTracks = it.media.audio;
   const subTracks = it.media.subtitles;
   const hasAudio = audioTracks.length > 0;
@@ -106,6 +107,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   let seekTimer = 0;
   let stallTimer = 0;
   let autoplay = store.get('autoplay', true);
+  let mini = Boolean(initialMini);
 
   // ---------- DOM ----------
   const video = h('video', { playsInline: true, preload: 'auto' });
@@ -128,13 +130,14 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     b?.setAttribute('aria-expanded', 'false');
   }
 
+  const miniMobileBtn = h('button.icon-btn.p-mobile-mini', { type: 'button', 'aria-label': 'Mini player', title: 'Mini player', onclick: requestMinimize }, icon('mini'));
   const title = it.kind === 'episode'
     ? h('div.t', h('div.series', [it.seriesTitle, episodeCode(it)].filter(Boolean).join('  ')), h('div.name', it.title))
     : h('div.t', h('div.name', it.title));
   const top = h('div.p-top',
     h('button.icon-btn', { type: 'button', 'aria-label': 'Back', onclick: leave }, icon('back')),
     title,
-    menuBtns.options,
+    h('div.p-top-actions', miniMobileBtn, menuBtns.options),
   );
 
   const fillBar = h('div.fill');
@@ -177,8 +180,9 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     autoplayBtn.classList.toggle('active', autoplay);
   }
   syncAutoplayBtn();
+  const miniBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Mini player', title: 'Mini player (i)', onclick: requestMinimize }, icon('mini'));
   const fsBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Full screen', onclick: toggleFullscreen }, icon('full'));
-  for (const b of [muteBtn, autoplayBtn, menuBtns.audio, menuBtns.subs, menuBtns.quality]) b?.classList.add('p-desktop');
+  for (const b of [muteBtn, autoplayBtn, menuBtns.audio, menuBtns.subs, menuBtns.quality, miniBtn]) b?.classList.add('p-desktop');
 
   const bottom = h('div.p-bottom',
     seek,
@@ -194,12 +198,33 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       modeLabel,
       autoplayBtn,
       menuBtns.audio, menuBtns.subs, menuBtns.quality,
+      miniBtn,
       fsBtn,
     ),
   );
+  const miniProgressFill = h('div.p-mini-fill');
+  const miniProgress = h('div.p-mini-progress', { 'aria-hidden': 'true' }, miniProgressFill);
+  const miniTitleSub = it.kind === 'episode' ? [it.seriesTitle, episodeCode(it)].filter(Boolean).join('  ') : null;
+  const miniTitleBtn = h('button.p-mini-title', { type: 'button', 'aria-label': `Expand ${it.title}`, onclick: requestExpand },
+    h('span.p-mini-name', it.title),
+    miniTitleSub ? h('span.p-mini-sub', miniTitleSub) : null,
+  );
+  const miniPlayBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Play', onclick: togglePlay }, icon('play'));
+  const miniNextBtn = it.next
+    ? h('button.icon-btn.p-mini-next', { type: 'button', 'aria-label': `Next video: ${it.next.title}`, title: `Next: ${it.next.title}`, onclick: () => playItem(it.next) }, icon('next'))
+    : null;
+  const miniExpandBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Expand player', title: 'Expand player (i)', onclick: requestExpand }, icon('expand'));
+  const miniCloseBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Close mini player', title: 'Close mini player', onclick: requestClose }, icon('close'));
+  const miniBar = h('div.p-mini-bar', miniTitleBtn, miniPlayBtn, miniNextBtn, miniExpandBtn, miniCloseBtn);
+
+  const stage = h('div.p-stage', video, subs, center, errorBox);
   const menuHost = h('div');
   const upNextHost = h('div');
-  const root = h('div.player', video, subs, center, errorBox, top, bottom, menuHost, upNextHost);
+  const root = h('div.player', {
+    class: mini ? 'mini' : undefined,
+    role: mini ? 'region' : undefined,
+    'aria-label': mini ? `Mini player: ${it.title}` : undefined,
+  }, stage, top, bottom, menuHost, upNextHost, miniProgress, miniBar);
   const controlsSize = new ResizeObserver(() => {
     root.style.setProperty('--controls-height', `${bottom.offsetHeight}px`);
     if (menuOpen === 'options' && menuTrigger() === menuBtns.quality) closeMenu();
@@ -481,6 +506,8 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     clearStall();
     fill(playBtn, icon('pause'));
     playBtn.setAttribute('aria-label', 'Pause');
+    fill(miniPlayBtn, icon('pause'));
+    miniPlayBtn.setAttribute('aria-label', 'Pause');
     startRaf();
     kickIdle();
   });
@@ -488,6 +515,8 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     stopRaf();
     fill(playBtn, icon('play'));
     playBtn.setAttribute('aria-label', 'Play');
+    fill(miniPlayBtn, icon('play'));
+    miniPlayBtn.setAttribute('aria-label', 'Play');
     showControls();
     syncUi(true);
     report();
@@ -631,8 +660,10 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       return load(at);
     }
     report(duration || at, true);
-    if (it.next && autoplay) showUpNext();
-    else showControls();
+    if (it.next && autoplay) {
+      if (mini) playItem(it.next);
+      else showUpNext();
+    } else showControls();
   });
 
   // ---------- Time, seek bar, progress ----------
@@ -651,6 +682,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
         lastPct = pctStr;
         fillBar.style.width = pctStr;
         knob.style.left = pctStr;
+        miniProgressFill.style.width = pctStr;
       }
       const sec = Math.floor(t);
       if (force || sec !== lastSec) {
@@ -923,8 +955,60 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     clearInterval(upNextTimer);
     upNextTimer = 0;
     report();
+    if (mini && onPlayItem) {
+      onPlayItem(target);
+      return;
+    }
     // Replace this entry, so Back still returns to the page the viewer started from.
     go(`/watch/${target.id}${target.position && !target.watched ? `?t=${Math.floor(target.position)}` : ''}`, { replace: true });
+  }
+
+  function setMini(on) {
+    const next = Boolean(on);
+    if (mini === next) return;
+    mini = next;
+    root.classList.toggle('mini', mini);
+    if (mini) {
+      if (menuOpen) closeMenu(false);
+      if (upNextTimer) {
+        clearInterval(upNextTimer);
+        upNextTimer = 0;
+        fill(upNextHost);
+      }
+      if (fullscreenElement()) {
+        exitingFs = true;
+        exitFullscreen();
+      }
+      if (videoFs) {
+        exitingFs = true;
+        video.webkitExitFullscreen?.();
+      }
+      root.setAttribute('role', 'region');
+      root.setAttribute('aria-label', `Mini player: ${it.title}`);
+      showControls();
+    } else {
+      root.removeAttribute('role');
+      root.removeAttribute('aria-label');
+      syncUi(true);
+      kickIdle();
+    }
+  }
+  function requestMinimize() {
+    if (mini) return;
+    setMini(true);
+    if (onMinimize) onMinimize({ fallback: fallbackPath });
+  }
+  function requestExpand() {
+    if (!mini) return;
+    if (onExpand) onExpand();
+    else setMini(false);
+  }
+  function requestClose() {
+    if (onClose) onClose();
+    else {
+      cleanup();
+      root.remove();
+    }
   }
 
   // ---------- Chrome: idle hiding, full screen, keys ----------
@@ -937,8 +1021,9 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   }
   function kickIdle() {
     showControls();
+    if (mini) return;
     idleTimer = setTimeout(() => {
-      if (!video.paused && !menuOpen && !seek.classList.contains('dragging')) root.classList.add('idle');
+      if (!mini && !video.paused && !menuOpen && !seek.classList.contains('dragging')) root.classList.add('idle');
     }, 3000);
   }
   root.addEventListener('pointermove', kickIdle);
@@ -962,13 +1047,16 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     }
   }, true);
   video.addEventListener('click', () => {
+    if (mini) return requestExpand();
     if (menuOpen) return closeMenu();
     if (!plan) return;
     // Brief icon in the middle confirms the click, like a remote's on-screen feedback.
     flash(icon(video.paused ? 'play' : 'pause'));
     togglePlay();
   });
-  video.addEventListener('dblclick', toggleFullscreen);
+  video.addEventListener('dblclick', () => {
+    if (!mini) toggleFullscreen();
+  });
 
   // Full screen. The whole player goes full screen where the browser allows it, so the controls and
   // subtitles come along. iPhone Safari only lets a <video> go full screen, in the system player.
@@ -1045,7 +1133,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     // Wait a moment: the browser may report the page hidden, unfocused or in picture-in-picture just after
     // it leaves full screen.
     fsBackTimer = setTimeout(() => {
-      if (destroyed || fullscreenElement() || videoFs || document.hidden || video.ended) return;
+      if (destroyed || mini || fullscreenElement() || videoFs || document.hidden || video.ended) return;
       if (document.pictureInPictureElement || video.webkitPresentationMode === 'picture-in-picture') return;
       if (hiddenAt > exitAt - 1000) return;
       // The iPhone system player takes focus while it's open, so focus only says something on Android.
@@ -1084,9 +1172,20 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   window.addEventListener('pagehide', onPageHide);
 
   const onKey = (e) => {
-    if (e.target instanceof HTMLInputElement && e.target.type !== 'range') return;
+    const editable = (e.target instanceof HTMLInputElement && e.target.type !== 'range')
+      || e.target instanceof HTMLTextAreaElement
+      || e.target instanceof HTMLSelectElement
+      || e.target?.isContentEditable;
+    if (editable) return;
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     const k = e.key;
+    if (mini) {
+      if (k === 'i') {
+        e.preventDefault();
+        requestExpand();
+      }
+      return;
+    }
     if (k === ' ' || k === 'k') {
       if (e.target instanceof HTMLButtonElement && k === ' ') return;
       e.preventDefault();
@@ -1106,7 +1205,11 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       video.volume = Math.max(0, video.volume - 0.1);
     } else if (k === 'f') toggleFullscreen();
     else if (k === 'm') video.muted = !video.muted;
-    else if (k === 'n' && it.next) playItem(it.next);
+    else if (k === 'i') {
+      e.preventDefault();
+      requestMinimize();
+      return;
+    } else if (k === 'n' && it.next) playItem(it.next);
     else if (k === 'p' && it.previous) playItem(it.previous);
     else if (k === 'Escape') {
       if (menuOpen) closeMenu();
@@ -1125,7 +1228,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     if (leaving) return;
     leaving = true;
     if (canGoBack()) history.back();
-    else go(it.kind === 'episode' && it.seriesId ? `/series/${it.seriesId}` : `/item/${it.id}`, { replace: true });
+    else go(fallbackPath, { replace: true });
   }
 
   // ---------- Media Session ----------
@@ -1184,7 +1287,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     detachMedia();
     if (!stoppingSession) stopSession(plan);
   };
-  return { el: root, cleanup, title: it.title };
+  return { el: root, cleanup, title: it.title, itemId: it.id, setMini, isMini: () => mini };
 }
 
 function fullscreenElement() {

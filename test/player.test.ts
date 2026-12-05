@@ -566,3 +566,226 @@ test('MSE HLS plays a real transcoded MKV video from a paired server in headless
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('mini player toggles cleanly, ignores browsing keys, and fits desktop and mobile viewports', { skip: !chrome }, async () => {
+  await runPlayer(`
+    let minimized = 0;
+    let expanded = 0;
+    let closed = 0;
+    let pauses = 0;
+    HTMLMediaElement.prototype.pause = () => { pauses++; };
+    respond(async () => json(playlist('mini')));
+    const view = await mount({
+      onMinimize: () => { minimized++; },
+      onExpand: () => { expanded++; view.setMini(false); },
+      onClose: () => { closed++; view.cleanup(); view.el.remove(); },
+    });
+    const video = view.el.querySelector('video');
+    await until(() => video.src.endsWith('/mini/master.m3u8'));
+
+    // Enter mini mode via desktop button.
+    const miniBtn = view.el.querySelector('.p-controls button[aria-label="Mini player"]');
+    if (!miniBtn || !miniBtn.getClientRects().length) throw new Error('Desktop Mini player button must be visible');
+    miniBtn.click();
+    if (!view.isMini() || !view.el.classList.contains('mini')) throw new Error('Expected mini mode');
+    if (minimized !== 1) throw new Error('Expected onMinimize callback');
+    const miniBar = view.el.querySelector('.p-mini-bar');
+    if (!miniBar || !miniBar.getClientRects().length) throw new Error('Mini bar must be visible');
+    const desktopRect = view.el.getBoundingClientRect();
+    if (desktopRect.width > 400 || desktopRect.right > innerWidth) throw new Error('Mini player out of desktop bounds: ' + JSON.stringify(desktopRect));
+
+    // In mini mode, browsing keys like Space and Escape must not be hijacked.
+    const pausesBefore = pauses;
+    const spaceEvent = new KeyboardEvent('keydown', { key: ' ', cancelable: true });
+    document.dispatchEvent(spaceEvent);
+    if (spaceEvent.defaultPrevented || pauses !== pausesBefore) throw new Error('Mini player must not hijack Space');
+
+    // Switch to mobile width and confirm compact bottom-bar layout fits inside viewport.
+    frameElement.width = 390;
+    await until(() => innerWidth === 390);
+    const mobileRect = view.el.getBoundingClientRect();
+    if (mobileRect.left < 0 || mobileRect.right > 390) throw new Error('Mobile mini player overflows viewport: ' + JSON.stringify(mobileRect));
+    if (mobileRect.height > 90) throw new Error('Mobile mini player should be a compact bar, got ' + mobileRect.height + 'px');
+
+    // Pressing 'i' expands back to full mode.
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', cancelable: true }));
+    if (expanded !== 1 || view.isMini()) throw new Error('Expected i key to expand mini player');
+
+    // Pressing 'i' in full mode minimizes again; Close cleans up.
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', cancelable: true }));
+    if (!view.isMini()) throw new Error('Expected i key to minimize player');
+    view.el.querySelector('button[aria-label="Close mini player"]').click();
+    if (closed !== 1 || view.el.isConnected) throw new Error('Expected Close button to remove mini player');
+  `, 800);
+});
+
+test('mini player keeps playing uninterrupted while browsing folders and restores on expand', { skip: !chrome || !hasFfmpeg }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'rubicon-mini-e2e-'));
+  const mediaDir = path.join(root, 'media', 'Movies');
+  const profile = path.join(root, 'chrome-profile');
+  fs.mkdirSync(mediaDir, { recursive: true });
+  const mkv = path.join(mediaDir, 'Mini Test (2024).mkv');
+  const mk = spawnSync('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=24',
+    '-f', 'lavfi', '-i', 'sine=frequency=440',
+    '-t', '10', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', mkv,
+  ]);
+  assert.equal(mk.status, 0, mk.stderr.toString());
+
+  const app = await startServer({
+    dataDir: path.join(root, 'data'),
+    port: 0,
+    host: '127.0.0.1',
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${app.port}`;
+  let browser: ReturnType<typeof spawn> | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const add = await fetch(base + '/api/libraries', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'test' },
+      body: JSON.stringify({ name: 'Movies', type: 'movies', paths: [mediaDir] }),
+    });
+    assert.equal(add.status, 200);
+    await app.scanner.idle();
+    const list = await (await fetch(base + '/api/libraries/1')).json();
+    const itemId = list.items[0].id;
+
+    browser = spawn(chrome!, [
+      '--headless', '--no-sandbox', '--no-first-run', '--disable-background-networking',
+      '--autoplay-policy=no-user-gesture-required',
+      '--window-size=1200,800',
+      '--remote-debugging-port=0',
+      '--user-data-dir=' + profile,
+      `${base}/#/library/1`,
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+
+    let stderr = '';
+    const wsUrl = await new Promise<string>((resolve, reject) => {
+      const onData = (chunk: Buffer) => {
+        stderr += chunk.toString();
+        const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr);
+        if (m) {
+          browser!.stderr!.off('data', onData);
+          resolve(m[1]);
+        }
+      };
+      browser!.stderr!.on('data', onData);
+      browser!.once('exit', (code) => reject(new Error(`Chrome exited (${code}): ${stderr}`)));
+      timer = setTimeout(() => reject(new Error(`Timed out waiting for Chrome DevTools: ${stderr}`)), 10000);
+    });
+    clearTimeout(timer);
+
+    const debugPort = new URL(wsUrl).port;
+    let pageWs = '';
+    for (let i = 0; i < 80 && !pageWs; i++) {
+      const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
+      const page = targets.find((t: any) => t.type === 'page' && t.url?.startsWith(base) && t.webSocketDebuggerUrl);
+      if (page) pageWs = page.webSocketDebuggerUrl;
+      else await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(pageWs, 'Chrome page target');
+
+    const ws = new WebSocket(pageWs);
+    await once(ws, 'open');
+    let nextCdpId = 1;
+    const cdp = (method: string, params: Record<string, unknown> = {}) => new Promise<any>((resolve, reject) => {
+      const id = nextCdpId++;
+      const onMsg = (ev: MessageEvent) => {
+        const msg = JSON.parse(String(ev.data));
+        if (msg.id !== id) return;
+        ws.removeEventListener('message', onMsg);
+        if (msg.error) reject(new Error(msg.error.message));
+        else resolve(msg.result);
+      };
+      ws.addEventListener('message', onMsg);
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+
+    const evalAsync = async (expression: string) => {
+      for (let attempt = 0; attempt < 20; attempt++) {
+        try {
+          const res = await cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+          if (res.exceptionDetails) {
+            throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Evaluation failed');
+          }
+          return res.result?.value;
+        } catch (err) {
+          if (attempt < 19 && /Execution context was destroyed|Cannot find context/i.test((err as Error).message)) {
+            await new Promise((r) => setTimeout(r, 150));
+            continue;
+          }
+          throw err;
+        }
+      }
+    };
+
+    const outcome = await evalAsync(`(async () => {
+      const wait = async (fn, ms = 15000) => {
+        const end = Date.now() + ms;
+        while (Date.now() < end) {
+          const v = fn();
+          if (v) return v;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        throw new Error('Timed out. Hash=' + location.hash + ' Body=' + document.body.innerText.slice(0, 200));
+      };
+      // Dismiss splash if shown, then wait for library page.
+      await wait(() => {
+        const btn = [...document.querySelectorAll('button')].find((b) => b.textContent.includes('Open library'));
+        if (btn) { btn.click(); return false; }
+        return document.querySelector('.shell') && document.querySelector('h1')?.textContent === 'Movies';
+      });
+
+      // Open the player.
+      location.hash = '#/watch/${itemId}';
+      const video = await wait(() => document.querySelector('.player video'));
+      await wait(() => video.readyState >= 2 && video.currentTime > 0.15, 15000);
+      const tBeforeMini = video.currentTime;
+
+      // Minimize to mini player: returns to Movies folder while keeping the same video playing.
+      document.querySelector('.p-controls button[aria-label="Mini player"]').click();
+      await wait(() => location.hash === '#/library/1' && document.querySelector('.player.mini'));
+      const sameAfterMini = document.querySelector('.player.mini video') === video;
+      const hasBodyClass = document.body.classList.contains('has-mini-player');
+
+      // Browse to Search and Home while mini player stays alive.
+      location.hash = '#/search';
+      await wait(() => document.querySelector('h1')?.textContent === 'Search');
+      location.hash = '#/';
+      await wait(() => document.querySelector('.spotlight, .shelf'));
+      const sameAfterBrowse = document.querySelector('.player.mini video') === video;
+      await wait(() => video.currentTime > tBeforeMini + 0.2, 5000);
+      const tWhileBrowsing = video.currentTime;
+
+      // Expand back to full player without reloading the video element.
+      document.querySelector('button[aria-label="Expand player"]').click();
+      await wait(() => location.hash === '#/watch/${itemId}' && !document.querySelector('.player.mini'));
+      const sameAfterExpand = document.querySelector('.player video') === video;
+
+      // Minimize again and close the mini player.
+      document.querySelector('.p-controls button[aria-label="Mini player"]').click();
+      await wait(() => document.querySelector('.player.mini'));
+      document.querySelector('button[aria-label="Close mini player"]').click();
+      await wait(() => !document.querySelector('.player'));
+      const bodyClassCleared = !document.body.classList.contains('has-mini-player');
+
+      return { sameAfterMini, hasBodyClass, sameAfterBrowse, sameAfterExpand, bodyClassCleared, tBeforeMini, tWhileBrowsing };
+    })()`);
+
+    ws.close();
+    assert.equal(outcome.sameAfterMini, true, 'video element should stay mounted when minimizing');
+    assert.equal(outcome.hasBodyClass, true, 'body.has-mini-player should be set');
+    assert.equal(outcome.sameAfterBrowse, true, 'video element should stay mounted while browsing folders');
+    assert.ok(outcome.tWhileBrowsing > outcome.tBeforeMini + 0.15, 'video should continue playing while browsing');
+    assert.equal(outcome.sameAfterExpand, true, 'expanding should reuse the live video element');
+    assert.equal(outcome.bodyClassCleared, true, 'closing mini player should clear body.has-mini-player');
+  } finally {
+    clearTimeout(timer);
+    browser?.kill();
+    await app.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

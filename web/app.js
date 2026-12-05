@@ -19,8 +19,72 @@ const routes = [
 
 let cleanup = null;
 let renderSeq = 0;
+let activePlayer = null;
+let miniPlayerSeq = 0;
 const compactNavigation = matchMedia('(max-width: 760px)');
 compactNavigation.addEventListener('change', renderRail);
+
+function syncMiniClass() {
+  document.body.classList.toggle('has-mini-player', Boolean(activePlayer && activePlayer.view.isMini()));
+}
+
+function closeActivePlayer() {
+  miniPlayerSeq++;
+  if (!activePlayer) {
+    syncMiniClass();
+    return;
+  }
+  const current = activePlayer;
+  activePlayer = null;
+  try {
+    current.view.cleanup();
+  } catch {}
+  current.view.el.remove();
+  syncMiniClass();
+}
+
+function playerCallbacks(itemId) {
+  return {
+    onMinimize({ fallback }) {
+      syncMiniClass();
+      if (canGoBack()) history.back();
+      else go(fallback, { replace: true });
+    },
+    onExpand() {
+      go(`/watch/${itemId}`);
+    },
+    onClose() {
+      closeActivePlayer();
+    },
+    async onPlayItem(target) {
+      if (!target) return;
+      closeActivePlayer();
+      const loadSeq = ++miniPlayerSeq;
+      const host = document.querySelector('.player-host');
+      if (!host) return;
+      try {
+        const q = new URLSearchParams();
+        if (target.position && !target.watched) q.set('t', String(Math.floor(target.position)));
+        const view = await playerView({
+          params: [String(target.id)],
+          query: q,
+          mini: true,
+          ...playerCallbacks(target.id),
+        });
+        if (loadSeq !== miniPlayerSeq) {
+          view.cleanup();
+          return;
+        }
+        activePlayer = { itemId: target.id, view };
+        fill(host, view.el);
+        syncMiniClass();
+      } catch (err) {
+        if (loadSeq !== miniPlayerSeq) return;
+        toast(err.message || 'Could not play next video', 'error');
+      }
+    },
+  };
+}
 
 /**
  * Every history entry the app renders carries `idx`, how many app pages lie behind it, and `scrollY`, where
@@ -60,7 +124,7 @@ export function updateEntry(patch, url) {
 // Remember the scroll position on the entry itself, so Back (including Android's back button) restores it.
 // The player and the loading placeholder aren't the page the entry belongs to, so their scroll isn't kept.
 function saveScroll() {
-  if (document.querySelector('.main > .player, .main > .skeleton')) return;
+  if ((activePlayer && !activePlayer.view.isMini()) || document.querySelector('.main > .skeleton')) return;
   updateEntry({ scrollY: Math.round(window.scrollY) });
 }
 let scrollTimer = 0;
@@ -175,8 +239,45 @@ async function render() {
   ensureShell();
   markRail(path);
   const main = document.querySelector('.main');
+
+  if (hit && hit[1] === playerView) {
+    const [m] = hit;
+    const targetId = Number(m[1]);
+    if (activePlayer && activePlayer.itemId === targetId) {
+      activePlayer.view.setMini(false);
+      syncMiniClass();
+      setBusy(false);
+      if (activePlayer.view.title) document.title = `${activePlayer.view.title} – Rubicon`;
+      return;
+    }
+    closeActivePlayer();
+    setBusy(true);
+    try {
+      const out = await playerView({ params: m.slice(1), query, main, ...playerCallbacks(targetId) });
+      if (seq !== renderSeq) {
+        out?.cleanup?.();
+        return;
+      }
+      setBusy(false);
+      const host = document.querySelector('.player-host');
+      activePlayer = { itemId: targetId, view: out };
+      fill(host, out.el);
+      syncMiniClass();
+      if (out?.title) document.title = `${out.title} – Rubicon`;
+    } catch (err) {
+      if (seq !== renderSeq) return;
+      setBusy(false);
+      if (err instanceof ApiError && err.status === 401) return;
+      fill(main, emptyState('Something went wrong', err.message, h('button.btn', { onclick: render }, 'Try again')));
+    }
+    return;
+  }
+
+  if (activePlayer && !activePlayer.view.isMini()) closeActivePlayer();
+  else syncMiniClass();
+
   // Keep the previous page on screen while the next one loads; only an empty shell gets a placeholder.
-  if (!main.hasChildNodes() || main.querySelector('.player')) fill(main, skeleton());
+  if (!main.hasChildNodes()) fill(main, skeleton());
   const show = async (el) => {
     const initial = firstRender;
     firstRender = false;
@@ -245,6 +346,7 @@ function ensureShell() {
       h('nav.rail', { 'aria-label': 'Main' }),
       h('main.main', { id: 'main' }),
     ),
+    h('div.player-host'),
   );
   renderRail();
 }
@@ -322,6 +424,7 @@ function markRail(path) {
 // ---------- Pairing this device ----------
 // There are no accounts. The computer running the server is trusted; other browsers pair with its link or code.
 function showPairScreen(notice = '') {
+  closeActivePlayer();
   if (cleanup) {
     try { cleanup(); } catch {}
     cleanup = null;

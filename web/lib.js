@@ -92,6 +92,8 @@ const ICONS = {
   quality: 'M4 6h16M4 12h16M4 18h16M8 4v4M16 10v4M11 16v4',
   full: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
   exitfull: 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5',
+  mini: 'M3 5h18v14H3zM12 11h7v6h-7z',
+  expand: 'M15 4h5v5M20 4l-6 6M9 20H4v-5M4 20l6-6',
   plus: 'M12 5v14M5 12h14',
   refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7',
   shuffle: 'M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5',
