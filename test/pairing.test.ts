@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -64,6 +66,51 @@ test('codes are normalised and devices named', () => {
   assert.equal(deviceName('Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36'), 'Chrome on Android');
   assert.equal(deviceName('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Edg/131.0'), 'Edge on Windows');
   assert.equal(deviceName(undefined), 'A device');
+});
+
+test('the web and tray pairing codes default to Tailscale when available', async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rubicon-pairing-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const address = (address: string): os.NetworkInterfaceInfoIPv4 => ({
+    address, family: 'IPv4', internal: false, netmask: '255.255.255.0', mac: '', cidr: null,
+  });
+  const lan = '192.168.1.5';
+  const tailscale = '100.64.0.10';
+  const vpn = '100.80.0.10';
+  const interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = {
+    Ethernet: [address(lan)],
+    VPN: [address(vpn)],
+    tailscale0: [address(tailscale)],
+  };
+  t.mock.method(os, 'networkInterfaces', () => interfaces);
+  const controlToken = 'pairing-test-control';
+  const app = await startServer({ dataDir, port: 0, host: '0.0.0.0', quiet: true, controlToken });
+
+  async function pairingHosts(route: string, host: string) {
+    const req = http.request({
+      hostname: '127.0.0.1', port: app.port, path: route, method: 'POST',
+      headers: { Host: `${host}:${app.port}`, 'X-Requested-With': 'rubicon', Authorization: `Bearer ${controlToken}` },
+    });
+    const started = once(req, 'response');
+    req.end();
+    const [res] = await started;
+    assert.equal(res.statusCode, 200);
+    let body = '';
+    for await (const chunk of res.setEncoding('utf8')) body += chunk;
+    const { links } = JSON.parse(body) as { links: { url: string }[] };
+    return links.map(({ url }) => new URL(url).hostname);
+  }
+
+  try {
+    assert.deepEqual(await pairingHosts('/api/pair', lan), [tailscale, lan, vpn]);
+    assert.deepEqual(await pairingHosts('/api/control/pair', '127.0.0.1'), [tailscale, lan, vpn]);
+
+    delete interfaces.tailscale0;
+    assert.deepEqual(await pairingHosts('/api/pair', lan), [lan, vpn]);
+    assert.deepEqual(await pairingHosts('/api/control/pair', '127.0.0.1'), [lan, vpn]);
+  } finally {
+    await app.close();
+  }
 });
 
 test('pairing explains why no QR address is available', async (t) => {

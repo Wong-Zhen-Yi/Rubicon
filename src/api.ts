@@ -139,21 +139,26 @@ export function registerRoutes(r: Router, d: Deps) {
     return { status: 'waiting', expiresIn: Math.round((entry.expiresAt - now) / 1000) };
   }
 
-  /** Addresses the new device could open: the one this request came in on (unless it's localhost), then the network. */
+  /** Prefer Tailscale for pairing, followed by the current address and the other network addresses. */
   function pairingOrigins(ctx: Ctx): { origin: string; label: string }[] {
     const out: { origin: string; label: string }[] = [];
     const add = (origin: string, label: string) => {
       if (!out.some((o) => o.origin === origin)) out.push({ origin, label });
     };
+    const port = ctx.req.socket.localPort;
+    const bind = d.host;
+    const allInterfaces = bind === '0.0.0.0' || bind === '::';
+    const addresses = isLoopbackHost(bind) ? [] : networkAddresses();
+    const tailscale = addresses.find((a) => a.tailscale && (allInterfaces || a.address === bind));
+    if (tailscale) add(`http://${tailscale.address}:${port}`, tailscale.label);
+
     const host = ctx.req.headers.host ?? '';
     if (host && !isLoopbackHost(host.replace(/:\d+$/, ''))) {
       const proto = ctx.req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
       add(`${proto}://${host}`, 'The address you’re using now');
     }
-    const port = ctx.req.socket.localPort;
-    const bind = d.host;
-    if (bind === '0.0.0.0' || bind === '::') {
-      for (const a of networkAddresses()) add(`http://${a.address}:${port}`, a.label);
+    if (allInterfaces) {
+      for (const a of addresses) add(`http://${a.address}:${port}`, a.label);
     } else if (!isLoopbackHost(bind)) {
       add(`http://${bind}:${port}`, 'This server');
     }

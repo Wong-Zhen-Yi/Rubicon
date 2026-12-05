@@ -64,7 +64,7 @@ There are no accounts or passwords. Who can watch is decided like this:
 - **The computer running the server** is always trusted when you open the page there as `localhost` or by one of its IP addresses.
 - **Every other device** (phone, tablet, TV, another computer) has to be paired once, and is then remembered.
 
-On the computer running the server, choose **Pair a device** in the Rubicon sidebar or the Windows tray app. If the server has several addresses, such as Wi-Fi and Tailscale, choose one the other device can reach.
+On the computer running the server, choose **Pair a device** in the Rubicon sidebar or the Windows tray app. The QR code and pairing link use Tailscale by default when available. If the other device is off Tailscale, choose a local-network address it can reach.
 
 - **Another PC:** Choose **Copy pairing link** and open it in the other PC's browser. The browser pairs and opens the library. Use the same browser and server address next time.
 - **Phone or tablet:** Scan the QR code with the camera and open the link.

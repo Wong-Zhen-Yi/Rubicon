@@ -5,6 +5,7 @@ export interface NetAddress {
   address: string;
   /** Where the address is reachable from, in words a person would recognise. */
   label: string;
+  tailscale: boolean;
 }
 
 // Adapters other devices can't reach: WSL, Hyper-V's internal switch, Docker, VirtualBox and VMware host-only
@@ -22,18 +23,20 @@ export function networkAddresses(): NetAddress[] {
   for (const [name, list] of Object.entries(os.networkInterfaces())) {
     if (VIRTUAL.test(name)) continue;
     const metric = metrics.get(name) ?? Number.MAX_SAFE_INTEGER;
+    const tailscale = /tailscale/i.test(name);
     for (const a of list ?? []) {
       if (a.family !== 'IPv4' || a.internal || a.address.startsWith('169.254.')) continue;
-      if (/tailscale/i.test(name) || isCgnat(a.address)) {
-        out.push({ address: a.address, label: /tailscale/i.test(name) ? 'Tailscale' : `VPN (${name})`, rank: 1, metric });
+      const route = { address: a.address, tailscale, metric };
+      if (tailscale || isCgnat(a.address)) {
+        out.push({ ...route, label: tailscale ? 'Tailscale' : `VPN (${name})`, rank: 1 });
       } else if (isPrivate(a.address)) {
-        out.push({ address: a.address, label: `Local network (${name})`, rank: 0, metric });
+        out.push({ ...route, label: `Local network (${name})`, rank: 0 });
       } else {
-        out.push({ address: a.address, label: name, rank: 2, metric });
+        out.push({ ...route, label: name, rank: 2 });
       }
     }
   }
-  return out.sort((a, b) => a.rank - b.rank || a.metric - b.metric).map(({ address, label }) => ({ address, label }));
+  return out.sort((a, b) => a.rank - b.rank || a.metric - b.metric).map(({ address, label, tailscale }) => ({ address, label, tailscale }));
 }
 
 /** On Linux, prefer networks in the order the kernel uses their IPv4 default routes. */

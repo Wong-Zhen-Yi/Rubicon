@@ -4,7 +4,7 @@ import os from 'node:os';
 import { test } from 'node:test';
 import { networkAddresses } from '../src/network.ts';
 
-test('Linux pairing offers the preferred local network first', { skip: process.platform !== 'linux' }, (t) => {
+test('Linux network addresses prefer local adapters in route metric order', { skip: process.platform !== 'linux' }, (t) => {
   const address = (address: string): os.NetworkInterfaceInfoIPv4 => ({
     address, family: 'IPv4', internal: false, netmask: '255.255.255.0', mac: '', cidr: null,
   });
