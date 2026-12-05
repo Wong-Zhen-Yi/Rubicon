@@ -1,9 +1,11 @@
 import { strict as assert } from 'node:assert';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { updateCheckout } from '../src/update.ts';
 
@@ -36,6 +38,63 @@ function checkout(t: TestContext) {
   const latest = commitFile(upstream, 'app.txt', 'latest');
   return { upstream, local, original, latest };
 }
+
+test('a running server adopts a published commit without relaunching the command', async (t) => {
+  const { upstream, local } = checkout(t);
+  for (const directory of ['src', 'web']) {
+    fs.cpSync(new URL(`../${directory}`, import.meta.url), path.join(upstream, directory), { recursive: true });
+  }
+  fs.copyFileSync(new URL('../package.json', import.meta.url), path.join(upstream, 'package.json'));
+  git(upstream, 'add', 'src', 'web', 'package.json');
+  commitFile(upstream, 'web/update-test.txt', 'installed');
+  git(local, 'pull', '-q', '--ff-only');
+  const data = path.join(path.dirname(local), 'data');
+  const server = spawn(process.execPath, [path.join(local, 'src/main.ts')], {
+    env: {
+      ...process.env,
+      RUBICON_AUTO_UPDATE: '1',
+      RUBICON_UPDATE_INTERVAL_SECONDS: '1',
+      RUBICON_DATA_DIR: data,
+      RUBICON_HOST: '127.0.0.1',
+      RUBICON_PORT: '0',
+      RUBICON_FFMPEG: path.join(data, 'missing-ffmpeg'),
+      RUBICON_FFPROBE: path.join(data, 'missing-ffprobe'),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const exited = once(server, 'exit');
+  t.after(async () => {
+    server.kill('SIGTERM');
+    await exited;
+  });
+  let output = '';
+  server.stdout.setEncoding('utf8').on('data', (chunk) => { output += chunk; });
+  server.stderr.resume();
+
+  let address: string | undefined;
+  for (let attempt = 0; attempt < 100 && !address; attempt++) {
+    address = /Open (http:\/\/127\.0\.0\.1:\d+)/.exec(output)?.[1];
+    if (!address) await delay(50);
+  }
+  assert.ok(address, 'the server did not report its address');
+  assert.equal(await (await fetch(`${address}/update-test.txt`)).text(), 'installed');
+  const latest = commitFile(upstream, 'web/update-test.txt', 'updated');
+
+  let updated = false;
+  for (let attempt = 0; attempt < 150 && !updated; attempt++) {
+    // Check the checkout without keeping the HTTP server busy during its idle window.
+    updated = git(local, 'rev-parse', 'HEAD') === latest;
+    if (!updated) await delay(100);
+  }
+  assert.ok(updated, 'the running server did not fast-forward');
+  let version = '';
+  for (let attempt = 0; attempt < 100 && version !== 'updated'; attempt++) {
+    version = await fetch(`${address}/update-test.txt`).then((res) => res.text(), () => '');
+    if (version !== 'updated') await delay(50);
+  }
+  assert.equal(version, 'updated');
+  assert.equal(server.exitCode, null);
+});
 
 test('loads updated server code on the same launch and honors the opt-out', (t) => {
   const { upstream, local } = checkout(t);

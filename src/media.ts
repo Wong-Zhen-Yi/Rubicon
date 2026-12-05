@@ -20,6 +20,10 @@ class JobPool {
     this.size = size;
   }
 
+  get busy() {
+    return this.inflight.size > 0;
+  }
+
   run(key: string, fn: () => Promise<void>): Promise<void> {
     const existing = this.inflight.get(key);
     if (existing) return existing;
@@ -147,6 +151,10 @@ export class MediaService {
     }, 60_000);
     this.hlsReaper.unref();
     this.hlsBudgetCheck = setInterval(() => this.enforceHlsBudget(), 1000).unref();
+  }
+
+  get busy() {
+    return this.sessions.size > 0 || this.transcodes.size > 0 || this.jobs.busy || this.posterJobs.busy;
   }
 
   item(id: number): ItemRow {

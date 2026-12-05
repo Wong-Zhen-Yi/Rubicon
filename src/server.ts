@@ -62,7 +62,11 @@ export async function startServer(opts: StartOptions = {}) {
     },
   });
 
+  let activeRequests = 0;
+  let lastActivity = Date.now();
   const server = http.createServer(async (req, res) => {
+    activeRequests++;
+    const complete = new Promise<void>((resolve) => res.once('close', resolve));
     const url = new URL(req.url ?? '/', 'http://localhost');
     const method = req.method ?? 'GET';
     for (const [name, value] of SECURITY_HEADERS) res.setHeader(name, value);
@@ -119,6 +123,12 @@ export async function startServer(opts: StartOptions = {}) {
       const message = err instanceof HttpError ? err.message : 'The server hit an unexpected error. Check the server log for details.';
       if (!res.headersSent) sendJson(res, status, { error: message });
       else res.destroy();
+    } finally {
+      // Streaming responses can outlive their handlers. An aborted response can also close before its handler returns.
+      void complete.then(() => {
+        activeRequests--;
+        lastActivity = Date.now();
+      });
     }
   });
 
@@ -151,7 +161,8 @@ export async function startServer(opts: StartOptions = {}) {
     await stopping;
     db.close();
   };
-  return { server, port: actualPort, store, db, scanner, close };
+  const isIdle = () => activeRequests === 0 && Date.now() - lastActivity >= 2_000 && !scanner.status.running && !media.busy;
+  return { server, port: actualPort, store, db, scanner, close, isIdle };
 }
 
 function listenAddresses(host: string): string[] {
