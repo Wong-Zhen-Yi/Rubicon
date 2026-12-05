@@ -36,7 +36,7 @@ export async function startServer(opts: StartOptions = {}) {
   const db = openDb(store.path('library.db'));
   const ff = new FFmpeg(() => store.config);
   const auth = new Auth(db);
-  const pairing = new Pairing();
+  const pairing = new Pairing(db);
   const port = opts.port ?? cfg.port;
   const host = opts.host ?? cfg.host;
   const controlToken = opts.controlToken ?? process.env.RUBICON_CONTROL_TOKEN ?? '';

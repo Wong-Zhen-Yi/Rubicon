@@ -1,5 +1,5 @@
-// "Pair a device" shows a browser invitation and QR code on the computer running the server.
-import { api, clock, fill, h, icon, uid } from './lib.js';
+// "Pair a device" shows a permanent browser invitation and QR code on the computer running the server.
+import { api, fill, h, icon, uid } from './lib.js';
 
 export function homeShortcutHelp({ atHome = false } = {}) {
   return h('details.pair-help',
@@ -29,16 +29,15 @@ export function openPairDialog(onClose) {
     alternate,
   );
   const status = h('p.pair-status', { role: 'status' });
-  const countdown = h('p.muted.small', { 'aria-hidden': 'true' });
+  const permanentNote = h('p.muted.small', 'This pairing link does not expire. Choosing New code replaces it and stops the old link from working.');
   const body = h('div.pair-body', { hidden: true });
   const loading = h('p.pair-status', { role: 'status', hidden: true }, 'Getting a pairing code…');
   const error = h('p.pair-status.bad', { role: 'alert' });
-  const newCodeBtn = h('button.btn', { type: 'button', onclick: () => refresh() }, icon('refresh'), 'New code');
+  const newCodeBtn = h('button.btn', { type: 'button', onclick: () => load({ reset: true }) }, icon('refresh'), 'New code');
   const doneBtn = h('button.btn.primary', { type: 'button', onclick: () => dialog.close() }, 'Done');
 
-  let current = null; // { code, links, expiresAt, device }
+  let current = null; // { code, links, pairedAt, device }
   let pollTimer = 0;
-  let tickTimer = 0;
   let closed = false;
 
   async function copyLink() {
@@ -54,7 +53,7 @@ export function openPairDialog(onClose) {
       let copied = false;
       try { copied = document.execCommand('copy'); } catch {}
       if (!copied) {
-        copyStatus.textContent = 'Link selected. Copy it and open it on the other computer.';
+        copyStatus.textContent = 'Link selected. Copy it and open it on the other device.';
         return;
       }
       copyBtn.focus();
@@ -72,28 +71,18 @@ export function openPairDialog(onClose) {
     fill(manual, 'Or open ', h('strong', origin), ' in the other device’s browser and enter this code.');
   };
 
-  const tick = () => {
-    if (!current) return;
-    const left = Math.ceil((current.expiresAt - Date.now()) / 1000);
-    if (left <= 0) {
-      // Keep a fresh code on screen for as long as the dialog is open.
-      refresh();
-      return;
-    }
-    countdown.textContent = `New code in ${clock(left)}`;
-  };
-
   const poll = async () => {
     if (!current || closed) return;
     const entry = current;
     try {
       const s = await api(`/api/pair/${entry.code}`);
       if (closed || current !== entry) return;
-      if (s.status === 'expired') return refresh();
-      if (s.status === 'paired' && s.device !== entry.device) {
+      if (s.status === 'expired') return load({ reset: false });
+      if (s.status === 'paired' && s.pairedAt && s.pairedAt !== entry.pairedAt) {
+        entry.pairedAt = s.pairedAt;
         entry.device = s.device;
         status.className = 'pair-status ok';
-        fill(status, icon('check'), `Paired ${s.device}. You can use this code again.`);
+        fill(status, icon('check'), `Paired ${s.device}. You can keep using this link.`);
       }
     } catch {}
     if (!closed && current === entry) pollTimer = setTimeout(poll, 2000);
@@ -101,25 +90,19 @@ export function openPairDialog(onClose) {
 
   const stop = () => {
     clearTimeout(pollTimer);
-    clearInterval(tickTimer);
   };
 
-  const refresh = async () => {
+  const load = async ({ reset = false } = {}) => {
     stop();
-    const previous = current;
     current = null;
-    if (previous) api(`/api/pair/${previous.code}`, { method: 'DELETE' }).catch(() => {});
     newCodeBtn.disabled = true;
     body.hidden = true;
     error.textContent = '';
     loading.hidden = false;
     try {
-      const p = await api('/api/pair', { method: 'POST' });
-      if (closed) {
-        api(`/api/pair/${p.code}`, { method: 'DELETE' }).catch(() => {});
-        return;
-      }
-      current = { code: p.code, links: p.links, expiresAt: Date.now() + p.expiresIn * 1000, device: null };
+      const p = await api('/api/pair', { method: 'POST', body: reset ? { reset: true } : {} });
+      if (closed) return;
+      current = { code: p.code, links: p.links, pairedAt: p.pairedAt ?? null, device: p.device ?? null };
       const keep = addressSelect.selectedOptions[0]?.dataset.origin;
       const origins = p.links.map((l) => l.url.split('/#/')[0]);
       fill(addressSelect, p.links.map((l, i) => h('option', { value: String(i), 'data-origin': origins[i] }, `${l.label} · ${origins[i]}`)));
@@ -131,9 +114,7 @@ export function openPairDialog(onClose) {
       error.textContent = '';
       body.hidden = false;
       status.className = 'pair-status';
-      status.textContent = 'Waiting for your device…';
-      tick();
-      tickTimer = setInterval(tick, 1000);
+      status.textContent = reset ? 'Created a new permanent pairing link. Waiting for your device…' : 'Waiting for your device…';
       pollTimer = setTimeout(poll, 2000);
     } catch (err) {
       if (closed) return;
@@ -151,15 +132,15 @@ export function openPairDialog(onClose) {
   fill(body,
     h('div.pair-qr', h('h2', 'Scan with a camera'), qr),
     h('div.pair-side',
-      h('h2', 'Pair from another computer'),
+      h('h2', 'Pair another device'),
       addressField,
-      h('p.muted.small', 'Open the pairing link in a browser on the other computer.'),
+      h('p.muted.small', 'Open or save this permanent pairing link in a browser on your phone or another computer.'),
       h('div.pair-invitation', h('label.field', 'Pairing link', invitation), copyBtn, copyStatus),
       manual,
       code,
       help,
       status,
-      countdown,
+      permanentNote,
     ),
   );
   dialog.append(
@@ -177,5 +158,5 @@ export function openPairDialog(onClose) {
   });
   document.body.append(dialog);
   dialog.showModal();
-  refresh();
+  load({ reset: false });
 }

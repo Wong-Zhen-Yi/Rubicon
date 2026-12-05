@@ -425,6 +425,13 @@ export class Catalog implements CatalogStore {
     return rows.map(itemSummary);
   }
 
+  private libraryMovies(userId: number, libraryId: number): ItemSummary[] {
+    const rows = this.db
+      .prepare(`${SUMMARY_SELECT} WHERE i.library_id = ? AND i.series_id IS NULL ORDER BY i.sort_title, i.id`)
+      .all(userId, libraryId) as unknown as SummaryRow[];
+    return rows.map(itemSummary);
+  }
+
   getSeriesDetail(userId: number, seriesId: number) {
     const s = this.db.prepare('SELECT * FROM series WHERE id = ?').get(seriesId) as SeriesRow | undefined;
     if (!s) return null;
@@ -444,8 +451,13 @@ export class Catalog implements CatalogStore {
     if (row.series_id) {
       const eps = this.episodesOf(userId, row.series_id);
       const i = eps.findIndex((e) => e.id === itemId);
-      next = eps[i + 1] ?? null;
+      next = i >= 0 ? eps[i + 1] ?? null : null;
       previous = i > 0 ? eps[i - 1] : null;
+    } else {
+      const siblings = this.libraryMovies(userId, row.library_id);
+      const i = siblings.findIndex((m) => m.id === itemId);
+      next = i >= 0 ? siblings[i + 1] ?? null : null;
+      previous = i > 0 ? siblings[i - 1] : null;
     }
     return {
       ...itemSummary(row),

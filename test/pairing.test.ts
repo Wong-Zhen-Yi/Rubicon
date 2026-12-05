@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { startServer } from '../src/main.ts';
+import { openDb } from '../src/db.ts';
 import { deviceName, formatCode, normalize, Pairing } from '../src/pairing.ts';
 import { qrEncode, qrRows } from '../src/qr.ts';
 
@@ -31,32 +32,41 @@ test('QR codes have finder patterns, timing lines and the dark module', () => {
   assert.equal(rows[n - 8][8], '1');
 });
 
-test('pairing codes can be reused until five minutes after creation', (t) => {
+test('pairing codes are permanent, persist across restarts, and can be replaced', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rubicon-pairing-db-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  const p = new Pairing();
-  const a = p.create();
+
+  const dbFile = path.join(dir, 'library.db');
+  const db1 = openDb(dbFile);
+  const p1 = new Pairing(db1);
+  const a = p1.current();
   assert.match(a.code, /^[2-9A-HJKMNP-TV-Z]{8}$/);
-  assert.equal(p.redeem(formatCode(a.code).toLowerCase(), undefined), 'A device');
-  assert.ok(p.find(a.code)!.pairedAt);
+  assert.equal(p1.current().code, a.code, 'calling current() reuses the permanent code');
+  assert.equal(p1.redeem(formatCode(a.code).toLowerCase(), undefined), 'A device');
+  assert.ok(p1.find(a.code)!.pairedAt);
 
-  t.mock.timers.tick(5 * 60_000 - 1);
-  assert.equal(p.redeem(a.code, 'Firefox on Linux'), 'Firefox on Linux');
-  t.mock.timers.tick(1);
-  assert.throws(() => p.redeem(a.code, undefined), /expired/);
-});
+  // Even a year later and after a server restart, the same permanent link still works.
+  t.mock.timers.tick(365 * 24 * 60 * 60_000);
+  db1.close();
 
-test('at most ten active codes are kept', () => {
-  const p = new Pairing();
-  const first = p.create().code;
-  p.redeem(first, undefined);
-  const newer = Array.from({ length: 10 }, () => p.create().code);
-  assert.equal(p.find(first), null);
-  assert.ok(p.find(newer[9]));
+  const db2 = openDb(dbFile);
+  const p2 = new Pairing(db2);
+  assert.equal(p2.current().code, a.code);
+  assert.equal(p2.redeem(a.code, 'Firefox on Linux'), 'Firefox on Linux');
+
+  // Rotating replaces the permanent code and stops the old one from working.
+  const b = p2.rotate();
+  assert.notEqual(b.code, a.code);
+  assert.equal(p2.find(a.code), null);
+  assert.throws(() => p2.redeem(a.code, undefined), /invalid/);
+  assert.equal(p2.redeem(b.code, undefined), 'A device');
+  db2.close();
 });
 
 test('wrong codes are rate limited', () => {
   const p = new Pairing();
-  for (let i = 0; i < 30; i++) assert.throws(() => p.redeem('WRONGCODE', undefined), /expired/);
+  for (let i = 0; i < 30; i++) assert.throws(() => p.redeem('WRONGCODE', undefined), /invalid/);
   const good = p.create();
   assert.throws(() => p.redeem(good.code, undefined), /Too many/);
 });

@@ -3,7 +3,7 @@
 ## Mobile web
 
 - At 760 CSS pixels and below, keep Home, Search, Libraries, and More visible without sideways scrolling. Libraries lists the configured libraries. More opens Settings and offers device pairing on the server computer. Mark the current destination and keep the navigation clear of display cutouts.
-- Keep play/pause, both skip controls, and fullscreen in a single row at 320 CSS pixels. Show Next episode when available. Put audio, subtitles, quality, and mute in Playback options on compact layouts. Give the main player controls and scrubber at least 44 CSS pixels of touch area. Position subtitles, menus, and Up Next above the playback controls.
+- Keep previous video (`<<`), back 10 seconds, play/pause, forward 10 seconds, next video (`>>`), and fullscreen in a single row at 320 CSS pixels. Put Playback options in the top bar on compact layouts with autoplay, audio, subtitles, quality, and mute. Give the main player controls and scrubber at least 44 CSS pixels of touch area. Position subtitles, menus, and Up Next above the playback controls.
 - Keep Play or Resume close to the title on Home and detail pages. Use compact artwork alongside the title. On a series page, tapping the episode thumbnail or title plays or resumes that episode. The episode options disclose the details link and watched action.
 
 ## Electron launch

@@ -77,8 +77,14 @@ const ICONS = {
   check: 'M5 12l5 5L20 7',
   folder: 'M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
   up: 'M12 19V5M5 12l7-7 7 7',
+  prev: 'M11 7 4 12l7 5zM20 7l-7 5 7 5z',
+  next: 'M13 7l7 5-7 5zM4 7l7 5-7 5z',
   rew: 'M11 7 4 12l7 5zM20 7l-7 5 7 5z',
   fwd: 'M13 7l7 5-7 5zM4 7l7 5-7 5z',
+  rew10: 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5',
+  fwd10: 'M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5',
+  autoplayOn: 'M7 6h10a6 6 0 0 1 0 12H7a6 6 0 0 1 0-12z',
+  autoplayOff: 'M7 6h10a6 6 0 0 1 0 12H7a6 6 0 0 1 0-12z',
   vol: 'M4 9h4l5-4v14l-5-4H4zM16 8a5 5 0 0 1 0 8',
   mute: 'M4 9h4l5-4v14l-5-4H4zM17 9l5 6M22 9l-5 6',
   cc: 'M3 5h18v14H3zM10 10.5a2 2 0 1 0 0 3M16 10.5a2 2 0 1 0 0 3',
@@ -86,7 +92,6 @@ const ICONS = {
   quality: 'M4 6h16M4 12h16M4 18h16M8 4v4M16 10v4M11 16v4',
   full: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
   exitfull: 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5',
-  next: 'M5 4l10 8-10 8zM19 4v16',
   plus: 'M12 5v14M5 12h14',
   refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7',
   shuffle: 'M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5',
@@ -113,6 +118,26 @@ export function icon(name) {
   p.setAttribute('d', ICONS[name] ?? '');
   if (name === 'play') p.setAttribute('fill', 'currentColor');
   svg.append(p);
+  if (name === 'rew10' || name === 'fwd10') {
+    const label = document.createElementNS(ns, 'text');
+    label.setAttribute('x', '12');
+    label.setAttribute('y', '15.2');
+    label.setAttribute('text-anchor', 'middle');
+    label.setAttribute('font-size', '8.2');
+    label.setAttribute('font-weight', '700');
+    label.setAttribute('fill', 'currentColor');
+    label.setAttribute('stroke', 'none');
+    label.textContent = '10';
+    svg.append(label);
+  } else if (name === 'autoplayOn' || name === 'autoplayOff') {
+    const knob = document.createElementNS(ns, 'circle');
+    knob.setAttribute('cx', name === 'autoplayOn' ? '16.5' : '7.5');
+    knob.setAttribute('cy', '12');
+    knob.setAttribute('r', '3.2');
+    knob.setAttribute('fill', 'currentColor');
+    knob.setAttribute('stroke', 'none');
+    svg.append(knob);
+  }
   return svg;
 }
 

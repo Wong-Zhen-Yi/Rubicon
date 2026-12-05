@@ -57,8 +57,8 @@ export function registerRoutes(r: Router, d: Deps) {
     if (!ctx.local) throw new HttpError(403, 'New devices can only be paired from the computer running Rubicon.');
   }
 
-  /** Starts pairing. The page showing the code polls GET for status. */
-  r.post('/api/pair', (ctx) => {
+  /** Returns the permanent pairing link and QR code, or replaces it when `{ reset: true }` is sent. */
+  r.post('/api/pair', async (ctx) => {
     requireLocal(ctx);
     const origins = pairingOrigins(ctx);
     if (!origins.length) {
@@ -70,7 +70,8 @@ export function registerRoutes(r: Router, d: Deps) {
       throw new HttpError(409, 'Rubicon couldn’t find a network address for pairing. '
         + 'Connect this computer to a network the other device can reach, then try again.');
     }
-    return pairingOut(origins, 'svg');
+    const body = await ctx.body();
+    return pairingOut(origins, 'svg', !!body.reset);
   });
   r.get('/api/pair/:code', (ctx) => {
     requireLocal(ctx);
@@ -113,18 +114,24 @@ export function registerRoutes(r: Router, d: Deps) {
   });
 
   // The Windows tray app authenticates with a per-run control token (checked in server.ts).
-  r.post('/api/control/pair', (ctx) => pairingOut(pairingOrigins(ctx), 'rows'));
+  r.post('/api/control/pair', async (ctx) => {
+    const body = await ctx.body();
+    return pairingOut(pairingOrigins(ctx), 'rows', !!body.reset);
+  });
   r.get('/api/control/pair/:code', (ctx) => pairingStatus(pairing.find(ctx.params.code)));
   r.delete('/api/control/pair/:code', (ctx) => {
     pairing.cancel(ctx.params.code);
     return { ok: true };
   });
 
-  function pairingOut(origins: { origin: string; label: string }[], format: 'svg' | 'rows') {
-    const entry = pairing.create();
+  function pairingOut(origins: { origin: string; label: string }[], format: 'svg' | 'rows', reset = false) {
+    const entry = reset ? pairing.rotate() : pairing.current();
     return {
       code: formatCode(entry.code),
-      expiresIn: Math.round((entry.expiresAt - Date.now()) / 1000),
+      permanent: true,
+      expiresIn: null,
+      pairedAt: entry.pairedAt,
+      device: entry.device,
       links: origins.map(({ origin, label }) => {
         const url = `${origin}/#/pair/${entry.code}`;
         return format === 'svg' ? { label, url, svg: qrSvg(url) } : { label, url, rows: qrRows(url) };
@@ -133,10 +140,9 @@ export function registerRoutes(r: Router, d: Deps) {
   }
 
   function pairingStatus(entry: PairingCode | null) {
-    const now = Date.now();
-    if (!entry || entry.expiresAt <= now) return { status: 'expired' };
-    if (entry.pairedAt !== null) return { status: 'paired', device: entry.device };
-    return { status: 'waiting', expiresIn: Math.round((entry.expiresAt - now) / 1000) };
+    if (!entry) return { status: 'expired' };
+    if (entry.pairedAt !== null) return { status: 'paired', device: entry.device, pairedAt: entry.pairedAt };
+    return { status: 'waiting' };
   }
 
   /** Prefer Tailscale for pairing, followed by the current address and the other network addresses. */

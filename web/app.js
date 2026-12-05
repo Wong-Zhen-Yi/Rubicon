@@ -387,7 +387,7 @@ function pairingCodeIn(path) {
 }
 
 async function finishPairing(me) {
-  if (!touchDevice.matches) {
+  if (!touchDevice.matches || store.get('mobileSplashSeen', false)) {
     await start(me);
     toast('This browser is paired');
     return;
@@ -401,7 +401,7 @@ async function finishPairing(me) {
   fill(app, h('div.auth', h('div.auth-card',
     h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }),
     title,
-    h('p', 'Open Rubicon at this address in the same browser next time.'),
+    h('p', 'Open Rubicon at this address or reuse your permanent pairing link in this browser next time.'),
     h('button.btn.primary.large', { type: 'button', onclick: () => start(me) }, 'Open library'),
     homeShortcutHelp({ atHome: true }),
   )));
@@ -558,7 +558,7 @@ function watchHref(it) {
 
 let shelfSeq = 0;
 /** A horizontal row of cards with Previous and Next buttons. The row itself stays natively scrollable. */
-function shelf(title, link, cards, frames = false) {
+function shelf(title, link, cards, frames = false, cleanups = null) {
   const headingId = `shelf-${++shelfSeq}`;
   const track = h('div.row', { class: frames ? 'frames' : undefined, role: 'list', 'aria-labelledby': headingId });
   // Wrap rather than set role on the card itself, which would hide that it is a link.
@@ -596,7 +596,12 @@ function shelf(title, link, cards, frames = false) {
   }
   const schedule = () => (frame ||= requestAnimationFrame(sync));
   track.addEventListener('scroll', schedule, { passive: true });
-  new ResizeObserver(schedule).observe(track);
+  const observer = new ResizeObserver(schedule);
+  observer.observe(track);
+  cleanups?.push(() => {
+    observer.disconnect();
+    cancelAnimationFrame(frame);
+  });
 
   return h('section.shelf',
     h('div.shelf-head',
@@ -662,18 +667,19 @@ async function homeView() {
   if (featured) el.append(spotlight(...featured));
 
   // The featured item is already on screen in the spotlight, so leave it out of its shelf.
+  const cleanups = [];
   const rest = (list) => list.filter((x) => x !== featured?.[0]);
-  if (rest(data.continueWatching).length) el.append(shelf('Continue watching', null, rest(data.continueWatching).map((x) => frameCard(x)), true));
-  if (rest(data.nextUp).length) el.append(shelf('Next up', null, rest(data.nextUp).map((x) => frameCard(x)), true));
+  if (rest(data.continueWatching).length) el.append(shelf('Continue watching', null, rest(data.continueWatching).map((x) => frameCard(x)), true, cleanups));
+  if (rest(data.nextUp).length) el.append(shelf('Next up', null, rest(data.nextUp).map((x) => frameCard(x)), true, cleanups));
   for (const r of data.recent) {
     const cards = r.items ? r.items.map((item) => movieCard(item)) : r.series.map((series) => seriesCard(series));
     if (!cards.length) continue;
-    el.append(shelf(`Recently added to ${r.library.name}`, `#/library/${r.library.id}?sort=added`, cards));
+    el.append(shelf(`Recently added to ${r.library.name}`, `#/library/${r.library.id}?sort=added`, cards, false, cleanups));
   }
   if (!featured && !el.querySelector('.shelf')) {
     el.append(emptyState('Your libraries are empty', 'Scanning may still be running. Check Settings → Libraries for progress.', h('a.btn', { href: '#/settings/libraries' }, 'Open libraries')));
   }
-  return { el };
+  return { el, cleanup: () => cleanups.forEach((fn) => fn()) };
 }
 
 // ---------- Library ----------
@@ -827,6 +833,8 @@ async function libraryView({ params, query }) {
   let sorted = sortEntries(entries, spec, dir, seed);
 
   const grid = h('div.grid');
+  const noMatches = emptyState('No matches', 'Clear the filter to see the whole library.');
+  noMatches.hidden = true;
   const count = h('div.sub');
   const noun = (n) => (isMovies ? (n === 1 ? 'movie' : 'movies') : n === 1 ? 'show' : 'shows');
   const filter = h('input', { type: 'search', placeholder: `Filter ${lib.name}`, 'aria-label': `Filter ${lib.name}` });
@@ -834,6 +842,8 @@ async function libraryView({ params, query }) {
     const q = filter.value.trim().toLowerCase();
     const shown = q ? sorted.filter((e) => e.title.includes(q)) : sorted;
     reorder(grid, shown.map((e) => e.node));
+    noMatches.hidden = !entries.length || shown.length > 0;
+    grid.hidden = entries.length > 0 && shown.length === 0;
     for (const [img, load] of failedImages) {
       if (!grid.contains(img)) continue;
       failedImages.delete(img);
@@ -842,7 +852,11 @@ async function libraryView({ params, query }) {
     count.textContent = `${shown.length} ${noun(shown.length)}`;
     return shown.length;
   };
-  filter.addEventListener('input', draw);
+  let filterFrame = 0;
+  filter.addEventListener('input', () => {
+    cancelAnimationFrame(filterFrame);
+    filterFrame = requestAnimationFrame(draw);
+  });
 
   const sortBy = h('select', { 'aria-label': 'Sort by' }, sorts.map((s) => h('option', { value: s.key, selected: s === spec }, s.label)));
   const order = h('select', { 'aria-label': 'Order' });
@@ -895,11 +909,12 @@ async function libraryView({ params, query }) {
       h('div.toolbar', h('label.search-field.compact', icon('search'), filter), sortBy, order, reshuffle),
     ),
     entries.length
-      ? grid
+      ? [grid, noMatches]
       : emptyState('This library is empty', lib.lastScanAt ? 'No videos were found in its folders.' : 'The first scan has not finished yet.', h('a.btn', { href: '#/settings/libraries' }, 'Check library folders')),
   );
   return { el, cleanup() {
     active = false;
+    cancelAnimationFrame(filterFrame);
     artworkObserver.disconnect();
     for (const img of loadingImages) img.removeAttribute('src');
     loadingImages.clear();
@@ -1083,7 +1098,12 @@ async function itemView({ params }) {
             it.watched ? h('span', 'Watched') : null,
           ),
           actions,
-          isEp && it.next ? h('a.muted.small', { href: `#/item/${it.next.id}` }, `Next: ${episodeCode(it.next)} ${it.next.title}`) : null,
+          isEp && (it.previous || it.next)
+            ? h('div.ep-nav.muted.small',
+                it.previous ? h('a', { href: `#/item/${it.previous.id}` }, `Previous: ${episodeCode(it.previous)} ${it.previous.title}`) : null,
+                it.next ? h('a', { href: `#/item/${it.next.id}` }, `Next: ${episodeCode(it.next)} ${it.next.title}`) : null,
+              )
+            : null,
         ),
       ),
     ),

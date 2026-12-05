@@ -132,6 +132,11 @@ test('a rescan keeps items on an unplugged drive and drops files deleted from re
   assert.equal(status.errors.length, 1); // DriveB could not be opened
   const titles = catalog.browseLibrary(user, lib.id)!.items!.map((i) => i.title).sort();
   assert.deepEqual(titles, ['Test Movie', 'Third Movie']);
+  const movies = catalog.browseLibrary(user, lib.id)!.items!;
+  assert.equal(catalog.getItemDetail(user, movies[0].id)!.previous, null);
+  assert.equal(catalog.getItemDetail(user, movies[0].id)!.next?.id, movies[1].id);
+  assert.equal(catalog.getItemDetail(user, movies[1].id)!.previous?.id, movies[0].id);
+  assert.equal(catalog.getItemDetail(user, movies[1].id)!.next, null);
   assert.ok(catalog.getLibrary(lib.id)!.lastScanAt);
 });
 

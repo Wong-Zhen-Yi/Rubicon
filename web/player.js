@@ -103,7 +103,9 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   let lastReport = 0;
   let wanted = Math.max(0, Number(query.get('t')) || 0);
   let pendingSeek = null;
+  let seekTimer = 0;
   let stallTimer = 0;
+  let autoplay = store.get('autoplay', true);
 
   // ---------- DOM ----------
   const video = h('video', { playsInline: true, preload: 'auto' });
@@ -115,12 +117,24 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   const center = h('div.p-center', spinner, flashEl);
   const errorBox = h('div.player-error', { hidden: true, 'aria-live': 'polite' });
 
+  const menuBtns = {
+    options: h('button.icon-btn.p-options', { type: 'button', 'aria-label': 'Playback options', onclick: () => openMenu('options') }, icon('gear')),
+    audio: audioTracks.length > 1 ? h('button.icon-btn', { type: 'button', 'aria-label': 'Audio track', onclick: () => openMenu('audio') }, icon('audio')) : null,
+    subs: subTracks.length ? h('button.icon-btn', { type: 'button', 'aria-label': 'Subtitles', onclick: () => openMenu('subs') }, icon('cc')) : null,
+    quality: h('button.icon-btn', { type: 'button', 'aria-label': 'Quality', onclick: () => openMenu('quality') }, icon('quality')),
+  };
+  for (const b of Object.values(menuBtns)) {
+    b?.setAttribute('aria-haspopup', 'menu');
+    b?.setAttribute('aria-expanded', 'false');
+  }
+
   const title = it.kind === 'episode'
     ? h('div.t', h('div.series', [it.seriesTitle, episodeCode(it)].filter(Boolean).join('  ')), h('div.name', it.title))
     : h('div.t', h('div.name', it.title));
   const top = h('div.p-top',
     h('button.icon-btn', { type: 'button', 'aria-label': 'Back', onclick: leave }, icon('back')),
     title,
+    menuBtns.options,
   );
 
   const fillBar = h('div.fill');
@@ -132,40 +146,54 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   const timeLabel = h('span.time', '0:00 / ' + clock(duration));
   const modeLabel = h('span.p-mode');
   const playBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Play', onclick: togglePlay }, icon('play'));
+  const prevBtn = h('button.icon-btn', {
+    type: 'button',
+    'aria-label': it.previous ? `Previous video: ${it.previous.title}` : 'Previous video',
+    title: it.previous ? `Previous: ${it.previous.title}` : 'No previous video',
+    disabled: !it.previous,
+    onclick: () => playItem(it.previous),
+  }, icon('prev'));
+  const rewBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Back 10 seconds', title: 'Back 10 seconds', onclick: () => skipBy(-10) }, icon('rew10'));
+  const fwdBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Forward 10 seconds', title: 'Forward 10 seconds', onclick: () => skipBy(10) }, icon('fwd10'));
+  const nextBtn = h('button.icon-btn', {
+    type: 'button',
+    'aria-label': it.next ? `Next video: ${it.next.title}` : 'Next video',
+    title: it.next ? `Next: ${it.next.title}` : 'No next video',
+    disabled: !it.next,
+    onclick: () => playItem(it.next),
+  }, icon('next'));
   const muteBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Mute', onclick: () => { video.muted = !video.muted; } }, icon(video.muted ? 'mute' : 'vol'));
   const vol = h('input.p-vol', { type: 'range', min: 0, max: 1, step: 0.05, value: video.volume, 'aria-label': 'Volume' });
   vol.addEventListener('input', () => {
     video.volume = Number(vol.value);
     video.muted = video.volume === 0;
   });
-  const fsBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Full screen', onclick: toggleFullscreen }, icon('full'));
-  const menuBtns = {
-    options: h('button.icon-btn.p-options', { type: 'button', 'aria-label': 'Playback options', onclick: () => openMenu('options') }, icon('gear')),
-    audio: audioTracks.length > 1 ? h('button.icon-btn', { type: 'button', 'aria-label': 'Audio track', onclick: () => openMenu('audio') }, icon('audio')) : null,
-    subs: subTracks.length ? h('button.icon-btn', { type: 'button', 'aria-label': 'Subtitles', onclick: () => openMenu('subs') }, icon('cc')) : null,
-    quality: h('button.icon-btn', { type: 'button', 'aria-label': 'Quality', onclick: () => openMenu('quality') }, icon('quality')),
-  };
-  for (const b of Object.values(menuBtns)) {
-    b?.setAttribute('aria-haspopup', 'menu');
-    b?.setAttribute('aria-expanded', 'false');
+  const autoplayBtn = h('button.icon-btn.p-autoplay', { type: 'button', onclick: toggleAutoplay });
+  function syncAutoplayBtn() {
+    fill(autoplayBtn, icon(autoplay ? 'autoplayOn' : 'autoplayOff'));
+    autoplayBtn.setAttribute('aria-pressed', String(autoplay));
+    autoplayBtn.setAttribute('aria-label', autoplay ? 'Autoplay on' : 'Autoplay off');
+    autoplayBtn.title = autoplay ? 'Autoplay: On' : 'Autoplay: Off';
+    autoplayBtn.classList.toggle('active', autoplay);
   }
-  for (const b of [muteBtn, menuBtns.audio, menuBtns.subs, menuBtns.quality]) b?.classList.add('p-desktop');
-  const nextBtn = it.next
-    ? h('button.icon-btn', { type: 'button', 'aria-label': `Next episode: ${it.next.title}`, title: 'Next episode', onclick: () => playNext() }, icon('next'))
-    : null;
+  syncAutoplayBtn();
+  const fsBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Full screen', onclick: toggleFullscreen }, icon('full'));
+  for (const b of [muteBtn, autoplayBtn, menuBtns.audio, menuBtns.subs, menuBtns.quality]) b?.classList.add('p-desktop');
 
   const bottom = h('div.p-bottom',
     seek,
     h('div.p-controls',
+      prevBtn,
+      rewBtn,
       playBtn,
-      h('button.icon-btn', { type: 'button', 'aria-label': 'Back 10 seconds', onclick: () => seekTo(position() - 10) }, icon('rew')),
-      h('button.icon-btn', { type: 'button', 'aria-label': 'Forward 30 seconds', onclick: () => seekTo(position() + 30) }, icon('fwd')),
+      fwdBtn,
       nextBtn,
       muteBtn, vol,
       timeLabel,
       h('span.spacer'),
       modeLabel,
-      menuBtns.audio, menuBtns.subs, menuBtns.quality, menuBtns.options,
+      autoplayBtn,
+      menuBtns.audio, menuBtns.subs, menuBtns.quality,
       fsBtn,
     ),
   );
@@ -316,22 +344,66 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     }, ms);
   }
 
-  function seekTo(t) {
+  function clearSeekTimer() {
+    clearTimeout(seekTimer);
+    seekTimer = 0;
+  }
+
+  function flash(content) {
+    fill(flashEl, content);
+    flashEl.classList.remove('show');
+    void flashEl.offsetWidth;
+    flashEl.classList.add('show');
+  }
+
+  function toggleAutoplay() {
+    autoplay = !autoplay;
+    store.set('autoplay', autoplay);
+    syncAutoplayBtn();
+    if (!autoplay && upNextTimer) {
+      clearInterval(upNextTimer);
+      upNextTimer = 0;
+      fill(upNextHost);
+    }
+  }
+
+  function seekTo(t, { immediate = true } = {}) {
+    clearSeekTimer();
     t = Math.max(0, Math.min(t, duration || Infinity));
     if (!plan) return;
     if (plan.mode === 'direct') {
+      pendingSeek = null;
       video.currentTime = t;
+      syncUi(true);
       return;
     }
     // Inside what has already arrived: seek locally instead of restarting the conversion.
     const rel = t - offset;
     for (let i = 0; i < video.buffered.length; i++) {
       if (rel >= video.buffered.start(i) && rel <= video.buffered.end(i) - 1) {
+        pendingSeek = null;
         video.currentTime = rel;
+        syncUi(true);
         return;
       }
     }
-    load(t);
+    pendingSeek = t;
+    syncUi(true);
+    if (immediate) {
+      load(t);
+    } else {
+      seekTimer = setTimeout(() => {
+        seekTimer = 0;
+        if (!destroyed && pendingSeek !== null) load(pendingSeek);
+      }, 180);
+    }
+  }
+
+  function skipBy(delta) {
+    if (!plan) return;
+    flash(h('span.p-flash-text', `${delta > 0 ? '+' : ''}${delta}s`));
+    seekTo(position() + delta, { immediate: false });
+    kickIdle();
   }
 
   function togglePlay() {
@@ -403,12 +475,15 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     clearStall();
     fill(playBtn, icon('pause'));
     playBtn.setAttribute('aria-label', 'Pause');
+    startRaf();
     kickIdle();
   });
   video.addEventListener('pause', () => {
+    stopRaf();
     fill(playBtn, icon('play'));
     playBtn.setAttribute('aria-label', 'Play');
     showControls();
+    syncUi(true);
     report();
   });
   function onOffline() {
@@ -428,15 +503,21 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   video.addEventListener('seeked', () => {
     if (planning || !errorBox.hidden) return;
     pendingSeek = null;
+    syncUi(true);
     report();
   });
+  video.addEventListener('timeupdate', () => syncUi(false));
+  video.addEventListener('progress', () => syncUi(false));
   video.addEventListener('volumechange', () => {
     fill(muteBtn, icon(video.muted ? 'mute' : 'vol'));
     vol.value = video.muted ? 0 : video.volume;
     store.set('volume', video.volume);
     store.set('muted', video.muted);
   });
-  video.addEventListener('loadedmetadata', clearStall);
+  video.addEventListener('loadedmetadata', () => {
+    clearStall();
+    syncUi(true);
+  });
   video.addEventListener('error', () => {
     if (destroyed || planning || !errorBox.hidden || !video.getAttribute('src')) return;
     void recover({ kind: 'video-error' });
@@ -535,6 +616,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
 
   video.addEventListener('ended', () => {
     if (destroyed || planning || !errorBox.hidden) return;
+    stopRaf();
     const at = position();
     if (!navigator.onLine && duration && at < duration - 5) return connectionLost(at);
     // A converted stream that ends early means ffmpeg stopped; pick up where it left off.
@@ -543,33 +625,68 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       return load(at);
     }
     report(duration || at, true);
-    if (it.next) showUpNext();
+    if (it.next && autoplay) showUpNext();
     else showControls();
   });
 
   // ---------- Time, seek bar, progress ----------
   let raf = 0;
-  const tick = () => {
+  let lastSec = -1;
+  let lastPct = '';
+  let lastBufLeft = '';
+  let lastBufWidth = '';
+  function syncUi(force = false) {
     const t = position();
-    const pct = duration ? Math.min(100, (t / duration) * 100) : 0;
-    if (!seek.classList.contains('dragging')) {
-      fillBar.style.width = pct + '%';
-      knob.style.left = pct + '%';
-    }
-    timeLabel.textContent = `${clock(t)} / ${clock(duration)}`;
-    seek.setAttribute('aria-valuenow', String(Math.floor(t)));
-    seek.setAttribute('aria-valuetext', `${clock(t)} of ${clock(duration)}`);
-    let end = 0;
-    for (let i = 0; i < video.buffered.length; i++) end = Math.max(end, video.buffered.end(i));
-    const bufAbs = plan?.mode === 'transcode' ? offset + end : end;
-    const startPct = plan?.mode === 'transcode' && duration ? (offset / duration) * 100 : 0;
-    buf.style.left = startPct + '%';
-    buf.style.width = duration ? Math.max(0, (bufAbs / duration) * 100 - startPct) + '%' : '0';
     drawSubs(t);
+    if (force || !root.classList.contains('idle')) {
+      const pct = duration ? Math.min(100, (t / duration) * 100) : 0;
+      const pctStr = pct.toFixed(2) + '%';
+      if (!seek.classList.contains('dragging') && (force || pctStr !== lastPct)) {
+        lastPct = pctStr;
+        fillBar.style.width = pctStr;
+        knob.style.left = pctStr;
+      }
+      const sec = Math.floor(t);
+      if (force || sec !== lastSec) {
+        lastSec = sec;
+        const formatted = clock(t);
+        const total = clock(duration);
+        timeLabel.textContent = `${formatted} / ${total}`;
+        seek.setAttribute('aria-valuenow', String(sec));
+        seek.setAttribute('aria-valuetext', `${formatted} of ${total}`);
+      }
+      let end = 0;
+      for (let i = 0; i < video.buffered.length; i++) end = Math.max(end, video.buffered.end(i));
+      const bufAbs = plan?.mode === 'transcode' ? offset + end : end;
+      const startPct = plan?.mode === 'transcode' && duration ? (offset / duration) * 100 : 0;
+      const bufLeftStr = startPct.toFixed(2) + '%';
+      const bufWidthStr = duration ? Math.max(0, (bufAbs / duration) * 100 - startPct).toFixed(2) + '%' : '0%';
+      if (force || bufLeftStr !== lastBufLeft) {
+        lastBufLeft = bufLeftStr;
+        buf.style.left = bufLeftStr;
+      }
+      if (force || bufWidthStr !== lastBufWidth) {
+        lastBufWidth = bufWidthStr;
+        buf.style.width = bufWidthStr;
+      }
+    }
     if (!video.paused && Date.now() - lastReport > 10000) report();
-    raf = requestAnimationFrame(tick);
-  };
-  raf = requestAnimationFrame(tick);
+  }
+  function tick() {
+    raf = 0;
+    if (destroyed) return;
+    syncUi(false);
+    if (!video.paused) raf = requestAnimationFrame(tick);
+  }
+  function startRaf() {
+    if (!raf && !destroyed) raf = requestAnimationFrame(tick);
+  }
+  function stopRaf() {
+    if (raf) {
+      cancelAnimationFrame(raf);
+      raf = 0;
+    }
+  }
 
   function report(at = position(), final = false) {
     if (!plan || (!final && at < 10 && !it.position)) return;
@@ -579,35 +696,53 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
 
   const ratioAt = (e) => {
     const r = seek.getBoundingClientRect();
-    return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+    return r.width > 0 ? Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) : 0;
   };
   seek.addEventListener('pointermove', (e) => {
+    const dragging = seek.classList.contains('dragging');
+    if (!dragging && e.pointerType !== 'mouse') return;
+    const ratio = ratioAt(e);
+    const pctStr = (ratio * 100).toFixed(2) + '%';
     hoverTime.hidden = false;
-    hoverTime.style.left = ratioAt(e) * 100 + '%';
-    hoverTime.textContent = clock(ratioAt(e) * duration);
-    if (seek.classList.contains('dragging')) {
-      fillBar.style.width = knob.style.left = ratioAt(e) * 100 + '%';
+    hoverTime.style.left = pctStr;
+    hoverTime.textContent = clock(ratio * duration);
+    if (dragging) {
+      lastPct = pctStr;
+      fillBar.style.width = knob.style.left = pctStr;
     }
   });
   seek.addEventListener('pointerleave', () => (hoverTime.hidden = true));
   seek.addEventListener('pointerdown', (e) => {
     seek.setPointerCapture(e.pointerId);
     seek.classList.add('dragging');
-    fillBar.style.width = knob.style.left = ratioAt(e) * 100 + '%';
+    const ratio = ratioAt(e);
+    const pctStr = (ratio * 100).toFixed(2) + '%';
+    lastPct = pctStr;
+    fillBar.style.width = knob.style.left = pctStr;
+    hoverTime.hidden = false;
+    hoverTime.style.left = pctStr;
+    hoverTime.textContent = clock(ratio * duration);
   });
   seek.addEventListener('pointerup', (e) => {
     if (!seek.classList.contains('dragging')) return;
     seek.classList.remove('dragging');
-    seekTo(ratioAt(e) * duration);
+    if (e.pointerType !== 'mouse') hoverTime.hidden = true;
+    seekTo(ratioAt(e) * duration, { immediate: true });
+  });
+  seek.addEventListener('pointercancel', () => {
+    if (!seek.classList.contains('dragging')) return;
+    seek.classList.remove('dragging');
+    hoverTime.hidden = true;
+    syncUi(true);
   });
   seek.addEventListener('keydown', (e) => {
     const step = { ArrowLeft: -10, ArrowRight: 10, PageDown: -60, PageUp: 60 }[e.key];
     if (step) {
       e.preventDefault();
       e.stopPropagation();
-      seekTo(position() + step);
-    } else if (e.key === 'Home') seekTo(0);
-    else if (e.key === 'End') seekTo(duration - 5);
+      skipBy(step);
+    } else if (e.key === 'Home') seekTo(0, { immediate: true });
+    else if (e.key === 'End') seekTo(duration - 5, { immediate: true });
   });
 
   // ---------- Subtitles ----------
@@ -666,7 +801,21 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     if (kind === 'options') {
       heading = 'Playback options';
       const entry = (label, onclick) => h('button', { type: 'button', role: 'menuitem', onclick }, label);
+      const autoTick = h('span.tick', autoplay ? icon('check') : '');
+      const autoSub = h('small', autoplay ? 'On' : 'Off');
+      const autoItem = h('button', {
+        type: 'button',
+        role: 'menuitemcheckbox',
+        'aria-checked': String(autoplay),
+        onclick: () => {
+          toggleAutoplay();
+          autoItem.setAttribute('aria-checked', String(autoplay));
+          fill(autoTick, autoplay ? icon('check') : '');
+          autoSub.textContent = autoplay ? 'On' : 'Off';
+        },
+      }, autoTick, h('span', 'Autoplay', autoSub));
       items = [
+        autoItem,
         menuBtns.audio ? entry('Audio track', () => openMenu('audio')) : null,
         menuBtns.subs ? entry('Subtitles', () => openMenu('subs')) : null,
         entry('Quality', () => openMenu('quality')),
@@ -736,7 +885,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   }
 
   // ---------- Up next ----------
-  let upNextTimer;
+  let upNextTimer = 0;
   function showUpNext() {
     const n = it.next;
     let left = 10;
@@ -748,8 +897,8 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
         h('div.muted.small', 'Up next'),
         h('div', { style: { fontWeight: 600 } }, [episodeCode(n), n.title].filter(Boolean).join('  ')),
         h('div.actions',
-          h('button.btn.primary', { type: 'button', onclick: playNext }, icon('play'), 'Play now'),
-          h('button.btn', { type: 'button', onclick: () => { clearInterval(upNextTimer); fill(upNextHost, ); } }, 'Cancel'),
+          h('button.btn.primary', { type: 'button', onclick: () => playItem(it.next) }, icon('play'), 'Play now'),
+          h('button.btn', { type: 'button', onclick: () => { clearInterval(upNextTimer); upNextTimer = 0; fill(upNextHost, ); } }, 'Cancel'),
         ),
         h('div.muted.small', count),
       ),
@@ -758,22 +907,27 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     showControls();
     upNextTimer = setInterval(() => {
       left--;
-      if (left <= 0) playNext();
+      if (left <= 0) playItem(it.next);
       else draw();
     }, 1000);
   }
-  function playNext() {
+  function playItem(target) {
+    if (!target) return;
+    clearSeekTimer();
     clearInterval(upNextTimer);
+    upNextTimer = 0;
     report();
     // Replace this entry, so Back still returns to the page the viewer started from.
-    go(`/watch/${it.next.id}${it.next.position && !it.next.watched ? `?t=${Math.floor(it.next.position)}` : ''}`, { replace: true });
+    go(`/watch/${target.id}${target.position && !target.watched ? `?t=${Math.floor(target.position)}` : ''}`, { replace: true });
   }
 
   // ---------- Chrome: idle hiding, full screen, keys ----------
   let idleTimer;
   function showControls() {
+    const wasIdle = root.classList.contains('idle');
     root.classList.remove('idle');
     clearTimeout(idleTimer);
+    if (wasIdle) syncUi(true);
   }
   function kickIdle() {
     showControls();
@@ -792,18 +946,20 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   root.addEventListener('click', (e) => {
     const swallow = revealTap && e.detail > 0;
     revealTap = false;
-    if (!swallow) return;
-    e.preventDefault();
-    e.stopPropagation();
+    if (swallow) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    if (menuOpen && !menuHost.contains(e.target) && !Object.values(menuBtns).some((b) => b?.contains(e.target))) {
+      closeMenu(false);
+    }
   }, true);
   video.addEventListener('click', () => {
     if (menuOpen) return closeMenu();
     if (!plan) return;
     // Brief icon in the middle confirms the click, like a remote's on-screen feedback.
-    fill(flashEl, icon(video.paused ? 'play' : 'pause'));
-    flashEl.classList.remove('show');
-    void flashEl.offsetWidth;
-    flashEl.classList.add('show');
+    flash(icon(video.paused ? 'play' : 'pause'));
     togglePlay();
   });
   video.addEventListener('dblclick', toggleFullscreen);
@@ -931,10 +1087,10 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       togglePlay();
     } else if (k === 'ArrowLeft' || k === 'j') {
       e.preventDefault();
-      seekTo(position() - 10);
+      skipBy(-10);
     } else if (k === 'ArrowRight' || k === 'l') {
       e.preventDefault();
-      seekTo(position() + (k === 'l' ? 30 : 10));
+      skipBy(10);
     } else if (k === 'ArrowUp' && !(e.target instanceof HTMLButtonElement)) {
       e.preventDefault();
       video.volume = Math.min(1, video.volume + 0.1);
@@ -944,7 +1100,8 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       video.volume = Math.max(0, video.volume - 0.1);
     } else if (k === 'f') toggleFullscreen();
     else if (k === 'm') video.muted = !video.muted;
-    else if (k === 'n' && it.next) playNext();
+    else if (k === 'n' && it.next) playItem(it.next);
+    else if (k === 'p' && it.previous) playItem(it.previous);
     else if (k === 'Escape') {
       if (menuOpen) closeMenu();
       else if (!fullscreenElement()) leave();
@@ -965,21 +1122,47 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     else go(it.kind === 'episode' && it.seriesId ? `/series/${it.seriesId}` : `/item/${it.id}`, { replace: true });
   }
 
+  // ---------- Media Session ----------
+  const msActions = ['play', 'pause', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack'];
+  if ('mediaSession' in navigator) {
+    try {
+      if (typeof MediaMetadata !== 'undefined') {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: it.title,
+          artist: it.seriesTitle ? [it.seriesTitle, episodeCode(it)].filter(Boolean).join(' ') : 'Rubicon',
+        });
+      }
+      navigator.mediaSession.setActionHandler('play', () => { if (video.paused) togglePlay(); });
+      navigator.mediaSession.setActionHandler('pause', () => { if (!video.paused) togglePlay(); });
+      navigator.mediaSession.setActionHandler('seekbackward', (d) => skipBy(-(d?.seekOffset || 10)));
+      navigator.mediaSession.setActionHandler('seekforward', (d) => skipBy(d?.seekOffset || 10));
+      navigator.mediaSession.setActionHandler('previoustrack', it.previous ? () => playItem(it.previous) : null);
+      navigator.mediaSession.setActionHandler('nexttrack', it.next ? () => playItem(it.next) : null);
+    } catch {}
+  }
+
   // ---------- Start ----------
   const preferredSub = store.get('subLang', null);
   const autoSub = preferredSub ? subTracks.find((s) => s.kind === 'text' && (s.language ?? 'und') === preferredSub && !s.forced) : null;
+  syncUi(true);
   load(wanted);
   if (autoSub) selectSubtitle(autoSub.key);
   kickIdle();
 
   const cleanup = () => {
     destroyed = true;
+    clearSeekTimer();
     clearStall();
     controlsSize.disconnect();
     report();
-    cancelAnimationFrame(raf);
+    stopRaf();
     clearTimeout(idleTimer);
     clearInterval(upNextTimer);
+    if ('mediaSession' in navigator) {
+      for (const action of msActions) {
+        try { navigator.mediaSession.setActionHandler(action, null); } catch {}
+      }
+    }
     document.removeEventListener('keydown', onKey);
     document.removeEventListener('fullscreenchange', onFs);
     document.removeEventListener('webkitfullscreenchange', onFs);

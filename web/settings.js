@@ -300,6 +300,14 @@ async function devicesTab() {
   // Kept in this browser, not on the server: each device chooses for itself.
   const thisDevice = () => h('section', { style: { display: 'grid', gap: '8px' } },
     h('h2', 'On this device'),
+    h('label.check',
+      h('input', {
+        type: 'checkbox',
+        checked: store.get('autoplay', true),
+        onchange: (e) => store.set('autoplay', e.target.checked),
+      }),
+      'Autoplay next video'),
+    h('p.muted.small', { style: { margin: 0 } }, 'Automatically play the next episode or video when the current one finishes.'),
     matchMedia('(hover: none) and (pointer: coarse)').matches ? homeShortcutHelp() : [
       h('label.check',
         h('input', {

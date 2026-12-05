@@ -127,11 +127,10 @@ namespace Rubicon
 
         object[] links;
         string[] rows;
-        string code;          // The code on screen while it can still be used; null otherwise.
+        string code;          // The active permanent code on screen; null while loading.
         string pairedDevice;
-        DateTime expiresAt;
+        long lastPairedAt;
         bool requesting;
-        int pollIn;
 
         public PairForm(string baseUrl, string token, Icon icon)
         {
@@ -170,7 +169,7 @@ namespace Rubicon
             title.Font = new Font("Segoe UI Semibold", 14f);
             title.Margin = Padding.Empty;
             var blurb = new Label();
-            blurb.Text = "Scan the QR code, or open the pairing link in a browser on another computer.";
+            blurb.Text = "Scan the QR code, or open this permanent pairing link in a browser on another device.";
             blurb.AutoSize = true;
             blurb.MaximumSize = new Size(620, 0);
             blurb.ForeColor = SystemColors.GrayText;
@@ -256,7 +255,7 @@ namespace Rubicon
             newCodeButton.MinimumSize = new Size(100, 32);
             newCodeButton.AutoSize = true;
             newCodeButton.Margin = new Padding(0, 0, 8, 0);
-            newCodeButton.Click += delegate { NewCode(); };
+            newCodeButton.Click += delegate { LoadCode(true); };
             buttons.Controls.Add(closeButton);
             buttons.Controls.Add(newCodeButton);
             CancelButton = closeButton;
@@ -269,8 +268,8 @@ namespace Rubicon
             root.SetColumnSpan(buttons, 2);
             Controls.Add(root);
 
-            timer.Interval = 1000;
-            timer.Tick += delegate { Tick(); };
+            timer.Interval = 2000;
+            timer.Tick += delegate { Poll(); };
             SetAddressVisible(false);
             ResumeLayout(true);
         }
@@ -278,7 +277,7 @@ namespace Rubicon
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            NewCode();
+            LoadCode(false);
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
@@ -287,15 +286,15 @@ namespace Rubicon
             base.OnFormClosed(e);
         }
 
-        void NewCode()
+        void LoadCode(bool reset)
         {
             if (requesting) return;
-            CancelCode();
             timer.Stop();
             requesting = true;
             newCodeButton.Enabled = false;
             ClearInvitation();
-            client.Send("POST", "/api/control/pair", null, delegate(object result)
+            object payload = reset ? new Dictionary<string, object> { { "reset", true } } : null;
+            client.Send("POST", "/api/control/pair", payload, delegate(object result)
             {
                 requesting = false;
                 newCodeButton.Enabled = true;
@@ -312,7 +311,9 @@ namespace Rubicon
                 }
                 code = (string)p["code"];
                 pairedDevice = null;
-                expiresAt = DateTime.UtcNow.AddSeconds(Convert.ToDouble(p["expiresIn"]));
+                object pairedAtObj;
+                lastPairedAt = p.TryGetValue("pairedAt", out pairedAtObj) && pairedAtObj != null
+                    ? Convert.ToInt64(pairedAtObj) : 0;
                 codeLabel.Text = code;
                 codeLabel.ForeColor = Gold;
                 newCodeButton.Text = "New code";
@@ -330,8 +331,9 @@ namespace Rubicon
                 addressBox.SelectedIndex = keep >= 0 && keep < links.Length ? keep : 0;
                 helpLink.Visible = true;
                 ShowLink();
-                pollIn = 2;
-                Tick();
+                SetStatus(reset
+                    ? "New permanent pairing link created. Waiting for your device…"
+                    : "Waiting for your device… This link does not expire.", SystemColors.GrayText);
                 timer.Start();
             }, delegate(string error)
             {
@@ -356,7 +358,7 @@ namespace Rubicon
 
         void CopyLink()
         {
-            if (code == null || DateTime.UtcNow >= expiresAt) return;
+            if (code == null) return;
             try
             {
                 Clipboard.SetText(invitationBox.Text);
@@ -370,21 +372,9 @@ namespace Rubicon
             }
         }
 
-        void Tick()
+        void Poll()
         {
             if (code == null) return;
-            int left = (int)Math.Ceiling((expiresAt - DateTime.UtcNow).TotalSeconds);
-            if (left <= 0)
-            {
-                code = null; // Expired on the server; nothing to cancel.
-                NewCode();   // Keep a usable code on screen while the window is open.
-                return;
-            }
-            string pairing = pairedDevice == null ? "Waiting for your device…" : "✓ Paired " + pairedDevice + ". You can use this code again.";
-            SetStatus(pairing + " The code changes in " + (left / 60) + ":" + (left % 60).ToString("00") + ".",
-                pairedDevice == null ? SystemColors.GrayText : Ok);
-            if (--pollIn > 0) return;
-            pollIn = 2;
             string polled = code;
             client.Send("GET", "/api/control/pair/" + polled, null, delegate(object result)
             {
@@ -394,20 +384,21 @@ namespace Rubicon
                 if (status == "expired")
                 {
                     code = null;
-                    NewCode();
+                    LoadCode(false);
                 }
                 else if (status == "paired")
                 {
-                    pairedDevice = (string)s["device"];
+                    object pairedAtObj;
+                    long pairedAt = s.TryGetValue("pairedAt", out pairedAtObj) && pairedAtObj != null
+                        ? Convert.ToInt64(pairedAtObj) : 0;
+                    if (pairedAt != 0 && pairedAt != lastPairedAt)
+                    {
+                        lastPairedAt = pairedAt;
+                        pairedDevice = (string)s["device"];
+                        SetStatus("✓ Paired " + pairedDevice + ". This link does not expire.", Ok);
+                    }
                 }
             }, null);
-        }
-
-        void CancelCode()
-        {
-            if (code == null) return;
-            client.Send("DELETE", "/api/control/pair/" + code, null, null, null);
-            code = null;
         }
 
         void DrawQr()

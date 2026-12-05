@@ -67,11 +67,11 @@ async function runPlayer(script: string, width?: number) {
           HTMLMediaElement.prototype.load = () => {};
           HTMLMediaElement.prototype.pause = () => {};
           HTMLMediaElement.prototype.play = async () => {};
-          const respond = (api) => {
+          const respond = (api, item = {}) => {
             window.fetch = async (url, options = {}) => {
               if (url === '/api/me') return new Promise(() => {});
               if (url === '/api/items/1') return json({
-                id: 1, title: 'Test Movie', duration: 120, media: { audio: [], subtitles: [] },
+                id: 1, title: 'Test Movie', duration: 120, media: { audio: [], subtitles: [] }, ...item,
               });
               if (url.startsWith('/api/')) return api(url, options);
               return network(url, options);
@@ -118,21 +118,38 @@ async function runPlayer(script: string, width?: number) {
   }
 }
 
-test('playback options and seeking fit on a 320px screen', { skip: !chrome }, async () => {
+test('playback options, prev/next video, and 10s seeking fit on a 320px screen', { skip: !chrome }, async () => {
   await runPlayer(`
-    respond(async () => json(playlist('mobile')));
+    respond(async () => json(playlist('mobile')), {
+      previous: { id: 9, title: 'Prev Video', position: 0, watched: false },
+      next: { id: 2, title: 'Next Video', position: 0, watched: false },
+    });
     const view = await mount();
     const button = (label) => view.el.querySelector('button[aria-label="' + label + '"]');
     const options = button('Playback options');
+    const prev = button('Previous video: Prev Video');
+    const back10 = button('Back 10 seconds');
+    const play = button('Play');
+    const fwd10 = button('Forward 10 seconds');
+    const next = button('Next video: Next Video');
     const fullscreen = button('Full screen');
-    const skip = button('Back 10 seconds');
     if (!options || !options.getClientRects().length) throw new Error('Playback options must be visible');
-    if (skip.getBoundingClientRect().top !== fullscreen.getBoundingClientRect().top) throw new Error('Playback buttons wrapped');
-    if (skip.offsetHeight < 44 || view.el.querySelector('[role="slider"]').offsetHeight < 44) throw new Error('Touch target is too small');
+    const rowTop = prev.getBoundingClientRect().top;
+    for (const [name, el] of [['prev', prev], ['back10', back10], ['play', play], ['fwd10', fwd10], ['next', next], ['fullscreen', fullscreen]]) {
+      if (!el || !el.getClientRects().length) throw new Error(name + ' button must be visible');
+      if (el.getBoundingClientRect().top !== rowTop) throw new Error(name + ' button wrapped');
+      if (el.offsetHeight < 44 || el.offsetWidth < 44) throw new Error(name + ' touch target is too small');
+    }
+    if (view.el.querySelector('[role="slider"]').offsetHeight < 44) throw new Error('Seek touch target is too small');
     options.click();
     const menu = view.el.querySelector('[role="menu"]');
     await until(() => menu.getBoundingClientRect().bottom <= view.el.querySelector('[role="slider"]').getBoundingClientRect().top);
-    [...menu.querySelectorAll('button')].find((button) => button.textContent === 'Quality').click();
+    const autoItem = menu.querySelector('[role="menuitemcheckbox"]');
+    if (!autoItem || autoItem.getAttribute('aria-checked') !== 'true') throw new Error('Autoplay option must be checked by default');
+    autoItem.click();
+    if (autoItem.getAttribute('aria-checked') !== 'false') throw new Error('Autoplay toggle did not update');
+    if (localStorage.getItem('rubicon.autoplay') !== 'false') throw new Error('Autoplay preference was not saved');
+    [...menu.querySelectorAll('button')].find((b) => b.textContent === 'Quality').click();
     if (!view.el.querySelector('[role="menu"][aria-label="Quality"]')) throw new Error('Quality menu did not open');
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     if (document.activeElement !== options) throw new Error('Focus did not return to Playback options');
@@ -140,8 +157,71 @@ test('playback options and seeking fit on a 320px screen', { skip: !chrome }, as
     frameElement.width = 800;
     await until(() => innerWidth === 800 && !view.el.querySelector('[role="menu"]'));
     if (document.activeElement !== button('Quality')) throw new Error('Focus did not follow the desktop controls');
+    const desktopAuto = view.el.querySelector('.p-autoplay');
+    if (!desktopAuto || !desktopAuto.getClientRects().length) throw new Error('Desktop autoplay button must be visible');
+    if (desktopAuto.getAttribute('aria-pressed') !== 'false') throw new Error('Desktop autoplay button out of sync');
     view.cleanup();
   `, 320);
+});
+
+test('mobile << and >> buttons navigate to previous and next videos', { skip: !chrome }, async () => {
+  await runPlayer(`
+    respond(async () => json(playlist('nav')), {
+      previous: { id: 10, title: 'Earlier Movie', position: 0, watched: false },
+      next: { id: 12, title: 'Later Movie', position: 35, watched: false },
+    });
+    const view = await mount();
+    await until(() => view.el.querySelector('video').src.endsWith('/nav/master.m3u8'));
+    view.el.querySelector('button[aria-label="Next video: Later Movie"]').click();
+    if (location.hash !== '#/watch/12?t=35') throw new Error('Expected next video navigation, got ' + location.hash);
+    view.el.querySelector('button[aria-label="Previous video: Earlier Movie"]').click();
+    if (location.hash !== '#/watch/10') throw new Error('Expected previous video navigation, got ' + location.hash);
+    view.cleanup();
+  `, 390);
+});
+
+test('autoplay toggle controls Up Next when a video ends', { skip: !chrome }, async () => {
+  await runPlayer(`
+    respond(async () => json(playlist('auto')), {
+      next: { id: 2, title: 'Second Episode', season: 1, episode: 2, position: 0, watched: false },
+    });
+    const view = await mount();
+    const video = view.el.querySelector('video');
+    await until(() => video.src.endsWith('/auto/master.m3u8'));
+    video.dispatchEvent(new Event('playing'));
+    Object.defineProperty(video, 'currentTime', { value: 120, configurable: true });
+    video.dispatchEvent(new Event('ended'));
+    await until(() => view.el.querySelector('[aria-label="Up next"]'));
+    // Turning autoplay off dismisses Up Next and stops future endings from auto-advancing.
+    view.el.querySelector('.p-autoplay').click();
+    if (view.el.querySelector('[aria-label="Up next"]')) throw new Error('Turning autoplay off should dismiss Up Next');
+    video.dispatchEvent(new Event('ended'));
+    if (view.el.querySelector('[aria-label="Up next"]')) throw new Error('Up Next must not appear when autoplay is off');
+    view.cleanup();
+  `, 800);
+});
+
+test('rapid 10-second skips coalesce into one conversion restart', { skip: !chrome }, async () => {
+  await runPlayer(`
+    const starts = [];
+    respond(async (url, options) => {
+      if (url === '/api/items/1/play') {
+        const body = JSON.parse(options.body);
+        starts.push(body.start);
+        return json(playlist('s' + starts.length, { start: body.start }));
+      }
+      return json({});
+    });
+    const view = await mount();
+    const video = view.el.querySelector('video');
+    await until(() => video.src.endsWith('/s1/master.m3u8'));
+    const fwd = view.el.querySelector('button[aria-label="Forward 10 seconds"]');
+    fwd.click();
+    fwd.click();
+    await until(() => starts.length === 2);
+    if (starts[1] !== 20) throw new Error('Expected coalesced skip to 20s, got ' + JSON.stringify(starts));
+    view.cleanup();
+  `, 390);
 });
 
 test('seeking releases the current HLS conversion before requesting its replacement', { skip: !chrome }, async () => {
@@ -165,7 +245,7 @@ test('seeking releases the current HLS conversion before requesting its replacem
     const view = await mount();
     const video = view.el.querySelector('video');
     await until(() => video.src.endsWith('/first/master.m3u8'));
-    view.el.querySelector('[aria-label="Forward 30 seconds"]').click();
+    view.el.querySelector('[aria-label="Forward 10 seconds"]').click();
     await until(() => release || plans === 2);
     if (plans === 2) throw new Error('The replacement was requested before deletion finished');
     release();

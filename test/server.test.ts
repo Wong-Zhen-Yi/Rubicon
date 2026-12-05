@@ -485,17 +485,20 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     assert.equal((await call(`/api/devices/${other.id}`, { method: 'DELETE', cookie: deviceCookie })).status, 404);
   });
 
-  await t.test('pairing links can pair multiple devices, and pairing again replaces the old entry', async (t) => {
+  await t.test('pairing links are permanent, reusable, and replaceable on demand', async (t) => {
     app.store.update({ trustLocal: true });
     // Opened on this computer by IP address: that address is offered first in the QR code.
     const { status, body: p } = await withHost('POST', '/api/pair', '192.168.50.5:8420');
     assert.equal(status, 200);
     assert.match(p.code, /^[2-9A-HJKMNP-TV-Z]{4}-[2-9A-HJKMNP-TV-Z]{4}$/);
-    assert.ok(p.expiresIn > 250);
+    assert.equal(p.permanent, true);
+    assert.equal(p.expiresIn, null);
     assert.equal(p.links[0].url, `http://192.168.50.5:8420/#/pair/${p.code.replace('-', '')}`);
     assert.match(p.links[0].svg, /^<svg /);
     assert.equal(p.links.length, 1, 'the server listens on 127.0.0.1 only, so no network addresses are offered');
-    assert.equal((await (await call(`/api/pair/${p.code}`)).json()).status, 'waiting');
+    // Requesting again returns the same permanent code.
+    const { body: same } = await withHost('POST', '/api/pair', '192.168.50.5:8420');
+    assert.equal(same.code, p.code);
 
     // Typed codes work in any case, without the dash.
     const before = (await (await call('/api/devices')).json()).length;
@@ -503,33 +506,44 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     assert.equal(redeem.status, 200);
     assert.equal((await (await call('/api/devices')).json()).length, before + 1, 'from this computer, the cookie is not looked at');
     deviceCookie = redeem.headers.get('set-cookie')!.split(';')[0];
-    assert.deepEqual(await (await call(`/api/pair/${p.code}`)).json(), { status: 'paired', device: 'Safari on iPhone' });
+    const firstStatus = await (await call(`/api/pair/${p.code}`)).json();
+    assert.equal(firstStatus.status, 'paired');
+    assert.equal(firstStatus.device, 'Safari on iPhone');
+    assert.equal(typeof firstStatus.pairedAt, 'number');
     const linkCode = new URL(p.links[0].url).hash.split('/').pop();
     const second = await call('/api/pair/redeem', { method: 'POST', body: { code: linkCode } });
     assert.equal(second.status, 200);
     assert.notEqual(second.headers.get('set-cookie')!.split(';')[0], deviceCookie);
     assert.equal((await (await call('/api/devices')).json()).length, before + 2);
-    assert.deepEqual(await (await call(`/api/pair/${p.code}`)).json(), { status: 'paired', device: 'A device' });
+    const secondStatus = await (await call(`/api/pair/${p.code}`)).json();
+    assert.equal(secondStatus.status, 'paired');
+    assert.equal(secondStatus.device, 'A device');
+    assert.ok(secondStatus.pairedAt > firstStatus.pairedAt);
     assert.equal((await call('/api/pair/redeem', { method: 'POST', body: { code: 'ZZZZ-ZZZZ' } })).status, 400);
 
-    // Cancelling a link stops further pairings even after it has been used.
-    await call(`/api/pair/${p.code}`, { method: 'DELETE' });
+    // Permanent links keep working after hours/days without expiring.
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    t.mock.timers.tick(30 * 24 * 60 * 60_000);
+    assert.equal((await (await call(`/api/pair/${p.code}`)).json()).status, 'paired');
+
+    // Requesting a reset replaces the permanent link and invalidates the old one.
+    const replacedCode = await (await call('/api/control/pair', { method: 'POST', headers: TRAY, body: { reset: true } })).json();
+    assert.notEqual(replacedCode.code, p.code);
     assert.equal((await call('/api/pair/redeem', { method: 'POST', body: { code: linkCode } })).status, 400);
 
     // From another device, pairing again replaces that device's old entry instead of adding one.
     app.store.update({ trustLocal: false });
-    const again = await (await call('/api/control/pair', { method: 'POST', headers: TRAY })).json();
     const count = (await (await call('/api/devices', { cookie: deviceCookie })).json()).length;
-    const replaced = await call('/api/pair/redeem', { method: 'POST', cookie: deviceCookie, body: { code: again.code }, headers: { 'User-Agent': IPHONE } });
+    const replaced = await call('/api/pair/redeem', { method: 'POST', cookie: deviceCookie, body: { code: replacedCode.code }, headers: { 'User-Agent': IPHONE } });
     assert.equal((await call('/api/me', { cookie: deviceCookie })).status, 401, 'the old entry is gone');
     deviceCookie = replaced.headers.get('set-cookie')!.split(';')[0];
     assert.equal((await (await call('/api/devices', { cookie: deviceCookie })).json()).length, count);
     app.store.update({ trustLocal: true });
 
-    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    t.mock.timers.tick(5 * 60_000);
-    assert.equal((await (await call(`/api/pair/${again.code}`)).json()).status, 'expired');
-    assert.equal((await call('/api/pair/redeem', { method: 'POST', body: { code: again.code } })).status, 400);
+    // Cancelling a link stops further pairings until a new code is requested.
+    await call(`/api/pair/${replacedCode.code}`, { method: 'DELETE' });
+    assert.equal((await (await call(`/api/pair/${replacedCode.code}`)).json()).status, 'expired');
+    assert.equal((await call('/api/pair/redeem', { method: 'POST', body: { code: replacedCode.code } })).status, 400);
   });
 
   await t.test('the tray app needs its control token', async () => {

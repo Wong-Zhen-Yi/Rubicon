@@ -119,6 +119,12 @@ CREATE TABLE IF NOT EXISTS progress (
   PRIMARY KEY (user_id, item_id)
 );
 CREATE INDEX IF NOT EXISTS progress_recent ON progress(user_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS pairing_codes (
+  code TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  paired_at INTEGER,
+  device TEXT
+);
 `;
 
 export function openDb(file: string): DatabaseSync {

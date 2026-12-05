@@ -1,13 +1,11 @@
 import crypto from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
 import { HttpError } from './http.ts';
 
-// Pairing is the only way into the server from another device: the computer running it shows a QR code
-// (or the code itself), and each device that uses it is remembered. Codes stay in memory and can be
-// reused for five minutes after creation. A restart clears them.
+// Pairing is the only way into the server from another device: the computer running it shows a permanent
+// QR code, link and manual code, and each device that uses it is remembered. The active code is persisted
+// in SQLite so saved links keep working across restarts until explicitly replaced.
 
-const TTL_MS = 5 * 60_000;
-// The oldest active code is dropped when issuing a new one would exceed this limit.
-const MAX_OPEN = 10;
 // No 0/O, 1/I/L or U, so a code read off the screen can't be mistyped into a different valid one.
 const ALPHABET = '23456789ABCDEFGHJKMNPQRSTVWXYZ';
 const CODE_LENGTH = 8; // 30^8 ≈ 6.6e11 codes.
@@ -17,60 +15,90 @@ const MAX_FAILURES_PER_MINUTE = 30;
 export interface PairingCode {
   code: string;
   createdAt: number;
-  expiresAt: number;
   pairedAt: number | null;
   device: string | null;
 }
 
 export class Pairing {
-  private codes = new Map<string, PairingCode>();
+  private db: DatabaseSync | null;
+  private active: PairingCode | null = null;
   private failures: number[] = [];
 
-  create(): PairingCode {
-    this.prune();
-    if (this.codes.size >= MAX_OPEN) this.codes.delete(this.codes.keys().next().value!);
+  constructor(db?: DatabaseSync) {
+    this.db = db ?? null;
+    if (this.db) {
+      const row = this.db
+        .prepare('SELECT code, created_at, paired_at, device FROM pairing_codes ORDER BY created_at DESC LIMIT 1')
+        .get() as { code: string; created_at: number; paired_at: number | null; device: string | null } | undefined;
+      if (row) {
+        this.active = {
+          code: row.code,
+          createdAt: row.created_at,
+          pairedAt: row.paired_at,
+          device: row.device,
+        };
+      }
+    }
+  }
 
+  /** Returns the current permanent pairing code, creating one if none exists yet. */
+  current(): PairingCode {
+    return this.active ?? this.rotate();
+  }
+
+  create(): PairingCode {
+    return this.current();
+  }
+
+  /** Replaces the permanent pairing code with a fresh one, invalidating the previous link. */
+  rotate(): PairingCode {
+    const previous = this.active?.code ?? null;
     let code: string;
     do {
       code = Array.from({ length: CODE_LENGTH }, () => ALPHABET[crypto.randomInt(ALPHABET.length)]).join('');
-    } while (this.codes.has(code));
-    const t = Date.now();
-    const entry: PairingCode = { code, createdAt: t, expiresAt: t + TTL_MS, pairedAt: null, device: null };
-    this.codes.set(code, entry);
+    } while (code === previous);
+    const entry: PairingCode = { code, createdAt: Date.now(), pairedAt: null, device: null };
+    if (this.db) {
+      this.db.prepare('DELETE FROM pairing_codes').run();
+      this.db
+        .prepare('INSERT INTO pairing_codes (code, created_at, paired_at, device) VALUES (?, ?, NULL, NULL)')
+        .run(entry.code, entry.createdAt);
+    }
+    this.active = entry;
     return entry;
   }
 
   /** Lets the pairing screen show the most recently paired device. */
   find(code: string): PairingCode | null {
-    return this.codes.get(normalize(code)) ?? null;
+    return this.active && this.active.code === normalize(code) ? this.active : null;
   }
 
   cancel(code: string) {
-    this.codes.delete(normalize(code));
+    if (!this.active || this.active.code !== normalize(code)) return;
+    if (this.db) this.db.prepare('DELETE FROM pairing_codes WHERE code = ?').run(this.active.code);
+    this.active = null;
   }
 
-  /** Records a pairing and returns the device name. Throws if the code is invalid or expired. */
+  /** Records a pairing and returns the device name. Throws if the code is invalid. */
   redeem(input: unknown, userAgent: string | undefined): string {
     const t = Date.now();
     this.failures = this.failures.filter((f) => t - f < 60_000);
     if (this.failures.length >= MAX_FAILURES_PER_MINUTE) {
       throw new HttpError(429, 'Too many wrong codes. Wait a minute and try again.');
     }
-    const entry = typeof input === 'string' ? this.codes.get(normalize(input)) : undefined;
-    if (!entry || entry.expiresAt <= t) {
+    const code = typeof input === 'string' ? normalize(input) : '';
+    if (!this.active || this.active.code !== code) {
       this.failures.push(t);
-      throw new HttpError(400, 'That pairing code is invalid or has expired. Show a new one and try again.');
+      throw new HttpError(400, 'That pairing code is invalid or was replaced. Check the pairing link on the server and try again.');
     }
-    entry.pairedAt = t;
-    entry.device = deviceName(userAgent);
-    return entry.device;
-  }
-
-  private prune() {
-    const t = Date.now();
-    for (const [code, c] of this.codes) {
-      if (c.expiresAt <= t) this.codes.delete(code);
+    this.active.pairedAt = Math.max(t, (this.active.pairedAt ?? 0) + 1);
+    this.active.device = deviceName(userAgent);
+    if (this.db) {
+      this.db
+        .prepare('UPDATE pairing_codes SET paired_at = ?, device = ? WHERE code = ?')
+        .run(this.active.pairedAt, this.active.device, this.active.code);
     }
+    return this.active.device;
   }
 }
 

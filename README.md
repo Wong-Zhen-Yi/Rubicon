@@ -70,11 +70,11 @@ On the computer running the server, choose **Pair a device** in the Rubicon side
 - **Phone or tablet:** Scan the QR code with the camera and open the link.
 - **Manual code:** Open the server address shown in the pairing window and enter the 8-character code.
 
-The same link or code can pair multiple devices for five minutes, even after you close the pairing window. While open, the window shows the most recently paired device and refreshes the code when it expires. Choose **New code** to replace it early.
+The same link or code stays active permanently across restarts and can pair multiple devices, even after you close the pairing window. While open, the window shows the most recently paired device. Choose **New code** to replace the link and stop the old one from working.
 
-**Settings → Devices** lists paired devices and removes them. A device that goes unused for 90 days is forgotten and has to be paired again. Everyone shares one watch history.
+**Settings → Devices** lists paired devices, removes them, and holds device preferences such as autoplay. A device that goes unused for 90 days is forgotten and has to be paired again. Everyone shares one watch history.
 
-Pairing needs the server to accept connections from other devices (`host` set to `0.0.0.0`, the default). Codes are kept in memory, so restarting the server cancels them. Paired devices have almost the same access as the server computer, including settings, so only pair devices you trust. The one exception is the ffmpeg location: it names a program the server runs, so it can only be changed on the server computer.
+Pairing needs the server to accept connections from other devices (`host` set to `0.0.0.0`, the default). The active pairing code is stored in `library.db`. Paired devices have almost the same access as the server computer, including settings, so only pair devices you trust. The one exception is the ffmpeg location: it names a program the server runs, so it can only be changed on the server computer.
 
 On Linux, if the pairing dialog says Rubicon only listens on this computer, restart it with `RUBICON_HOST=0.0.0.0 ./start.sh` to listen on the network. For a persistent setting, set `"host": "0.0.0.0"` in `config.json`, or update `RUBICON_HOST` in the launcher or systemd service if it is set there.
 
@@ -205,7 +205,7 @@ Node runs the TypeScript in `src/` directly (type stripping), so there is no bui
 | `src/scanner.ts`, `src/parse.ts` | Library scanning and file name parsing |
 | `src/media.ts`, `src/ffmpeg.ts` | Playback decisions, streaming, conversion, subtitles, thumbnails |
 | `src/auth.ts`, `src/db.ts`, `src/config.ts` | Paired devices and the shared profile, SQLite schema, config file |
-| `src/pairing.ts`, `src/qr.ts`, `src/network.ts` | Expiring pairing codes, the QR encoder, which addresses to offer |
+| `src/pairing.ts`, `src/qr.ts`, `src/network.ts` | Permanent pairing codes, the QR encoder, which addresses to offer |
 | `web/` | Browser client: `app.js` (views), `player.js`, `settings.js` |
 | `desktop/` | Electron desktop app that shows the web client (`main.js`) |
 | `tray/` | Windows tray app (C# 5 / WinForms, built by `build.ps1` with the in-box `csc.exe`) |
