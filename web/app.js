@@ -1,4 +1,4 @@
-import { ApiError, announce, api, fill, clock, episodeCode, h, icon, languageName, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
+import { ApiError, announce, api, fill, clock, episodeCode, h, icon, languageName, prefs, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
 import { homeShortcutHelp, openPairDialog } from './pair.js';
 import { playerView } from './player.js';
 import { settingsView } from './settings.js';
@@ -642,6 +642,35 @@ export function seriesCard(s, deferImage) {
   );
 }
 
+/** One line of the compact library list: small artwork, the whole title (it wraps, never cut short) and facts. */
+function movieRow(m, deferImage) {
+  const progress = m.duration && !m.watched ? m.position / m.duration : 0;
+  return h('a.title-row', { href: `#/item/${m.id}` },
+    art(m.image, '', { progress, deferImage }),
+    h('div.title-row-text',
+      h('div.title-row-name', m.title),
+      m.originalTitle ? h('div.title-row-original', { lang: '' }, m.originalTitle) : null,
+      h('div.title-row-meta', [m.year, runtime(m.duration), resolutionLabel(m.height)].filter(Boolean).join(' · ') || '\u00a0'),
+    ),
+    m.watched ? h('span.title-row-state', { title: 'Watched' }, icon('check')) : null,
+  );
+}
+
+function seriesRow(s, deferImage) {
+  const left = s.episodes - s.watched;
+  const facts = [s.year, `${s.episodes} episode${s.episodes === 1 ? '' : 's'}`, s.seasons > 1 ? `${s.seasons} seasons` : null];
+  if (left > 0 && s.watched > 0) facts.push(`${left} left`);
+  return h('a.title-row', { href: `#/series/${s.id}` },
+    art(s.image, '', { deferImage }),
+    h('div.title-row-text',
+      h('div.title-row-name', s.title),
+      s.originalTitle ? h('div.title-row-original', { lang: '' }, s.originalTitle) : null,
+      h('div.title-row-meta', facts.filter(Boolean).join(' · ')),
+    ),
+    left === 0 && s.episodes > 0 ? h('span.title-row-state', { title: 'Watched' }, icon('check')) : null,
+  );
+}
+
 /** 16:9 card that plays straight away: used for continue watching, next up and episodes. */
 export function frameCard(it, { play = true } = {}) {
   const isEp = it.kind === 'episode';
@@ -867,13 +896,13 @@ function reorder(container, nodes) {
 
 async function libraryView({ params, query }) {
   // Always fetched in title order. Sorting happens here, so changing it is instant and needs no reload.
-  const data = await api(`/api/libraries/${params[0]}`);
+  const [data] = await Promise.all([api(`/api/libraries/${params[0]}`), prefs.load()]);
   const lib = data.library;
   const isMovies = lib.type === 'movies';
   const sorts = LIBRARY_SORTS[lib.type];
   // A sort in the address (a "See all" link, or Back to this page) wins; otherwise use the last one chosen here.
   const sortKey = `sort.${lib.id}`;
-  const saved = store.get(sortKey, null);
+  const saved = prefs.get(sortKey, null);
   const wanted = ['sort', 'order', 'seed'].some((k) => query.has(k))
     ? { sort: query.get('sort'), order: query.get('order'), seed: query.get('seed') }
     : saved && typeof saved === 'object' ? saved : {};
@@ -930,12 +959,17 @@ async function libraryView({ params, query }) {
     artworkObserver.observe(img);
   };
 
-  // Each card is built once. Sorting and filtering move the cards, so artwork already shown stays loaded.
-  const card = isMovies ? movieCard : seriesCard;
-  const entries = (data.items ?? data.series).map((x, rank) => ({ x, rank, title: x.title.toLowerCase(), node: card(x, deferImage) }));
+  // A compact list (the default) or a poster grid, whichever was chosen last.
+  let layout = prefs.get('libraryView', 'list') === 'grid' ? 'grid' : 'list';
+  // Each card or row is built once, when first needed. Sorting and filtering move them, so artwork already shown stays loaded.
+  const builders = { grid: isMovies ? movieCard : seriesCard, list: isMovies ? movieRow : seriesRow };
+  const nodeFor = (e) => (e.nodes[layout] ??= builders[layout](e.x, deferImage));
+  const entries = (data.items ?? data.series).map((x, rank) => ({
+    x, rank, nodes: {}, title: [x.title, x.originalTitle].filter(Boolean).join('\n').toLowerCase(),
+  }));
   let sorted = sortEntries(entries, spec, dir, seed);
 
-  const grid = h('div.grid');
+  const grid = h('div', { class: layout === 'list' ? 'title-list' : 'grid' });
   const noMatches = emptyState('No matches', 'Clear the filter to see the whole library.');
   noMatches.hidden = true;
   const count = h('div.sub');
@@ -944,7 +978,7 @@ async function libraryView({ params, query }) {
   const draw = () => {
     const q = filter.value.trim().toLowerCase();
     const shown = q ? sorted.filter((e) => e.title.includes(q)) : sorted;
-    reorder(grid, shown.map((e) => e.node));
+    reorder(grid, shown.map(nodeFor));
     noMatches.hidden = !entries.length || shown.length > 0;
     grid.hidden = entries.length > 0 && shown.length === 0;
     for (const [img, load] of failedImages) {
@@ -987,7 +1021,7 @@ async function libraryView({ params, query }) {
     if (spec.shuffle) qs.set('seed', String(seed));
     else if (dir !== spec.dir) qs.set('order', dir);
     updateEntry({}, `#/library/${lib.id}${qs.toString() ? `?${qs}` : ''}`);
-    store.set(sortKey, { sort: spec.key, order: dir, seed: spec.shuffle ? seed : undefined });
+    prefs.set(sortKey, { sort: spec.key, order: dir, seed: spec.shuffle ? seed : undefined });
     announce(spec.shuffle
       ? `Shuffled, ${n} ${noun(n)}`
       : `Sorted by ${spec.label.toLowerCase()}, ${spec.orders[dir === spec.dir ? 0 : 1].toLowerCase()}, ${n} ${noun(n)}`);
@@ -1006,10 +1040,28 @@ async function libraryView({ params, query }) {
   fillOrder();
   draw();
 
+  const layoutButtons = [['list', 'List'], ['grid', 'Posters']].map(([key, label]) => h('button.icon-btn', {
+    type: 'button',
+    'aria-label': label,
+    title: label,
+    'aria-pressed': String(key === layout),
+    onclick() {
+      if (layout === key) return;
+      layout = key;
+      for (const b of layoutButtons) b.setAttribute('aria-pressed', String(b === this));
+      grid.className = layout === 'list' ? 'title-list' : 'grid';
+      draw();
+      prefs.set('libraryView', layout);
+    },
+  }, icon(key)));
+
   const el = h('div',
     h('div.page-head',
       h('div', h('h1', lib.name), count),
-      h('div.toolbar', h('label.search-field.compact', icon('search'), filter), sortBy, order, reshuffle),
+      h('div.toolbar',
+        h('label.search-field.compact', icon('search'), filter), sortBy, order, reshuffle,
+        h('div.layout-toggle', { role: 'group', 'aria-label': 'Layout' }, layoutButtons),
+      ),
     ),
     entries.length
       ? [grid, noMatches]
@@ -1084,6 +1136,7 @@ async function seriesView({ params, query }) {
         h('div.title-info',
           h('a.crumb', { href: `#/library/${s.libraryId}` }, libraryName(s.libraryId)),
           h('h1', s.title),
+          s.originalTitle ? h('p.original-title', { lang: '' }, s.originalTitle) : null,
           h('div.facts',
             s.year ? h('span', String(s.year)) : null,
             h('span', `${seasons.length} season${seasons.length === 1 ? '' : 's'}`),
@@ -1194,6 +1247,7 @@ async function itemView({ params }) {
             ? h('a.crumb', { href: `#/series/${it.seriesId}?season=${it.season ?? ''}` }, [it.seriesTitle, episodeCode(it)].filter(Boolean).join('  '))
             : h('a.crumb', { href: `#/library/${it.libraryId}` }, libraryName(it.libraryId)),
           h('h1', it.title),
+          it.originalTitle ? h('p.original-title', { lang: '' }, it.originalTitle) : null,
           h('div.facts',
             it.year ? h('span', String(it.year)) : null,
             runtime(it.duration) ? h('span', runtime(it.duration)) : null,

@@ -23,6 +23,15 @@ export interface Config {
    * reverse proxy on the same computer forwards requests from elsewhere.
    */
   trustLocal: boolean;
+  /**
+   * Show titles written in other scripts (Japanese, Chinese, Korean, Cyrillic...) in English. Each title is
+   * translated once by a model in Ollama on this computer and saved in library.db.
+   */
+  translateTitles: boolean;
+  /** Ollama on this computer. Only localhost addresses are used, so titles never leave it. */
+  ollamaUrl: string;
+  /** The Ollama model that translates titles. */
+  translateModel: string;
 }
 
 /** NVIDIA comes first: it's the default, and conversions fall back to the processor when it isn't there. */
@@ -39,6 +48,9 @@ const DEFAULTS: Config = {
   maxHlsCacheBytes: 4 * 1024 ** 3,
   scanIntervalMinutes: 60,
   trustLocal: true,
+  translateTitles: false,
+  ollamaUrl: 'http://127.0.0.1:11434',
+  translateModel: 'qwen3:4b-instruct',
 };
 
 /** Per-OS application data folder: %APPDATA%\Rubicon on Windows, XDG data dir elsewhere. */
@@ -130,9 +142,13 @@ function sanitize(c: Config): Config {
   out.maxTranscodes = clampInt(out.maxTranscodes, 1, 64, DEFAULTS.maxTranscodes);
   out.maxHlsCacheBytes = clampInt(out.maxHlsCacheBytes, 1024, 64 * 1024 ** 3, DEFAULTS.maxHlsCacheBytes);
   out.trustLocal = typeof out.trustLocal === 'boolean' ? out.trustLocal : DEFAULTS.trustLocal;
+  out.translateTitles = typeof out.translateTitles === 'boolean' ? out.translateTitles : DEFAULTS.translateTitles;
   out.scanIntervalMinutes = clampInt(out.scanIntervalMinutes, 0, 7 * 24 * 60, DEFAULTS.scanIntervalMinutes);
   for (const k of ['host', 'ffmpegPath', 'ffprobePath', 'vaapiDevice'] as const) {
     out[k] = typeof out[k] === 'string' ? out[k] : DEFAULTS[k];
+  }
+  for (const k of ['ollamaUrl', 'translateModel'] as const) {
+    out[k] = typeof out[k] === 'string' && out[k].trim() ? out[k].trim() : DEFAULTS[k];
   }
   return out;
 }

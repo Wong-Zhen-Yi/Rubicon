@@ -16,6 +16,7 @@ Features in Rubicon that work on desktop (or the local server computer) and are 
 
 5. **Changing `ffmpeg` / `ffprobe` paths** (`web/settings.js`, `src/api.ts`)
    - Editing the `ffmpeg` and `ffprobe` executable paths under **Settings → Server** is restricted to the local server computer.
+   - The same goes for the **Ollama address** and **Translation model** under **Settings → Server → English titles**. Any device can press **Translate** or switch English titles on and off.
 
 6. **Desktop player controls and keyboard shortcuts** (`web/player.js`, `web/styles.css`)
    - Inline volume slider, playback mode label (`Direct play` / `Converting`), hover seek-time preview, double-click fullscreen, shelf Previous/Next arrow buttons (hidden on `@media (hover: none)`), and keyboard shortcuts (`Space`/`k`, `j`/`l`/arrows, `f`, `m`, `n`/`p`, `i`, `Escape`).

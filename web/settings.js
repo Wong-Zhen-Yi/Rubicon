@@ -29,7 +29,9 @@ export async function settingsView({ params }) {
 async function librariesTab() {
   const panel = h('div.panel');
   const status = h('div');
+  const translateStatus = h('div');
   let timer;
+  let translateTimer;
 
   const draw = async () => {
     const libs = await api('/api/libraries');
@@ -40,10 +42,12 @@ async function librariesTab() {
         h('p.muted', { style: { margin: 0, flex: '1 1 300px' } }, 'Each library is a set of folders on this server. Movies and TV shows are kept apart so episodes group into seasons.'),
         h('div.toolbar', { style: { flex: '0 0 auto' } },
           libs.length ? h('button.btn', { type: 'button', onclick: scanAll }, icon('refresh'), 'Scan all') : null,
+          libs.length ? h('button.btn', { type: 'button', onclick: translateAll, title: 'Translate titles in other languages to English, on this computer' }, icon('translate'), 'Translate') : null,
           h('button.btn.primary', { type: 'button', onclick: () => editLibrary(null, draw) }, icon('plus'), 'Add library'),
         ),
       ),
       status,
+      translateStatus,
       libs.length
         ? h('div.list', libs.map((l) =>
             h('div.list-item',
@@ -67,6 +71,36 @@ async function librariesTab() {
     await api('/api/scan', { method: 'POST' });
     poll();
   };
+  // Turns English titles on the first time, then translates whatever has no English version yet.
+  const translateAll = async () => {
+    try {
+      const { config } = await api('/api/settings');
+      if (!config.translateTitles) await api('/api/settings', { method: 'PUT', body: { translateTitles: true } });
+      await api('/api/translate', { method: 'POST' });
+      pollTranslate(true);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+  let translating = false;
+  const pollTranslate = async (asked = false) => {
+    clearTimeout(translateTimer);
+    let t;
+    try {
+      t = await api('/api/translate');
+    } catch {
+      return;
+    }
+    fill(translateStatus, translationStatus(t, asked || translating));
+    if (t.running) {
+      translating = true;
+      translateTimer = setTimeout(() => pollTranslate(), 1500);
+    } else if (translating) {
+      translating = false;
+      refreshLibraries().catch(() => {});
+    }
+  };
+
   const scanOne = async (l) => {
     await api(`/api/libraries/${l.id}/scan`, { method: 'POST' });
     poll();
@@ -109,7 +143,25 @@ async function librariesTab() {
 
   await draw();
   poll();
-  return { el: panel, cleanup: () => clearTimeout(timer) };
+  pollTranslate();
+  return { el: panel, cleanup: () => { clearTimeout(timer); clearTimeout(translateTimer); } };
+}
+
+/** Progress of translating titles. Stays out of the way until a run has happened or was asked for. */
+function translationStatus(t, asked) {
+  if (!t.running && !t.finishedAt && !asked) return h('div');
+  const plural = (n) => `${n} title${n === 1 ? '' : 's'}`;
+  return h('div.status',
+    t.running
+      ? h('div', `Translating titles to English: ${t.done} of ${t.total}`)
+      : t.error
+        ? null
+        : h('div', t.pending
+          ? `${plural(t.translated)} in English, ${t.pending} still to translate.`
+          : `All titles in other languages are in English (${plural(t.translated)}).`),
+    t.running ? h('progress', { max: Math.max(1, t.total), value: t.done }) : null,
+    t.error ? h('div.err', t.error) : null,
+  );
 }
 
 function scanStatus(s) {
@@ -363,6 +415,9 @@ async function serverTab() {
   const vaapi = h('input', { type: 'text', value: c.vaapiDevice });
   const maxT = h('input', { type: 'number', min: 1, max: 64, value: c.maxTranscodes });
   const interval = h('input', { type: 'number', min: 0, value: c.scanIntervalMinutes });
+  const english = h('input', { type: 'checkbox', checked: c.translateTitles });
+  const ollamaUrl = h('input', { type: 'url', value: c.ollamaUrl, disabled: !programs });
+  const translateModel = h('input', { type: 'text', value: c.translateModel, disabled: !programs });
   const error = h('p.error-text', { role: 'alert' });
   const vaapiRow = h('label.field', 'VAAPI device', vaapi);
   const syncVaapi = () => (vaapiRow.hidden = hw.value !== 'vaapi');
@@ -397,6 +452,8 @@ async function serverTab() {
               vaapiDevice: vaapi.value.trim(),
               maxTranscodes: Number(maxT.value),
               scanIntervalMinutes: Number(interval.value),
+              translateTitles: english.checked,
+              ...(programs ? { ollamaUrl: ollamaUrl.value.trim(), translateModel: translateModel.value.trim() } : {}),
             },
           });
           toast('Server settings saved');
@@ -414,6 +471,10 @@ async function serverTab() {
         ? 'Leave empty to use the copy in the app’s bin folder or the one on PATH.'
         : 'These can only be changed on the computer running Rubicon.'),
       h('div.form-row', h('label.field', 'ffmpeg', ffmpegPath), h('label.field', 'ffprobe', ffprobePath)),
+      h('h2', { style: { marginTop: '10px' } }, 'English titles'),
+      h('p.muted', { style: { margin: 0 } }, 'Titles in other scripts, such as Japanese, Chinese, Korean or Cyrillic, are translated once by a model in Ollama on this computer and saved, so nothing leaves it. Install Ollama from ollama.com, then run: ollama pull ' + c.translateModel),
+      h('label.check', english, 'Show titles in English'),
+      h('div.form-row', h('label.field', 'Ollama address', ollamaUrl), h('label.field', 'Translation model', translateModel)),
       error,
       h('div', h('button.btn.primary', { type: 'submit' }, 'Save settings')),
     ),

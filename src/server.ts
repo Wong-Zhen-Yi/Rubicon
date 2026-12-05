@@ -34,14 +34,17 @@ type Library = Awaited<ReturnType<typeof loadLibrary>>;
 
 /** Everything a client needs beyond pairing: catalog, ffmpeg, scanner, playback and the API routes. */
 async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: Auth; pairing: Pairing; host: string }) {
-  const [{ registerRoutes }, { Catalog }, { FFmpeg }, { MediaService, isHlsMediaFile, isPlayMediaFile }, { Scanner }] = await Promise.all([
-    import('./api.ts'), import('./catalog.ts'), import('./ffmpeg.ts'), import('./media.ts'), import('./scanner.ts'),
+  const [{ registerRoutes }, { Catalog }, { FFmpeg }, { MediaService, isHlsMediaFile, isPlayMediaFile }, { Scanner }, { TitleTranslator }] = await Promise.all([
+    import('./api.ts'), import('./catalog.ts'), import('./ffmpeg.ts'), import('./media.ts'), import('./scanner.ts'), import('./translate.ts'),
   ]);
   const { db, store, auth, pairing, host } = core;
   const ff = new FFmpeg(() => store.config);
   const catalog = new Catalog(db);
   const scanner = new Scanner(catalog, ff);
   const media = new MediaService(catalog, ff, store);
+  const translator = new TitleTranslator(db, () => store.config);
+  catalog.englishTitles = store.config.translateTitles;
+  scanner.onIdle = () => translator.schedule();
   let scanTimer: NodeJS.Timeout | undefined;
   const scheduleScans = () => {
     clearInterval(scanTimer);
@@ -50,10 +53,12 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
   };
   const router = new Router();
   registerRoutes(router, {
-    catalog, auth, pairing, store, ff, scanner, media, host,
+    catalog, auth, pairing, store, ff, scanner, media, host, translator,
     onConfigChange: () => {
       ff.refreshPaths();
       scheduleScans();
+      catalog.englishTitles = store.config.translateTitles;
+      translator.schedule();
     },
   });
   const start = () => {
@@ -62,6 +67,7 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
   };
   const close = async () => {
     clearInterval(scanTimer);
+    translator.stop();
     await media.stopAll();
   };
   return { ff, scanner, media, router, start, close, isHlsMediaFile, isPlayMediaFile };

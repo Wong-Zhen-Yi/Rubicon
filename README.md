@@ -106,6 +106,10 @@ Shows/
 
 Libraries rescan every 60 minutes by default and when you press **Scan**. If a library folder can't be reached (an unplugged drive or offline share), its items are kept rather than removed.
 
+### English titles
+
+Titles written in other scripts (Japanese, Chinese, Korean, Cyrillic, Greek, Arabic, Thai and so on) can be shown in English. Each title is translated once by a model running in [Ollama](https://ollama.com) on the server computer and saved in `library.db`, so titles never leave it and nothing is translated twice. Install Ollama, run `ollama pull qwen3:4b-instruct`, then press **Translate** next to **Scan all** in **Settings → Libraries**. After that, new titles are translated after each scan. The original title still shows under the English one, and search finds either. Titles in Latin letters (French, Spanish...) are left as they are. Turn English titles off in **Settings → Server**.
+
 ## Configuration
 
 Settings live in `config.json` in the data folder:
@@ -128,6 +132,9 @@ If you used the app when it was called Open Video Stream, Rubicon moves the old 
 | `maxHlsCacheBytes` | `4294967296` (4 GiB) | Temporary HLS cache budget. Rubicon checks it periodically and stops the largest conversions when the cache exceeds it. |
 | `scanIntervalMinutes` | `60` | Automatic rescan interval. `0` turns it off. |
 | `trustLocal` | `true` | Trust browsers on this computer without pairing. Set to `false` if a reverse proxy on this computer forwards outside requests to the server, or everyone coming through it would be trusted. |
+| `translateTitles` | `false` | Show titles in other scripts in English (see below). **Translate** in Settings → Libraries turns it on. |
+| `ollamaUrl` | `http://127.0.0.1:11434` | Ollama on this computer. Only localhost addresses are accepted. |
+| `translateModel` | `qwen3:4b-instruct` | The Ollama model that translates titles. |
 
 Environment variables override the file: `RUBICON_DATA_DIR`, `RUBICON_HOST`, `RUBICON_PORT`, `RUBICON_FFMPEG`, `RUBICON_FFPROBE`.
 

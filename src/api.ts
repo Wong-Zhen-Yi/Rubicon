@@ -10,6 +10,7 @@ import { isLoopbackHost, networkAddresses } from './network.ts';
 import { formatCode, type Pairing, type PairingCode } from './pairing.ts';
 import { qrRows, qrSvg } from './qr.ts';
 import type { Scanner } from './scanner.ts';
+import { isLocalOllama, type TitleTranslator } from './translate.ts';
 
 export interface Deps {
   catalog: Catalog;
@@ -21,6 +22,8 @@ export interface Deps {
   ff: FFmpeg;
   scanner: Scanner;
   media: MediaService;
+  /** Missing only in a server started before titles could be translated, until it restarts. */
+  translator?: TitleTranslator;
   onConfigChange: (cfg: Config) => void;
 }
 
@@ -41,7 +44,11 @@ function sessionCookie(ctx: Ctx, token: string, maxAge: number) {
 }
 
 /** Settings naming programs the server runs. Only the computer running it may change them (see PUT /api/settings). */
-const LOCAL_ONLY_SETTINGS: (keyof Config)[] = ['ffmpegPath', 'ffprobePath'];
+const LOCAL_ONLY_SETTINGS: (keyof Config)[] = ['ffmpegPath', 'ffprobePath', 'ollamaUrl', 'translateModel'];
+
+/** View choices the web app remembers for the household: `sort.<library id>` and `libraryView`. */
+const PREF_KEY = /^(sort\.\d{1,9}|libraryView)$/;
+const MAX_PREF_BYTES = 512;
 
 export function registerRoutes(r: Router, d: Deps) {
   const { catalog, auth, pairing, store, scanner, media } = d;
@@ -281,6 +288,28 @@ export function registerRoutes(r: Router, d: Deps) {
 
   r.get('/api/scan', () => scanner.status);
 
+  const translator = () => {
+    if (!d.translator) throw new HttpError(503, 'Restart Rubicon to finish updating, then translate titles.');
+    return d.translator;
+  };
+  r.get('/api/translate', () => translator().currentStatus());
+  r.post('/api/translate', () => {
+    translator().schedule();
+    return translator().currentStatus();
+  });
+
+  // ---- View choices, shared by every device so they survive a closed window or cleared browser data ----
+  r.get('/api/prefs', () => catalog.prefs());
+  r.put('/api/prefs/:key', async (ctx) => {
+    const key = ctx.params.key;
+    if (!PREF_KEY.test(key)) throw new HttpError(400, 'Unknown preference.');
+    const body = await ctx.body();
+    const value = JSON.stringify(body.value ?? null);
+    if (value.length > MAX_PREF_BYTES) throw new HttpError(400, 'Preference is too large.');
+    catalog.setPref(key, value);
+    return { ok: true };
+  });
+
   r.get('/api/settings', async (ctx) => {
     return {
       config: store.config,
@@ -299,13 +328,19 @@ export function registerRoutes(r: Router, d: Deps) {
 
   r.put('/api/settings', async (ctx) => {
     const body = await ctx.body();
-    const allowed: (keyof Config)[] = ['ffmpegPath', 'ffprobePath', 'hwAccel', 'vaapiDevice', 'maxTranscodes', 'maxHlsCacheBytes', 'scanIntervalMinutes'];
+    const allowed: (keyof Config)[] = [
+      'ffmpegPath', 'ffprobePath', 'hwAccel', 'vaapiDevice', 'maxTranscodes', 'maxHlsCacheBytes', 'scanIntervalMinutes',
+      'translateTitles', 'ollamaUrl', 'translateModel',
+    ];
     const patch: Partial<Config> = {};
     for (const k of allowed) if (k in body) (patch as any)[k] = body[k];
     // A paired device that could pick the ffmpeg program could run anything on this computer, and its cookie
     // travels over plain HTTP unless there's an HTTPS proxy in front.
     if (!ctx.local && LOCAL_ONLY_SETTINGS.some((k) => k in patch && patch[k] !== store.config[k])) {
-      throw new HttpError(403, 'The ffmpeg location can only be changed on the computer running Rubicon.');
+      throw new HttpError(403, 'The ffmpeg location and translator can only be changed on the computer running Rubicon.');
+    }
+    if ('ollamaUrl' in patch && !isLocalOllama(String(patch.ollamaUrl))) {
+      throw new HttpError(400, 'The Ollama address must be on this computer, such as http://127.0.0.1:11434.');
     }
     const cfg = store.update(patch);
     d.onConfigChange(cfg);

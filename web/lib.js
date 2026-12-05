@@ -97,6 +97,9 @@ const ICONS = {
   plus: 'M12 5v14M5 12h14',
   refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7',
   shuffle: 'M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5',
+  translate: 'M3 5h11M8.5 3v2M5 5c1 4 3.5 6.5 7 8M12 5c-1 4-3.5 6.5-7 8M12 21l4.5-10 4.5 10M13.5 18h6',
+  list: 'M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01',
+  grid: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
   qr: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 14h2M14 18v2h2M18 18h2v2',
   phone: 'M8 2h8a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zM11 18h2',
   laptop: 'M5 5h14v10H5zM2 19h20',
@@ -300,6 +303,29 @@ export function confirmDialog({ title, text, confirm = 'Confirm', cancel = 'Canc
     dialog.showModal();
   });
 }
+
+/**
+ * View choices kept on the server for the whole household (library sort, list or grid), so they survive a
+ * window that was closed by force or cleared browser data, and follow you between devices. This browser's
+ * copy is the fallback while the server is unreachable, and for choices made before they were kept there.
+ */
+let serverPrefs = null;
+let prefsLoading = null;
+export const prefs = {
+  load() {
+    prefsLoading ??= api('/api/prefs').then((p) => { serverPrefs = p ?? {}; }, () => { prefsLoading = null; });
+    return prefsLoading;
+  },
+  get(key, fallback) {
+    if (serverPrefs && Object.hasOwn(serverPrefs, key)) return serverPrefs[key];
+    return store.get(key, fallback);
+  },
+  set(key, value) {
+    store.set(key, value);
+    if (serverPrefs) serverPrefs[key] = value;
+    api(`/api/prefs/${encodeURIComponent(key)}`, { method: 'PUT', body: { value } }).catch(() => {});
+  },
+};
 
 export const store = {
   get(key, fallback) {

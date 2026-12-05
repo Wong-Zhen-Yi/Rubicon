@@ -36,6 +36,8 @@ export class Scanner {
   private queue: number[] = [];
   private catalog: CatalogStore;
   private ff: FFmpeg;
+  /** Called each time the queue empties, so new titles can be translated. */
+  onIdle: (() => void) | null = null;
 
   constructor(catalog: CatalogStore, ff: FFmpeg) {
     this.catalog = catalog;
@@ -74,6 +76,7 @@ export class Scanner {
     this.status.running = false;
     this.status.libraryId = null;
     this.status.finishedAt = now();
+    this.onIdle?.();
   }
 
   private async scanLibrary(lib: LibraryInfo) {

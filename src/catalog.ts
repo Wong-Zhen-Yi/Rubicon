@@ -67,6 +67,8 @@ export interface ItemSummary {
   kind: 'movie' | 'episode';
   libraryId: number;
   title: string;
+  /** The title as named in the library, when `title` is its English translation. */
+  originalTitle: string | null;
   year: number | null;
   seriesId: number | null;
   seriesTitle: string | null;
@@ -86,6 +88,7 @@ export interface SeriesSummary {
   id: number;
   libraryId: number;
   title: string;
+  originalTitle: string | null;
   year: number | null;
   episodes: number;
   seasons: number;
@@ -150,10 +153,15 @@ export interface CatalogStore {
   finalizeLibraryScan(libraryId: number, removeIds: number[]): void;
 }
 
-type ProgressCols = { p_position: number | null; p_watched: number | null; p_updated: number | null; series_title?: string };
+type ProgressCols = {
+  p_position: number | null; p_watched: number | null; p_updated: number | null; series_title?: string;
+  /** English versions from the translations table, when there are any. */
+  title_en?: string | null; series_title_en?: string | null;
+};
 type SummaryRow = Pick<ItemRow, 'id' | 'kind' | 'library_id' | 'series_id' | 'title' | 'year' | 'season' | 'episode' | 'duration' | 'height' | 'size' | 'added_at'> & ProgressCols;
 type ItemWithProgress = ItemRow & ProgressCols;
 type SeriesListRow = Pick<SeriesRow, 'id' | 'library_id' | 'title' | 'year'> & {
+  title_en?: string | null;
   episodes: number;
   watched: number | null;
   last_added: number;
@@ -163,15 +171,19 @@ type SeriesListRow = Pick<SeriesRow, 'id' | 'library_id' | 'title' | 'year'> & {
 
 const PROGRESS_JOIN = `
   LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?
-  LEFT JOIN series s ON s.id = i.series_id`;
+  LEFT JOIN series s ON s.id = i.series_id
+  LEFT JOIN translations ti ON ti.source = i.title
+  LEFT JOIN translations ts ON ts.source = s.title`;
 
 const ITEM_SELECT = `
-  SELECT i.*, p.position AS p_position, p.watched AS p_watched, p.updated_at AS p_updated, s.title AS series_title
+  SELECT i.*, p.position AS p_position, p.watched AS p_watched, p.updated_at AS p_updated, s.title AS series_title,
+         ti.english AS title_en, ts.english AS series_title_en
   FROM items i ${PROGRESS_JOIN}`;
 
 const SUMMARY_SELECT = `
   SELECT i.id, i.kind, i.library_id, i.series_id, i.title, i.year, i.season, i.episode, i.duration, i.height, i.size, i.added_at,
-         p.position AS p_position, p.watched AS p_watched, p.updated_at AS p_updated, s.title AS series_title
+         p.position AS p_position, p.watched AS p_watched, p.updated_at AS p_updated, s.title AS series_title,
+         ti.english AS title_en, ts.english AS series_title_en
   FROM items i ${PROGRESS_JOIN}`;
 
 /** Episode order everywhere: by season, then episode, unnumbered ones last, then by file name. */
@@ -181,9 +193,30 @@ const WATCHED_COUNT = 'SUM(CASE WHEN p.watched = 1 THEN 1 ELSE 0 END)';
 const SERIES_SELECT = `
   SELECT s.id, s.library_id, s.title, s.year, COUNT(i.id) AS episodes, ${WATCHED_COUNT} AS watched,
          COUNT(i.id) - ${WATCHED_COUNT} AS unwatched_count,
-         MAX(i.added_at) AS last_added, COUNT(DISTINCT i.season) AS seasons, MAX(${ITEM_LAST_WATCHED}) AS last_watched
+         MAX(i.added_at) AS last_added, COUNT(DISTINCT i.season) AS seasons, MAX(${ITEM_LAST_WATCHED}) AS last_watched,
+         ts.english AS title_en
   FROM series s JOIN items i ON i.series_id = s.id
-  LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?`;
+  LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?
+  LEFT JOIN translations ts ON ts.source = s.title`;
+
+/**
+ * Tables for English titles and view choices. They live here rather than in db.ts because a headless server
+ * loads this module on demand: after an update, a server started on the old code still has the old db.ts
+ * (and its schema) in memory, and would otherwise pair it with this catalog until it restarts.
+ */
+export function ensureCatalogTables(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS translations (
+      source TEXT PRIMARY KEY,   -- the title as named in the library
+      english TEXT NOT NULL,
+      sort_key TEXT NOT NULL,
+      translated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS prefs (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL        -- JSON
+    );`);
+}
 
 const IMAGE_COLS = 'id, path, mtime, duration, poster_path';
 
@@ -209,6 +242,10 @@ const SERIES_SORTS: Record<string, SortSpec> = {
   unwatched: { cols: ['unwatched_count'], dir: 'DESC' },
   random: { cols: ['random()'], dir: 'ASC' },
 };
+
+/** With English titles on, title order follows the English title where there is one. */
+const MOVIE_SORTS_EN: Record<string, SortSpec> = { ...MOVIE_SORTS, title: { cols: ['COALESCE(ti.sort_key, i.sort_title)'], dir: 'ASC' } };
+const SERIES_SORTS_EN: Record<string, SortSpec> = { ...SERIES_SORTS, title: { cols: ['COALESCE(ts.sort_key, s.sort_title)'], dir: 'ASC' } };
 
 function orderBy(sorts: Record<string, SortSpec>, key: string | null, order: string | null, tiebreak: string) {
   const { cols, dir: natural } = key && Object.hasOwn(sorts, key) ? sorts[key] : sorts.title;
@@ -299,15 +336,17 @@ function libraryOut(l: LibraryRow): LibraryInfo {
   return { id: l.id, name: l.name, type: l.type, lastScanAt: l.last_scan_at, paths: parseLibraryPaths(l.paths) };
 }
 
-function itemSummary(r: SummaryRow): ItemSummary {
+function itemSummary(r: SummaryRow, english = false): ItemSummary {
+  const title = (english && r.title_en) || r.title;
   return {
     id: r.id,
     kind: r.kind,
     libraryId: r.library_id,
-    title: r.title,
+    title,
+    originalTitle: title !== r.title ? r.title : null,
     year: r.year,
     seriesId: r.series_id,
-    seriesTitle: r.series_title ?? null,
+    seriesTitle: (english && r.series_title_en) || (r.series_title ?? null),
     season: r.season,
     episode: r.episode,
     duration: r.duration,
@@ -321,11 +360,13 @@ function itemSummary(r: SummaryRow): ItemSummary {
   };
 }
 
-function seriesSummary(s: SeriesListRow): SeriesSummary {
+function seriesSummary(s: SeriesListRow, english = false): SeriesSummary {
+  const title = (english && s.title_en) || s.title;
   return {
     id: s.id,
     libraryId: s.library_id,
-    title: s.title,
+    title,
+    originalTitle: title !== s.title ? s.title : null,
     year: s.year,
     episodes: s.episodes,
     seasons: s.seasons,
@@ -356,9 +397,26 @@ function slimStream(s: ProbeStream) {
 
 export class Catalog implements CatalogStore {
   private db: DatabaseSync;
+  /** Show English titles from the translations table in place of the originals (config translateTitles). */
+  englishTitles = false;
 
   constructor(db: DatabaseSync) {
     this.db = db;
+    ensureCatalogTables(db);
+  }
+
+  private item = (r: SummaryRow) => itemSummary(r, this.englishTitles);
+  private series = (s: SeriesListRow) => seriesSummary(s, this.englishTitles);
+
+  // ---- View choices ---------------------------------------------------------------------
+  prefs(): Record<string, unknown> {
+    const rows = this.db.prepare('SELECT key, value FROM prefs').all() as { key: string; value: string }[];
+    return Object.fromEntries(rows.map((r) => [r.key, JSON.parse(r.value)]));
+  }
+
+  /** `json` is the value already encoded as JSON. */
+  setPref(key: string, json: string) {
+    this.db.prepare('INSERT OR REPLACE INTO prefs (key, value) VALUES (?, ?)').run(key, json);
   }
 
   // ---- Libraries --------------------------------------------------------------------------
@@ -408,36 +466,42 @@ export class Catalog implements CatalogStore {
     if (!lib) return null;
     if (lib.type === 'movies') {
       const items = this.db
-        .prepare(`${SUMMARY_SELECT} WHERE i.library_id = ? ${orderBy(MOVIE_SORTS, sort, order, 'i.sort_title, i.id')}`)
+        .prepare(`${SUMMARY_SELECT} WHERE i.library_id = ? ${orderBy(this.englishTitles ? MOVIE_SORTS_EN : MOVIE_SORTS, sort, order, 'i.sort_title, i.id')}`)
         .all(userId, lib.id) as unknown as SummaryRow[];
-      return { library: libraryOut(lib), items: items.map(itemSummary) };
+      return { library: libraryOut(lib), items: items.map(this.item) };
     }
     const series = this.db
-      .prepare(`${SERIES_SELECT} WHERE s.library_id = ? GROUP BY s.id ${orderBy(SERIES_SORTS, sort, order, 's.sort_title')}`)
+      .prepare(`${SERIES_SELECT} WHERE s.library_id = ? GROUP BY s.id ${orderBy(this.englishTitles ? SERIES_SORTS_EN : SERIES_SORTS, sort, order, 's.sort_title')}`)
       .all(userId, lib.id) as unknown as SeriesListRow[];
-    return { library: libraryOut(lib), series: series.map(seriesSummary) };
+    return { library: libraryOut(lib), series: series.map(this.series) };
   }
 
   episodesOf(userId: number, seriesId: number): ItemSummary[] {
     const rows = this.db
       .prepare(`${SUMMARY_SELECT} WHERE i.series_id = ? ${EPISODE_ORDER}`)
       .all(userId, seriesId) as unknown as SummaryRow[];
-    return rows.map(itemSummary);
+    return rows.map(this.item);
   }
 
   private libraryMovies(userId: number, libraryId: number): ItemSummary[] {
     const rows = this.db
       .prepare(`${SUMMARY_SELECT} WHERE i.library_id = ? AND i.series_id IS NULL ORDER BY i.sort_title, i.id`)
       .all(userId, libraryId) as unknown as SummaryRow[];
-    return rows.map(itemSummary);
+    return rows.map(this.item);
   }
 
   getSeriesDetail(userId: number, seriesId: number) {
-    const s = this.db.prepare('SELECT * FROM series WHERE id = ?').get(seriesId) as SeriesRow | undefined;
+    const s = this.db
+      .prepare('SELECT s.*, ts.english AS title_en FROM series s LEFT JOIN translations ts ON ts.source = s.title WHERE s.id = ?')
+      .get(seriesId) as (SeriesRow & { title_en: string | null }) | undefined;
     if (!s) return null;
     const episodes = this.episodesOf(userId, seriesId);
+    const title = (this.englishTitles && s.title_en) || s.title;
     return {
-      series: { id: s.id, libraryId: s.library_id, title: s.title, year: s.year, image: `/api/series/${s.id}/image` },
+      series: {
+        id: s.id, libraryId: s.library_id, title, originalTitle: title !== s.title ? s.title : null, year: s.year,
+        image: `/api/series/${s.id}/image`,
+      },
       episodes,
       nextUp: nextEpisode(episodes),
     };
@@ -460,7 +524,7 @@ export class Catalog implements CatalogStore {
       previous = i > 0 ? siblings[i - 1] : null;
     }
     return {
-      ...itemSummary(row),
+      ...this.item(row),
       fileName: path.basename(row.path),
       path: row.path,
       media: mediaInfo(row),
@@ -491,7 +555,7 @@ export class Catalog implements CatalogStore {
       const bySeries = new Map<number, ItemSummary[]>();
       for (const row of allEpisodes) {
         const list = bySeries.get(row.series_id!) ?? [];
-        list.push(itemSummary(row));
+        list.push(this.item(row));
         bySeries.set(row.series_id!, list);
       }
       for (const s of recentSeries) {
@@ -507,30 +571,32 @@ export class Catalog implements CatalogStore {
         const items = this.db
           .prepare(`${SUMMARY_SELECT} WHERE i.library_id = ? ORDER BY i.added_at DESC, i.id DESC LIMIT 20`)
           .all(userId, l.id) as unknown as SummaryRow[];
-        return { library: libraryOut(l), items: items.map(itemSummary) };
+        return { library: libraryOut(l), items: items.map(this.item) };
       }
       const series = this.db
         .prepare(`${SERIES_SELECT} WHERE s.library_id = ? GROUP BY s.id ORDER BY last_added DESC LIMIT 20`)
         .all(userId, l.id) as unknown as SeriesListRow[];
-      return { library: libraryOut(l), series: series.map(seriesSummary) };
+      return { library: libraryOut(l), series: series.map(this.series) };
     });
-    return { continueWatching: continueRows.map(itemSummary), nextUp, recent };
+    return { continueWatching: continueRows.map(this.item), nextUp, recent };
   }
 
   search(userId: number, query: string) {
     const q = query.trim();
     if (!q) return { movies: [], series: [], episodes: [] };
     const like = `%${q.replace(/[\\%_]/g, (c) => '\\' + c)}%`;
+    // English titles are searchable only while they're shown, so a match never looks unrelated.
+    const en = this.englishTitles ? like : null;
     const movies = this.db
-      .prepare(`${SUMMARY_SELECT} WHERE i.kind = 'movie' AND i.title LIKE ? ESCAPE '\\' ORDER BY i.sort_title LIMIT 40`)
-      .all(userId, like) as unknown as SummaryRow[];
+      .prepare(`${SUMMARY_SELECT} WHERE i.kind = 'movie' AND (i.title LIKE ? ESCAPE '\\' OR ti.english LIKE ? ESCAPE '\\') ORDER BY i.sort_title LIMIT 40`)
+      .all(userId, like, en) as unknown as SummaryRow[];
     const episodes = this.db
-      .prepare(`${SUMMARY_SELECT} WHERE i.kind = 'episode' AND i.title LIKE ? ESCAPE '\\' ORDER BY s.sort_title, i.season, i.episode LIMIT 40`)
-      .all(userId, like) as unknown as SummaryRow[];
+      .prepare(`${SUMMARY_SELECT} WHERE i.kind = 'episode' AND (i.title LIKE ? ESCAPE '\\' OR ti.english LIKE ? ESCAPE '\\') ORDER BY s.sort_title, i.season, i.episode LIMIT 40`)
+      .all(userId, like, en) as unknown as SummaryRow[];
     const series = this.db
-      .prepare(`${SERIES_SELECT} WHERE s.title LIKE ? ESCAPE '\\' GROUP BY s.id ORDER BY s.sort_title LIMIT 40`)
-      .all(userId, like) as unknown as SeriesListRow[];
-    return { movies: movies.map(itemSummary), series: series.map(seriesSummary), episodes: episodes.map(itemSummary) };
+      .prepare(`${SERIES_SELECT} WHERE (s.title LIKE ? ESCAPE '\\' OR ts.english LIKE ? ESCAPE '\\') GROUP BY s.id ORDER BY s.sort_title LIMIT 40`)
+      .all(userId, like, en) as unknown as SeriesListRow[];
+    return { movies: movies.map(this.item), series: series.map(this.series), episodes: episodes.map(this.item) };
   }
 
   // ---- Media & Artwork Lookups ------------------------------------------------------------
