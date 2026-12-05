@@ -41,21 +41,19 @@ rubicon
 
 Add `~/.local/bin` to your `PATH` if needed. `rubicon` starts or reuses the background server and opens Rubicon in Electron. Use `rubicon serve` for background server startup on its own, `rubicon restart` to replace the background server, or `./start.sh` for foreground server logs. The commands accept `--no-update`.
 
-After upgrading, if an older Rubicon background server is still running, use `rubicon restart` once before opening the desktop app.
-
 To watch from another device, open Rubicon in its browser and pair it using the steps below.
 
 On the computer running the server there's nothing to set up: open the page and add a library from **Settings → Libraries**. The folder picker browses the server's disks (drive letters on Windows). Other devices need pairing first (below).
 
 ## Automatic updates
 
-On each server start, Rubicon checks GitHub and applies new commits before it starts serving. Install with `git clone https://github.com/Wong-Zhen-Yi/Rubicon.git` to get updates. The checkout must be on `master`, track the official `origin/master`, and have no changes to tracked files. Rubicon only fast-forwards, so local commits and edits are preserved. If GitHub is unreachable, Rubicon starts with the installed files.
+Rubicon starts with the installed version. It checks GitHub in the background after startup and every minute while running. When a new commit reaches the official `master` branch, Rubicon waits for playback sessions, library scans, and current requests to finish. It then fast-forwards the checkout and restarts the server at the same address. Reload an open browser tab or Electron window to pick up the new web interface.
 
-The `rubicon` command checks Node.js, applies any available update, then starts a fresh server process. The server checks `ffmpeg` and `ffprobe` before it starts listening. Use `rubicon --no-update` to skip the update check for one launch.
+Install with `git clone https://github.com/Wong-Zhen-Yi/Rubicon.git` to get automatic updates. The checkout must be on `master`, track the official `origin/master`, and have no changes to tracked files. Rubicon preserves local commits and edits. It keeps serving the installed version if GitHub is unreachable. If Rubicon runs as a service, its service user needs write access to the checkout.
 
-For a server that runs continuously, restart it to check for updates or apply a manual pull. The running server keeps serving the web app it started with so the player and API stay in sync. If Rubicon runs as a service, its service user needs write access to the checkout. Set `RUBICON_AUTO_UPDATE=0` in the server's environment to turn off the check. `npm run dev` also skips it.
+Pass `--no-update` at launch or set `RUBICON_AUTO_UPDATE=0` in the server's environment to turn automatic updates off. `npm run dev` also skips them. Set `RUBICON_UPDATE_INTERVAL_SECONDS` to a whole number from 1 to 86400 to change how often Rubicon checks GitHub.
 
-If an update changes the Windows tray app, rebuild it with `tray\build.cmd`. If it changes the Electron dependency, repeat the two `npm` commands from the Linux quick start to refresh the desktop app on either platform.
+An already running server from before this feature needs one restart after upgrading to enable background updates. If an update changes the Windows tray app, rebuild it with `tray\build.cmd`. If it changes the Electron dependency, repeat the two `npm` commands from the Linux quick start to refresh the desktop app on either platform.
 
 ## Pairing devices
 

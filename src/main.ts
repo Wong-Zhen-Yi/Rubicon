@@ -1,6 +1,8 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import type { StartOptions } from './server.ts';
+import { autoUpdatesEnabled, installedCommit, watchForUpdates } from './update.ts';
 
 export type { StartOptions } from './server.ts';
 
@@ -9,28 +11,74 @@ export async function startServer(opts: StartOptions = {}) {
   return server.startServer(opts);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.env.RUBICON_AUTO_UPDATE !== '0' && !process.argv.includes('--no-update')) {
-    const { updateOnStartup } = await import('./update.ts');
-    await updateOnStartup();
-  }
+const UPDATE_EXIT = 75;
+interface WorkerSettings { background: boolean; port?: number }
+interface StartupReport { logs: string[]; error?: string; desktopUrl?: string; port?: number }
 
-  const send = process.send?.bind(process);
+async function reportToLauncher(report: StartupReport) {
+  if (!process.send || !process.connected) return;
+  await new Promise<void>((resolve) => process.send!(report, () => resolve()));
+  if (process.connected) process.disconnect?.();
+}
+
+function onShutdown(background: boolean, shutdown: () => void) {
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+  // The Windows tray app stops its hidden server by closing stdin.
+  if (!background && process.env.RUBICON_SHUTDOWN_ON_STDIN_CLOSE === '1') {
+    process.stdin.on('end', shutdown);
+    process.stdin.on('close', shutdown);
+    process.stdin.resume();
+  }
+}
+
+async function supervise(background: boolean) {
+  let worker: Worker;
+  let stopping = false;
+  let port: number | undefined;
+  onShutdown(background, () => {
+    stopping = true;
+    worker.postMessage('stop');
+  });
+
+  // Keep the launcher PID, signal handlers and tray control token across server restarts.
+  for (;;) {
+    worker = new Worker(new URL(import.meta.url), {
+      argv: process.argv.slice(2),
+      workerData: { background, port } satisfies WorkerSettings,
+    });
+    worker.on('message', (report: StartupReport) => {
+      if (process.env.RUBICON_PORT === '0') port = report.port;
+      void reportToLauncher(report);
+    });
+    worker.on('error', () => {
+      const error = 'Rubicon could not run the server.';
+      console.error(error);
+      void reportToLauncher({ logs: [], error });
+    });
+    const code = await new Promise<number>((resolve) => worker.once('exit', resolve));
+    if (code === UPDATE_EXIT && !stopping) continue;
+    if (process.env.RUBICON_SHUTDOWN_ON_STDIN_CLOSE === '1') process.stdin.pause();
+    process.exitCode = stopping && code === UPDATE_EXIT ? 0 : code;
+    return;
+  }
+}
+
+async function serve({ background, port }: WorkerSettings) {
+  const commit = isMainThread ? undefined : await installedCommit();
   const logs: string[] = [];
-  const reportStartup = async (error?: string, desktopUrl?: string) => {
-    if (!send || !process.connected) return;
-    await new Promise<void>((resolve) => send({ logs, error, desktopUrl }, () => resolve()));
-    if (process.connected) process.disconnect?.();
+  const reportStartup = async (report: Omit<StartupReport, 'logs'>) => {
+    if (parentPort) parentPort.postMessage({ logs, ...report });
+    else await reportToLauncher({ logs, ...report });
   };
 
-  // Load server code only after the checkout is up to date.
-  const options: StartOptions = { liveWeb: process.argv.includes('--live-web') };
-  if (send) options.log = (line) => logs.push(line);
+  const options: StartOptions = { port, liveWeb: process.argv.includes('--live-web') };
+  if (background) options.log = (line) => logs.push(line);
   const app = await startServer(options).catch(async (err) => {
     const portInUse = (err as NodeJS.ErrnoException).code === 'EADDRINUSE';
     const portError = 'Port is already in use. Set a different "port" in the config file or RUBICON_PORT.';
-    if (send) {
-      await reportStartup(portInUse ? portError : 'Rubicon could not start. Run ./start.sh to see the error.');
+    if (background) {
+      await reportStartup({ error: portInUse ? portError : 'Rubicon could not start. Run ./start.sh to see the error.' });
     } else {
       console.error(portInUse ? portError : err);
     }
@@ -38,27 +86,20 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   });
   let stopping = false;
   let closeRestart: (() => Promise<void>) | undefined;
+  let stopUpdates: (() => void) | undefined;
   const close = async () => {
+    stopUpdates?.();
     console.log('Shutting down…');
-    await closeRestart?.();
-    await app.close();
+    await Promise.all([app.close(), closeRestart?.()]);
   };
-  const shutdown = async () => {
+  const shutdown = async (code = 0) => {
     if (stopping) return;
     stopping = true;
     await close();
-    process.exit(0);
+    process.exit(code);
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
-  // The Windows tray app runs the server without a console, so it can't send Ctrl+C. It closes stdin instead.
-  if (!send && process.env.RUBICON_SHUTDOWN_ON_STDIN_CLOSE === '1') {
-    process.stdin.on('end', shutdown);
-    process.stdin.on('close', shutdown);
-    process.stdin.resume();
-  }
   let desktopUrl: string | undefined;
-  if (send && process.platform !== 'win32') {
+  if (background && process.platform !== 'win32') {
     const endpoint = app.server.address();
     if (endpoint && typeof endpoint !== 'string') {
       const { address, family, port } = endpoint;
@@ -74,9 +115,22 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       }, desktopUrl);
     } catch {
       await close();
-      await reportStartup('Rubicon could not set up the local restart socket.');
+      await reportStartup({ error: 'Rubicon could not set up the local restart socket.' });
       process.exit(1);
     }
   }
-  await reportStartup(undefined, desktopUrl);
+  if (parentPort) parentPort.once('message', () => void shutdown());
+  else onShutdown(background, () => void shutdown());
+
+  if (commit) {
+    (options.log ?? console.log)(`  Commit: ${commit.slice(0, 7)}`);
+    stopUpdates = watchForUpdates(commit, app.isIdle, () => void shutdown(UPDATE_EXIT));
+  }
+  await reportStartup({ desktopUrl, port: app.port });
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (!isMainThread) await serve(workerData as WorkerSettings);
+  else if (autoUpdatesEnabled()) await supervise(Boolean(process.send));
+  else await serve({ background: Boolean(process.send) });
 }

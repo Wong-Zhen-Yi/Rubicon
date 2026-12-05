@@ -106,9 +106,9 @@ export function watchForUpdates(runningCommit: string, isIdle: () => boolean, re
 
       const head = await git(['rev-parse', 'HEAD']);
       const latest = await git(['rev-parse', UPSTREAM]);
-      if (latest === runningCommit || latest === failedCommit) return;
+      if (latest === runningCommit) return;
       // A user's own fast-forward pull can also be picked up while Rubicon is running.
-      if (head !== latest && (head !== runningCommit || latest !== fetchedCommit)) return;
+      if (head !== latest && (head !== runningCommit || latest !== fetchedCommit || latest === failedCommit)) return;
       if (!(await canUpdate(git)) || await git(['merge-base', runningCommit, latest]) !== runningCommit) return;
       if (await git(['rev-parse', 'HEAD']) !== head || stopped || !isIdle()) return;
 

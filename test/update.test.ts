@@ -7,6 +7,10 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { Catalog } from '../src/catalog.ts';
+import { openDb } from '../src/db.ts';
+import type { FFmpeg, ProbeResult } from '../src/ffmpeg.ts';
+import { Scanner } from '../src/scanner.ts';
 import { updateCheckout } from '../src/update.ts';
 
 const origin = 'https://github.com/Wong-Zhen-Yi/Rubicon.git';
@@ -39,16 +43,35 @@ function checkout(t: TestContext) {
   return { upstream, local, original, latest };
 }
 
-test('a running server adopts a published commit without relaunching the command', async (t) => {
+test('a running server fetches a published commit and waits for playback before restarting', async (t) => {
+  let stopServer: (() => Promise<void>) | undefined;
+  t.after(() => stopServer?.());
   const { upstream, local } = checkout(t);
   for (const directory of ['src', 'web']) {
     fs.cpSync(new URL(`../${directory}`, import.meta.url), path.join(upstream, directory), { recursive: true });
   }
   fs.copyFileSync(new URL('../package.json', import.meta.url), path.join(upstream, 'package.json'));
   git(upstream, 'add', 'src', 'web', 'package.json');
-  commitFile(upstream, 'web/update-test.txt', 'installed');
+  const installed = commitFile(upstream, 'web/update-test.txt', 'installed');
   git(local, 'pull', '-q', '--ff-only');
   const data = path.join(path.dirname(local), 'data');
+  const media = path.join(path.dirname(local), 'media');
+  fs.mkdirSync(data);
+  fs.mkdirSync(media);
+  fs.writeFileSync(path.join(media, 'Test Movie (2001).mp4'), 'synthetic media');
+  const db = openDb(path.join(data, 'library.db'));
+  const catalog = new Catalog(db);
+  const library = catalog.createLibrary('Test Movies', 'movies', [media]);
+  const probe: ProbeResult = {
+    format: { duration: '100', format_name: 'mp4' },
+    streams: [{ index: 0, codec_type: 'video', codec_name: 'h264', width: 320, height: 240 }],
+  };
+  const scanner = new Scanner(catalog, { probe: async () => probe } as FFmpeg);
+  scanner.enqueue([library.id]);
+  await scanner.idle();
+  const item = [...catalog.listLibraryFiles(library.id).values()][0];
+  db.close();
+
   const server = spawn(process.execPath, [path.join(local, 'src/main.ts')], {
     env: {
       ...process.env,
@@ -63,10 +86,10 @@ test('a running server adopts a published commit without relaunching the command
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const exited = once(server, 'exit');
-  t.after(async () => {
+  stopServer = async () => {
     server.kill('SIGTERM');
     await exited;
-  });
+  };
   let output = '';
   server.stdout.setEncoding('utf8').on('data', (chunk) => { output += chunk; });
   server.stderr.resume();
@@ -77,8 +100,29 @@ test('a running server adopts a published commit without relaunching the command
     if (!address) await delay(50);
   }
   assert.ok(address, 'the server did not report its address');
-  assert.equal(await (await fetch(`${address}/update-test.txt`)).text(), 'installed');
+  const staticUrl = `${address}/update-test.txt`;
+  assert.equal(await (await fetch(staticUrl)).text(), 'installed');
+  const headers = { 'X-Requested-With': 'test', 'Content-Type': 'application/json' };
+  const play = await fetch(`${address}/api/items/${item.id}/play`, {
+    method: 'POST', headers, body: JSON.stringify({ containers: ['mp4'] }),
+  });
+  assert.equal(play.status, 200);
+  const session = await play.json();
+  assert.equal(session.mode, 'direct');
   const latest = commitFile(upstream, 'web/update-test.txt', 'updated');
+
+  let fetched = false;
+  for (let attempt = 0; attempt < 150 && !fetched; attempt++) {
+    fetched = git(local, 'rev-parse', 'origin/master') === latest;
+    if (!fetched) await delay(100);
+  }
+  assert.ok(fetched, 'the running server did not check for a published commit');
+  await delay(3_250); // Give the updater time to restart if it misses the open playback session.
+  assert.equal(git(local, 'rev-parse', 'HEAD'), installed);
+  assert.equal(await (await fetch(`${address}${session.url}`)).text(), 'synthetic media');
+  const stopped = await fetch(`${address}${session.stopUrl}`, { method: 'DELETE', headers });
+  assert.equal(stopped.status, 200);
+  await stopped.arrayBuffer();
 
   let updated = false;
   for (let attempt = 0; attempt < 150 && !updated; attempt++) {
@@ -89,23 +133,23 @@ test('a running server adopts a published commit without relaunching the command
   assert.ok(updated, 'the running server did not fast-forward');
   let version = '';
   for (let attempt = 0; attempt < 100 && version !== 'updated'; attempt++) {
-    version = await fetch(`${address}/update-test.txt`).then((res) => res.text(), () => '');
+    version = await fetch(staticUrl).then((res) => res.text(), () => '');
     if (version !== 'updated') await delay(50);
   }
   assert.equal(version, 'updated');
   assert.equal(server.exitCode, null);
 });
 
-test('loads updated server code on the same launch and honors the opt-out', (t) => {
+test('the server honors the update opt-outs', (t) => {
   const { upstream, local } = checkout(t);
   fs.mkdirSync(path.join(upstream, 'src'));
   for (const file of ['package.json', 'src/main.ts', 'src/update.ts']) {
     fs.copyFileSync(new URL(`../${file}`, import.meta.url), path.join(upstream, file));
     git(upstream, 'add', '--', file);
   }
-  const installed = commitFile(upstream, 'src/server.ts', 'export function startServer() { console.log("installed server"); }');
+  const installed = commitFile(upstream, 'src/server.ts', 'export function startServer() { console.log("installed server"); return { port: 0 }; }');
   git(local, 'pull', '-q', '--ff-only');
-  const latest = commitFile(upstream, 'src/server.ts', 'export function startServer() { console.log("updated server"); }');
+  commitFile(upstream, 'src/server.ts', 'export function startServer() { throw new Error("Unexpected update"); }');
 
   const launch = (autoUpdate: string, ...args: string[]) => execFileSync(
     process.execPath, [path.join(local, 'src/main.ts'), ...args], {
@@ -117,11 +161,9 @@ test('loads updated server code on the same launch and honors the opt-out', (t) 
   assert.match(launch('0'), /installed server/);
   assert.match(launch('1', '--no-update'), /installed server/);
   assert.equal(git(local, 'rev-parse', 'HEAD'), installed);
-  assert.match(launch('1'), /updated server/);
-  assert.equal(git(local, 'rev-parse', 'HEAD'), latest);
 });
 
-test('terminal launcher runs the updated entry point through a PATH symlink', { skip: process.platform === 'win32' }, (t) => {
+test('terminal launcher forwards the update opt-out through a PATH symlink', { skip: process.platform === 'win32' }, (t) => {
   const { upstream, local } = checkout(t);
   fs.mkdirSync(path.join(upstream, 'src'));
   for (const file of ['package.json', 'start.sh', 'src/update.ts', 'src/detach.ts']) {
@@ -130,10 +172,8 @@ test('terminal launcher runs the updated entry point through a PATH symlink', { 
   }
   fs.chmodSync(path.join(upstream, 'start.sh'), 0o755);
   git(upstream, 'add', '--', 'start.sh');
-  const entryPoint = (message: string) => `process.send?.({ logs: [${JSON.stringify(message)}] }); process.disconnect?.();`;
-  const installed = commitFile(upstream, 'src/main.ts', entryPoint('installed main'));
+  const installed = commitFile(upstream, 'src/main.ts', 'process.send?.({ logs: [process.argv.slice(2).join(" ")] }); process.disconnect?.();');
   git(local, 'pull', '-q', '--ff-only');
-  const latest = commitFile(upstream, 'src/main.ts', entryPoint('updated main'));
 
   const cwd = path.dirname(local);
   const launcher = path.join(cwd, 'rubicon');
@@ -143,26 +183,30 @@ test('terminal launcher runs the updated entry point through a PATH symlink', { 
     env: { ...process.env, PATH: [cwd, path.dirname(process.execPath), process.env.PATH].join(path.delimiter), RUBICON_AUTO_UPDATE: '1' },
   });
 
-  assert.match(launch('--no-update'), /installed main/);
+  assert.match(launch('--no-update'), /^--no-update\n/);
   assert.equal(git(local, 'rev-parse', 'HEAD'), installed);
-  assert.match(launch(), /Rubicon updated[^\n]*\nupdated main/);
-  assert.equal(git(local, 'rev-parse', 'HEAD'), latest);
-  assert.match(launch(), /^updated main\n/);
 });
 
 test('rubicon serve returns after startup and leaves the server running', { skip: process.platform === 'win32' }, async (t) => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-detach-'));
+  const install = path.join(cwd, 'install');
+  fs.mkdirSync(install);
+  for (const directory of ['src', 'web']) {
+    fs.cpSync(new URL(`../${directory}`, import.meta.url), path.join(install, directory), { recursive: true });
+  }
+  fs.copyFileSync(new URL('../start.sh', import.meta.url), path.join(install, 'start.sh'));
   const launcher = path.join(cwd, 'rubicon');
-  fs.symlinkSync(new URL('../start.sh', import.meta.url), launcher);
+  fs.symlinkSync(path.join(install, 'start.sh'), launcher);
   let pid: number | undefined;
   t.after(() => {
     if (pid) process.kill(pid, 'SIGTERM');
     fs.rmSync(cwd, { recursive: true, force: true });
   });
-  const launch = (port: string) => execFileSync(launcher, ['serve', '--no-update'], {
+  const launch = (port: string) => execFileSync(launcher, ['serve'], {
     cwd, encoding: 'utf8', timeout: 5_000,
     env: {
       ...process.env,
+      RUBICON_AUTO_UPDATE: '1',
       RUBICON_DATA_DIR: cwd,
       RUBICON_HOST: '127.0.0.1',
       RUBICON_PORT: port,
