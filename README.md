@@ -41,6 +41,8 @@ rubicon
 
 Add `~/.local/bin` to your `PATH` if needed. `rubicon` starts or reuses the background server and opens Rubicon in Electron. Use `rubicon serve` for background server startup on its own, `rubicon restart` to replace the background server, or `./start.sh` for foreground server logs. The commands accept `--no-update`.
 
+If systemd already manages your server, use `./start.sh open http://127.0.0.1:8420` with the service's address to open its desktop window.
+
 To watch from another device, open Rubicon in its browser and pair it using the steps below.
 
 On the computer running the server there's nothing to set up: open the page and add a library from **Settings → Libraries**. The folder picker browses the server's disks (drive letters on Windows). Other devices need pairing first (below).

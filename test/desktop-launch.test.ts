@@ -22,10 +22,11 @@ async function desktopInstall(t: TestContext) {
   const desktop = path.join(scratch, 'desktop');
   const dist = path.join(desktop, 'node_modules', 'electron', 'dist');
   const browser = path.join(scratch, 'xdg-open');
+  const startScript = path.join(scratch, 'start.sh');
   await mkdir(dist, { recursive: true });
   await cp(new URL('../src', import.meta.url), path.join(scratch, 'src'), { recursive: true });
   await cp(new URL('../web', import.meta.url), path.join(scratch, 'web'), { recursive: true });
-  await cp(new URL('../start.sh', import.meta.url), path.join(scratch, 'start.sh'));
+  await cp(new URL('../start.sh', import.meta.url), startScript);
   const launcher = path.join(scratch, 'rubicon');
   await symlink('start.sh', launcher);
   await writeFile(browser, '#!/bin/sh\ntouch "$RUBICON_LAUNCH_TEST_DIR/browser-opened"\n', { mode: 0o755 });
@@ -43,11 +44,13 @@ async function desktopInstall(t: TestContext) {
   };
   return {
     desktop,
+    serverConfig: path.join(data, 'config.json'),
     browserOpened: path.join(scratch, 'browser-opened'),
     electronArgs: path.join(scratch, 'electron-args.json'),
     profile: path.join(data, 'desktop-profile-created'),
     setElectron: (source: string) => writeFile(path.join(dist, 'electron'), `#!/usr/bin/env node\n${source}\n`, { mode: 0o755 }),
     launch: () => exec(launcher, ['--no-update'], { env, timeout: 10_000 }),
+    open: (url: string) => exec(startScript, ['open', url], { env, timeout: 10_000 }),
   };
 }
 
@@ -76,6 +79,24 @@ test('rubicon opens Electron at its running server address without opening a bro
   await app.launch();
   const secondLaunch: string[] = JSON.parse(await readFile(app.electronArgs, 'utf8'));
   assert.ok(secondLaunch.includes(url), 'reopening Rubicon uses the server already running');
+});
+
+test('start.sh open launches Electron at the given address without starting a second server', { skip: process.platform !== 'linux' }, async (t) => {
+  const app = await desktopInstall(t);
+  await app.setElectron(`
+    const fs = require('node:fs');
+    const path = require('node:path');
+    fs.writeFileSync(path.join(process.env.RUBICON_LAUNCH_TEST_DIR, 'electron-args.json'), JSON.stringify(process.argv.slice(2)));
+    console.log('Rubicon desktop ready');
+  `);
+  const url = 'http://127.0.0.1:19421/';
+
+  await app.open(url);
+
+  const args: string[] = JSON.parse(await readFile(app.electronArgs, 'utf8'));
+  assert.ok(args.includes(url));
+  await assert.rejects(readFile(app.serverConfig), { code: 'ENOENT' });
+  await assert.rejects(readFile(app.browserOpened), { code: 'ENOENT' });
 });
 
 test('rubicon reports a missing Electron installation without opening a browser', { skip: process.platform !== 'linux' }, async (t) => {

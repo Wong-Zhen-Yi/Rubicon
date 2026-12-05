@@ -14,7 +14,7 @@ if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 24 ? 1 
   exit 1
 fi
 
-if [ "$(basename "$0")" = rubicon ]; then
+if [ "${1-}" = open ] || [ "$(basename "$0")" = rubicon ]; then
   exec node src/detach.ts "$@"
 fi
 exec node src/main.ts "$@"

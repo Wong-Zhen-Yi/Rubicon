@@ -9,6 +9,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const args = process.argv.slice(2);
+const open = args[0] === 'open';
+const target = open ? URL.parse(args[1] ?? '') : null;
+if (open && (args.length !== 2 || !target || !['http:', 'https:'].includes(target.protocol))) {
+  console.error('Usage: rubicon open <http://… or https://…>');
+  process.exit(2);
+}
 const restart = args[0] === 'restart';
 const desktop = !restart && args[0] !== 'serve';
 if (!desktop) args.shift();
@@ -25,9 +31,13 @@ if (desktop) {
   }
   try {
     const { defaultDataDir } = await import('./config.ts');
-    const { detachedServerAddress } = await import('./restart.ts');
     const dataDir = defaultDataDir();
     process.env.RUBICON_DATA_DIR = dataDir;
+    if (target) {
+      await openDesktop(target.href);
+      process.exit(0);
+    }
+    const { detachedServerAddress } = await import('./restart.ts');
     if (process.platform === 'linux') await waitForDesktopLauncher(dataDir);
     const url = await detachedServerAddress(dataDir);
     if (url) {
