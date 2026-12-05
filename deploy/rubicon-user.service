@@ -1,0 +1,21 @@
+# systemd user unit for Linux: starts a headless Rubicon server when you sign in, without opening any window.
+# It listens for paired devices and loads the library, ffmpeg and scans only when one connects (or this computer
+# opens Rubicon). Edit the paths, then:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/rubicon-user.service ~/.config/systemd/user/rubicon.service
+#   systemctl --user daemon-reload && systemctl --user enable --now rubicon
+# Open the desktop window on it with `rubicon`, or `./start.sh open http://127.0.0.1:8420`.
+[Unit]
+Description=Rubicon media server (headless)
+After=network-online.target
+
+[Service]
+Type=exec
+WorkingDirectory=%h/Rubicon
+ExecStart=/usr/bin/node src/main.ts --headless
+UMask=0077
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

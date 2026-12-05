@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
-import { stopDetachedServer } from '../src/restart.ts';
+import { detachedServerAddress, stopDetachedServer } from '../src/restart.ts';
 
 const exec = promisify(execFile);
 
@@ -43,6 +43,9 @@ async function desktopInstall(t: TestContext) {
     RUBICON_FFPROBE: path.join(scratch, 'missing-ffprobe'),
   };
   return {
+    scratch,
+    data,
+    env,
     desktop,
     serverConfig: path.join(data, 'config.json'),
     browserOpened: path.join(scratch, 'browser-opened'),
@@ -119,4 +122,31 @@ test('rubicon reports an Electron startup failure without opening a browser', { 
   await app.setElectron('process.exit(42);');
   await assert.rejects(app.launch(), { code: 1, stderr: /Electron exited before opening a window \(42\)/ });
   await assert.rejects(readFile(app.browserOpened), { code: 'ENOENT' });
+});
+
+test('rubicon opens Electron at a running headless server instead of starting a second one', { skip: process.platform !== 'linux' }, async (t) => {
+  const app = await desktopInstall(t);
+  await app.setElectron(`
+    const fs = require('node:fs');
+    const path = require('node:path');
+    fs.writeFileSync(path.join(process.env.RUBICON_LAUNCH_TEST_DIR, 'electron-args.json'), JSON.stringify(process.argv.slice(2)));
+    console.log('Rubicon desktop ready');
+  `);
+  // The sign-in server, as a systemd user service would start it.
+  const { INVOCATION_ID: _inherited, ...env }: NodeJS.ProcessEnv = app.env;
+  const headless = spawn(process.execPath, ['src/main.ts', '--headless', '--no-update'], { cwd: app.scratch, env, stdio: 'ignore' });
+  t.after(() => { headless.kill(); });
+  let url: string | undefined;
+  for (const deadline = Date.now() + 10_000; !url && Date.now() < deadline;) {
+    url = await detachedServerAddress(app.data).catch(() => undefined) || undefined;
+    if (!url) await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(url);
+
+  const { stdout } = await app.launch();
+
+  assert.doesNotMatch(stdout, /running in the background/, 'no second server starts');
+  const args: string[] = JSON.parse(await readFile(app.electronArgs, 'utf8'));
+  assert.ok(args.includes(url));
+  assert.equal(headless.exitCode, null);
 });

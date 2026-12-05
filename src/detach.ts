@@ -55,8 +55,9 @@ if (restart) {
     const { defaultDataDir } = await import('./config.ts');
     const { stopDetachedServer } = await import('./restart.ts');
     await stopDetachedServer(defaultDataDir());
-  } catch {
-    console.error('Rubicon could not stop the background server.');
+  } catch (err) {
+    const reason = (err as Error).message.startsWith('A service manager') ? ` ${(err as Error).message}` : '';
+    console.error(`Rubicon could not stop the background server.${reason}`);
     process.exit(1);
   }
 }

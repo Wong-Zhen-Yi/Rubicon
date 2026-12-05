@@ -2,18 +2,14 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { registerRoutes } from './api.ts';
 import { Auth } from './auth.ts';
 import { ConfigStore } from './config.ts';
-import { Catalog } from './catalog.ts';
 import { openDb } from './db.ts';
-import { FFmpeg } from './ffmpeg.ts';
 import { HttpError, Router, createStaticHandler, parseCookies, readJson, sendJson, type Ctx } from './http.ts';
-import { isHlsMediaFile, isPlayMediaFile, MediaService } from './media.ts';
 import { isOwnAddress, networkAddresses } from './network.ts';
 import { Pairing } from './pairing.ts';
-import { Scanner } from './scanner.ts';
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
 const PUBLIC_ROUTES = new Set(['POST /api/pair/redeem']);
@@ -27,32 +23,31 @@ export interface StartOptions {
   log?: (line: string) => void;
   /** Secret that unlocks /api/control/* for the Windows tray app. Defaults to RUBICON_CONTROL_TOKEN. */
   controlToken?: string;
+  /**
+   * Headless start: listen with only pairing and device trust ready, and load the library, ffmpeg, scans and
+   * playback when a trusted client (a paired phone, this computer or the tray app) first calls the API.
+   */
+  lazy?: boolean;
 }
 
-export async function startServer(opts: StartOptions = {}) {
-  const serveWeb = createStaticHandler(WEB_ROOT, opts.liveWeb);
-  const store = new ConfigStore(opts.dataDir);
-  const cfg = store.config;
-  const db = openDb(store.path('library.db'));
+type Library = Awaited<ReturnType<typeof loadLibrary>>;
+
+/** Everything a client needs beyond pairing: catalog, ffmpeg, scanner, playback and the API routes. */
+async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: Auth; pairing: Pairing; host: string }) {
+  const [{ registerRoutes }, { Catalog }, { FFmpeg }, { MediaService, isHlsMediaFile, isPlayMediaFile }, { Scanner }] = await Promise.all([
+    import('./api.ts'), import('./catalog.ts'), import('./ffmpeg.ts'), import('./media.ts'), import('./scanner.ts'),
+  ]);
+  const { db, store, auth, pairing, host } = core;
   const ff = new FFmpeg(() => store.config);
-  const auth = new Auth(db);
-  const pairing = new Pairing(db);
-  const port = opts.port ?? cfg.port;
-  const host = opts.host ?? cfg.host;
-  const controlToken = opts.controlToken ?? process.env.RUBICON_CONTROL_TOKEN ?? '';
-  delete process.env.RUBICON_CONTROL_TOKEN; // Keep it out of ffmpeg's environment.
   const catalog = new Catalog(db);
   const scanner = new Scanner(catalog, ff);
   const media = new MediaService(catalog, ff, store);
-  const log = opts.quiet ? () => {} : opts.log ?? console.log;
-
   let scanTimer: NodeJS.Timeout | undefined;
   const scheduleScans = () => {
     clearInterval(scanTimer);
     const minutes = store.config.scanIntervalMinutes;
     if (minutes > 0) scanTimer = setInterval(() => scanner.enqueueAll(), minutes * 60_000);
   };
-
   const router = new Router();
   registerRoutes(router, {
     catalog, auth, pairing, store, ff, scanner, media, host,
@@ -61,6 +56,54 @@ export async function startServer(opts: StartOptions = {}) {
       scheduleScans();
     },
   });
+  const start = () => {
+    scheduleScans();
+    scanner.enqueueAll();
+  };
+  const close = async () => {
+    clearInterval(scanTimer);
+    await media.stopAll();
+  };
+  return { ff, scanner, media, router, start, close, isHlsMediaFile, isPlayMediaFile };
+}
+
+export async function startServer(opts: StartOptions = {}) {
+  const serveWeb = createStaticHandler(WEB_ROOT, opts.liveWeb);
+  const store = new ConfigStore(opts.dataDir);
+  const cfg = store.config;
+  const db = openDb(store.path('library.db'));
+  const auth = new Auth(db);
+  const pairing = new Pairing(db);
+  const port = opts.port ?? cfg.port;
+  const host = opts.host ?? cfg.host;
+  const controlToken = opts.controlToken ?? process.env.RUBICON_CONTROL_TOKEN ?? '';
+  delete process.env.RUBICON_CONTROL_TOKEN; // Keep it out of ffmpeg's environment.
+  const log = opts.quiet ? () => {} : opts.log ?? console.log;
+
+  let library: Library | null = null;
+  let loading: Promise<Library> | null = null;
+  let closed = false;
+  let listening = false;
+  let startupNotes: string[] = [];
+  /** Loads the library stack once, checks ffmpeg and starts scans. A failed load is retried by the next request. */
+  const loadOnce = () => loading ??= (async () => {
+    const lib = await loadLibrary({ db, store, auth, pairing, host });
+    const notes = await ffmpegNotes(lib.ff, store);
+    if (closed) {
+      await lib.close();
+      throw new HttpError(503, 'Rubicon is shutting down.');
+    }
+    // A headless server reports ffmpeg when it loads; a normal start reports it with the startup lines.
+    if (listening) notes.forEach((line) => log(line));
+    else startupNotes = notes;
+    library = lib;
+    lib.start();
+    return lib;
+  })().catch((err) => {
+    loading = null;
+    throw err;
+  });
+  if (!opts.lazy) await loadOnce();
 
   let activeRequests = 0;
   let lastActivity = Date.now();
@@ -75,10 +118,6 @@ export async function startServer(opts: StartOptions = {}) {
         if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed.');
         return serveWeb(req, res, url.pathname);
       }
-      const match = router.match(method, url.pathname);
-      if (match === null) throw new HttpError(404, 'No such API endpoint.');
-      if (match === 'method') throw new HttpError(405, 'Method not allowed.');
-
       const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1];
       // Being on this computer, or holding the cookie, is ambient authority: a browser applies it to requests any web
       // page makes. Stop other sites from using it to play or probe the library, or to start conversions.
@@ -92,14 +131,25 @@ export async function startServer(opts: StartOptions = {}) {
       const device = local ? null : auth.deviceForToken(token);
       let user = local || device ? auth.household : null;
       const routeKey = `${method} ${url.pathname}`;
-      if (url.pathname.startsWith('/api/control/')) {
-        if (!controlToken || !bearer || !sameSecret(bearer, controlToken)) throw new HttpError(401, 'Control token required.');
+      const control = url.pathname.startsWith('/api/control/');
+      const controlOk = control && !!controlToken && !!bearer && sameSecret(bearer, controlToken);
+      // A headless server answers strangers without loading anything; only a trusted client loads the library.
+      if (!library && !user && !controlOk && !PUBLIC_ROUTES.has(routeKey)) {
+        throw new HttpError(401, control ? 'Control token required.' : 'Pair this device to continue.');
+      }
+      const lib = library ?? await loadOnce();
+      const match = lib.router.match(method, url.pathname);
+      if (match === null) throw new HttpError(404, 'No such API endpoint.');
+      if (match === 'method') throw new HttpError(405, 'Method not allowed.');
+
+      if (control) {
+        if (!controlOk) throw new HttpError(401, 'Control token required.');
       } else if (!user && !PUBLIC_ROUTES.has(routeKey)) {
         // Native mobile media engines (iOS AVPlayer, WKWebView, Android WebView) often omit session cookies
         // when fetching <video> URLs and HLS segments. Authorize media requests by their unguessable 192-bit
         // playback session ID, while still checking that the owning paired device has not been revoked.
-        const sid = (method === 'GET' || method === 'HEAD') ? sessionMediaId(url.pathname) : null;
-        if (sid && media.authorizePlaySession(sid, auth) === 'ok') {
+        const sid = (method === 'GET' || method === 'HEAD') ? sessionMediaId(lib, url.pathname) : null;
+        if (sid && lib.media.authorizePlaySession(sid, auth) === 'ok') {
           user = auth.household;
         } else {
           throw new HttpError(401, 'Pair this device to continue.');
@@ -132,13 +182,6 @@ export async function startServer(opts: StartOptions = {}) {
     }
   });
 
-  const versions = await ff.version();
-  if (!versions.ffmpeg || !versions.ffprobe) {
-    const missing = [!versions.ffmpeg && 'ffmpeg', !versions.ffprobe && 'ffprobe'].filter(Boolean).join(', ');
-    log(`  WARNING: Could not run ${missing}.`);
-    log(`  Install ffmpeg, put it on PATH or in the bin folder, or set ffmpegPath/ffprobePath in ${store.file}.`);
-  }
-
   // Long-running video streams and 4s HLS segment fetches must never trip Node's default 5s keep-alive or 5m request timeouts.
   server.requestTimeout = 0;
   server.keepAliveTimeout = 65_000;
@@ -149,25 +192,44 @@ export async function startServer(opts: StartOptions = {}) {
     server.listen(port, host, () => resolve());
   });
   const actualPort = (server.address() as { port: number }).port;
+  listening = true;
 
   log(`Rubicon is running.`);
   log(`  Data folder: ${store.dataDir}`);
-  if (versions.ffmpeg && versions.ffprobe) log(`  ${versions.ffmpeg}`);
+  startupNotes.forEach((line) => log(line));
+  if (!library) log('  Headless: the library loads when a paired device or this computer connects.');
   for (const addr of listenAddresses(host)) log(`  Open http://${addr}:${actualPort}`);
 
-  scheduleScans();
-  scanner.enqueueAll();
-
   const close = async () => {
-    clearInterval(scanTimer);
-    const stopping = media.stopAll();
+    closed = true;
     server.closeAllConnections();
-    await new Promise<void>((r) => server.close(() => r()));
-    await stopping;
+    const serverClosed = new Promise<void>((r) => server.close(() => r()));
+    await loading?.catch(() => {}); // A load still in progress closes itself once it sees `closed`.
+    await Promise.all([library?.close(), serverClosed]);
     db.close();
   };
-  const isIdle = () => activeRequests === 0 && Date.now() - lastActivity >= 2_000 && !scanner.status.running && !media.busy;
-  return { server, port: actualPort, store, db, scanner, close, isIdle };
+  const isIdle = () => activeRequests === 0 && Date.now() - lastActivity >= 2_000
+    && (!library || (!library.scanner.status.running && !library.media.busy));
+  return {
+    server, port: actualPort, store, db, close, isIdle,
+    /** Whether the library stack is loaded (always true unless started with `lazy`). */
+    get loaded() { return library !== null; },
+    /** The scanner. Throws on a headless server whose library has not loaded yet. */
+    get scanner() {
+      if (!library) throw new Error('The library has not loaded yet.');
+      return library.scanner;
+    },
+  };
+}
+
+async function ffmpegNotes(ff: { version(): Promise<{ ffmpeg: string | null; ffprobe: string | null }> }, store: ConfigStore) {
+  const versions = await ff.version();
+  if (versions.ffmpeg && versions.ffprobe) return [`  ${versions.ffmpeg}`];
+  const missing = [!versions.ffmpeg && 'ffmpeg', !versions.ffprobe && 'ffprobe'].filter(Boolean).join(', ');
+  return [
+    `  WARNING: Could not run ${missing}.`,
+    `  Install ffmpeg, put it on PATH or in the bin folder, or set ffmpegPath/ffprobePath in ${store.file}.`,
+  ];
 }
 
 function listenAddresses(host: string): string[] {
@@ -205,11 +267,11 @@ const SECURITY_HEADERS: [string, string][] = [
   ['Referrer-Policy', 'same-origin'],
 ];
 
-function sessionMediaId(pathname: string): string | null {
+function sessionMediaId(lib: Library, pathname: string): string | null {
   const play = /^\/api\/play\/([^/]+)\/([^/]+)$/.exec(pathname);
-  if (play && isPlayMediaFile(play[2])) return play[1];
+  if (play && lib.isPlayMediaFile(play[2])) return play[1];
   const hls = /^\/api\/hls\/([^/]+)\/([^/]+)$/.exec(pathname);
-  if (hls && isHlsMediaFile(hls[2])) return hls[1];
+  if (hls && lib.isHlsMediaFile(hls[2])) return hls[1];
   return null;
 }
 

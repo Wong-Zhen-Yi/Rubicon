@@ -64,6 +64,17 @@ async function supervise(background: boolean) {
   }
 }
 
+/**
+ * Whether systemd runs this process as a service's main process. INVOCATION_ID alone isn't enough: programs
+ * started from a terminal or desktop session inherit it from their own unit.
+ */
+async function startedBySystemd() {
+  if (process.platform !== 'linux' || !process.env.INVOCATION_ID) return false;
+  const { readFile } = await import('node:fs/promises');
+  const parent = await readFile(`/proc/${process.ppid}/comm`, 'utf8').catch(() => '');
+  return process.ppid === 1 || parent.trim() === 'systemd';
+}
+
 async function serve({ background, port }: WorkerSettings) {
   const commit = isMainThread ? undefined : await installedCommit();
   const logs: string[] = [];
@@ -72,7 +83,9 @@ async function serve({ background, port }: WorkerSettings) {
     else await reportToLauncher({ logs, ...report });
   };
 
-  const options: StartOptions = { port, liveWeb: process.argv.includes('--live-web') };
+  // --headless: start at sign-in with only pairing ready; the library loads when a trusted client connects.
+  const headless = process.argv.includes('--headless');
+  const options: StartOptions = { port, liveWeb: process.argv.includes('--live-web'), lazy: headless };
   if (background) options.log = (line) => logs.push(line);
   const app = await startServer(options).catch(async (err) => {
     const portInUse = (err as NodeJS.ErrnoException).code === 'EADDRINUSE';
@@ -99,7 +112,9 @@ async function serve({ background, port }: WorkerSettings) {
     process.exit(code);
   };
   let desktopUrl: string | undefined;
-  if (background && process.platform !== 'win32') {
+  // A headless server, often run by a systemd user service, also answers the launcher's socket, so `rubicon`
+  // opens the desktop window on it instead of starting a second server on the same port.
+  if ((background || headless) && process.platform !== 'win32') {
     const endpoint = app.server.address();
     if (endpoint && typeof endpoint !== 'string') {
       const { address, family, port } = endpoint;
@@ -112,7 +127,7 @@ async function serve({ background, port }: WorkerSettings) {
         if (stopping) throw new Error('Rubicon is already shutting down.');
         stopping = true;
         await close();
-      }, desktopUrl);
+      }, desktopUrl, { managed: !background && await startedBySystemd() });
     } catch {
       await close();
       await reportStartup({ error: 'Rubicon could not set up the local restart socket.' });

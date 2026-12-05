@@ -7,7 +7,9 @@ const socketRecord = (dataDir: string) => path.join(dataDir, 'restart-socket');
 const launcherSocket = 'launcher.sock';
 
 /** The private socket gives the launcher the live server address and can shut the server down. */
-export async function listenForRestart(dataDir: string, shutdown: () => Promise<void>, desktopUrl: string | undefined) {
+export async function listenForRestart(
+  dataDir: string, shutdown: () => Promise<void>, desktopUrl: string | undefined, { managed = false } = {},
+) {
   const dir = await mkdtemp(path.join(tmpdir(), 'rubicon-'));
   const socketPath = path.join(dir, launcherSocket);
   const record = socketRecord(dataDir);
@@ -25,6 +27,8 @@ export async function listenForRestart(dataDir: string, shutdown: () => Promise<
       if (!server.listening) return socket.end();
       if (request === 'address') return socket.end(desktopUrl ?? '');
       if (request !== 'stop') return socket.end();
+      // systemd started this server (it sets INVOCATION_ID) and would not start it again after a clean exit.
+      if (managed) return socket.end('managed');
       socket.setTimeout(0);
       server.close();
       void shutdown().then(
@@ -54,6 +58,9 @@ export async function listenForRestart(dataDir: string, shutdown: () => Promise<
 
 export async function stopDetachedServer(dataDir: string) {
   const reply = await requestDetachedServer(dataDir, 'stop');
+  if (reply === 'managed') {
+    throw new Error('A service manager runs the Rubicon server. Restart it there, for example with systemctl --user restart rubicon.');
+  }
   if (reply !== undefined && reply !== 'stopped') throw new Error('Rubicon did not confirm shutdown.');
 }
 
