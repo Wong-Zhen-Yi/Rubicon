@@ -24,6 +24,7 @@ async function desktopInstall(t: TestContext) {
   const browser = path.join(scratch, 'xdg-open');
   await mkdir(dist, { recursive: true });
   await cp(new URL('../src', import.meta.url), path.join(scratch, 'src'), { recursive: true });
+  await cp(new URL('../web', import.meta.url), path.join(scratch, 'web'), { recursive: true });
   await cp(new URL('../start.sh', import.meta.url), path.join(scratch, 'start.sh'));
   const launcher = path.join(scratch, 'rubicon');
   await symlink('start.sh', launcher);

@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node src/main.ts",
-    "dev": "node --watch src/main.ts --no-update",
+    "dev": "node --watch src/main.ts --no-update --live-web",
     "test": "node --test \"test/*.test.ts\""
   }
 }

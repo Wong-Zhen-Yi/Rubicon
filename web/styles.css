@@ -136,6 +136,7 @@ label.check { display: flex; gap: 8px; align-items: center; }
 .auth-card { width: min(400px, 100%); display: grid; gap: 22px; }
 .auth-card h1 { font-size: 38px; }
 .auth-card p { margin: 0; color: var(--dim); }
+.auth-card .error-text { color: var(--alarm); }
 .splash { background: radial-gradient(ellipse at 50% 40%, var(--wall), var(--booth) 70%); }
 .splash-card { display: grid; justify-items: center; gap: 20px; text-align: center; }
 .splash-card h1 { font-size: clamp(44px, 9vw, 72px); letter-spacing: 0.02em; }
@@ -369,11 +370,12 @@ dialog.pair { width: min(620px, calc(100vw - 32px)); }
 .pair-layout { display: grid; gap: 20px; }
 .pair-body { display: grid; grid-template-columns: minmax(180px, 240px) 1fr; gap: 22px; align-items: start; }
 .pair-qr { display: grid; gap: 12px; }
-.pair-scan { margin: 0; font-weight: 600; }
 .qr-frame { background: #fff; border-radius: 12px; aspect-ratio: 1; overflow: hidden; }
 .qr-frame svg { display: block; width: 100%; height: 100%; }
 .pair-side { display: grid; gap: 12px; align-content: start; min-width: 0; }
 .pair-side :where(.muted) { margin: 0; overflow-wrap: anywhere; }
+.pair-invitation { display: grid; gap: 6px; }
+.pair-invitation .btn { justify-self: start; }
 .pair-code { font: 600 30px/1.1 ui-monospace, "Cascadia Mono", Consolas, monospace; letter-spacing: .12em; color: var(--lamp); }
 .pair-status { margin: 0; font-size: 14px; color: var(--dim); display: flex; gap: 8px; align-items: center; }
 .pair-status.ok { color: var(--ok); font-weight: 600; }
@@ -395,7 +397,9 @@ dialog.pair { width: min(620px, calc(100vw - 32px)); }
 .pair-steps { margin: 0; padding-left: 20px; display: grid; gap: 6px; color: var(--dim); }
 .pair-steps strong { color: var(--screen); }
 .tag { display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 999px; background: var(--seat); color: var(--dim); font-size: 12px; font-weight: 500; vertical-align: 2px; }
-input.code-input { text-transform: uppercase; letter-spacing: .12em; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
+input.code-input { min-height: 48px; font-size: 16px; text-transform: uppercase; letter-spacing: .12em; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
+input.code-input[aria-invalid='true'] { border-color: var(--alarm); }
+input.code-input[aria-invalid='true']:focus-visible { outline: 2px solid var(--lamp); }
 
 /* One notifications region: a manual popover, so it sits in the top layer above dialogs and the full-screen player. */
 .toasts {

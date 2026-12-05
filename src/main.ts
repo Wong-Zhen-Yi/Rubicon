@@ -24,7 +24,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   };
 
   // Load server code only after the checkout is up to date.
-  const app = await startServer(send ? { log: (line) => logs.push(line) } : {}).catch(async (err) => {
+  const options: StartOptions = { liveWeb: process.argv.includes('--live-web') };
+  if (send) options.log = (line) => logs.push(line);
+  const app = await startServer(options).catch(async (err) => {
     const portInUse = (err as NodeJS.ErrnoException).code === 'EADDRINUSE';
     const portError = 'Port is already in use. Set a different "port" in the config file or RUBICON_PORT.';
     if (send) {

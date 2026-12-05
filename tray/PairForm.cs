@@ -1,4 +1,4 @@
-// "Pair a device" window: shows a QR code that lets a phone, tablet or TV watch. There are no accounts.
+// "Pair a device" window: offers a browser invitation, QR code and manual code.
 // Talks to the server's /api/control routes with the control token the tray app gave the server at start.
 // C# 5 only (see TrayApp.cs).
 using System;
@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -113,6 +114,9 @@ namespace Rubicon
         readonly ControlClient client;
         readonly ComboBox addressBox = new ComboBox();
         readonly Label addressLabel = new Label();
+        readonly TextBox invitationBox = new TextBox();
+        readonly Button copyLinkButton = new Button();
+        readonly Label copyStatusLabel = new Label();
         readonly Label manualLabel = new Label();
         readonly Label codeLabel = new Label();
         readonly Label statusLabel = new Label();
@@ -142,7 +146,7 @@ namespace Rubicon
             MaximizeBox = false;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(660, 420);
+            ClientSize = new Size(660, 460);
 
             var root = new TableLayoutPanel();
             root.Dock = DockStyle.Fill;
@@ -166,7 +170,7 @@ namespace Rubicon
             title.Font = new Font("Segoe UI Semibold", 14f);
             title.Margin = Padding.Empty;
             var blurb = new Label();
-            blurb.Text = "Open your phone's camera, scan the QR code, and tap the link.";
+            blurb.Text = "Scan the QR code, or open the pairing link in a browser on another computer.";
             blurb.AutoSize = true;
             blurb.MaximumSize = new Size(620, 0);
             blurb.ForeColor = SystemColors.GrayText;
@@ -191,17 +195,30 @@ namespace Rubicon
             addressBox.Width = 320;
             addressBox.Margin = new Padding(0, 4, 0, 12);
             addressBox.SelectedIndexChanged += delegate { ShowLink(); };
-            helpLink.Text = "Phone can't connect?";
+            invitationBox.AccessibleName = "Pairing link";
+            invitationBox.ReadOnly = true;
+            invitationBox.Width = 320;
+            invitationBox.Margin = new Padding(0, 0, 0, 4);
+            invitationBox.Enabled = false;
+            copyLinkButton.Text = "Copy pairing link";
+            copyLinkButton.AutoSize = true;
+            copyLinkButton.Margin = Padding.Empty;
+            copyLinkButton.Enabled = false;
+            copyLinkButton.Click += delegate { CopyLink(); };
+            copyStatusLabel.AutoSize = true;
+            copyStatusLabel.MaximumSize = new Size(320, 0);
+            copyStatusLabel.Margin = new Padding(0, 4, 0, 4);
+            helpLink.Text = "Device can't connect?";
             helpLink.AutoSize = true;
             helpLink.Margin = new Padding(0, 4, 0, 4);
             helpLink.Visible = false;
             helpLink.LinkClicked += delegate
             {
-                string help = "For a local network address, connect your phone to the same Wi-Fi network as this computer. " +
-                    "For a VPN address such as Tailscale, connect the phone to that VPN first.";
+                string help = "Connect the device to the same local network as this computer. " +
+                    "If you choose a VPN address such as Tailscale, connect the device to that VPN first.";
                 if (links != null && links.Length > 1)
-                    help += "\n\nIf the link still won't open, choose another connection and scan again.";
-                MessageBox.Show(this, help, "Phone can't connect?", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    help += "\n\nIf the address won't open, choose another connection and use the updated link or QR code.";
+                MessageBox.Show(this, help, "Device can't connect?", MessageBoxButtons.OK, MessageBoxIcon.Information);
             };
             manualLabel.AutoSize = true;
             manualLabel.MaximumSize = new Size(330, 0);
@@ -216,9 +233,12 @@ namespace Rubicon
             statusLabel.Margin = Padding.Empty;
             side.Controls.Add(addressLabel);
             side.Controls.Add(addressBox);
-            side.Controls.Add(helpLink);
+            side.Controls.Add(invitationBox);
+            side.Controls.Add(copyLinkButton);
+            side.Controls.Add(copyStatusLabel);
             side.Controls.Add(manualLabel);
             side.Controls.Add(codeLabel);
+            side.Controls.Add(helpLink);
             side.Controls.Add(statusLabel);
 
             var buttons = new FlowLayoutPanel();
@@ -274,6 +294,7 @@ namespace Rubicon
             timer.Stop();
             requesting = true;
             newCodeButton.Enabled = false;
+            ClearInvitation();
             client.Send("POST", "/api/control/pair", null, delegate(object result)
             {
                 requesting = false;
@@ -283,7 +304,6 @@ namespace Rubicon
                 links = (object[])p["links"];
                 if (links.Length == 0)
                 {
-                    ClearQr();
                     SetAddressVisible(false);
                     helpLink.Visible = false;
                     SetStatus("Other devices can't reach the server: it only accepts connections from this computer. " +
@@ -323,11 +343,31 @@ namespace Rubicon
 
         void ShowLink()
         {
-            if (links == null || addressBox.SelectedIndex < 0 || addressBox.SelectedIndex >= links.Length) return;
+            if (code == null || links == null || addressBox.SelectedIndex < 0 || addressBox.SelectedIndex >= links.Length) return;
             var link = (Dictionary<string, object>)links[addressBox.SelectedIndex];
             rows = Array.ConvertAll((object[])link["rows"], delegate(object o) { return (string)o; });
             DrawQr();
-            manualLabel.Text = "Can't scan it? Open " + Origin((string)link["url"]) + " on the device and enter this code:";
+            invitationBox.Text = (string)link["url"];
+            invitationBox.Enabled = true;
+            copyLinkButton.Enabled = true;
+            copyStatusLabel.Text = "";
+            manualLabel.Text = "Or open " + Origin(invitationBox.Text) + " in the other device's browser and enter this code.";
+        }
+
+        void CopyLink()
+        {
+            if (code == null || DateTime.UtcNow >= expiresAt) return;
+            try
+            {
+                Clipboard.SetText(invitationBox.Text);
+                copyStatusLabel.Text = "Pairing link copied.";
+            }
+            catch (ExternalException)
+            {
+                invitationBox.Focus();
+                invitationBox.SelectAll();
+                copyStatusLabel.Text = "Link selected. Press Ctrl+C to copy it.";
+            }
         }
 
         void Tick()
@@ -340,7 +380,7 @@ namespace Rubicon
                 NewCode();   // Keep a usable code on screen while the window is open.
                 return;
             }
-            string pairing = pairedDevice == null ? "Waiting for a device to scan…" : "✓ Paired " + pairedDevice + ". You can use this code again.";
+            string pairing = pairedDevice == null ? "Waiting for your device…" : "✓ Paired " + pairedDevice + ". You can use this code again.";
             SetStatus(pairing + " The code changes in " + (left / 60) + ":" + (left % 60).ToString("00") + ".",
                 pairedDevice == null ? SystemColors.GrayText : Ok);
             if (--pollIn > 0) return;
@@ -394,12 +434,16 @@ namespace Rubicon
             if (old != null) old.Dispose();
         }
 
-        void ClearQr()
+        void ClearInvitation()
         {
             rows = null;
             Image old = qrBox.Image;
             qrBox.Image = null;
             if (old != null) old.Dispose();
+            invitationBox.Text = "";
+            invitationBox.Enabled = false;
+            copyLinkButton.Enabled = false;
+            copyStatusLabel.Text = "";
             codeLabel.Text = "";
             manualLabel.Text = "";
         }

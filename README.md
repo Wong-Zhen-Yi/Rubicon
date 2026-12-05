@@ -43,7 +43,7 @@ Add `~/.local/bin` to your `PATH` if needed. `rubicon` starts or reuses the back
 
 After upgrading, if an older Rubicon background server is still running, use `rubicon restart` once before opening the desktop app.
 
-To watch from another device, pair it or open `http://<server-ip>:8420` in its browser.
+To watch from another device, open Rubicon in its browser and pair it using the steps below.
 
 On the computer running the server there's nothing to set up: open the page and add a library from **Settings → Libraries**. The folder picker browses the server's disks (drive letters on Windows). Other devices need pairing first (below).
 
@@ -53,7 +53,7 @@ On each server start, Rubicon checks GitHub and applies new commits before it st
 
 The `rubicon` command checks Node.js, applies any available update, then starts a fresh server process. The server checks `ffmpeg` and `ffprobe` before it starts listening. Use `rubicon --no-update` to skip the update check for one launch.
 
-For a server that runs continuously, restart it to check for updates. If Rubicon runs as a service, its service user needs write access to the checkout. Set `RUBICON_AUTO_UPDATE=0` in the server's environment to turn off the check. `npm run dev` also skips it.
+For a server that runs continuously, restart it to check for updates or apply a manual pull. The running server keeps serving the web app it started with so the player and API stay in sync. If Rubicon runs as a service, its service user needs write access to the checkout. Set `RUBICON_AUTO_UPDATE=0` in the server's environment to turn off the check. `npm run dev` also skips it.
 
 If an update changes the Windows tray app, rebuild it with `tray\build.cmd`. If it changes the Electron dependency, repeat the two `npm` commands from the Linux quick start to refresh the desktop app on either platform.
 
@@ -64,12 +64,13 @@ There are no accounts or passwords. Who can watch is decided like this:
 - **The computer running the server** is always trusted when you open the page there as `localhost` or by one of its IP addresses.
 - **Every other device** (phone, tablet, TV, another computer) has to be paired once, and is then remembered.
 
-To pair a device:
+On the computer running the server, choose **Pair a device** in the Rubicon sidebar or the Windows tray app. If the server has several addresses, such as Wi-Fi and Tailscale, choose one the other device can reach.
 
-1. On the computer running the server, choose **Pair a device**: in the tray app's window or tray menu on Windows, or in the sidebar of the web page.
-2. Point the device's camera at the QR code and open the link. That's it.
+- **Another PC:** Choose **Copy pairing link** and open it in the other PC's browser. The browser pairs and opens the library. Use the same browser and server address next time.
+- **Phone or tablet:** Scan the QR code with the camera and open the link.
+- **Manual code:** Open the server address shown in the pairing window and enter the 8-character code.
 
-Devices that can't scan can open the server address and type the 8-character code shown under the QR code. You can use the same link or code to pair multiple devices for up to 5 minutes after it was generated, even if you close the pairing window. While open, the window shows the most recently paired device and refreshes the code when it expires. Choose **New code** to replace it early. If the computer has several addresses, such as Wi-Fi and Tailscale, choose one the device can reach.
+The same link or code can pair multiple devices for five minutes, even after you close the pairing window. While open, the window shows the most recently paired device and refreshes the code when it expires. Choose **New code** to replace it early.
 
 **Settings → Devices** lists paired devices and removes them. A device that goes unused for 90 days is forgotten and has to be paired again. Everyone shares one watch history.
 
@@ -151,7 +152,7 @@ For VAAPI or Quick Sync, the service user needs access to `/dev/dri` (the unit a
 - **Click the icon** for the control window. It shows status, the addresses to open on other devices, Start/Stop/Restart, the data folder, and the live server log.
 - **Open Rubicon** opens the [desktop window](#desktop-window). **Exit** closes the window too.
 - **Right-click the icon** for Open Rubicon, Pair a device, Start/Stop/Restart, Start with Windows, and Exit.
-- **Pair a device** shows a QR code that lets a phone, tablet or TV watch. The tray app proves it's allowed with a secret it gives the server each time it starts it.
+- **Pair a device** shows a copyable browser link, QR code and manual code. The tray app proves it's allowed with a secret it gives the server each time it starts it.
 - **Closing the window** leaves the server running in the tray. **Exit** stops the server cleanly; if it doesn't stop within 8 seconds, it's killed along with any ffmpeg it started.
 - **Start with Windows** adds an entry to Task Manager → Startup apps that starts the app in the tray at sign-in. You can switch it on or off in either place. From a script: `Rubicon.exe --enable-startup` or `--disable-startup`.
 - The log is also written to `server.log` in the data folder.

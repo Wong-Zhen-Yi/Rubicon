@@ -273,7 +273,7 @@ async function devicesTab() {
     fill(panel,
       h('div.form-row', { style: { justifyContent: 'space-between' } },
         h('p.muted', { style: { margin: 0, flex: '1 1 300px' } }, local
-          ? 'This computer runs the server, so it never needs pairing. Phones, tablets, TVs and other computers get in by scanning a QR code shown here.'
+          ? 'Pair another computer with a browser link, or use the QR code or pairing code on any device.'
           : 'Devices that can watch on this server. New devices are paired from the computer running it.'),
         local
           ? h('div.toolbar', { style: { flex: '0 0 auto' } },
@@ -292,7 +292,7 @@ async function devicesTab() {
                 h('button.btn.small.danger', { type: 'button', onclick: () => remove(d) }, d.current ? 'Unpair this device' : 'Remove'),
               ),
             )))
-        : emptyState('No paired devices yet', local ? 'Choose Pair a device, then point a phone or tablet camera at the code.' : null),
+        : emptyState('No paired devices yet'),
       thisDevice(),
     );
   };

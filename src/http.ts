@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -206,84 +207,116 @@ export function sendFile(req: IncomingMessage, res: ServerResponse, file: string
     ETag: etag,
     'Cache-Control': opts.cache ?? 'no-cache',
   };
-  if (req.headers['if-none-match'] === etag) {
-    res.writeHead(304, headers);
-    res.end();
-    return;
-  }
-
-  const range = req.headers.range;
-  let start = 0;
-  let end = st.size - 1;
-  let status = 200;
-  if (range) {
-    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-    if (!m || (!m[1] && !m[2])) {
-      res.writeHead(416, { 'Content-Range': `bytes */${st.size}` });
-      res.end();
-      return;
-    }
-    if (m[1]) {
-      start = Number(m[1]);
-      if (m[2]) end = Math.min(Number(m[2]), st.size - 1);
-    } else {
-      start = Math.max(0, st.size - Number(m[2]));
-    }
-    if (start > end || start >= st.size) {
-      res.writeHead(416, { 'Content-Range': `bytes */${st.size}` });
-      res.end();
-      return;
-    }
-    status = 206;
-    headers['Content-Range'] = `bytes ${start}-${end}/${st.size}`;
-  }
-  headers['Content-Length'] = end - start + 1;
-  res.writeHead(status, headers);
-  if (req.method === 'HEAD' || st.size === 0) {
-    res.end();
-    return;
-  }
+  const bytes = writeFileHeaders(req, res, st.size, headers);
+  if (!bytes) return;
+  const [start, end] = bytes;
   const stream = fs.createReadStream(file, { start, end });
   stream.on('error', () => res.destroy());
   res.on('close', () => stream.destroy());
   stream.pipe(res);
 }
 
-/** Static files from a folder, falling back to index.html for client-side routes. */
-export function serveStatic(req: IncomingMessage, res: ServerResponse, root: string, pathname: string) {
-  const rel = path.normalize(decodePath(pathname)).replace(/^([/\\])+/, '');
-  let file = path.join(root, rel);
-  if (!file.startsWith(path.resolve(root))) throw new HttpError(404, 'Not found.');
-  if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) {
-    if (path.extname(rel)) throw new HttpError(404, 'Not found.');
-    file = path.join(root, 'index.html');
-  }
-  const type = mimeFor(file);
-  const enc = /^(text\/|application\/(json|manifest\+json)|image\/svg\+xml)/.test(type) ? pickEncoding(req) : null;
-  if (!enc) return sendFile(req, res, file, { cache: 'no-cache' });
-
-  // The app's scripts and styles, compressed once per version of each file and kept in memory.
-  const st = fs.statSync(file);
-  const version = `${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}`;
-  const headers: Record<string, string | number> = {
-    'Content-Type': type,
-    'Content-Encoding': enc,
-    ETag: `"${version}-${enc}"`,
-    'Last-Modified': st.mtime.toUTCString(),
-    'Cache-Control': 'no-cache',
-    Vary: 'Accept-Encoding',
-  };
+/** Return the byte bounds to send, or end the response for HEAD, cached or invalid requests. */
+function writeFileHeaders(req: IncomingMessage, res: ServerResponse, size: number, headers: Record<string, string | number>) {
   if (req.headers['if-none-match'] === headers.ETag) {
     res.writeHead(304, headers);
     res.end();
     return;
   }
-  let entry = compressedStatic.get(file);
-  if (entry?.version !== version) compressedStatic.set(file, (entry = { version }));
-  const body = (entry[enc] ??= compress(fs.readFileSync(file), enc, 11));
-  headers['Content-Length'] = body.length;
-  res.writeHead(200, headers);
-  res.end(req.method === 'HEAD' ? undefined : body);
+
+  const range = headers['Accept-Ranges'] === 'bytes' ? req.headers.range : undefined;
+  let start = 0;
+  let end = size - 1;
+  let status = 200;
+  if (range) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    if (!m || (!m[1] && !m[2])) {
+      res.writeHead(416, { 'Content-Range': `bytes */${size}` });
+      res.end();
+      return;
+    }
+    if (m[1]) {
+      start = Number(m[1]);
+      if (m[2]) end = Math.min(Number(m[2]), size - 1);
+    } else {
+      start = Math.max(0, size - Number(m[2]));
+    }
+    if (start > end || start >= size) {
+      res.writeHead(416, { 'Content-Range': `bytes */${size}` });
+      res.end();
+      return;
+    }
+    status = 206;
+    headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+  }
+  headers['Content-Length'] = end - start + 1;
+  res.writeHead(status, headers);
+  if (req.method === 'HEAD' || size === 0) {
+    res.end();
+    return;
+  }
+  return [start, end] as const;
 }
 
-const compressedStatic = new Map<string, { version: string; br?: Buffer; gzip?: Buffer }>();
+interface StaticAsset {
+  body: Buffer;
+  type: string;
+  modified: string;
+  version: string;
+  digest: string;
+  br?: Buffer;
+  gzip?: Buffer;
+}
+
+/** Keep the web assets that ship with this server's routes, even if an update replaces them on disk. */
+export function createStaticHandler(root: string, live = false) {
+  const assets = new Map<string, StaticAsset>();
+
+  const readAsset = (name: string) => {
+    const file = path.join(root, name);
+    const st = fs.statSync(file, { throwIfNoEntry: false });
+    if (!st?.isFile()) return undefined;
+    const version = `${st.size}-${st.mtimeMs}`;
+    const cached = assets.get(name);
+    if (cached?.version === version) return cached;
+    const body = fs.readFileSync(file);
+    const asset: StaticAsset = {
+      body, version, type: mimeFor(file), modified: st.mtime.toUTCString(),
+      digest: createHash('sha256').update(body).digest('hex'),
+    };
+    assets.set(name, asset);
+    return asset;
+  };
+
+  if (!live) {
+    for (const entry of fs.readdirSync(root, { withFileTypes: true, recursive: true })) {
+      if (entry.isFile()) readAsset(path.relative(root, path.join(entry.parentPath, entry.name)));
+    }
+  }
+
+  const getAsset = live ? readAsset : (name: string) => assets.get(name);
+  return (req: IncomingMessage, res: ServerResponse, pathname: string) => {
+    const name = path.normalize(decodePath(pathname)).replace(/^([/\\])+/, '');
+    if (name.includes('\0')) throw new HttpError(404, 'Not found.');
+    const relative = path.relative(root, path.resolve(root, name));
+    if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      throw new HttpError(404, 'Not found.');
+    }
+    const asset = getAsset(relative) ?? (path.extname(relative) ? undefined : getAsset('index.html'));
+    if (!asset) throw new HttpError(404, 'Not found.');
+
+    const enc = /^(text\/|application\/(json|manifest\+json)|image\/svg\+xml)/.test(asset.type) ? pickEncoding(req) : null;
+    const headers: Record<string, string | number> = {
+      'Content-Type': asset.type,
+      ETag: `"${asset.digest}${enc ? `-${enc}` : ''}"`,
+      'Last-Modified': asset.modified,
+      'Cache-Control': 'no-cache',
+      Vary: 'Accept-Encoding',
+    };
+    if (enc) headers['Content-Encoding'] = enc;
+    else headers['Accept-Ranges'] = 'bytes';
+    const body = enc ? (asset[enc] ??= compress(asset.body, enc, 11)) : asset.body;
+    const bytes = writeFileHeaders(req, res, body.length, headers);
+    if (bytes) res.end(body.subarray(bytes[0], bytes[1] + 1));
+  };
+}

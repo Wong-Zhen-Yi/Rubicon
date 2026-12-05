@@ -9,7 +9,7 @@ import { ConfigStore } from './config.ts';
 import { Catalog } from './catalog.ts';
 import { openDb } from './db.ts';
 import { FFmpeg } from './ffmpeg.ts';
-import { HttpError, Router, parseCookies, readJson, sendJson, serveStatic, type Ctx } from './http.ts';
+import { HttpError, Router, createStaticHandler, parseCookies, readJson, sendJson, type Ctx } from './http.ts';
 import { isHlsMediaFile, isPlayMediaFile, MediaService } from './media.ts';
 import { isOwnAddress, networkAddresses } from './network.ts';
 import { Pairing } from './pairing.ts';
@@ -23,12 +23,14 @@ export interface StartOptions {
   port?: number;
   host?: string;
   quiet?: boolean;
+  liveWeb?: boolean;
   log?: (line: string) => void;
   /** Secret that unlocks /api/control/* for the Windows tray app. Defaults to RUBICON_CONTROL_TOKEN. */
   controlToken?: string;
 }
 
 export async function startServer(opts: StartOptions = {}) {
+  const serveWeb = createStaticHandler(WEB_ROOT, opts.liveWeb);
   const store = new ConfigStore(opts.dataDir);
   const cfg = store.config;
   const db = openDb(store.path('library.db'));
@@ -67,7 +69,7 @@ export async function startServer(opts: StartOptions = {}) {
     try {
       if (!url.pathname.startsWith('/api/')) {
         if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed.');
-        return serveStatic(req, res, WEB_ROOT, url.pathname);
+        return serveWeb(req, res, url.pathname);
       }
       const match = router.match(method, url.pathname);
       if (match === null) throw new HttpError(404, 'No such API endpoint.');

@@ -320,27 +320,41 @@ function markRail(path) {
 }
 
 // ---------- Pairing this device ----------
-// There are no accounts. The computer running the server is trusted; any other device is paired once by
-// scanning a QR code shown on that computer, then remembered.
+// There are no accounts. The computer running the server is trusted; other browsers pair with its link or code.
 function showPairScreen(notice = '') {
   if (cleanup) {
     try { cleanup(); } catch {}
     cleanup = null;
   }
-  const code = h('input.code-input', { type: 'text', name: 'code', autocomplete: 'one-time-code', autocapitalize: 'characters', spellcheck: false, placeholder: 'ABCD-EFGH', required: true, maxLength: 12 });
-  const error = h('p.error-text', { role: 'alert' }, notice);
-  const submit = h('button.btn.primary', { type: 'submit' }, 'Pair this device');
+  const error = h('p.error-text', { id: 'pair-error', role: 'alert' }, notice);
+  const code = h('input.code-input', {
+    type: 'text', name: 'code', autocomplete: 'one-time-code', autocapitalize: 'characters', autocorrect: 'off',
+    spellcheck: 'false', enterkeyhint: 'go', placeholder: 'ABCD-EFGH', required: true, maxLength: 12,
+    'aria-describedby': error.id,
+    oninput: () => {
+      error.textContent = '';
+      code.removeAttribute('aria-invalid');
+    },
+  });
+  const submit = h('button.btn.primary.large', { type: 'submit' }, 'Pair this browser');
   const form = h('form.form', {
+    method: 'post', action: '/api/pair/redeem',
     async onsubmit(e) {
       e.preventDefault();
+      if (submit.disabled) return;
       submit.disabled = true;
+      submit.textContent = 'Pairing…';
       error.textContent = '';
       try {
         await api('/api/pair/redeem', { method: 'POST', body: { code: code.value } });
         await finishPairing(await api('/api/me'));
       } catch (err) {
+        if (err.status === 400) code.setAttribute('aria-invalid', 'true');
         error.textContent = err.message;
+        code.focus();
+      } finally {
         submit.disabled = false;
+        submit.textContent = 'Pair this browser';
       }
     },
   },
@@ -354,12 +368,12 @@ function showPairScreen(notice = '') {
       h('div.auth-card',
         h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }),
         h('div', { style: { display: 'grid', gap: '8px' } },
-          h('h1', 'Pair this device'),
-          h('p', 'There are no accounts or passwords. To watch here, pair this device with the computer running Rubicon.'),
+          h('h1', 'Pair this browser'),
+          h('p', 'Connect to the computer running Rubicon to watch here.'),
         ),
         h('ol.pair-steps',
-          h('li', 'On that computer, choose ', h('strong', 'Pair a device'), ' in the Rubicon window (click its tray icon) or on its web page.'),
-          h('li', 'Scan the QR code with this device’s camera, or type the code here.'),
+          h('li', 'On that computer, choose ', h('strong', 'Pair a device'), ' in Rubicon’s sidebar or Windows tray menu.'),
+          h('li', 'Enter the 8-character code below, or open the pairing link in this browser.'),
         ),
         form,
       ),
@@ -375,7 +389,7 @@ function pairingCodeIn(path) {
 async function finishPairing(me) {
   if (!touchDevice.matches) {
     await start(me);
-    toast('This device is paired');
+    toast('This browser is paired');
     return;
   }
 
@@ -395,7 +409,7 @@ async function finishPairing(me) {
   title.focus();
 }
 
-/** Arriving from a scanned QR code. */
+/** Arriving from a copied pairing link or a scanned QR code. */
 let redeeming = false;
 async function redeemPairing(code) {
   if (redeeming) return;
