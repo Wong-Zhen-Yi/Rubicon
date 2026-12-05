@@ -315,6 +315,15 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     video, subs, rippleLeft, rippleRight, speedBadge, statusPill, statsOverlay,
     center, errorBox, lockOverlay, top, bottom, menuHost, upNextHost,
   );
+  const pipOverlay = h('div.p-pip-overlay', { hidden: true },
+    icon('pip'),
+    h('div.p-pip-title', 'Playing in Picture-in-Picture'),
+    h('div.actions',
+      h('button.btn.primary.small', { type: 'button', onclick: () => minimizeToMiniplayer({ navigateBack: true }) }, 'Browse other videos'),
+      h('button.btn.small', { type: 'button', onclick: togglePiP }, 'Back to player'),
+    ),
+  );
+  root.append(pipOverlay);
   const controlsSize = new ResizeObserver(() => {
     root.style.setProperty('--controls-height', `${bottom.offsetHeight}px`);
     if (menuOpen === 'options' && menuTrigger() === menuBtns.quality) closeMenu();
@@ -423,8 +432,21 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
 
   const queueList = h('div.yt-queue-list');
   const queueHeading = h('h2', it.kind === 'episode' ? 'Episodes' : 'Up next');
+  const queueAutoToggle = h('button.yt-queue-auto', {
+    type: 'button',
+    'aria-pressed': String(autoplay),
+    onclick: () => {
+      toggleAutoplay();
+      syncQueueAuto();
+    },
+  }, h('span', 'Autoplay'), h('span.yt-switch', h('i')));
+  function syncQueueAuto() {
+    queueAutoToggle.setAttribute('aria-pressed', String(autoplay));
+    queueAutoToggle.classList.toggle('on', autoplay);
+  }
+  syncQueueAuto();
   const watchSidebar = h('aside.watch-sidebar',
-    h('div.yt-queue-head', queueHeading),
+    h('div.yt-queue-head', queueHeading, queueAutoToggle),
     queueList,
   );
 
@@ -698,6 +720,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     autoplay = !autoplay;
     store.set('autoplay', autoplay);
     syncAutoplayBtn();
+    syncQueueAuto();
     if (!autoplay && upNextTimer) {
       clearInterval(upNextTimer);
       upNextTimer = 0;
@@ -857,31 +880,47 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     pipBtn.setAttribute('aria-pressed', String(active));
     pipPill.classList.toggle('active', active);
     pipPill.setAttribute('aria-pressed', String(active));
+    pipOverlay.hidden = !active;
+    miniEl?.classList.toggle('pip-active', active);
+    if (miniPipBtn) {
+      miniPipBtn.classList.toggle('active', active);
+      miniPipBtn.setAttribute('aria-pressed', String(active));
+    }
+    syncMiniSubtitle();
   }
 
+  /**
+   * Toggle Picture-in-Picture. When entered from the watch page, automatically docks into the
+   * persistent miniplayer and navigates back so the viewer can browse other videos right away.
+   */
   async function togglePiP() {
+    let entered = false;
     try {
       if (document.pictureInPictureElement === video) {
         await document.exitPictureInPicture();
+        syncPiPButtons();
         return;
       }
       if (video.webkitPresentationMode === 'picture-in-picture') {
         video.webkitSetPresentationMode('inline');
+        syncPiPButtons();
         return;
       }
       if (document.pictureInPictureEnabled && typeof video.requestPictureInPicture === 'function') {
         if (fullscreenElement()) exitFullscreen();
         await video.requestPictureInPicture();
-        return;
-      }
-      if (typeof video.webkitSetPresentationMode === 'function' && video.webkitSupportsPresentationMode?.('picture-in-picture')) {
+        entered = true;
+      } else if (typeof video.webkitSetPresentationMode === 'function' && video.webkitSupportsPresentationMode?.('picture-in-picture')) {
         video.webkitSetPresentationMode('picture-in-picture');
-        return;
+        entered = true;
       }
-      // Graceful fallback on browsers without native OS PiP: dock into YouTube in-app miniplayer.
-      minimizeToMiniplayer();
     } catch {
-      minimizeToMiniplayer();
+      entered = false;
+    }
+    syncPiPButtons();
+    if (!minimized && !destroyed) {
+      minimizeToMiniplayer({ navigateBack: true });
+      if (!entered) toast('Playing in miniplayer while you browse');
     }
   }
 
@@ -892,16 +931,36 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   let miniEl = null;
   let miniBarFill = null;
   let miniPlayBtn = null;
+  let miniSubEl = null;
+  let miniPipBtn = null;
 
-  function minimizeToMiniplayer() {
+  function syncMiniSubtitle() {
+    if (!miniSubEl) return;
+    const t = clock(position());
+    const tot = duration ? clock(duration) : '';
+    const timeStr = tot ? `${t} / ${tot}` : t;
+    miniSubEl.textContent = isNativePiP() ? `Picture in picture • ${timeStr}` : timeStr;
+  }
+
+  function minimizeToMiniplayer({ navigateBack = true } = {}) {
     if (minimized || destroyed) return;
     if (fullscreenElement()) exitFullscreen();
     if (videoFs) video.webkitExitFullscreen?.();
     closeMenu(false);
     minimized = true;
 
-    const videoSlot = h('div.yt-mini-video', { onclick: expandFromMiniplayer });
-    videoSlot.append(video);
+    const videoSlot = h('div.yt-mini-video', { onclick: expandFromMiniplayer },
+      h('div.yt-mini-pip-badge', icon('pip'), h('span', 'PiP')),
+      h('div.yt-mini-hover',
+        h('button.icon-btn', {
+          type: 'button',
+          'aria-label': 'Expand player',
+          title: 'Expand player',
+          onclick: (e) => { e.stopPropagation(); expandFromMiniplayer(); },
+        }, icon('expand')),
+      ),
+    );
+    videoSlot.prepend(video);
 
     miniBarFill = h('i', { style: { width: duration ? `${Math.min(100, (position() / duration) * 100).toFixed(1)}%` : '0%' } });
     miniPlayBtn = h('button.icon-btn', {
@@ -912,24 +971,71 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
         togglePlay();
       },
     }, icon(video.paused ? 'play' : 'pause'));
+    miniPipBtn = h('button.icon-btn', {
+      type: 'button',
+      'aria-label': 'Picture in picture',
+      title: 'Picture in picture',
+      'aria-pressed': String(isNativePiP()),
+      class: isNativePiP() ? 'active' : undefined,
+      onclick: (e) => { e.stopPropagation(); void togglePiP(); },
+    }, icon('pip'));
 
     const miniTitle = it.kind === 'episode' && it.seriesTitle
       ? `${it.seriesTitle} • ${episodeCode(it)} ${it.title}`.trim()
       : it.title;
+    miniSubEl = h('div.yt-mini-sub');
+    syncMiniSubtitle();
 
-    miniEl = h('div.yt-miniplayer', { role: 'region', 'aria-label': 'Miniplayer' },
+    miniEl = h('div.yt-miniplayer', {
+      role: 'region',
+      'aria-label': 'Miniplayer',
+      class: isNativePiP() ? 'pip-active' : undefined,
+    },
       videoSlot,
-      h('button.yt-mini-info', { type: 'button', onclick: expandFromMiniplayer },
-        h('div.yt-mini-title', miniTitle),
-        h('div.yt-mini-sub', plan ? describeMode(plan) : 'Playing'),
-      ),
-      h('div.yt-mini-actions',
-        miniPlayBtn,
-        h('button.icon-btn', { type: 'button', 'aria-label': 'Picture in picture', onclick: (e) => { e.stopPropagation(); togglePiP(); } }, icon('pip')),
-        h('button.icon-btn', { type: 'button', 'aria-label': 'Close miniplayer', onclick: (e) => { e.stopPropagation(); closeMiniplayer(); } }, icon('close')),
+      h('div.yt-mini-footer',
+        h('button.yt-mini-info', { type: 'button', onclick: expandFromMiniplayer },
+          h('div.yt-mini-title', miniTitle),
+          miniSubEl,
+        ),
+        h('div.yt-mini-actions',
+          miniPlayBtn,
+          miniPipBtn,
+          h('button.icon-btn', { type: 'button', 'aria-label': 'Close miniplayer', onclick: (e) => { e.stopPropagation(); closeMiniplayer(); } }, icon('close')),
+        ),
       ),
       h('div.yt-mini-bar', miniBarFill),
     );
+
+    // Touch swipe down or sideways on the mobile miniplayer dismisses it smoothly.
+    let dragStart = null;
+    miniEl.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' || e.target.closest('button')) return;
+      dragStart = { x: e.clientX, y: e.clientY };
+    });
+    miniEl.addEventListener('pointermove', (e) => {
+      if (!dragStart) return;
+      const dx = e.clientX - dragStart.x;
+      const dy = Math.max(0, e.clientY - dragStart.y);
+      if (Math.abs(dx) > 12 || dy > 12) {
+        miniEl.style.transform = dy > Math.abs(dx) ? `translateY(${dy}px)` : `translateX(${dx}px)`;
+        miniEl.style.opacity = String(Math.max(0.25, 1 - Math.max(dy / 110, Math.abs(dx) / 220)));
+      }
+    });
+    const endMiniDrag = (e) => {
+      if (!dragStart) return;
+      const dx = e.clientX - dragStart.x;
+      const dy = e.clientY - dragStart.y;
+      dragStart = null;
+      if (dy > 55 || Math.abs(dx) > 110) {
+        closeMiniplayer();
+      } else if (miniEl) {
+        miniEl.style.transform = '';
+        miniEl.style.opacity = '';
+      }
+    };
+    miniEl.addEventListener('pointerup', endMiniDrag);
+    miniEl.addEventListener('pointercancel', endMiniDrag);
+
     document.body.append(miniEl);
     document.body.classList.add('has-miniplayer');
 
@@ -943,7 +1049,10 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
         miniEl = null;
         miniBarFill = null;
         miniPlayBtn = null;
+        miniSubEl = null;
+        miniPipBtn = null;
         document.body.classList.remove('has-miniplayer');
+        syncPiPButtons();
         syncUi(true);
         kickIdle();
         return { el: page, cleanup, title: it.title };
@@ -954,13 +1063,17 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
         miniEl = null;
         miniBarFill = null;
         miniPlayBtn = null;
+        miniSubEl = null;
+        miniPipBtn = null;
         document.body.classList.remove('has-miniplayer');
         fullCleanup();
       },
     };
 
-    if (canGoBack()) history.back();
-    else go('/', { replace: true });
+    if (navigateBack) {
+      if (canGoBack()) history.back();
+      else go('/', { replace: true });
+    }
   }
 
   function expandFromMiniplayer() {
@@ -1287,6 +1400,10 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     const pctStr = pct.toFixed(2) + '%';
     if (miniBarFill && (force || pctStr !== lastPct)) {
       miniBarFill.style.width = pctStr;
+    }
+    const secNow = Math.floor(t);
+    if (miniSubEl && (force || secNow !== lastSec)) {
+      syncMiniSubtitle();
     }
     if (force || !root.classList.contains('idle')) {
       if (!seek.classList.contains('dragging') && (force || pctStr !== lastPct)) {
@@ -2065,9 +2182,9 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   const cleanup = () => {
     // If minimized to the YouTube miniplayer, keep the live video and stream running across routes.
     if (minimized) return;
-    // If the user is in native OS PiP and navigated elsewhere, automatically keep playback alive in miniplayer.
+    // If the user is in native OS PiP and navigated elsewhere, dock silently without triggering another navigation.
     if (isNativePiP() && !destroyed) {
-      minimizeToMiniplayer();
+      minimizeToMiniplayer({ navigateBack: false });
       return;
     }
     fullCleanup();

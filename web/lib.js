@@ -118,6 +118,8 @@ const ICONS = {
   ambient: 'M12 3v3M12 18v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M3 12h3M18 12h3M4.9 19.1 7 17M17 7l2.1-2.1M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
   history: 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2',
   playNext: 'M4 6h12M4 12h12M4 18h8M16 15l5 3-5 3z',
+  grid2: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+  list1: 'M3 5h18v5H3zM3 14h18v5H3z',
 };
 
 export function icon(name) {

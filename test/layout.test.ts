@@ -88,3 +88,23 @@ test('the phone nav bar keeps its height on pages shorter than the screen', { sk
     if (short !== long) throw new Error('Nav bar is ' + short + 'px on a short page but ' + long + 'px on a long one');
   `, 390, 700);
 });
+
+test('mobile video grid lays out double-stack 2-column tiles without horizontal overflow', { skip: !chrome }, async () => {
+  await runInShellFixture(`
+    const main = document.querySelector('.main');
+    const grid = document.createElement('div');
+    grid.className = 'yt-grid';
+    for (let i = 0; i < 4; i++) {
+      const wrap = document.createElement('div');
+      wrap.className = 'yt-card-wrap';
+      wrap.innerHTML = '<a class="card yt-card" href="#/watch/' + (i + 1) + '"><div class="art wide"></div><div class="yt-card-body"><div class="yt-card-text"><div class="card-title">Video ' + (i + 1) + '</div><div class="card-meta">2024 • 1080p</div></div></div></a>';
+      grid.append(wrap);
+    }
+    main.append(grid);
+    await frame();
+    const cards = [...grid.children].map((c) => c.getBoundingClientRect());
+    if (Math.abs(cards[0].top - cards[1].top) > 1) throw new Error('First two tiles should sit side by side in 2 columns');
+    if (cards[2].top <= cards[0].bottom) throw new Error('Third tile should stack on the second row');
+    if (cards[1].right > innerWidth + 1) throw new Error('2-column tiles overflowed viewport width: ' + cards[1].right + ' > ' + innerWidth);
+  `, 390, 700);
+});

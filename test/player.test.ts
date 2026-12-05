@@ -424,13 +424,7 @@ test('YouTube mobile features: PiP, persistent miniplayer, playback speed, lock 
     const video = view.el.querySelector('video');
     await until(() => video.src.endsWith('/yt1/master.m3u8'));
 
-    // 1. Native Picture-in-Picture pill button triggers requestPictureInPicture.
-    const pipPill = [...view.el.querySelectorAll('.yt-pill')].find((b) => b.textContent.includes('PiP'));
-    if (!pipPill) throw new Error('PiP action pill missing');
-    pipPill.click();
-    await until(() => pipCalled);
-
-    // 2. Playback speed menu updates video.playbackRate and saves preference.
+    // 1. Playback speed menu updates video.playbackRate and saves preference.
     const speedPill = [...view.el.querySelectorAll('.yt-pill')].find((b) => b.textContent.includes('1x'));
     speedPill.click();
     const speedMenu = view.el.querySelector('[role="menu"][aria-label="Playback speed"]');
@@ -439,22 +433,26 @@ test('YouTube mobile features: PiP, persistent miniplayer, playback speed, lock 
     if (video.playbackRate !== 1.5) throw new Error('Expected 1.5x playbackRate, got ' + video.playbackRate);
     if (localStorage.getItem('rubicon.playbackRate') !== '1.5') throw new Error('Playback speed was not persisted');
 
-    // 3. Screen lock hides controls and shows unlock button; unlocking restores controls.
+    // 2. Screen lock hides controls and shows unlock button; unlocking restores controls.
     const lockPill = [...view.el.querySelectorAll('.yt-pill')].find((b) => b.textContent.includes('Lock'));
     lockPill.click();
     if (!view.el.querySelector('.player').classList.contains('locked')) throw new Error('Player did not enter lock mode');
     view.el.querySelector('button[aria-label="Unlock screen"]').click();
     if (view.el.querySelector('.player').classList.contains('locked')) throw new Error('Player did not unlock');
 
-    // 4. Persistent YouTube Miniplayer keeps the stream alive across route cleanup, then restores without reloading.
-    view.el.querySelector('button[aria-label="Miniplayer"]').click();
+    // 3. Clicking PiP triggers native requestPictureInPicture AND docks into the persistent miniplayer
+    //    while navigating back so the viewer can browse other videos uninterrupted.
+    const pipPill = [...view.el.querySelectorAll('.yt-pill')].find((b) => b.textContent.includes('PiP'));
+    if (!pipPill) throw new Error('PiP action pill missing');
+    pipPill.click();
+    await until(() => pipCalled && document.querySelector('.yt-miniplayer'));
     const mini = document.querySelector('.yt-miniplayer');
-    if (!mini) throw new Error('Miniplayer did not appear');
     if (!mini.contains(video)) throw new Error('Live video element was not moved into miniplayer');
+    if (location.hash !== '#/') throw new Error('PiP should navigate back to browse, got ' + location.hash);
     view.cleanup();
-    if (deleted) throw new Error('Cleanup while minimized must NOT stop the active playback session');
+    if (deleted) throw new Error('Cleanup while in PiP/miniplayer must NOT stop the active playback session');
 
-    // Re-mounting playerView for the same item seamlessly restores the active miniplayer without a new /play call.
+    // 4. Re-mounting playerView for the same item seamlessly restores the active miniplayer without a new /play call.
     const restored = await mount();
     if (playCalls !== 1) throw new Error('Restoring from miniplayer must reuse the active session, got ' + playCalls + ' calls');
     if (document.querySelector('.yt-miniplayer')) throw new Error('Miniplayer should close when expanded back to watch page');

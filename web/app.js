@@ -20,8 +20,50 @@ const routes = [
 let cleanup = null;
 let renderSeq = 0;
 let guideCollapsed = store.get('guideCollapsed', false);
+let mobileTileCols = store.get('mobileCols', 2) === 1 ? 1 : 2;
 const compactNavigation = matchMedia('(max-width: 760px)');
 compactNavigation.addEventListener('change', renderRail);
+
+function applyTileLayout(rootEl = document) {
+  for (const g of rootEl.querySelectorAll('.yt-grid')) {
+    g.classList.toggle('single-col', mobileTileCols === 1);
+  }
+}
+
+function tileDensityButton() {
+  const btn = h('button.yt-density-btn', {
+    type: 'button',
+    title: mobileTileCols === 2 ? 'Switch to single-column cards' : 'Switch to 2-column tiles',
+    'aria-label': mobileTileCols === 2 ? 'Switch to single-column cards' : 'Switch to 2-column tiles',
+    onclick() {
+      mobileTileCols = mobileTileCols === 2 ? 1 : 2;
+      store.set('mobileCols', mobileTileCols);
+      sync();
+      applyTileLayout();
+    },
+  });
+  const sync = () => {
+    fill(btn, icon(mobileTileCols === 2 ? 'grid2' : 'list1'));
+    const label = mobileTileCols === 2 ? 'Switch to single-column cards' : 'Switch to 2-column tiles';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('aria-pressed', String(mobileTileCols === 2));
+  };
+  sync();
+  return btn;
+}
+
+// YouTube desktop shortcut: press '/' outside inputs/player to focus search immediately.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) return;
+  if (document.querySelector('.watch-page')) return;
+  if (topSearchInput && topSearchInput.offsetParent !== null) {
+    e.preventDefault();
+    topSearchInput.focus();
+    topSearchInput.select();
+  }
+});
 
 if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
 let entryIdx = -1;
@@ -232,6 +274,19 @@ function ensureShell() {
     'aria-label': 'Search library',
     enterKeyHint: 'search',
   });
+  const searchClear = h('button.yt-search-clear', {
+    type: 'button',
+    hidden: true,
+    'aria-label': 'Clear search',
+    onclick() {
+      topSearchInput.value = '';
+      searchClear.hidden = true;
+      topSearchInput.focus();
+    },
+  }, icon('close'));
+  topSearchInput.addEventListener('input', () => {
+    searchClear.hidden = !topSearchInput.value;
+  });
   const searchForm = h('form.yt-search-form', {
     onsubmit(e) {
       e.preventDefault();
@@ -239,7 +294,7 @@ function ensureShell() {
       go(q ? `/search?q=${encodeURIComponent(q)}` : '/search');
     },
   },
-    topSearchInput,
+    h('div.yt-search-input-wrap', topSearchInput, searchClear),
     h('button.yt-search-submit', { type: 'submit', 'aria-label': 'Search' }, icon('search')),
   );
 
@@ -593,7 +648,7 @@ export function movieCard(m, deferImage, { playDirect = true, libraryLabel = nul
         deferImage,
       }),
       h('div.yt-card-body',
-        ytAvatar(libraryLabel || m.title),
+        ytAvatar(m.title),
         h('div.yt-card-text',
           h('div.card-title', m.title),
           h('div.card-meta', subParts.join(' • ') || '\u00a0'),
@@ -746,6 +801,7 @@ async function homeView() {
   ];
 
   const chipBar = h('div.yt-chips', { role: 'tablist', 'aria-label': 'Filter feed' });
+  const chipRow = h('div.yt-chips-bar', chipBar, tileDensityButton());
   const feedHost = h('div.yt-feed');
 
   function renderFeed() {
@@ -814,9 +870,10 @@ async function homeView() {
       parts.push(emptyState('Your libraries are empty', 'Scanning may still be running. Check Settings → Libraries for progress.', h('a.btn', { href: '#/settings/libraries' }, 'Open libraries')));
     }
     fill(feedHost, ...parts);
+    applyTileLayout(feedHost);
   }
 
-  el.append(h('h1.visually-hidden', 'Home'), chipBar, feedHost);
+  el.append(h('h1.visually-hidden', 'Home'), chipRow, feedHost);
   renderFeed();
   return { el, cleanup: () => { while (cleanups.length) cleanups.pop()(); } };
 }
@@ -957,7 +1014,7 @@ async function libraryView({ params, query }) {
   }));
   let sorted = sortEntries(entries, spec, dir, seed);
 
-  const grid = h('div.yt-grid');
+  const grid = h('div.yt-grid', { class: mobileTileCols === 1 ? 'single-col' : undefined });
   const noMatches = emptyState('No matches', 'Clear the filter to see the whole library.');
   noMatches.hidden = true;
   const count = h('div.sub');
@@ -1032,7 +1089,7 @@ async function libraryView({ params, query }) {
         ytAvatar(lib.name),
         h('div', h('h1', lib.name), count),
       ),
-      h('div.toolbar', h('label.search-field.compact', icon('search'), filter), sortBy, order, reshuffle),
+      h('div.toolbar', h('label.search-field.compact', icon('search'), filter), sortBy, order, reshuffle, tileDensityButton()),
     ),
     entries.length
       ? [grid, noMatches]
