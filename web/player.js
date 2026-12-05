@@ -69,6 +69,8 @@ function defaultTransport(caps, hasAudio) {
   return { transport: 'progressive', format: 'mp4' };
 }
 
+const MOBILE_MINI_BLOCK = matchMedia('(max-width: 760px), (hover: none) and (pointer: coarse)');
+
 export async function playerView({ params, query, stallMs = STALL_MS, mini: initialMini = false, onMinimize, onExpand, onClose, onPlayItem }) {
   const it = await api(`/api/items/${params[0]}`);
   const duration = it.duration || 0;
@@ -107,7 +109,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   let seekTimer = 0;
   let stallTimer = 0;
   let autoplay = store.get('autoplay', true);
-  let mini = Boolean(initialMini);
+  let mini = Boolean(initialMini) && !MOBILE_MINI_BLOCK.matches;
 
   // ---------- DOM ----------
   const video = h('video', { playsInline: true, preload: 'auto' });
@@ -130,14 +132,13 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     b?.setAttribute('aria-expanded', 'false');
   }
 
-  const miniMobileBtn = h('button.icon-btn.p-mobile-mini', { type: 'button', 'aria-label': 'Mini player', title: 'Mini player', onclick: requestMinimize }, icon('mini'));
   const title = it.kind === 'episode'
     ? h('div.t', h('div.series', [it.seriesTitle, episodeCode(it)].filter(Boolean).join('  ')), h('div.name', it.title))
     : h('div.t', h('div.name', it.title));
   const top = h('div.p-top',
     h('button.icon-btn', { type: 'button', 'aria-label': 'Back', onclick: leave }, icon('back')),
     title,
-    h('div.p-top-actions', miniMobileBtn, menuBtns.options),
+    menuBtns.options,
   );
 
   const fillBar = h('div.fill');
@@ -180,7 +181,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     autoplayBtn.classList.toggle('active', autoplay);
   }
   syncAutoplayBtn();
-  const miniBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Mini player', title: 'Mini player (i)', onclick: requestMinimize }, icon('mini'));
+  const miniBtn = h('button.icon-btn.p-mini-btn', { type: 'button', 'aria-label': 'Mini player', title: 'Mini player (i)', onclick: requestMinimize }, icon('mini'));
   const fsBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Full screen', onclick: toggleFullscreen }, icon('full'));
   for (const b of [muteBtn, autoplayBtn, menuBtns.audio, menuBtns.subs, menuBtns.quality, miniBtn]) b?.classList.add('p-desktop');
 
@@ -964,7 +965,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   }
 
   function setMini(on) {
-    const next = Boolean(on);
+    const next = Boolean(on) && !MOBILE_MINI_BLOCK.matches;
     if (mini === next) return;
     mini = next;
     root.classList.toggle('mini', mini);
@@ -994,7 +995,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     }
   }
   function requestMinimize() {
-    if (mini) return;
+    if (mini || MOBILE_MINI_BLOCK.matches) return;
     setMini(true);
     if (onMinimize) onMinimize({ fallback: fallbackPath });
   }
@@ -1205,7 +1206,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
       video.volume = Math.max(0, video.volume - 0.1);
     } else if (k === 'f') toggleFullscreen();
     else if (k === 'm') video.muted = !video.muted;
-    else if (k === 'i') {
+    else if (k === 'i' && !MOBILE_MINI_BLOCK.matches) {
       e.preventDefault();
       requestMinimize();
       return;

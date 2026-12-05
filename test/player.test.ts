@@ -567,7 +567,7 @@ test('MSE HLS plays a real transcoded MKV video from a paired server in headless
   }
 });
 
-test('mini player toggles cleanly, ignores browsing keys, and fits desktop and mobile viewports', { skip: !chrome }, async () => {
+test('mini player toggles cleanly on desktop, ignores browsing keys, and is disabled on mobile', { skip: !chrome }, async () => {
   await runPlayer(`
     let minimized = 0;
     let expanded = 0;
@@ -600,18 +600,20 @@ test('mini player toggles cleanly, ignores browsing keys, and fits desktop and m
     document.dispatchEvent(spaceEvent);
     if (spaceEvent.defaultPrevented || pauses !== pausesBefore) throw new Error('Mini player must not hijack Space');
 
-    // Switch to mobile width and confirm compact bottom-bar layout fits inside viewport.
-    frameElement.width = 390;
-    await until(() => innerWidth === 390);
-    const mobileRect = view.el.getBoundingClientRect();
-    if (mobileRect.left < 0 || mobileRect.right > 390) throw new Error('Mobile mini player overflows viewport: ' + JSON.stringify(mobileRect));
-    if (mobileRect.height > 90) throw new Error('Mobile mini player should be a compact bar, got ' + mobileRect.height + 'px');
-
     // Pressing 'i' expands back to full mode.
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', cancelable: true }));
     if (expanded !== 1 || view.isMini()) throw new Error('Expected i key to expand mini player');
 
-    // Pressing 'i' in full mode minimizes again; Close cleans up.
+    // On mobile width, the Mini player button is hidden and pressing 'i' does not enter mini mode.
+    frameElement.width = 390;
+    await until(() => innerWidth === 390);
+    if (miniBtn.getClientRects().length) throw new Error('Mini player button must be hidden on mobile');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', cancelable: true }));
+    if (view.isMini()) throw new Error('Mini player must stay disabled on mobile');
+
+    // Back on desktop width, 'i' minimizes again and Close cleans up.
+    frameElement.width = 800;
+    await until(() => innerWidth === 800);
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', cancelable: true }));
     if (!view.isMini()) throw new Error('Expected i key to minimize player');
     view.el.querySelector('button[aria-label="Close mini player"]').click();
