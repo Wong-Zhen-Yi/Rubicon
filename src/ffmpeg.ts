@@ -261,7 +261,8 @@ function h264EncoderArgs(hw: HwAccel, kbps: number, maxHeight: number): string[]
     default:
       return [
         '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'high',
-        '-level:v', maxHeight > 1080 ? '5.1' : '4.2', '-crf', '21', ...rate,
+        '-level:v', maxHeight > 1080 ? '5.1' : '4.2', '-crf', '22',
+        '-maxrate', `${kbps}k`, '-bufsize', `${kbps * 2}k`,
       ];
   }
 }
@@ -304,6 +305,7 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
       // Align keyframes to HLS segment boundaries regardless of frame rate or VFR.
       args.push('-force_key_frames', `expr:gte(t,n_forced*${HLS_SEGMENT_SECONDS})`);
       if (hw === 'none') args.push('-sc_threshold', '0');
+      else if (hw === 'nvenc') args.push('-forced-idr', '1');
     } else {
       // Keyframe every ~2s keeps progressive fragments small so playback starts quickly.
       args.push('-g', '48', '-keyint_min', '24');
@@ -319,6 +321,7 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
   args.push(
     '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
     '-avoid_negative_ts', 'make_zero',
+    '-max_muxing_queue_size', '4096',
   );
   if (req.format === 'hls') {
     const dir = req.hlsDir!;

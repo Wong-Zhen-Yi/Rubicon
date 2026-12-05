@@ -1,10 +1,15 @@
 // Zero-dependency fMP4-HLS playback over MediaSource Extensions (MSE).
 // Used on Android Chrome/Firefox, Samsung Internet, and desktop browsers that support MSE,
-// giving segmented playback, clean HTTP error reporting, buffer eviction, and automatic network retries.
+// giving segmented playback, sliding-window support for 3+ hour streams, segment prefetching,
+// adaptive buffer eviction, proactive gap recovery, and automatic network retries.
 
-const BUFFER_AHEAD_TARGET_S = 28;
-const BUFFER_BEHIND_KEEP_S = 30;
-const RETRY_DELAYS_MS = [400, 1000, 2000, 4000];
+const INITIAL_BUFFER_AHEAD_S = 60;
+const MIN_BUFFER_AHEAD_S = 10;
+const BUFFER_BEHIND_KEEP_S = 20;
+const RETRY_DELAYS_MS = [300, 800, 1500, 2500, 4000];
+const SEGMENT_TIMEOUT_MS = 15_000;
+const PLAYLIST_TIMEOUT_MS = 12_000;
+const FIRST_PLAYLIST_TIMEOUT_MS = 65_000;
 
 /** Whether this browser can decode H.264/AAC fMP4 segments through MediaSource Extensions. */
 export function supportsMseHls(hasAudio = true) {
@@ -21,17 +26,22 @@ export function supportsMseHls(hasAudio = true) {
   });
 }
 
-/** Parse an HLS media playlist into its init segment URI, ordered media segments, and end flag. */
+/** Parse an HLS media playlist into its init segment URI, media sequence, ordered segments, and end flag. */
 export function parseM3u8(text, baseUrl) {
-  const resolve = (uri) => new URL(uri, new URL(baseUrl, location.href)).href;
+  const base = typeof location !== 'undefined' ? new URL(baseUrl, location.href) : new URL(baseUrl, 'http://localhost/');
+  const resolve = (uri) => new URL(uri, base).href;
   let initUrl = null;
+  let mediaSequence = 0;
   const segments = [];
   let pendingDur = 4;
   let ended = false;
   for (const raw of text.replace(/\r/g, '').split('\n')) {
     const line = raw.trim();
     if (!line) continue;
-    if (line.startsWith('#EXT-X-MAP:')) {
+    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+      const seq = parseInt(line.slice(22), 10);
+      if (Number.isFinite(seq) && seq >= 0) mediaSequence = seq;
+    } else if (line.startsWith('#EXT-X-MAP:')) {
       const m = /URI="([^"]+)"/.exec(line);
       if (m) initUrl = resolve(m[1]);
     } else if (line.startsWith('#EXTINF:')) {
@@ -40,10 +50,10 @@ export function parseM3u8(text, baseUrl) {
     } else if (line === '#EXT-X-ENDLIST') {
       ended = true;
     } else if (!line.startsWith('#')) {
-      segments.push({ uri: resolve(line), duration: pendingDur });
+      segments.push({ uri: resolve(line), duration: pendingDur, seq: mediaSequence + segments.length });
     }
   }
-  return { initUrl, segments, ended };
+  return { initUrl, mediaSequence, segments, ended };
 }
 
 /** Read RFC 6381 codec strings from an fMP4 init segment so MSE gets the exact codecs and track layout. */
@@ -139,19 +149,26 @@ class HlsHttpError extends Error {
 
 /**
  * Attach an fMP4-HLS playlist to a <video> element through MediaSource Extensions.
- * Returns a controller with destroy() to abort fetches and release buffers.
+ * Returns a controller with destroy(), seekTo(relSeconds), and stats().
  */
 export function attachHlsMse(video, playlistUrl, { fallbackMime, onError, onReady } = {}) {
   const abort = new AbortController();
   let closed = false;
   let pumping = false;
   let pollTimer = 0;
+  let watchdogTimer = 0;
   let objectUrl = null;
   let ms = null;
   let sb = null;
-  let playlist = { initUrl: null, segments: [], ended: false };
-  let nextIndex = 0;
+  let playlist = { initUrl: null, mediaSequence: 0, segments: [], ended: false };
+  let nextSeq = 0;
+  let segmentsLoaded = 0;
   let appendedFirst = false;
+  let bufferAheadTarget = INITIAL_BUFFER_AHEAD_S;
+  let prefetched = null; // { seq, promise }
+  const segTimeline = new Map(); // seq -> { start, end }
+  let lastWatchTime = -1;
+  let stuckTicks = 0;
 
   const fail = (info) => {
     if (closed) return;
@@ -165,22 +182,57 @@ export function attachHlsMse(video, playlistUrl, { fallbackMime, onError, onRead
     abort.signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
   });
 
-  async function fetchChecked(url, asBinary) {
+  function updateTimeline(pl) {
+    if (!pl.segments.length) return;
+    let cursor = 0;
+    const first = pl.segments[0];
+    const known = segTimeline.get(first.seq);
+    if (known) cursor = known.start;
+    else if (first.seq > 0) {
+      const prev = segTimeline.get(first.seq - 1);
+      if (prev) cursor = prev.end;
+      else cursor = first.seq * first.duration;
+    }
+    for (const seg of pl.segments) {
+      const start = cursor;
+      const end = cursor + seg.duration;
+      segTimeline.set(seg.seq, { start, end });
+      cursor = end;
+    }
+  }
+
+  async function fetchOnceWithTimeout(url, asBinary, timeoutMs) {
+    const reqAbort = new AbortController();
+    const onOuterAbort = () => reqAbort.abort();
+    abort.signal.addEventListener('abort', onOuterAbort, { once: true });
+    const timer = setTimeout(() => reqAbort.abort(new Error('timeout')), timeoutMs);
+    try {
+      const res = await fetch(url, { credentials: 'same-origin', signal: reqAbort.signal });
+      if (!res.ok) {
+        let message = `Request failed (${res.status}).`;
+        try {
+          const j = await res.json();
+          if (j?.error) message = j.error;
+        } catch {}
+        throw new HlsHttpError(res.status, message);
+      }
+      return asBinary ? new Uint8Array(await res.arrayBuffer()) : await res.text();
+    } catch (err) {
+      if (closed || abort.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (err instanceof HlsHttpError) throw err;
+      throw new TypeError(reqAbort.signal.aborted ? 'Request timed out' : (err?.message || 'Network error'));
+    } finally {
+      clearTimeout(timer);
+      abort.signal.removeEventListener('abort', onOuterAbort);
+    }
+  }
+
+  async function fetchChecked(url, asBinary, timeoutMs = asBinary ? SEGMENT_TIMEOUT_MS : PLAYLIST_TIMEOUT_MS) {
     let lastErr = null;
     for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
       if (closed) throw new DOMException('Aborted', 'AbortError');
       try {
-        const res = await fetch(url, { credentials: 'same-origin', signal: abort.signal });
-        if (!res.ok) {
-          let message = `Request failed (${res.status}).`;
-          try {
-            const j = await res.json();
-            if (j?.error) message = j.error;
-          } catch {}
-          // Do not retry client/server HTTP errors (401, 404, 500, 503, 507); surface them right away.
-          throw new HlsHttpError(res.status, message);
-        }
-        return asBinary ? new Uint8Array(await res.arrayBuffer()) : await res.text();
+        return await fetchOnceWithTimeout(url, asBinary, timeoutMs);
       } catch (err) {
         if (closed || err?.name === 'AbortError' || err instanceof HlsHttpError) throw err;
         lastErr = err;
@@ -212,19 +264,27 @@ export function attachHlsMse(video, playlistUrl, { fallbackMime, onError, onRead
     });
   }
 
+  /** Total buffered seconds ahead of currentTime, bridging tiny PTS gaps (< 0.75s) between segments. */
   function bufferedAhead() {
     if (!sb || !sb.buffered.length) return 0;
     const t = video.currentTime || 0;
+    let end = -1;
     for (let i = 0; i < sb.buffered.length; i++) {
-      if (t >= sb.buffered.start(i) - 0.5 && t <= sb.buffered.end(i)) {
-        return Math.max(0, sb.buffered.end(i) - t);
+      const s = sb.buffered.start(i);
+      const e = sb.buffered.end(i);
+      if (end < 0) {
+        if (t >= s - 0.75 && t <= e) {
+          end = e;
+        } else if (t < s && s - t < 2 && i === 0) {
+          end = e;
+        }
+      } else if (s - end <= 0.75) {
+        end = Math.max(end, e);
+      } else {
+        break;
       }
     }
-    // Before playback starts, count from the first buffered range if currentTime hasn't reached it yet.
-    if (t < sb.buffered.start(0) && sb.buffered.start(0) < 2) {
-      return sb.buffered.end(0) - sb.buffered.start(0);
-    }
-    return 0;
+    return end >= 0 ? Math.max(0, end - t) : 0;
   }
 
   async function evictBehind(keepSeconds) {
@@ -238,30 +298,63 @@ export function attachHlsMse(video, playlistUrl, { fallbackMime, onError, onRead
     }
   }
 
+  /** Append segment bytes, shrinking buffer targets and waiting gracefully if browser MSE quota is tight. */
   async function appendSegment(bytes) {
-    try {
-      await runBufferOp((buf) => buf.appendBuffer(bytes));
-    } catch (err) {
-      if (err?.name !== 'QuotaExceededError') throw err;
-      await evictBehind(4);
-      await runBufferOp((buf) => buf.appendBuffer(bytes));
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (closed || !sb || ms?.readyState !== 'open') return;
+      try {
+        await runBufferOp((buf) => buf.appendBuffer(bytes));
+        return;
+      } catch (err) {
+        if (err?.name !== 'QuotaExceededError') throw err;
+        await evictBehind(attempt === 0 ? 4 : 1);
+        bufferAheadTarget = Math.max(MIN_BUFFER_AHEAD_S, Math.floor(bufferAheadTarget * 0.65));
+        if (attempt >= 1) {
+          // Wait briefly for the player to consume buffered data before retrying the append.
+          await sleep(800);
+        }
+      }
     }
+    throw new Error('Browser video buffer is full.');
   }
 
-  function nudgeGap() {
-    if (closed || !sb || !sb.buffered.length) return;
+  /** Jump tiny PTS/keyframe gaps at segment boundaries so playback never freezes on copy-remuxed streams. */
+  function nudgeGap(maxJump = 3.5) {
+    if (closed || !sb || !sb.buffered.length) return false;
     const t = video.currentTime;
     for (let i = 0; i < sb.buffered.length; i++) {
       const s = sb.buffered.start(i);
       const e = sb.buffered.end(i);
-      if (t >= s && t < e - 0.05) return;
-      if (s > t && s - t < 1.5) {
+      if (t >= s && t < e - 0.08) return false;
+      if (s > t && s - t <= maxJump) {
         try {
-          video.currentTime = s + 0.01;
+          video.currentTime = s + 0.02;
+          return true;
         } catch {}
-        return;
       }
     }
+    return false;
+  }
+
+  function findNextSegment() {
+    for (let i = 0; i < playlist.segments.length; i++) {
+      if (playlist.segments[i].seq >= nextSeq) return i;
+    }
+    return -1;
+  }
+
+  function clearPrefetch() {
+    prefetched = null;
+  }
+
+  function startPrefetch(idx) {
+    const next = playlist.segments[idx];
+    if (!next || closed) return;
+    if (prefetched && prefetched.seq === next.seq) return;
+    const p = fetchChecked(next.uri, true);
+    // Prevent unhandled rejections if the controller is destroyed before the prefetched promise is consumed.
+    p.catch(() => {});
+    prefetched = { seq: next.seq, promise: p };
   }
 
   function schedulePump(delayMs = 0) {
@@ -278,16 +371,36 @@ export function attachHlsMse(video, playlistUrl, { fallbackMime, onError, onRead
         await evictBehind(BUFFER_BEHIND_KEEP_S);
         if (closed || ms?.readyState !== 'open') break;
 
-        if (nextIndex < playlist.segments.length) {
-          if (appendedFirst && bufferedAhead() >= BUFFER_AHEAD_TARGET_S) {
+        const segIdx = findNextSegment();
+        if (segIdx >= 0) {
+          if (appendedFirst && bufferedAhead() >= bufferAheadTarget) {
             schedulePump(1000);
             break;
           }
-          const seg = playlist.segments[nextIndex];
-          const bytes = await fetchChecked(seg.uri, true);
+          const seg = playlist.segments[segIdx];
+          if (seg.seq > nextSeq) nextSeq = seg.seq;
+
+          // Pipeline: start downloading the following segment while appending the current one.
+          let bytesPromise;
+          if (prefetched && prefetched.seq === seg.seq) {
+            bytesPromise = prefetched.promise;
+            prefetched = null;
+          } else {
+            clearPrefetch();
+            bytesPromise = fetchChecked(seg.uri, true);
+          }
+          const bytes = await bytesPromise;
           if (closed || ms?.readyState !== 'open') break;
+
+          if (segIdx + 1 < playlist.segments.length && bufferedAhead() + seg.duration < bufferAheadTarget) {
+            startPrefetch(segIdx + 1);
+          }
+
           await appendSegment(bytes);
-          nextIndex++;
+          if (closed || ms?.readyState !== 'open') break;
+          nextSeq = seg.seq + 1;
+          segmentsLoaded++;
+
           if (!appendedFirst) {
             appendedFirst = true;
             if (sb.buffered.length && video.currentTime < sb.buffered.start(0) && sb.buffered.start(0) < 5) {
@@ -296,6 +409,8 @@ export function attachHlsMse(video, playlistUrl, { fallbackMime, onError, onRead
               } catch {}
             }
             onReady?.();
+          } else {
+            nudgeGap(2.5);
           }
           continue;
         }
@@ -309,13 +424,15 @@ export function attachHlsMse(video, playlistUrl, { fallbackMime, onError, onRead
           break;
         }
 
-        // More segments are still being written by ffmpeg; wait briefly then refresh the event playlist.
-        const waitMs = bufferedAhead() < 8 ? 500 : 1400;
+        // More segments are still being written by ffmpeg; wait briefly then refresh the playlist.
+        const ahead = bufferedAhead();
+        const waitMs = ahead < 6 ? 350 : ahead < 16 ? 750 : 1400;
         await sleep(waitMs);
         if (closed) break;
-        const text = await fetchChecked(playlistUrl, false);
+        const text = await fetchChecked(playlistUrl, false, PLAYLIST_TIMEOUT_MS);
         if (closed) break;
         playlist = parseM3u8(text, playlistUrl);
+        updateTimeline(playlist);
       }
     } catch (err) {
       if (closed || err?.name === 'AbortError') return;
@@ -331,26 +448,89 @@ export function attachHlsMse(video, playlistUrl, { fallbackMime, onError, onRead
     }
   }
 
+  /**
+   * Jump directly to a relative timestamp if ffmpeg has already produced that segment in the active
+   * playlist, avoiding an expensive ffmpeg restart. Returns true if handled locally.
+   */
+  function seekTo(relSeconds) {
+    if (closed || !sb || ms?.readyState !== 'open' || !playlist.segments.length) return false;
+    const hit = playlist.segments.find((s) => {
+      const span = segTimeline.get(s.seq);
+      return span && relSeconds >= span.start - 0.1 && relSeconds < span.end;
+    });
+    if (!hit) return false;
+    const span = segTimeline.get(hit.seq);
+    if (!span) return false;
+    clearPrefetch();
+    nextSeq = hit.seq;
+    try {
+      video.currentTime = Math.max(span.start, relSeconds);
+    } catch {}
+    schedulePump(0);
+    return true;
+  }
+
+  function stats() {
+    return {
+      bufferedAhead: Number(bufferedAhead().toFixed(1)),
+      bufferAheadTarget,
+      segmentsLoaded,
+      playlistSegments: playlist.segments.length,
+      mediaSequence: playlist.mediaSequence,
+      ended: playlist.ended,
+    };
+  }
+
   const onTimeUpdate = () => {
-    if (!closed && !pumping && nextIndex < playlist.segments.length && bufferedAhead() < BUFFER_AHEAD_TARGET_S) {
+    if (!closed && !pumping && findNextSegment() >= 0 && bufferedAhead() < bufferAheadTarget) {
       schedulePump(0);
     }
   };
   const onWaiting = () => {
-    nudgeGap();
+    nudgeGap(3.5);
     if (!closed && !pumping) schedulePump(0);
   };
   video.addEventListener('timeupdate', onTimeUpdate);
   video.addEventListener('waiting', onWaiting);
 
+  // Lightweight stall watchdog: nudges past copy-remux PTS gaps even when the browser doesn't re-fire `waiting`.
+  watchdogTimer = setInterval(() => {
+    if (closed || video.paused || video.ended || !appendedFirst) {
+      stuckTicks = 0;
+      lastWatchTime = -1;
+      return;
+    }
+    const now = video.currentTime;
+    if (Math.abs(now - lastWatchTime) < 0.01) {
+      stuckTicks++;
+      if (stuckTicks >= 2) {
+        if (nudgeGap(3.5)) {
+          stuckTicks = 0;
+        } else if (stuckTicks >= 5 && bufferedAhead() > 1.5) {
+          // Decoder wedged at a frame boundary while data is buffered ahead: nudge forward slightly.
+          try {
+            video.currentTime = now + 0.08;
+            stuckTicks = 0;
+          } catch {}
+        }
+        if (!pumping) schedulePump(0);
+      }
+    } else {
+      stuckTicks = 0;
+      lastWatchTime = now;
+    }
+  }, 500);
+
   (async () => {
     try {
-      const text = await fetchChecked(playlistUrl, false);
+      const text = await fetchChecked(playlistUrl, false, FIRST_PLAYLIST_TIMEOUT_MS);
       if (closed) return;
       playlist = parseM3u8(text, playlistUrl);
+      updateTimeline(playlist);
       if (!playlist.initUrl || !playlist.segments.length) {
         return fail({ kind: 'decode', message: 'The playlist did not contain any playable segments.' });
       }
+      nextSeq = playlist.segments[0].seq;
       const initBytes = await fetchChecked(playlist.initUrl, true);
       if (closed) return;
 
@@ -413,6 +593,8 @@ export function attachHlsMse(video, playlistUrl, { fallbackMime, onError, onRead
     if (closed) return;
     closed = true;
     clearTimeout(pollTimer);
+    clearInterval(watchdogTimer);
+    clearPrefetch();
     abort.abort();
     video.removeEventListener('timeupdate', onTimeUpdate);
     video.removeEventListener('waiting', onWaiting);
@@ -429,5 +611,5 @@ export function attachHlsMse(video, playlistUrl, { fallbackMime, onError, onRead
     ms = null;
   }
 
-  return { destroy };
+  return { destroy, seekTo, stats };
 }

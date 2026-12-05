@@ -9,8 +9,9 @@ import { Catalog } from '../src/catalog.ts';
 import { ConfigStore } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
 import { FFmpeg, buildTranscodeArgs, extractInitCodecs } from '../src/ffmpeg.ts';
-import { MediaService } from '../src/media.ts';
+import { formatHlsPlaylist, MediaService } from '../src/media.ts';
 import { Scanner } from '../src/scanner.ts';
+import { parseM3u8 } from '../web/hls.js';
 
 const hasFfmpeg =
   spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0 &&
@@ -195,6 +196,111 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
         if (sessionId) await media.stopSession(sessionId);
         ff.usableHwAccel = origUsable;
         store.update({ hwAccel: prevHw });
+      }
+    });
+
+    await t.test('sliding-window HLS playlists strip pruned segments and preserve sequence tracking for 3+ hour streams', () => {
+      const raw = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        '#EXT-X-TARGETDURATION:4',
+        '#EXT-X-MEDIA-SEQUENCE:0',
+        '#EXT-X-PLAYLIST-TYPE:EVENT',
+        '#EXT-X-MAP:URI="init.mp4"',
+        '#EXTINF:4.000000,',
+        'seg00000.m4s',
+        '#EXTINF:4.000000,',
+        'seg00001.m4s',
+        '#EXTINF:4.000000,',
+        'seg00002.m4s',
+        '#EXTINF:4.000000,',
+        'seg00003.m4s',
+        '',
+      ].join('\n');
+
+      const unpruned = formatHlsPlaylist(raw, { copyVideo: false, prunedThrough: -1 });
+      assert.match(unpruned, /#EXT-X-PLAYLIST-TYPE:EVENT/);
+      assert.match(unpruned, /#EXT-X-MEDIA-SEQUENCE:0/);
+      assert.match(unpruned, /seg00000\.m4s/);
+
+      const pruned = formatHlsPlaylist(raw, { copyVideo: false, prunedThrough: 1 });
+      assert.doesNotMatch(pruned, /#EXT-X-PLAYLIST-TYPE:EVENT/);
+      assert.match(pruned, /#EXT-X-MEDIA-SEQUENCE:2/);
+      assert.doesNotMatch(pruned, /seg00000\.m4s/);
+      assert.doesNotMatch(pruned, /seg00001\.m4s/);
+      assert.match(pruned, /seg00002\.m4s/);
+      assert.match(pruned, /seg00003\.m4s/);
+
+      const parsed = parseM3u8(pruned, 'http://127.0.0.1:8420/api/play/abc/index.m3u8');
+      assert.equal(parsed.mediaSequence, 2);
+      assert.equal(parsed.segments.length, 2);
+      assert.deepEqual(parsed.segments.map((s) => s.seq), [2, 3]);
+    });
+
+    await t.test('long HLS streams prune watched segments instead of failing with HTTP 507 when cache budget is tight', async () => {
+      // Generate a 28-second test video (7 segments of 4s) to exercise rolling cache eviction under a tight cap.
+      const longFile = path.join(libDir, 'Long Stream (2024).mkv');
+      runFfmpeg([
+        '-f', 'lavfi', '-i', 'testsrc=duration=28:size=320x240:rate=24',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=28',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', longFile,
+      ]);
+      scanner.enqueue([lib.id]);
+      await scanner.idle();
+      const longItem = itemByPath(longFile);
+      const prevBudget = store.config.maxHlsCacheBytes;
+      let sessionId = '';
+      try {
+        const plan = await media.createPlaySession(longItem, {
+          transport: 'hls-mse', format: 'hls', vc: ['h264'], ac: ['aac'], containers: ['mp4'], forceTranscode: true,
+        }, null);
+        sessionId = plan.sessionId;
+        const readPlayFile = async (file: string) => {
+          const chunks: Buffer[] = [];
+          let statusCode = 0;
+          const fakeReq = { method: 'GET', headers: {} } as http.IncomingMessage;
+          const fakeRes = {
+            writeHead(code: number) { statusCode = code; return this; },
+            setHeader() {},
+            on() {},
+            once() {},
+            emit() { return false; },
+            write(chunk: Buffer) { chunks.push(Buffer.from(chunk)); return true; },
+            end(body?: string | Buffer) { if (body) chunks.push(Buffer.isBuffer(body) ? body : Buffer.from(body)); },
+            destroy() {},
+          } as unknown as http.ServerResponse;
+          await media.playFile(fakeReq, fakeRes, sessionId, file);
+          return { statusCode, body: Buffer.concat(chunks) };
+        };
+
+        // Start conversion and wait until ffmpeg finishes writing all ~7 segments.
+        const initial = await readPlayFile('index.m3u8');
+        assert.equal(initial.statusCode, 200);
+        for (let i = 0; i < 60 && !media.playStatus(sessionId).done; i++) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        const fullPl = (await readPlayFile('index.m3u8')).body.toString('utf8');
+        const segNames = fullPl.split('\n').filter((l) => /^seg\d{5}\.m4s$/.test(l));
+        assert.ok(segNames.length >= 6, `expected >=6 segments, got ${segNames.length}`);
+
+        // Simulate playback reaching the 6th segment, then tighten cache budget to ~60% of current dir size.
+        const hlsDir = store.path('cache', 'hls', sessionId);
+        const totalSize = fs.readdirSync(hlsDir).reduce((sum, n) => sum + fs.statSync(path.join(hlsDir, n)).size, 0);
+        // Request seg00005.m4s so segments 0..3 become eligible for pruning under tight budget.
+        await readPlayFile('seg00005.m4s');
+        store.update({ maxHlsCacheBytes: Math.floor(totalSize * 0.65) });
+        // Wait for the 1s budget check tick to prune watched segments.
+        await new Promise((r) => setTimeout(r, 1300));
+
+        const st = media.playStatus(sessionId);
+        assert.equal(st.error, null, 'watched segment pruning should keep the stream healthy instead of 507');
+        assert.ok(st.prunedThrough >= 0, `expected watched segments to be pruned, got prunedThrough=${st.prunedThrough}`);
+        const prunedPl = (await readPlayFile('index.m3u8')).body.toString('utf8');
+        assert.match(prunedPl, new RegExp(`#EXT-X-MEDIA-SEQUENCE:${st.prunedThrough + 1}`));
+        assert.doesNotMatch(prunedPl, /seg00000\.m4s/);
+      } finally {
+        if (sessionId) await media.stopSession(sessionId);
+        store.update({ maxHlsCacheBytes: prevBudget });
       }
     });
   } finally {

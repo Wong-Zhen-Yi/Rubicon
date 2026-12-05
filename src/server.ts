@@ -139,6 +139,11 @@ export async function startServer(opts: StartOptions = {}) {
     log(`  Install ffmpeg, put it on PATH or in the bin folder, or set ffmpegPath/ffprobePath in ${store.file}.`);
   }
 
+  // Long-running video streams and 4s HLS segment fetches must never trip Node's default 5s keep-alive or 5m request timeouts.
+  server.requestTimeout = 0;
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
+
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => resolve());

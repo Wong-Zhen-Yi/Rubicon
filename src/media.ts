@@ -96,16 +96,26 @@ interface PlaySession {
   error: string | null;
   errorStatus: number | null;
   lastUsed: number;
+  lastRequestedSegment: number;
+  prunedThrough: number;
+  pausedByThrottle: boolean;
   disposal?: Promise<void>;
   cacheFull?: boolean;
 }
 
 /** An HLS conversion nobody has asked for anything from in this long is stopped and its files deleted. */
-const HLS_IDLE_MS = 15 * 60_000;
+const HLS_IDLE_MS = 45 * 60_000;
 /** Direct-play tokens use no disk or CPU, so keep them alive for a long pause. */
 const DIRECT_IDLE_MS = 4 * 60 * 60_000;
 const HLS_FIRST_SEGMENT_MS = 60_000;
 const HLS_CACHE_FULL = 'The temporary HLS cache is full. Try a lower quality or stop another stream.';
+/** Keep ffmpeg paced ahead of playback so 3+ hour videos never thrash I/O or fill the temporary cache. */
+const HLS_THROTTLE_HIGH_SEGMENTS = 45;
+const HLS_THROTTLE_LOW_SEGMENTS = 20;
+/** Segments kept behind the current playhead before rolling eviction trims watched segments. */
+const HLS_KEEP_BEHIND_SEGMENTS = 15;
+/** Soft per-session cache cap before rolling eviction trims watched segments on long videos. */
+const HLS_SESSION_SOFT_CAP_BYTES = 512 * 1024 ** 2;
 
 const BITRATE_BY_HEIGHT: [number, number][] = [
   [2160, 20000], [1440, 12000], [1080, 8000], [720, 4000], [480, 1800], [360, 1000], [0, 700],
@@ -320,6 +330,9 @@ export class MediaService {
         error: null,
         errorStatus: null,
         lastUsed: Date.now(),
+        lastRequestedSegment: -1,
+        prunedThrough: -1,
+        pausedByThrottle: false,
       };
       this.sessions.set(id, sess);
       return {
@@ -378,6 +391,9 @@ export class MediaService {
       error: null,
       errorStatus: null,
       lastUsed: Date.now(),
+      lastRequestedSegment: -1,
+      prunedThrough: -1,
+      pausedByThrottle: false,
     };
     this.sessions.set(id, sess);
 
@@ -454,6 +470,9 @@ export class MediaService {
         error: null,
         errorStatus: null,
         lastUsed: Date.now(),
+        lastRequestedSegment: -1,
+        prunedThrough: -1,
+        pausedByThrottle: false,
       });
       return { mode: 'transcode' as const, url: `/api/hls/${id}/index.m3u8`, start, copyVideo: d.copyVideo, copyAudio: d.copyAudio };
     }
@@ -624,6 +643,8 @@ export class MediaService {
     sess.done = false;
     sess.error = null;
     sess.errorStatus = null;
+    sess.prunedThrough = -1;
+    sess.pausedByThrottle = false;
     const child = this.ff.spawnStream(buildTranscodeArgs(req, cfg));
     sess.child = child;
     this.transcodes.add(child);
@@ -733,19 +754,10 @@ export class MediaService {
   }
 
   private formatEventPlaylist(sess: PlaySession, raw: string): string {
-    let text = raw.replace(/\r\n/g, '\n');
-    // RFC 8216 requires EXT-X-TARGETDURATION not to change across playlist reloads.
-    // While ffmpeg is still writing segments, raise small target durations to a stable floor.
-    if (!text.includes('#EXT-X-ENDLIST')) {
-      const minTarget = sess.request?.copyVideo ? 12 : HLS_SEGMENT_SECONDS + 2;
-      text = text.replace(/#EXT-X-TARGETDURATION:(\d+)/, (_, n) => `#EXT-X-TARGETDURATION:${Math.max(Number(n), minTarget)}`);
-    }
-    // Until it is finished the playlist has no end, and Apple AVPlayer would join near the live edge.
-    // Omit PRECISE=YES so slight B-frame/copy PTS offsets at segment 0 never stall playback.
-    if (!text.includes('#EXT-X-START:')) {
-      text = text.replace(/^#EXTM3U\n/, '#EXTM3U\n#EXT-X-START:TIME-OFFSET=0\n');
-    }
-    return text;
+    return formatHlsPlaylist(raw, {
+      copyVideo: !!sess.request?.copyVideo,
+      prunedThrough: sess.prunedThrough,
+    });
   }
 
   private buildMasterPlaylist(sess: PlaySession): string {
@@ -769,23 +781,104 @@ export class MediaService {
     return lines.join('\n');
   }
 
+  private scanSessionDir(dir: string): { bytes: number; maxSegment: number; segments: { idx: number; name: string; size: number }[] } | null {
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return null;
+    }
+    let bytes = 0;
+    let maxSegment = -1;
+    const segments: { idx: number; name: string; size: number }[] = [];
+    for (const name of names) {
+      const size = fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.size ?? 0;
+      bytes += size;
+      const m = /^seg(\d{5})\.m4s$/.exec(name);
+      if (m) {
+        const idx = Number(m[1]);
+        if (idx > maxSegment) maxSegment = idx;
+        segments.push({ idx, name, size });
+      }
+    }
+    return { bytes, maxSegment, segments };
+  }
+
+  /**
+   * Pace ffmpeg ahead of playback on POSIX so multi-hour conversions never flood the disk or starve
+   * the player for I/O. Resumes immediately whenever the viewer catches up to the low-water mark.
+   */
+  private updateThrottle(sess: PlaySession, maxProduced?: number) {
+    if (process.platform === 'win32') return;
+    if (!sess.dir || !sess.child || sess.done || sess.disposal || sess.child.exitCode !== null) return;
+    const highest = maxProduced ?? this.scanSessionDir(sess.dir)?.maxSegment ?? -1;
+    if (highest < 0) return;
+    const anchor = Math.max(0, sess.lastRequestedSegment);
+    const ahead = highest - anchor;
+    if (!sess.pausedByThrottle && ahead >= HLS_THROTTLE_HIGH_SEGMENTS) {
+      try {
+        sess.child.kill('SIGSTOP');
+        sess.pausedByThrottle = true;
+      } catch {}
+    } else if (sess.pausedByThrottle && ahead <= HLS_THROTTLE_LOW_SEGMENTS) {
+      try {
+        sess.child.kill('SIGCONT');
+        sess.pausedByThrottle = false;
+      } catch {}
+    }
+  }
+
+  /** Delete already-watched HLS segments behind the playhead so 3+ hour streams run in bounded disk space. */
+  private pruneWatchedSegments(sess: PlaySession, keepBehind: number, segments?: { idx: number; name: string; size: number }[]): number {
+    if (!sess.dir || sess.lastRequestedSegment < keepBehind) return 0;
+    const cutoff = sess.lastRequestedSegment - keepBehind;
+    if (cutoff <= sess.prunedThrough) return 0;
+    const list = segments ?? this.scanSessionDir(sess.dir)?.segments ?? [];
+    let freed = 0;
+    let maxPruned = sess.prunedThrough;
+    for (const seg of list) {
+      if (seg.idx > cutoff) continue;
+      try {
+        fs.rmSync(path.join(sess.dir, seg.name), { force: true });
+        freed += seg.size;
+        if (seg.idx > maxPruned) maxPruned = seg.idx;
+      } catch {}
+    }
+    sess.prunedThrough = maxPruned;
+    return freed;
+  }
+
   private enforceHlsBudget() {
-    const active: { sess: PlaySession; bytes: number }[] = [];
+    const limit = this.store.config.maxHlsCacheBytes;
+    const softCap = Math.min(HLS_SESSION_SOFT_CAP_BYTES, Math.floor(limit * 0.5));
+    const active: { sess: PlaySession; bytes: number; segments: { idx: number; name: string; size: number }[] }[] = [];
     let total = 0;
     for (const sess of this.sessions.values()) {
-      if (!sess.dir || !sess.child || sess.disposal) continue;
-      let bytes = 0;
-      try {
-        for (const name of fs.readdirSync(sess.dir)) {
-          bytes += fs.statSync(path.join(sess.dir, name), { throwIfNoEntry: false })?.size ?? 0;
+      if (!sess.dir || sess.disposal) continue;
+      if (!sess.child && !sess.done) continue;
+      const scan = this.scanSessionDir(sess.dir);
+      if (!scan) continue;
+      this.updateThrottle(sess, scan.maxSegment);
+      let { bytes, segments } = scan;
+      if (bytes > softCap && sess.lastRequestedSegment >= HLS_KEEP_BEHIND_SEGMENTS) {
+        const freed = this.pruneWatchedSegments(sess, HLS_KEEP_BEHIND_SEGMENTS, segments);
+        if (freed > 0) {
+          bytes = Math.max(0, bytes - freed);
+          segments = segments.filter((s) => s.idx > sess.prunedThrough);
         }
-      } catch {
-        continue;
       }
       total += bytes;
-      active.push({ sess, bytes });
+      active.push({ sess, bytes, segments });
     }
-    const limit = this.store.config.maxHlsCacheBytes;
+    if (total <= limit) return;
+    // Before aborting any stream, aggressively prune already-watched segments down to 2 behind the playhead.
+    for (const entry of active) {
+      const freed = this.pruneWatchedSegments(entry.sess, 2, entry.segments);
+      if (freed > 0) {
+        entry.bytes = Math.max(0, entry.bytes - freed);
+        total = Math.max(0, total - freed);
+      }
+    }
     if (total <= limit) return;
     active.sort((a, b) => b.bytes - a.bytes);
     for (const { sess, bytes } of active) {
@@ -804,7 +897,15 @@ export class MediaService {
       if (child && !sess.done) {
         await new Promise<void>((resolve) => {
           child.once('close', () => resolve());
-          if (child.exitCode === null && !child.killed) child.kill('SIGKILL');
+          if (child.exitCode === null && !child.killed) {
+            if (sess.pausedByThrottle && process.platform !== 'win32') {
+              try { child.kill('SIGCONT'); } catch {}
+              sess.pausedByThrottle = false;
+            }
+            child.kill('SIGKILL');
+          } else {
+            resolve();
+          }
         });
       }
       if (sess.dir) {
@@ -849,6 +950,14 @@ export class MediaService {
     if (sess.cacheFull) throw new HttpError(507, HLS_CACHE_FULL);
 
     if (file !== 'index.m3u8' && file !== 'master.m3u8') {
+      const segMatch = /^seg(\d{5})\.m4s$/.exec(file);
+      if (segMatch) {
+        const idx = Number(segMatch[1]);
+        if (idx > sess.lastRequestedSegment) {
+          sess.lastRequestedSegment = idx;
+          this.updateThrottle(sess);
+        }
+      }
       const p = path.join(sess.dir, file);
       return sendFile(req, res, p, { type: 'video/mp4', cache: 'private, max-age=3600' });
     }
@@ -897,6 +1006,8 @@ export class MediaService {
       hwAccel: sess.hwAccelUsed,
       hwFallback: sess.hwFallback,
       segmentsReady,
+      prunedThrough: sess.prunedThrough,
+      throttled: sess.pausedByThrottle,
       done: sess.done,
       error: sess.cacheFull ? HLS_CACHE_FULL : sess.error ? 'The server could not convert this video. Check the server log for ffmpeg errors.' : null,
       errorStatus: sess.errorStatus,
@@ -1001,4 +1112,54 @@ export class MediaService {
 
 function clamp(n: number, lo: number, hi: number) {
   return Math.min(hi, Math.max(lo, n));
+}
+
+/**
+ * Normalize an ffmpeg HLS playlist for playback. When old watched segments have been pruned on a long
+ * stream, strips them from the front, bumps EXT-X-MEDIA-SEQUENCE, and drops PLAYLIST-TYPE:EVENT so
+ * the playlist stays valid RFC 8216 across multi-hour playback.
+ */
+export function formatHlsPlaylist(raw: string, opts: { copyVideo: boolean; prunedThrough: number }): string {
+  let text = raw.replace(/\r\n/g, '\n');
+  if (!text.includes('#EXT-X-ENDLIST')) {
+    const minTarget = opts.copyVideo ? 12 : HLS_SEGMENT_SECONDS + 2;
+    text = text.replace(/#EXT-X-TARGETDURATION:(\d+)/, (_, n) => `#EXT-X-TARGETDURATION:${Math.max(Number(n), minTarget)}`);
+  }
+  if (opts.prunedThrough >= 0) {
+    const lines = text.split('\n');
+    const header: string[] = [];
+    const body: string[] = [];
+    let pending: string[] = [];
+    let inBody = false;
+    let firstKeptIdx: number | null = null;
+    for (const line of lines) {
+      if (line.startsWith('#EXTINF:') || line.startsWith('#EXT-X-DISCONTINUITY') || line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+        inBody = true;
+        pending.push(line);
+      } else if (inBody && line && !line.startsWith('#')) {
+        const m = /^seg(\d{5})\.m4s$/.exec(line.trim());
+        const idx = m ? Number(m[1]) : Infinity;
+        if (idx > opts.prunedThrough) {
+          if (firstKeptIdx === null && Number.isFinite(idx)) firstKeptIdx = idx;
+          body.push(...pending, line);
+        }
+        pending = [];
+      } else if (inBody && line === '#EXT-X-ENDLIST') {
+        body.push(line);
+      } else if (!inBody) {
+        if (line.startsWith('#EXT-X-PLAYLIST-TYPE:')) continue;
+        header.push(line);
+      }
+    }
+    const seq = firstKeptIdx ?? (opts.prunedThrough + 1);
+    const outHeader = header.map((l) => (l.startsWith('#EXT-X-MEDIA-SEQUENCE:') ? `#EXT-X-MEDIA-SEQUENCE:${seq}` : l));
+    if (!outHeader.some((l) => l.startsWith('#EXT-X-MEDIA-SEQUENCE:'))) {
+      outHeader.push(`#EXT-X-MEDIA-SEQUENCE:${seq}`);
+    }
+    text = [...outHeader, ...body, ''].join('\n');
+  }
+  if (!text.includes('#EXT-X-START:')) {
+    text = text.replace(/^#EXTM3U\n/, '#EXTM3U\n#EXT-X-START:TIME-OFFSET=0\n');
+  }
+  return text;
 }

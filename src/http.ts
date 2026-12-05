@@ -210,7 +210,7 @@ export function sendFile(req: IncomingMessage, res: ServerResponse, file: string
   const bytes = writeFileHeaders(req, res, st.size, headers);
   if (!bytes) return;
   const [start, end] = bytes;
-  const stream = fs.createReadStream(file, { start, end });
+  const stream = fs.createReadStream(file, { start, end, highWaterMark: 256 * 1024 });
   stream.on('error', () => res.destroy());
   res.on('close', () => stream.destroy());
   stream.pipe(res);

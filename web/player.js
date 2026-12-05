@@ -1,4 +1,4 @@
-import { api, ApiError, fill, clock, episodeCode, h, icon, languageName, store, toast } from './lib.js';
+import { api, ApiError, bytes, clock, episodeCode, fill, h, icon, languageName, resolutionLabel, runtime, store, toast } from './lib.js';
 import { canGoBack, go } from './app.js';
 import { attachHlsMse, supportsMseHls } from './hls.js';
 
@@ -8,6 +8,7 @@ import { attachHlsMse, supportsMseHls } from './hls.js';
  * Conversions that re-encode the video get longer, since a slow computer can take a while on the first segment.
  */
 const STALL_MS = 25_000;
+const HEARTBEAT_MS = 4 * 60_000;
 
 const QUALITIES = [
   [0, 'Original'],
@@ -16,6 +17,30 @@ const QUALITIES = [
   [480, '480p'],
   [360, '360p'],
 ];
+
+const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+const SLEEP_OPTIONS = [
+  [0, 'Off'],
+  [15, '15 minutes'],
+  [30, '30 minutes'],
+  [45, '45 minutes'],
+  [60, '60 minutes'],
+  [-1, 'End of video'],
+];
+
+/** Active in-app YouTube miniplayer controller when the user minimizes playback to browse. */
+let activeMini = null;
+
+export function hasMiniplayer() {
+  return !!activeMini;
+}
+
+export function closeMiniplayer() {
+  if (!activeMini) return;
+  const mini = activeMini;
+  activeMini = null;
+  mini.destroy();
+}
 
 /** What this browser can decode and which streaming transport it supports best. */
 function capabilities(hasAudio = true) {
@@ -61,8 +86,7 @@ function defaultTransport(caps, hasAudio) {
   const canPlayMp4 = caps.mp4.vc.includes('h264') && (!hasAudio || caps.mp4.ac.includes('aac'));
   // Apple's engine (Safari, and every iPhone/iPad browser) plays native HLS with AirPlay, fullscreen and hardware decode.
   if (caps.isApple && caps.canNativeHls) return { transport: 'hls-native', format: 'hls' };
-  // Android Chrome/Firefox, Samsung Internet, and desktop browsers use segmented fMP4-HLS via MediaSource Extensions:
-  // resilient to mobile network blips, free of duplicate ffmpeg probe spawns, and exposes real HTTP errors.
+  // Android Chrome/Firefox, Samsung Internet, and desktop browsers use segmented fMP4-HLS via MediaSource Extensions.
   if (caps.canMseHls) return { transport: 'hls-mse', format: 'hls' };
   if (caps.canNativeHls) return { transport: 'hls-native', format: 'hls' };
   if (caps.webm && !canPlayMp4) return { transport: 'progressive', format: 'webm' };
@@ -70,10 +94,18 @@ function defaultTransport(caps, hasAudio) {
 }
 
 export async function playerView({ params, query, stallMs = STALL_MS }) {
+  // If this exact item is already playing in the miniplayer, expand it seamlessly with zero reload.
+  if (activeMini && String(activeMini.itemId) === String(params[0])) {
+    const resuming = activeMini;
+    activeMini = null;
+    return resuming.restore();
+  }
+  if (activeMini) closeMiniplayer();
+
   const it = await api(`/api/items/${params[0]}`);
   const duration = it.duration || 0;
-  const audioTracks = it.media.audio;
-  const subTracks = it.media.subtitles;
+  const audioTracks = it.media?.audio ?? [];
+  const subTracks = it.media?.subtitles ?? [];
   const hasAudio = audioTracks.length > 0;
   const caps = capabilities(hasAudio);
   const initial = defaultTransport(caps, hasAudio);
@@ -95,6 +127,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   let subCues = [];
   let subKey = null;
   let destroyed = false;
+  let minimized = false;
   let loadId = 0;
   let planning = false;
   let awaitingGesture = false;
@@ -105,17 +138,54 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   let pendingSeek = null;
   let seekTimer = 0;
   let stallTimer = 0;
-  let autoplay = store.get('autoplay', true);
+  let midStallTimer = 0;
+  let midStallNudged = false;
+  let heartbeatTimer = 0;
+  let playbackResetTimer = 0;
 
-  // ---------- DOM ----------
+  let autoplay = store.get('autoplay', true);
+  let playbackRate = SPEEDS.includes(store.get('playbackRate', 1)) ? store.get('playbackRate', 1) : 1;
+  let looping = store.get('loop', false);
+  let ambientOn = store.get('ambient', true);
+  let theaterOn = store.get('theater', false);
+  let showRemaining = store.get('showRemaining', false);
+  let fillCrop = false;
+  let screenLocked = false;
+  let statsVisible = false;
+  let statsTimer = 0;
+  let sleepMode = 0; // 0 = off, >0 = minutes, -1 = end of video
+  let sleepEndAt = 0;
+  let sleepTimer = 0;
+  let watchedState = !!it.watched;
+
+  // ---------- Video & Stage DOM ----------
   const video = h('video', { playsInline: true, preload: 'auto' });
   video.volume = store.get('volume', 1);
   video.muted = store.get('muted', false);
+  video.playbackRate = playbackRate;
+  video.loop = looping;
+
   const subs = h('div.subs', { 'aria-live': 'off' });
   const spinner = h('div.spinner', { role: 'status', 'aria-label': 'Loading' });
   const flashEl = h('div.p-flash', { 'aria-hidden': 'true' });
   const center = h('div.p-center', spinner, flashEl);
   const errorBox = h('div.player-error', { hidden: true, 'aria-live': 'polite' });
+
+  // YouTube Mobile gesture overlays: double-tap side ripples, 2x hold pill, zoom pill, lock overlay, stats.
+  const rippleLeft = h('div.p-ripple.left', { 'aria-hidden': 'true' });
+  const rippleRight = h('div.p-ripple.right', { 'aria-hidden': 'true' });
+  const speedBadge = h('div.p-pill-badge.speed-2x', { hidden: true, 'aria-live': 'polite' }, '2x »');
+  const statusPill = h('div.p-pill-badge.status-pill', { hidden: true, 'aria-live': 'polite' });
+  const statsOverlay = h('div.p-stats', { hidden: true });
+  const unlockBtn = h('button.p-unlock-btn', {
+    type: 'button',
+    'aria-label': 'Unlock screen',
+    onclick: (e) => {
+      e.stopPropagation();
+      setScreenLocked(false);
+    },
+  }, icon('unlock'), 'Screen locked  Tap to unlock');
+  const lockOverlay = h('div.p-lock-overlay', { hidden: true }, unlockBtn);
 
   const menuBtns = {
     options: h('button.icon-btn.p-options', { type: 'button', 'aria-label': 'Playback options', onclick: () => openMenu('options') }, icon('gear')),
@@ -128,11 +198,19 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     b?.setAttribute('aria-expanded', 'false');
   }
 
+  const miniBtn = h('button.icon-btn.p-minimize', {
+    type: 'button',
+    'aria-label': 'Miniplayer',
+    title: 'Miniplayer (i)',
+    onclick: minimizeToMiniplayer,
+  }, icon('minimize'));
+
   const title = it.kind === 'episode'
     ? h('div.t', h('div.series', [it.seriesTitle, episodeCode(it)].filter(Boolean).join('  ')), h('div.name', it.title))
     : h('div.t', h('div.name', it.title));
   const top = h('div.p-top',
     h('button.icon-btn', { type: 'button', 'aria-label': 'Back', onclick: leave }, icon('back')),
+    miniBtn,
     title,
     menuBtns.options,
   );
@@ -143,7 +221,15 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   const hoverTime = h('div.hover-time', { hidden: true });
   const seek = h('div.seek', { role: 'slider', tabIndex: 0, 'aria-label': 'Seek', 'aria-valuemin': '0', 'aria-valuemax': String(Math.floor(duration)) },
     h('div.track', buf, fillBar), knob, hoverTime);
-  const timeLabel = h('span.time', '0:00 / ' + clock(duration));
+  const timeLabel = h('button.time', {
+    type: 'button',
+    title: 'Click to toggle remaining time',
+    onclick: () => {
+      showRemaining = !showRemaining;
+      store.set('showRemaining', showRemaining);
+      syncUi(true);
+    },
+  }, '0:00 / ' + clock(duration));
   const modeLabel = h('span.p-mode');
   const playBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Play', onclick: togglePlay }, icon('play'));
   const prevBtn = h('button.icon-btn', {
@@ -177,8 +263,31 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     autoplayBtn.classList.toggle('active', autoplay);
   }
   syncAutoplayBtn();
+
+  const pipBtn = h('button.icon-btn.p-pip', {
+    type: 'button',
+    'aria-label': 'Picture in picture',
+    title: 'Picture in picture (i)',
+    onclick: togglePiP,
+  }, icon('pip'));
+  const speedBtn = h('button.icon-btn.p-speed-btn', {
+    type: 'button',
+    'aria-label': 'Playback speed',
+    title: 'Playback speed (< / >)',
+    onclick: () => openMenu('speed'),
+  }, icon('speed'));
+  const theaterBtn = h('button.icon-btn.p-theater', {
+    type: 'button',
+    'aria-label': 'Theater mode',
+    title: 'Theater mode (t)',
+    'aria-pressed': String(theaterOn),
+    onclick: toggleTheater,
+  }, icon('theater'));
   const fsBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Full screen', onclick: toggleFullscreen }, icon('full'));
-  for (const b of [muteBtn, autoplayBtn, menuBtns.audio, menuBtns.subs, menuBtns.quality]) b?.classList.add('p-desktop');
+
+  for (const b of [muteBtn, autoplayBtn, speedBtn, menuBtns.audio, menuBtns.subs, menuBtns.quality, pipBtn, theaterBtn]) {
+    b?.classList.add('p-desktop');
+  }
 
   const bottom = h('div.p-bottom',
     seek,
@@ -193,19 +302,199 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       h('span.spacer'),
       modeLabel,
       autoplayBtn,
+      speedBtn,
       menuBtns.audio, menuBtns.subs, menuBtns.quality,
+      pipBtn,
+      theaterBtn,
       fsBtn,
     ),
   );
   const menuHost = h('div');
   const upNextHost = h('div');
-  const root = h('div.player', video, subs, center, errorBox, top, bottom, menuHost, upNextHost);
+  const root = h('div.player',
+    video, subs, rippleLeft, rippleRight, speedBadge, statusPill, statsOverlay,
+    center, errorBox, lockOverlay, top, bottom, menuHost, upNextHost,
+  );
   const controlsSize = new ResizeObserver(() => {
     root.style.setProperty('--controls-height', `${bottom.offsetHeight}px`);
     if (menuOpen === 'options' && menuTrigger() === menuBtns.quality) closeMenu();
     else if (menuOpen) syncMenuTriggers();
   });
   controlsSize.observe(bottom);
+
+  // ---------- YouTube Watch Page Chrome (below & beside the player) ----------
+  const ambientGlow = h('div.yt-ambient', it.image ? h('img', { src: it.image, alt: '' }) : null);
+  const stage = h('div.watch-stage', ambientGlow, root);
+
+  const pipPill = h('button.yt-pill', { type: 'button', onclick: togglePiP }, icon('pip'), h('span', 'PiP'));
+  const miniPill = h('button.yt-pill', { type: 'button', onclick: minimizeToMiniplayer }, icon('minimize'), h('span', 'Miniplayer'));
+  const speedPillLabel = h('span', formatSpeed(playbackRate));
+  const speedPill = h('button.yt-pill', { type: 'button', onclick: () => openMenu('speed') }, icon('speed'), speedPillLabel);
+  const subsPill = subTracks.length
+    ? h('button.yt-pill', { type: 'button', onclick: () => openMenu('subs') }, icon('cc'), h('span', 'Captions'))
+    : null;
+  const loopPill = h('button.yt-pill', { type: 'button', 'aria-pressed': String(looping), onclick: toggleLoop }, icon('loop'), h('span', 'Loop'));
+  const sleepPillLabel = h('span', 'Sleep');
+  const sleepPill = h('button.yt-pill', { type: 'button', onclick: () => openMenu('sleep') }, icon('sleep'), sleepPillLabel);
+  const lockPill = h('button.yt-pill', { type: 'button', onclick: () => setScreenLocked(true) }, icon('lock'), h('span', 'Lock'));
+  const watchedPillLabel = h('span', watchedState ? 'Watched' : 'Mark watched');
+  const watchedPill = h('button.yt-pill', {
+    type: 'button',
+    'aria-pressed': String(watchedState),
+    onclick: async () => {
+      try {
+        const next = !watchedState;
+        await api(`/api/items/${it.id}/watched`, { method: 'POST', body: { watched: next } });
+        watchedState = next;
+        watchedPill.setAttribute('aria-pressed', String(watchedState));
+        watchedPill.classList.toggle('active', watchedState);
+        watchedPillLabel.textContent = watchedState ? 'Watched' : 'Mark watched';
+        toast(watchedState ? 'Marked as watched' : 'Marked as unwatched');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    },
+  }, icon('check'), watchedPillLabel);
+  watchedPill.classList.toggle('active', watchedState);
+  loopPill.classList.toggle('active', looping);
+
+  const channelTitle = it.kind === 'episode' && it.seriesTitle ? it.seriesTitle : (it.year ? `Movies • ${it.year}` : 'Rubicon Library');
+  const channelHref = it.kind === 'episode' && it.seriesId
+    ? `#/series/${it.seriesId}?season=${it.season ?? ''}`
+    : (it.libraryId ? `#/library/${it.libraryId}` : '#/');
+  const avatarChar = (it.seriesTitle || it.title || 'R').trim().charAt(0).toUpperCase();
+  const modeChip = h('span.yt-badge', 'Loading');
+
+  const m = it.media ?? { video: null, audio: [], subtitles: [] };
+  const audioList = (m.audio ?? []).map((a) => [languageName(a.language), a.title, a.codec?.toUpperCase(), a.channels ? channelsLabel(a.channels) : null].filter(Boolean).join(', '));
+  const subList = (m.subtitles ?? []).map((s) => [languageName(s.language) ?? 'Unknown', s.title, s.forced ? 'forced' : null, s.external ? 'file' : null, s.kind === 'bitmap' ? 'picture' : null].filter(Boolean).join(', '));
+  const summaryFacts = [
+    it.year ? String(it.year) : null,
+    runtime(duration),
+    resolutionLabel(m.video?.height),
+    m.video?.codec?.toUpperCase(),
+    m.size ? bytes(m.size) : null,
+  ].filter(Boolean).join('  •  ');
+
+  const descDetails = h('dl.yt-tech', { hidden: true },
+    it.path || it.fileName ? [h('dt', 'File'), h('dd', it.path ?? it.fileName)] : null,
+    m.size ? [h('dt', 'Size'), h('dd', bytes(m.size))] : null,
+    h('dt', 'Video'), h('dd', m.video ? [m.video.codec?.toUpperCase(), m.video.width && `${m.video.width}×${m.video.height}`, m.video.pixFmt?.includes('10') ? '10-bit' : null].filter(Boolean).join(', ') : 'None'),
+    h('dt', 'Audio'), h('dd', audioList.length ? audioList.join(' / ') : 'None'),
+    h('dt', 'Subtitles'), h('dd', subList.length ? subList.join(' / ') : 'None'),
+  );
+  const descToggle = h('span.yt-desc-more', 'more');
+  const descBox = h('div.yt-desc-box', {
+    role: 'button',
+    tabIndex: 0,
+    'aria-expanded': 'false',
+    onclick: toggleDesc,
+    onkeydown: (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleDesc();
+      }
+    },
+  },
+    h('div.yt-desc-head', h('span', summaryFacts || 'Media details'), modeChip, descToggle),
+    descDetails,
+  );
+  function toggleDesc() {
+    const open = descDetails.hidden;
+    descDetails.hidden = !open;
+    descBox.setAttribute('aria-expanded', String(open));
+    descToggle.textContent = open ? 'Show less' : 'more';
+  }
+
+  const watchMeta = h('section.watch-meta',
+    h('h1.watch-title', it.kind === 'episode' && episodeCode(it) ? `${episodeCode(it)}  ${it.title}` : it.title),
+    h('div.yt-channel-row',
+      h('a.yt-channel', { href: channelHref },
+        h('span.yt-avatar', { 'aria-hidden': 'true' }, avatarChar),
+        h('div.yt-channel-text',
+          h('div.yt-channel-name', channelTitle),
+          h('div.yt-channel-sub', [it.kind === 'episode' ? `Season ${it.season ?? 1}` : null, runtime(duration), resolutionLabel(m.video?.height)].filter(Boolean).join(' • ')),
+        ),
+      ),
+      h('div.yt-actions', pipPill, miniPill, speedPill, subsPill, loopPill, sleepPill, lockPill, watchedPill),
+    ),
+    descBox,
+  );
+
+  const queueList = h('div.yt-queue-list');
+  const queueHeading = h('h2', it.kind === 'episode' ? 'Episodes' : 'Up next');
+  const watchSidebar = h('aside.watch-sidebar',
+    h('div.yt-queue-head', queueHeading),
+    queueList,
+  );
+
+  const watchPrimary = h('div.watch-primary', stage, watchMeta);
+  const page = h('div.watch-page', { class: theaterOn ? 'theater' : undefined }, watchPrimary, watchSidebar);
+
+  function syncAmbient() {
+    ambientGlow.hidden = !ambientOn;
+    page.classList.toggle('ambient-on', ambientOn);
+  }
+  syncAmbient();
+
+  // Populate YouTube "Up next" / Series episode queue asynchronously.
+  void loadQueue();
+  async function loadQueue() {
+    try {
+      let items = [];
+      if (it.seriesId) {
+        const s = await api(`/api/series/${it.seriesId}`);
+        if (destroyed) return;
+        items = s?.episodes ?? [];
+        queueHeading.textContent = s?.series?.title ? `${s.series.title} • Episodes` : 'Episodes';
+      } else if (it.libraryId) {
+        const lib = await api(`/api/libraries/${it.libraryId}`);
+        if (destroyed) return;
+        items = (lib?.items ?? []).slice(0, 24);
+        queueHeading.textContent = lib?.library?.name ? `More from ${lib.library.name}` : 'Up next';
+      }
+      if (!items.length) {
+        watchSidebar.hidden = true;
+        return;
+      }
+      watchSidebar.hidden = false;
+      // Put the next item first if it's a movie library, or preserve episode order for shows.
+      let ordered = items;
+      if (!it.seriesId) {
+        const idx = items.findIndex((x) => x.id === it.id);
+        if (idx >= 0) ordered = [...items.slice(idx + 1), ...items.slice(0, idx)];
+        else ordered = items.filter((x) => x.id !== it.id);
+      }
+      fill(queueList, ...ordered.map((x) => {
+        const isCurrent = x.id === it.id;
+        const pct = x.duration && x.position ? Math.min(100, (x.position / x.duration) * 100) : 0;
+        const href = `#/watch/${x.id}${x.position && !x.watched ? `?t=${Math.floor(x.position)}` : ''}`;
+        const label = x.kind === 'episode' ? [episodeCode(x), x.title].filter(Boolean).join(' ') : x.title;
+        const sub = x.kind === 'episode'
+          ? [x.seriesTitle, runtime(x.duration), x.watched ? 'Watched' : null].filter(Boolean).join(' • ')
+          : [x.year, runtime(x.duration), resolutionLabel(x.height)].filter(Boolean).join(' • ');
+        return h('a.yt-queue-card', {
+          href,
+          class: isCurrent ? 'current' : undefined,
+          'aria-current': isCurrent ? 'true' : undefined,
+        },
+          h('div.yt-q-thumb',
+            h('img', { src: x.image, alt: '', loading: 'lazy', decoding: 'async' }),
+            x.duration ? h('span.yt-dur', clock(x.duration)) : null,
+            pct > 0 && pct < 100 ? h('div.bar', h('i', { style: { width: `${pct.toFixed(1)}%` } })) : null,
+            isCurrent ? h('span.yt-now-badge', 'Playing') : null,
+          ),
+          h('div.yt-q-info',
+            h('div.yt-q-title', label),
+            sub ? h('div.yt-q-meta', sub) : null,
+          ),
+        );
+      }));
+    } catch {
+      // Optional queue: keep player working cleanly even in minimal/mocked environments.
+      watchSidebar.hidden = true;
+    }
+  }
 
   // ---------- Playback ----------
   function position() {
@@ -233,7 +522,6 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     return video.play().catch((err) => {
       if (id !== loadId || destroyed) return;
       if (err?.name === 'NotAllowedError') {
-        // Mobile browsers block playback with sound until a tap. Stop spinning and wait for Play.
         awaitingGesture = true;
         clearStall();
         spinner.hidden = true;
@@ -246,11 +534,21 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     return p?.copyVideo ? stallMs : stallMs * 3;
   }
 
+  function startHeartbeat() {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = setInterval(() => {
+      if (destroyed || !plan?.statusUrl) return;
+      // Keep the server's HLS/direct playback session alive across long pauses during 3+ hour movies.
+      api(plan.statusUrl).catch(() => {});
+    }, HEARTBEAT_MS);
+  }
+
   async function load(at) {
     const id = ++loadId;
     planning = true;
     awaitingGesture = false;
     clearStall();
+    clearMidStall();
     at = Math.max(0, Math.min(at, Math.max(0, duration - 2)));
     pendingSeek = at;
     spinner.hidden = false;
@@ -272,7 +570,6 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     if (opts.burn) body.burn = opts.burn;
 
     try {
-      // Release any previous playback session first so transcode slots are freed before requesting its replacement.
       if (plan?.stopUrl) {
         if (!stoppingSession) {
           detachMedia();
@@ -301,7 +598,10 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
 
     planning = false;
     offset = plan.start;
-    modeLabel.textContent = describeMode(plan);
+    const desc = describeMode(plan);
+    modeLabel.textContent = desc;
+    modeChip.textContent = desc;
+    startHeartbeat();
 
     if (plan.transport === 'hls-mse') {
       watchForStall(stallBudget(plan));
@@ -309,6 +609,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
         fallbackMime: plan.mimeType,
         onReady: () => {
           if (destroyed || id !== loadId) return;
+          video.playbackRate = playbackRate;
           if (video.paused && !awaitingGesture) void attemptPlay(id);
         },
         onError: (info) => {
@@ -324,6 +625,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       ? () => { if (id === loadId) video.currentTime = at; }
       : null;
     video.src = plan.url;
+    video.playbackRate = playbackRate;
     watchForStall(stallBudget(plan));
     void attemptPlay(id);
   }
@@ -331,6 +633,12 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   function clearStall() {
     clearTimeout(stallTimer);
     stallTimer = 0;
+  }
+
+  function clearMidStall() {
+    clearTimeout(midStallTimer);
+    midStallTimer = 0;
+    midStallNudged = false;
   }
 
   function watchForStall(ms) {
@@ -342,6 +650,28 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       if (video.readyState >= HTMLMediaElement.HAVE_METADATA) return;
       void recover({ kind: 'stall' });
     }, ms);
+  }
+
+  /** Guard against silent mid-movie freezes on direct play or native HLS after network blips. */
+  function armMidPlaybackStall() {
+    if (plan?.transport === 'hls-mse' || midStallTimer || video.paused || video.ended) return;
+    const id = loadId;
+    const stuckPos = video.currentTime;
+    midStallTimer = setTimeout(() => {
+      midStallTimer = 0;
+      if (destroyed || planning || id !== loadId || video.paused || video.ended || !errorBox.hidden) return;
+      if (Math.abs(video.currentTime - stuckPos) > 0.1) return;
+      if (!navigator.onLine) return connectionLost(position());
+      if (!midStallNudged) {
+        midStallNudged = true;
+        try {
+          video.currentTime = stuckPos + 0.05;
+        } catch {}
+        armMidPlaybackStall();
+      } else {
+        void load(position());
+      }
+    }, 12_000);
   }
 
   function clearSeekTimer() {
@@ -356,6 +686,14 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     flashEl.classList.add('show');
   }
 
+  let statusPillTimer = 0;
+  function showStatusPill(text, ms = 1400) {
+    clearTimeout(statusPillTimer);
+    statusPill.textContent = text;
+    statusPill.hidden = false;
+    statusPillTimer = setTimeout(() => { statusPill.hidden = true; }, ms);
+  }
+
   function toggleAutoplay() {
     autoplay = !autoplay;
     store.set('autoplay', autoplay);
@@ -365,6 +703,269 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       upNextTimer = 0;
       fill(upNextHost);
     }
+  }
+
+  function setSpeed(rate, announce = true) {
+    playbackRate = rate;
+    video.playbackRate = rate;
+    store.set('playbackRate', rate);
+    speedPillLabel.textContent = formatSpeed(rate);
+    speedPill.classList.toggle('active', rate !== 1);
+    updateMediaPositionState();
+    if (announce) showStatusPill(`Speed: ${formatSpeed(rate)}`);
+  }
+
+  function toggleLoop() {
+    looping = !looping;
+    video.loop = looping;
+    store.set('loop', looping);
+    loopPill.setAttribute('aria-pressed', String(looping));
+    loopPill.classList.toggle('active', looping);
+    showStatusPill(looping ? 'Loop on' : 'Loop off');
+  }
+
+  function toggleTheater() {
+    theaterOn = !theaterOn;
+    store.set('theater', theaterOn);
+    page.classList.toggle('theater', theaterOn);
+    theaterBtn.setAttribute('aria-pressed', String(theaterOn));
+    theaterBtn.classList.toggle('active', theaterOn);
+  }
+
+  function toggleFillCrop(next = !fillCrop) {
+    fillCrop = next;
+    video.classList.toggle('fill-crop', fillCrop);
+    showStatusPill(fillCrop ? 'Zoomed to fill' : 'Original');
+  }
+
+  function setScreenLocked(on) {
+    screenLocked = on;
+    root.classList.toggle('locked', on);
+    lockOverlay.hidden = !on;
+    if (on) {
+      closeMenu(false);
+      root.classList.add('idle');
+      flashLockHint();
+    } else {
+      showControls();
+      kickIdle();
+    }
+  }
+
+  let lockHintTimer = 0;
+  function flashLockHint() {
+    if (!screenLocked) return;
+    lockOverlay.classList.add('show-hint');
+    clearTimeout(lockHintTimer);
+    lockHintTimer = setTimeout(() => lockOverlay.classList.remove('show-hint'), 2600);
+  }
+
+  function setSleepTimer(minutes) {
+    clearInterval(sleepTimer);
+    sleepTimer = 0;
+    sleepMode = minutes;
+    sleepEndAt = minutes > 0 ? Date.now() + minutes * 60_000 : 0;
+    syncSleepLabel();
+    if (minutes > 0) {
+      showStatusPill(`Sleep timer: ${minutes} min`);
+      sleepTimer = setInterval(() => {
+        if (destroyed) return clearInterval(sleepTimer);
+        if (Date.now() >= sleepEndAt) {
+          clearInterval(sleepTimer);
+          sleepTimer = 0;
+          sleepMode = 0;
+          sleepEndAt = 0;
+          syncSleepLabel();
+          video.pause();
+          toast('Sleep timer paused playback');
+        } else {
+          syncSleepLabel();
+        }
+      }, 15_000);
+    } else if (minutes === -1) {
+      showStatusPill('Sleep timer: End of video');
+    } else {
+      showStatusPill('Sleep timer off');
+    }
+  }
+
+  function syncSleepLabel() {
+    if (sleepMode > 0 && sleepEndAt) {
+      const minsLeft = Math.max(1, Math.ceil((sleepEndAt - Date.now()) / 60_000));
+      sleepPillLabel.textContent = `${minsLeft}m`;
+      sleepPill.classList.add('active');
+    } else if (sleepMode === -1) {
+      sleepPillLabel.textContent = 'End';
+      sleepPill.classList.add('active');
+    } else {
+      sleepPillLabel.textContent = 'Sleep';
+      sleepPill.classList.remove('active');
+    }
+  }
+
+  function toggleStats(on = !statsVisible) {
+    statsVisible = on;
+    statsOverlay.hidden = !on;
+    clearInterval(statsTimer);
+    if (on) {
+      renderStats();
+      statsTimer = setInterval(renderStats, 1000);
+    }
+  }
+
+  function renderStats() {
+    if (!statsVisible) return;
+    const st = hlsController?.stats?.();
+    let bufAhead = st?.bufferedAhead;
+    if (bufAhead === undefined) {
+      const t = video.currentTime || 0;
+      let end = t;
+      for (let i = 0; i < video.buffered.length; i++) {
+        if (t >= video.buffered.start(i) - 0.5 && t <= video.buffered.end(i)) {
+          end = Math.max(end, video.buffered.end(i));
+        }
+      }
+      bufAhead = Number(Math.max(0, end - t).toFixed(1));
+    }
+    const q = video.getVideoPlaybackQuality?.();
+    const lines = [
+      ['Transport', plan?.transport ?? 'initializing'],
+      ['Mode', plan ? describeMode(plan) : '—'],
+      ['Resolution', video.videoWidth ? `${video.videoWidth}×${video.videoHeight}` : '—'],
+      ['Buffer ahead', `${bufAhead}s${st ? ` (target ${st.bufferAheadTarget}s)` : ''}`],
+      ['Speed', formatSpeed(video.playbackRate)],
+      ...(q ? [['Dropped frames', `${q.droppedVideoFrames} / ${q.totalVideoFrames}`]] : []),
+      ...(st ? [['HLS window', `${st.playlistSegments} segs (seq ${st.mediaSequence})`]] : []),
+    ];
+    fill(statsOverlay,
+      h('div.p-stats-head',
+        h('strong', 'Stats for nerds'),
+        h('button.icon-btn', { type: 'button', 'aria-label': 'Close stats', onclick: () => toggleStats(false) }, icon('close')),
+      ),
+      h('dl', ...lines.flatMap(([k, v]) => [h('dt', k), h('dd', String(v))])),
+    );
+  }
+
+  // ---------- Picture-in-Picture & Persistent Miniplayer ----------
+  function isNativePiP() {
+    return document.pictureInPictureElement === video || video.webkitPresentationMode === 'picture-in-picture';
+  }
+
+  function syncPiPButtons() {
+    const active = isNativePiP();
+    pipBtn.classList.toggle('active', active);
+    pipBtn.setAttribute('aria-pressed', String(active));
+    pipPill.classList.toggle('active', active);
+    pipPill.setAttribute('aria-pressed', String(active));
+  }
+
+  async function togglePiP() {
+    try {
+      if (document.pictureInPictureElement === video) {
+        await document.exitPictureInPicture();
+        return;
+      }
+      if (video.webkitPresentationMode === 'picture-in-picture') {
+        video.webkitSetPresentationMode('inline');
+        return;
+      }
+      if (document.pictureInPictureEnabled && typeof video.requestPictureInPicture === 'function') {
+        if (fullscreenElement()) exitFullscreen();
+        await video.requestPictureInPicture();
+        return;
+      }
+      if (typeof video.webkitSetPresentationMode === 'function' && video.webkitSupportsPresentationMode?.('picture-in-picture')) {
+        video.webkitSetPresentationMode('picture-in-picture');
+        return;
+      }
+      // Graceful fallback on browsers without native OS PiP: dock into YouTube in-app miniplayer.
+      minimizeToMiniplayer();
+    } catch {
+      minimizeToMiniplayer();
+    }
+  }
+
+  video.addEventListener('enterpictureinpicture', syncPiPButtons);
+  video.addEventListener('leavepictureinpicture', syncPiPButtons);
+  video.addEventListener('webkitpresentationmodechanged', syncPiPButtons);
+
+  let miniEl = null;
+  let miniBarFill = null;
+  let miniPlayBtn = null;
+
+  function minimizeToMiniplayer() {
+    if (minimized || destroyed) return;
+    if (fullscreenElement()) exitFullscreen();
+    if (videoFs) video.webkitExitFullscreen?.();
+    closeMenu(false);
+    minimized = true;
+
+    const videoSlot = h('div.yt-mini-video', { onclick: expandFromMiniplayer });
+    videoSlot.append(video);
+
+    miniBarFill = h('i', { style: { width: duration ? `${Math.min(100, (position() / duration) * 100).toFixed(1)}%` : '0%' } });
+    miniPlayBtn = h('button.icon-btn', {
+      type: 'button',
+      'aria-label': video.paused ? 'Play' : 'Pause',
+      onclick: (e) => {
+        e.stopPropagation();
+        togglePlay();
+      },
+    }, icon(video.paused ? 'play' : 'pause'));
+
+    const miniTitle = it.kind === 'episode' && it.seriesTitle
+      ? `${it.seriesTitle} • ${episodeCode(it)} ${it.title}`.trim()
+      : it.title;
+
+    miniEl = h('div.yt-miniplayer', { role: 'region', 'aria-label': 'Miniplayer' },
+      videoSlot,
+      h('button.yt-mini-info', { type: 'button', onclick: expandFromMiniplayer },
+        h('div.yt-mini-title', miniTitle),
+        h('div.yt-mini-sub', plan ? describeMode(plan) : 'Playing'),
+      ),
+      h('div.yt-mini-actions',
+        miniPlayBtn,
+        h('button.icon-btn', { type: 'button', 'aria-label': 'Picture in picture', onclick: (e) => { e.stopPropagation(); togglePiP(); } }, icon('pip')),
+        h('button.icon-btn', { type: 'button', 'aria-label': 'Close miniplayer', onclick: (e) => { e.stopPropagation(); closeMiniplayer(); } }, icon('close')),
+      ),
+      h('div.yt-mini-bar', miniBarFill),
+    );
+    document.body.append(miniEl);
+    document.body.classList.add('has-miniplayer');
+
+    activeMini = {
+      itemId: it.id,
+      item: it,
+      restore: () => {
+        minimized = false;
+        root.prepend(video);
+        miniEl?.remove();
+        miniEl = null;
+        miniBarFill = null;
+        miniPlayBtn = null;
+        document.body.classList.remove('has-miniplayer');
+        syncUi(true);
+        kickIdle();
+        return { el: page, cleanup, title: it.title };
+      },
+      destroy: () => {
+        minimized = false;
+        miniEl?.remove();
+        miniEl = null;
+        miniBarFill = null;
+        miniPlayBtn = null;
+        document.body.classList.remove('has-miniplayer');
+        fullCleanup();
+      },
+    };
+
+    if (canGoBack()) history.back();
+    else go('/', { replace: true });
+  }
+
+  function expandFromMiniplayer() {
+    if (!minimized) return;
+    go(`/watch/${it.id}`);
   }
 
   function seekTo(t, { immediate = true } = {}) {
@@ -377,7 +978,6 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       syncUi(true);
       return;
     }
-    // Inside what has already arrived: seek locally instead of restarting the conversion.
     const rel = t - offset;
     for (let i = 0; i < video.buffered.length; i++) {
       if (rel >= video.buffered.start(i) && rel <= video.buffered.end(i) - 1) {
@@ -386,6 +986,12 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
         syncUi(true);
         return;
       }
+    }
+    // Fast in-playlist HLS seek when ffmpeg already produced that segment.
+    if (plan.transport === 'hls-mse' && rel >= 0 && hlsController?.seekTo(rel)) {
+      pendingSeek = null;
+      syncUi(true);
+      return;
     }
     pendingSeek = t;
     syncUi(true);
@@ -431,6 +1037,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   function connectionLost(at = position()) {
     pendingSeek = at;
     clearStall();
+    clearMidStall();
     if (hlsController) {
       hlsController.destroy();
       hlsController = null;
@@ -441,6 +1048,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
 
   function fail(message, { connection = false, retryAction = 'convert' } = {}) {
     clearStall();
+    clearMidStall();
     if (hlsController) {
       hlsController.destroy();
       hlsController = null;
@@ -470,20 +1078,35 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     awaitingGesture = false;
     pendingSeek = null;
     spinner.hidden = true;
-    retries = 0;
-    expiredRetries = 0;
     clearStall();
+    clearMidStall();
+    clearTimeout(playbackResetTimer);
+    playbackResetTimer = setTimeout(() => {
+      retries = 0;
+      expiredRetries = 0;
+    }, 4000);
     fill(playBtn, icon('pause'));
     playBtn.setAttribute('aria-label', 'Pause');
+    if (miniPlayBtn) {
+      fill(miniPlayBtn, icon('pause'));
+      miniPlayBtn.setAttribute('aria-label', 'Pause');
+    }
     startRaf();
+    updateMediaPositionState();
     kickIdle();
   });
   video.addEventListener('pause', () => {
     stopRaf();
+    clearMidStall();
     fill(playBtn, icon('play'));
     playBtn.setAttribute('aria-label', 'Play');
-    showControls();
+    if (miniPlayBtn) {
+      fill(miniPlayBtn, icon('play'));
+      miniPlayBtn.setAttribute('aria-label', 'Play');
+    }
+    if (!screenLocked) showControls();
     syncUi(true);
+    updateMediaPositionState();
     report();
   });
   function onOffline() {
@@ -496,14 +1119,19 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     if (planning || !errorBox.hidden) return;
     if (!navigator.onLine) return onOffline();
     spinner.hidden = false;
+    armMidPlaybackStall();
   });
   video.addEventListener('canplay', () => {
-    if (!planning) spinner.hidden = true;
+    if (!planning) {
+      spinner.hidden = true;
+      clearMidStall();
+    }
   });
   video.addEventListener('seeked', () => {
     if (planning || !errorBox.hidden) return;
     pendingSeek = null;
     syncUi(true);
+    updateMediaPositionState();
     report();
   });
   video.addEventListener('timeupdate', () => syncUi(false));
@@ -516,7 +1144,9 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   });
   video.addEventListener('loadedmetadata', () => {
     clearStall();
+    video.playbackRate = playbackRate;
     syncUi(true);
+    updateMediaPositionState();
   });
   video.addEventListener('error', () => {
     if (destroyed || planning || !errorBox.hidden || !video.getAttribute('src')) return;
@@ -540,6 +1170,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   /** The stream failed or never started: inspect server status, try the next transport or codec mode, or explain why. */
   async function recover(hint = null) {
     clearStall();
+    clearMidStall();
     const id = loadId;
     const activePlan = plan;
     const at = position();
@@ -547,7 +1178,6 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       return connectionLost(at);
     }
 
-    // Check explicit HTTP errors from MSE or ask the server why a native <video> stream failed.
     let status = hint?.kind === 'http' ? hint.status : null;
     let serverMessage = hint?.kind === 'http' ? hint.message : null;
     if (status === null && activePlan?.statusUrl) {
@@ -565,7 +1195,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     if (status === 503 || status === 507) {
       return fail(serverMessage || 'The server is busy right now. Try again in a moment.', { retryAction: 'retry' });
     }
-    if (status === 404 && expiredRetries < 1) {
+    if (status === 404 && expiredRetries < 2) {
       expiredRetries++;
       return load(at);
     }
@@ -619,12 +1249,27 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     stopRaf();
     const at = position();
     if (!navigator.onLine && duration && at < duration - 5) return connectionLost(at);
-    // A converted stream that ends early means ffmpeg stopped; pick up where it left off.
     if (plan?.mode === 'transcode' && duration && at < duration - 5 && retries < 3) {
       retries++;
       return load(at);
     }
+    if (looping) {
+      if (plan?.mode === 'direct') {
+        video.currentTime = 0;
+        void video.play().catch(() => {});
+      } else {
+        void load(0);
+      }
+      return;
+    }
     report(duration || at, true);
+    if (sleepMode === -1) {
+      sleepMode = 0;
+      syncSleepLabel();
+      toast('Sleep timer paused at end of video');
+      showControls();
+      return;
+    }
     if (it.next && autoplay) showUpNext();
     else showControls();
   });
@@ -638,9 +1283,12 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   function syncUi(force = false) {
     const t = position();
     drawSubs(t);
+    const pct = duration ? Math.min(100, (t / duration) * 100) : 0;
+    const pctStr = pct.toFixed(2) + '%';
+    if (miniBarFill && (force || pctStr !== lastPct)) {
+      miniBarFill.style.width = pctStr;
+    }
     if (force || !root.classList.contains('idle')) {
-      const pct = duration ? Math.min(100, (t / duration) * 100) : 0;
-      const pctStr = pct.toFixed(2) + '%';
       if (!seek.classList.contains('dragging') && (force || pctStr !== lastPct)) {
         lastPct = pctStr;
         fillBar.style.width = pctStr;
@@ -651,7 +1299,8 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
         lastSec = sec;
         const formatted = clock(t);
         const total = clock(duration);
-        timeLabel.textContent = `${formatted} / ${total}`;
+        const left = duration ? `-${clock(Math.max(0, duration - t))}` : formatted;
+        timeLabel.textContent = showRemaining && duration ? `${left} / ${total}` : `${formatted} / ${total}`;
         seek.setAttribute('aria-valuenow', String(sec));
         seek.setAttribute('aria-valuetext', `${formatted} of ${total}`);
       }
@@ -660,7 +1309,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       const bufAbs = plan?.mode === 'transcode' ? offset + end : end;
       const startPct = plan?.mode === 'transcode' && duration ? (offset / duration) * 100 : 0;
       const bufLeftStr = startPct.toFixed(2) + '%';
-      const bufWidthStr = duration ? Math.max(0, (bufAbs / duration) * 100 - startPct).toFixed(2) + '%' : '0%';
+      const bufWidthStr = duration ? Math.max(0, Math.min(100 - startPct, (bufAbs / duration) * 100 - startPct)).toFixed(2) + '%' : '0%';
       if (force || bufLeftStr !== lastBufLeft) {
         lastBufLeft = bufLeftStr;
         buf.style.left = bufLeftStr;
@@ -752,7 +1401,9 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     const wasBurning = opts.burn;
     subKey = key;
     subCues = [];
-    fill(subs, );
+    fill(subs);
+    subsPill?.classList.toggle('active', !!track);
+    menuBtns.subs?.classList.toggle('active', !!track);
     if (track?.kind === 'bitmap') {
       opts.burn = key;
       load(position());
@@ -776,7 +1427,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   let lastCueText = '';
   function drawSubs(t) {
     if (!subCues.length) {
-      if (lastCueText) fill(subs, );
+      if (lastCueText) fill(subs);
       lastCueText = '';
       return;
     }
@@ -800,7 +1451,9 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     let heading = '';
     if (kind === 'options') {
       heading = 'Playback options';
-      const entry = (label, onclick) => h('button', { type: 'button', role: 'menuitem', onclick }, label);
+      const entry = (label, onclick, detail = null) =>
+        h('button', { type: 'button', role: 'menuitem', onclick },
+          detail ? [h('span', label), h('small.menu-val', detail)] : label);
       const autoTick = h('span.tick', autoplay ? icon('check') : '');
       const autoSub = h('small', autoplay ? 'On' : 'Off');
       const autoItem = h('button', {
@@ -816,11 +1469,29 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       }, autoTick, h('span', 'Autoplay', autoSub));
       items = [
         autoItem,
+        // Keep exact textContent "Quality" for compact menu accessibility & test stability.
+        entry('Quality', () => openMenu('quality')),
+        entry('Playback speed', () => openMenu('speed'), formatSpeed(playbackRate)),
         menuBtns.audio ? entry('Audio track', () => openMenu('audio')) : null,
         menuBtns.subs ? entry('Subtitles', () => openMenu('subs')) : null,
-        entry('Quality', () => openMenu('quality')),
+        entry('Picture in picture', () => { closeMenu(); void togglePiP(); }),
+        entry('Miniplayer', () => { closeMenu(); minimizeToMiniplayer(); }),
+        entry('Lock screen', () => { closeMenu(); setScreenLocked(true); }),
+        entry('Sleep timer', () => openMenu('sleep'), sleepMode === 0 ? 'Off' : sleepMode === -1 ? 'End' : `${sleepMode}m`),
+        entry('Loop video', () => { toggleLoop(); closeMenu(); }, looping ? 'On' : 'Off'),
+        entry('Ambient mode', () => { ambientOn = !ambientOn; store.set('ambient', ambientOn); syncAmbient(); closeMenu(); }, ambientOn ? 'On' : 'Off'),
+        entry('Zoom to fill', () => { toggleFillCrop(); closeMenu(); }, fillCrop ? 'Fill' : 'Fit'),
+        entry('Stats for nerds', () => { toggleStats(); closeMenu(); }, statsVisible ? 'On' : 'Off'),
         entry(video.muted ? 'Unmute' : 'Mute', () => { video.muted = !video.muted; closeMenu(); }),
       ];
+    } else if (kind === 'speed') {
+      heading = 'Playback speed';
+      items = SPEEDS.map((r) =>
+        choice(playbackRate === r, r === 1 ? 'Normal (1x)' : `${r}x`, null, () => setSpeed(r)));
+    } else if (kind === 'sleep') {
+      heading = 'Sleep timer';
+      items = SLEEP_OPTIONS.map(([mins, label]) =>
+        choice(sleepMode === mins, label, null, () => setSleepTimer(mins)));
     } else if (kind === 'audio') {
       heading = 'Audio';
       items = audioTracks.map((a, i) =>
@@ -838,7 +1509,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       ];
     } else {
       heading = 'Quality';
-      const srcH = it.media.video?.height ?? 0;
+      const srcH = it.media?.video?.height ?? 0;
       items = QUALITIES.filter(([q]) => q === 0 || q < srcH).map(([q, label]) =>
         choice(opts.maxHeight === q, label, q === 0 ? 'Plays the file as it is when possible' : 'Converts to a smaller stream', () => {
           opts.maxHeight = q;
@@ -855,13 +1526,13 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   function menuTrigger() {
     if (!menuOpen) return null;
     if (menuBtns.options.getClientRects().length) return menuBtns.options;
-    return menuOpen === 'options' ? menuBtns.quality : menuBtns[menuOpen];
+    if (menuOpen === 'speed') return speedBtn;
+    return menuOpen === 'options' || menuOpen === 'sleep' ? menuBtns.quality : menuBtns[menuOpen];
   }
   function syncMenuTriggers() {
     const trigger = menuTrigger();
     for (const b of Object.values(menuBtns)) b?.setAttribute('aria-expanded', String(b === trigger));
   }
-  /** Up/Down/Home/End move between choices; Tab leaves the menu and closes it. */
   function menuKeys(e) {
     const items = [...menuHost.querySelectorAll('.menu button')];
     const i = items.indexOf(document.activeElement);
@@ -898,7 +1569,7 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
         h('div', { style: { fontWeight: 600 } }, [episodeCode(n), n.title].filter(Boolean).join('  ')),
         h('div.actions',
           h('button.btn.primary', { type: 'button', onclick: () => playItem(it.next) }, icon('play'), 'Play now'),
-          h('button.btn', { type: 'button', onclick: () => { clearInterval(upNextTimer); upNextTimer = 0; fill(upNextHost, ); } }, 'Cancel'),
+          h('button.btn', { type: 'button', onclick: () => { clearInterval(upNextTimer); upNextTimer = 0; fill(upNextHost); } }, 'Cancel'),
         ),
         h('div.muted.small', count),
       ),
@@ -917,33 +1588,195 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     clearInterval(upNextTimer);
     upNextTimer = 0;
     report();
-    // Replace this entry, so Back still returns to the page the viewer started from.
     go(`/watch/${target.id}${target.position && !target.watched ? `?t=${Math.floor(target.position)}` : ''}`, { replace: true });
   }
+
+  // ---------- YouTube Mobile Gestures: Double-Tap Seek, Hold 2x, Swipe Down/Up, Pinch ----------
+  let rippleTimerLeft = 0;
+  let rippleTimerRight = 0;
+  let tapSide = null;
+  let tapCount = 0;
+  let tapTime = 0;
+  let singleTapTimer = 0;
+
+  function triggerSideRipple(side, totalSec) {
+    const el = side === 'left' ? rippleLeft : rippleRight;
+    fill(el,
+      h('div.p-ripple-inner',
+        h('span.p-ripple-arrows', side === 'left' ? '«' : '»'),
+        h('span.p-ripple-label', `${Math.abs(totalSec)} seconds`),
+      ),
+    );
+    el.classList.remove('active');
+    void el.offsetWidth;
+    el.classList.add('active');
+    if (side === 'left') {
+      clearTimeout(rippleTimerLeft);
+      rippleTimerLeft = setTimeout(() => el.classList.remove('active'), 650);
+    } else {
+      clearTimeout(rippleTimerRight);
+      rippleTimerRight = setTimeout(() => el.classList.remove('active'), 650);
+    }
+  }
+
+  let holdTimer = 0;
+  let holding2x = false;
+  let preHoldRate = 1;
+  let suppressNextClick = false;
+  let gestureStart = null;
+  const activeTouches = new Map();
+  let pinchStartDist = 0;
+
+  function endHold2x() {
+    clearTimeout(holdTimer);
+    holdTimer = 0;
+    if (holding2x) {
+      holding2x = false;
+      video.playbackRate = preHoldRate;
+      speedBadge.hidden = true;
+    }
+  }
+
+  video.addEventListener('pointerdown', (e) => {
+    if (screenLocked) {
+      flashLockHint();
+      return;
+    }
+    if (e.pointerType !== 'mouse') {
+      activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activeTouches.size === 2) {
+        endHold2x();
+        const pts = [...activeTouches.values()];
+        pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        return;
+      }
+    }
+    gestureStart = { x: e.clientX, y: e.clientY, time: performance.now(), pointerType: e.pointerType };
+    if (!video.paused && plan && errorBox.hidden) {
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(() => {
+        if (destroyed || video.paused || screenLocked) return;
+        holding2x = true;
+        suppressNextClick = true;
+        preHoldRate = playbackRate;
+        video.playbackRate = 2;
+        speedBadge.hidden = false;
+      }, 450);
+    }
+  });
+
+  video.addEventListener('pointermove', (e) => {
+    if (e.pointerType !== 'mouse' && activeTouches.has(e.pointerId)) {
+      activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activeTouches.size === 2 && pinchStartDist > 20) {
+        const pts = [...activeTouches.values()];
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        if (dist > pinchStartDist * 1.18 && !fillCrop) {
+          toggleFillCrop(true);
+          pinchStartDist = dist;
+        } else if (dist < pinchStartDist * 0.84 && fillCrop) {
+          toggleFillCrop(false);
+          pinchStartDist = dist;
+        }
+        return;
+      }
+    }
+    if (gestureStart && Math.hypot(e.clientX - gestureStart.x, e.clientY - gestureStart.y) > 14) {
+      clearTimeout(holdTimer);
+      holdTimer = 0;
+    }
+  });
+
+  function onVideoPointerEnd(e) {
+    if (e.pointerType !== 'mouse') {
+      activeTouches.delete(e.pointerId);
+      if (activeTouches.size < 2) pinchStartDist = 0;
+    }
+    const wasHolding = holding2x;
+    endHold2x();
+    const start = gestureStart;
+    gestureStart = null;
+    if (wasHolding || screenLocked || !start) return;
+
+    if (e.pointerType !== 'mouse') {
+      const dx = e.clientX - start.x;
+      const dy = e.clientY - start.y;
+      // Vertical swipe gestures: swipe down to exit fullscreen / minimize to miniplayer; swipe up for fullscreen.
+      if (Math.abs(dy) > 70 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+        suppressNextClick = true;
+        if (dy > 0) {
+          if (fullscreenElement() || videoFs) toggleFullscreen();
+          else minimizeToMiniplayer();
+        } else if (!fullscreenElement() && !videoFs) {
+          toggleFullscreen();
+        }
+        return;
+      }
+      // Double-tap left / right 35% zones to seek ±10s (stacking rapid taps).
+      if (Math.hypot(dx, dy) < 16 && plan && errorBox.hidden) {
+        const rect = video.getBoundingClientRect();
+        const relX = rect.width ? (e.clientX - rect.left) / rect.width : 0.5;
+        const side = relX < 0.35 ? 'left' : relX > 0.65 ? 'right' : 'center';
+        const now = performance.now();
+        if (side !== 'center' && side === tapSide && now - tapTime < 340) {
+          clearTimeout(singleTapTimer);
+          suppressNextClick = true;
+          tapCount++;
+          tapTime = now;
+          const step = side === 'left' ? -10 : 10;
+          triggerSideRipple(side, tapCount * step);
+          seekTo(position() + step, { immediate: false });
+          return;
+        }
+        tapSide = side;
+        tapCount = 1;
+        tapTime = now;
+      }
+    }
+  }
+  video.addEventListener('pointerup', onVideoPointerEnd);
+  video.addEventListener('pointercancel', onVideoPointerEnd);
 
   // ---------- Chrome: idle hiding, full screen, keys ----------
   let idleTimer;
   function showControls() {
+    if (screenLocked) return flashLockHint();
     const wasIdle = root.classList.contains('idle');
     root.classList.remove('idle');
     clearTimeout(idleTimer);
     if (wasIdle) syncUi(true);
   }
   function kickIdle() {
+    if (screenLocked) return;
     showControls();
     idleTimer = setTimeout(() => {
       if (!video.paused && !menuOpen && !seek.classList.contains('dragging')) root.classList.add('idle');
     }, 3000);
   }
-  root.addEventListener('pointermove', kickIdle);
-  root.addEventListener('touchstart', kickIdle, { passive: true });
-  // Hidden controls can't be seen on a touch screen, so the first tap only brings them back. It must not
-  // pause the video or press an invisible button. Taps while the controls show go through untouched.
+  root.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'mouse') kickIdle();
+  });
+  root.addEventListener('touchstart', () => {
+    if (screenLocked) flashLockHint();
+    else kickIdle();
+  }, { passive: true });
+
+  // Hidden controls can't be seen on a touch screen, so the first tap only brings them back.
   let revealTap = false;
   root.addEventListener('pointerdown', (e) => {
+    if (screenLocked && !lockOverlay.contains(e.target)) {
+      flashLockHint();
+      return;
+    }
     revealTap = e.pointerType !== 'mouse' && root.classList.contains('idle');
   }, true);
   root.addEventListener('click', (e) => {
+    if (screenLocked && !lockOverlay.contains(e.target)) {
+      e.preventDefault();
+      e.stopPropagation();
+      flashLockHint();
+      return;
+    }
     const swallow = revealTap && e.detail > 0;
     revealTap = false;
     if (swallow) {
@@ -951,26 +1784,39 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       e.stopPropagation();
       return;
     }
-    if (menuOpen && !menuHost.contains(e.target) && !Object.values(menuBtns).some((b) => b?.contains(e.target))) {
+    if (menuOpen && !menuHost.contains(e.target) && !Object.values(menuBtns).some((b) => b?.contains(e.target)) && !speedBtn.contains(e.target)) {
       closeMenu(false);
     }
   }, true);
-  video.addEventListener('click', () => {
+
+  video.addEventListener('click', (e) => {
+    if (suppressNextClick) {
+      suppressNextClick = false;
+      return;
+    }
+    if (screenLocked) return flashLockHint();
     if (menuOpen) return closeMenu();
     if (!plan) return;
-    // Brief icon in the middle confirms the click, like a remote's on-screen feedback.
+    if (e.pointerType && e.pointerType !== 'mouse') {
+      // On touch screens, a single tap toggles overlay controls (like YouTube Mobile); play button controls playback.
+      clearTimeout(singleTapTimer);
+      singleTapTimer = setTimeout(() => {
+        if (!video.paused) root.classList.toggle('idle');
+        else showControls();
+      }, 220);
+      return;
+    }
     flash(icon(video.paused ? 'play' : 'pause'));
     togglePlay();
   });
-  video.addEventListener('dblclick', toggleFullscreen);
+  video.addEventListener('dblclick', (e) => {
+    if (screenLocked) return;
+    if (e.pointerType && e.pointerType !== 'mouse') return;
+    toggleFullscreen();
+  });
 
-  // Full screen. The whole player goes full screen where the browser allows it, so the controls and
-  // subtitles come along. iPhone Safari only lets a <video> go full screen, in the system player.
+  // Full screen.
   let videoFs = false;
-  /**
-   * Runs straight from the click, tap or key press, with nothing awaited first: browsers only allow full
-   * screen while handling a user gesture.
-   */
   function toggleFullscreen() {
     if (fullscreenElement()) {
       exitingFs = true;
@@ -983,7 +1829,6 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     if (!root.requestFullscreen && !root.webkitRequestFullscreen) return videoFullscreen(true);
     let request;
     try {
-      // Older Safari has only the prefixed method, which returns nothing rather than a promise.
       request = root.requestFullscreen ? root.requestFullscreen({ navigationUI: 'hide' }) : root.webkitRequestFullscreen();
     } catch (err) {
       request = Promise.reject(err);
@@ -994,11 +1839,8 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     try {
       if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
       else if (explain) toast('Full screen is not available in this browser.', 'error');
-    } catch {
-      // Not ready yet (no video data loaded), or refused. Nothing changes.
-    }
+    } catch {}
   }
-  // Phones turn to landscape for a landscape video. Only supported on some browsers, and only in full screen.
   let orientationLocked = false;
   function lockLandscape() {
     if (orientationLocked || !matchMedia('(pointer: coarse)').matches) return;
@@ -1017,8 +1859,6 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       screen.orientation?.unlock?.();
     } catch {}
   }
-  // Leaving full screen is how a phone viewer says "back", so it goes straight to the page they came from
-  // instead of stopping at the windowed player first.
   const androidBack = /Android/i.test(navigator.userAgent);
   let exitingFs = false;
   let hiddenAt = -Infinity;
@@ -1036,19 +1876,17 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   function exitedFullscreen(native) {
     const exitAt = performance.now();
     clearTimeout(fsBackTimer);
-    // Wait a moment: the browser may report the page hidden, unfocused or in picture-in-picture just after
-    // it leaves full screen.
     fsBackTimer = setTimeout(() => {
-      if (destroyed || fullscreenElement() || videoFs || document.hidden || video.ended) return;
-      if (document.pictureInPictureElement || video.webkitPresentationMode === 'picture-in-picture') return;
+      if (destroyed || minimized || fullscreenElement() || videoFs || document.hidden || video.ended) return;
+      if (isNativePiP()) return;
       if (hiddenAt > exitAt - 1000) return;
-      // The iPhone system player takes focus while it's open, so focus only says something on Android.
       if (!native && (!document.hasFocus() || blurAt > exitAt - 1000)) return;
       leave();
     }, 300);
   }
   const onFs = () => {
     const on = !!fullscreenElement() || videoFs;
+    root.classList.toggle('is-fullscreen', on);
     fill(fsBtn, icon(on ? 'exitfull' : 'full'));
     fsBtn.setAttribute('aria-label', on ? 'Exit full screen' : 'Full screen');
     if (fullscreenElement()) lockLandscape();
@@ -1078,7 +1916,9 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   window.addEventListener('pagehide', onPageHide);
 
   const onKey = (e) => {
+    if (minimized) return;
     if (e.target instanceof HTMLInputElement && e.target.type !== 'range') return;
+    if (e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) return;
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     const k = e.key;
     if (k === ' ' || k === 'k') {
@@ -1100,10 +1940,25 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
       video.volume = Math.max(0, video.volume - 0.1);
     } else if (k === 'f') toggleFullscreen();
     else if (k === 'm') video.muted = !video.muted;
-    else if (k === 'n' && it.next) playItem(it.next);
+    else if (k === 'i') minimizeToMiniplayer();
+    else if (k === 't') toggleTheater();
+    else if (k === 'c' && subTracks.length) {
+      if (subKey) selectSubtitle(null);
+      else selectSubtitle(subTracks[0].key);
+    } else if (k === '<') {
+      const idx = SPEEDS.indexOf(playbackRate);
+      if (idx > 0) setSpeed(SPEEDS[idx - 1]);
+    } else if (k === '>') {
+      const idx = SPEEDS.indexOf(playbackRate);
+      if (idx >= 0 && idx < SPEEDS.length - 1) setSpeed(SPEEDS[idx + 1]);
+    } else if (/^[0-9]$/.test(k) && duration > 0) {
+      e.preventDefault();
+      seekTo((Number(k) / 10) * duration, { immediate: true });
+    } else if (k === 'n' && it.next) playItem(it.next);
     else if (k === 'p' && it.previous) playItem(it.previous);
     else if (k === 'Escape') {
       if (menuOpen) closeMenu();
+      else if (screenLocked) setScreenLocked(false);
       else if (!fullscreenElement()) leave();
       return;
     } else return;
@@ -1111,9 +1966,6 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   };
   document.addEventListener('keydown', onKey);
 
-  // Back returns to the page the viewer came from, the same way the browser's or phone's back button does.
-  // Opened from a link or bookmark straight to the player, it goes to the title's page instead of leaving
-  // the app. Leaving runs cleanup, which saves progress, stops the stream and leaves full screen.
   let leaving = false;
   function leave() {
     if (leaving) return;
@@ -1123,19 +1975,36 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   }
 
   // ---------- Media Session ----------
-  const msActions = ['play', 'pause', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack'];
+  const msActions = ['play', 'pause', 'seekbackward', 'seekforward', 'seekto', 'previoustrack', 'nexttrack'];
+  function updateMediaPositionState() {
+    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
+    if (!duration || !Number.isFinite(duration) || duration <= 0) return;
+    try {
+      navigator.mediaSession.setPositionState({
+        duration,
+        playbackRate: video.playbackRate || 1,
+        position: Math.max(0, Math.min(duration, position())),
+      });
+    } catch {}
+  }
+
   if ('mediaSession' in navigator) {
     try {
       if (typeof MediaMetadata !== 'undefined') {
+        const artwork = it.image ? [{ src: new URL(it.image, location.href).href, sizes: '640x360', type: 'image/jpeg' }] : [];
         navigator.mediaSession.metadata = new MediaMetadata({
           title: it.title,
           artist: it.seriesTitle ? [it.seriesTitle, episodeCode(it)].filter(Boolean).join(' ') : 'Rubicon',
+          artwork,
         });
       }
       navigator.mediaSession.setActionHandler('play', () => { if (video.paused) togglePlay(); });
       navigator.mediaSession.setActionHandler('pause', () => { if (!video.paused) togglePlay(); });
       navigator.mediaSession.setActionHandler('seekbackward', (d) => skipBy(-(d?.seekOffset || 10)));
       navigator.mediaSession.setActionHandler('seekforward', (d) => skipBy(d?.seekOffset || 10));
+      navigator.mediaSession.setActionHandler('seekto', (d) => {
+        if (typeof d?.seekTime === 'number') seekTo(d.seekTime, { immediate: true });
+      });
       navigator.mediaSession.setActionHandler('previoustrack', it.previous ? () => playItem(it.previous) : null);
       navigator.mediaSession.setActionHandler('nexttrack', it.next ? () => playItem(it.next) : null);
     } catch {}
@@ -1149,10 +2018,21 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
   if (autoSub) selectSubtitle(autoSub.key);
   kickIdle();
 
-  const cleanup = () => {
+  function fullCleanup() {
     destroyed = true;
     clearSeekTimer();
     clearStall();
+    clearMidStall();
+    clearInterval(heartbeatTimer);
+    clearInterval(sleepTimer);
+    clearInterval(statsTimer);
+    clearTimeout(playbackResetTimer);
+    clearTimeout(statusPillTimer);
+    clearTimeout(lockHintTimer);
+    clearTimeout(rippleTimerLeft);
+    clearTimeout(rippleTimerRight);
+    clearTimeout(singleTapTimer);
+    endHold2x();
     controlsSize.disconnect();
     report();
     stopRaf();
@@ -1171,14 +2051,28 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
     window.removeEventListener('offline', onOffline);
     window.removeEventListener('pagehide', onPageHide);
     clearTimeout(fsBackTimer);
+    if (document.pictureInPictureElement === video) {
+      try { void document.exitPictureInPicture(); } catch {}
+    }
     if (fullscreenElement()) exitFullscreen();
     if (videoFs) video.webkitExitFullscreen?.();
     unlockOrientation();
     video.pause();
     detachMedia();
     if (!stoppingSession) stopSession(plan);
+  }
+
+  const cleanup = () => {
+    // If minimized to the YouTube miniplayer, keep the live video and stream running across routes.
+    if (minimized) return;
+    // If the user is in native OS PiP and navigated elsewhere, automatically keep playback alive in miniplayer.
+    if (isNativePiP() && !destroyed) {
+      minimizeToMiniplayer();
+      return;
+    }
+    fullCleanup();
   };
-  return { el: root, cleanup, title: it.title };
+  return { el: page, cleanup, title: it.title };
 }
 
 function fullscreenElement() {
@@ -1190,6 +2084,14 @@ function exitFullscreen() {
     const done = document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen?.();
     Promise.resolve(done).catch(() => {});
   } catch {}
+}
+
+function formatSpeed(r) {
+  return r === 1 ? '1x' : `${r}x`;
+}
+
+function channelsLabel(n) {
+  return { 1: 'mono', 2: 'stereo', 6: '5.1', 8: '7.1' }[n] ?? `${n} ch`;
 }
 
 function pickAudio(tracks) {

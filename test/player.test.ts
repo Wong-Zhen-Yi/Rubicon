@@ -404,6 +404,72 @@ test('direct play failure falls back to HLS conversion cleanly', { skip: !chrome
   `);
 });
 
+test('YouTube mobile features: PiP, persistent miniplayer, playback speed, lock screen, loop, and stats', { skip: !chrome }, async () => {
+  await runPlayer(`
+    let playCalls = 0;
+    let deleted = false;
+    respond(async (url, options) => {
+      if (url === '/api/items/1/play') {
+        playCalls++;
+        return json(playlist('yt' + playCalls));
+      }
+      if (options.method === 'DELETE' && url === '/api/play/yt1') deleted = true;
+      return json({});
+    });
+    let pipCalled = false;
+    Object.defineProperty(document, 'pictureInPictureEnabled', { value: true, configurable: true });
+    HTMLVideoElement.prototype.requestPictureInPicture = async function() { pipCalled = true; };
+
+    const view = await mount();
+    const video = view.el.querySelector('video');
+    await until(() => video.src.endsWith('/yt1/master.m3u8'));
+
+    // 1. Native Picture-in-Picture pill button triggers requestPictureInPicture.
+    const pipPill = [...view.el.querySelectorAll('.yt-pill')].find((b) => b.textContent.includes('PiP'));
+    if (!pipPill) throw new Error('PiP action pill missing');
+    pipPill.click();
+    await until(() => pipCalled);
+
+    // 2. Playback speed menu updates video.playbackRate and saves preference.
+    const speedPill = [...view.el.querySelectorAll('.yt-pill')].find((b) => b.textContent.includes('1x'));
+    speedPill.click();
+    const speedMenu = view.el.querySelector('[role="menu"][aria-label="Playback speed"]');
+    if (!speedMenu) throw new Error('Speed menu did not open');
+    [...speedMenu.querySelectorAll('button')].find((b) => b.textContent.includes('1.5x')).click();
+    if (video.playbackRate !== 1.5) throw new Error('Expected 1.5x playbackRate, got ' + video.playbackRate);
+    if (localStorage.getItem('rubicon.playbackRate') !== '1.5') throw new Error('Playback speed was not persisted');
+
+    // 3. Screen lock hides controls and shows unlock button; unlocking restores controls.
+    const lockPill = [...view.el.querySelectorAll('.yt-pill')].find((b) => b.textContent.includes('Lock'));
+    lockPill.click();
+    if (!view.el.querySelector('.player').classList.contains('locked')) throw new Error('Player did not enter lock mode');
+    view.el.querySelector('button[aria-label="Unlock screen"]').click();
+    if (view.el.querySelector('.player').classList.contains('locked')) throw new Error('Player did not unlock');
+
+    // 4. Persistent YouTube Miniplayer keeps the stream alive across route cleanup, then restores without reloading.
+    view.el.querySelector('button[aria-label="Miniplayer"]').click();
+    const mini = document.querySelector('.yt-miniplayer');
+    if (!mini) throw new Error('Miniplayer did not appear');
+    if (!mini.contains(video)) throw new Error('Live video element was not moved into miniplayer');
+    view.cleanup();
+    if (deleted) throw new Error('Cleanup while minimized must NOT stop the active playback session');
+
+    // Re-mounting playerView for the same item seamlessly restores the active miniplayer without a new /play call.
+    const restored = await mount();
+    if (playCalls !== 1) throw new Error('Restoring from miniplayer must reuse the active session, got ' + playCalls + ' calls');
+    if (document.querySelector('.yt-miniplayer')) throw new Error('Miniplayer should close when expanded back to watch page');
+    if (!restored.el.querySelector('.player').contains(video)) throw new Error('Restored watch page did not adopt live video');
+
+    // 5. Remaining time toggle flips timestamp format.
+    const timeBtn = restored.el.querySelector('.p-controls .time');
+    timeBtn.click();
+    if (!timeBtn.textContent.startsWith('-')) throw new Error('Expected remaining time format, got ' + timeBtn.textContent);
+
+    restored.cleanup();
+    await until(() => deleted);
+  `, 390);
+});
+
 test('MSE HLS plays a real transcoded MKV video from a paired server in headless Chrome', { skip: !chrome || !hasFfmpeg }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'rubicon-mse-e2e-'));
   const mediaDir = path.join(root, 'media', 'Movies');
