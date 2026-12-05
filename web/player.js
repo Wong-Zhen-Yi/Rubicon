@@ -387,6 +387,12 @@ export async function playerView({ params, query, stallMs = STALL_MS }) {
         return;
       }
     }
+    // Past the buffer but already converted: move the stream there instead of restarting ffmpeg.
+    if (plan.transport === 'hls-mse' && rel >= 0 && hlsController?.seekTo(rel)) {
+      pendingSeek = null;
+      syncUi(true);
+      return;
+    }
     pendingSeek = t;
     syncUi(true);
     if (immediate) {
