@@ -310,7 +310,10 @@ export function registerRoutes(r: Router, d: Deps) {
     return { ok: true };
   });
 
+  r.get('/api/upscale', async () => media.readyUpscaleStatus());
+
   r.get('/api/settings', async (ctx) => {
+    const upscale = await media.readyUpscaleStatus();
     return {
       config: store.config,
       configFile: store.file,
@@ -322,6 +325,7 @@ export function registerRoutes(r: Router, d: Deps) {
       activeTranscodes: media.transcodes.size,
       hwAccelOptions: HW_ACCELS,
       hwAccelActive: await d.ff.usableHwAccel(),
+      upscale: { available: upscale.available, reason: upscale.reason },
       canChangePrograms: ctx.local,
     };
   });
@@ -330,7 +334,7 @@ export function registerRoutes(r: Router, d: Deps) {
     const body = await ctx.body();
     const allowed: (keyof Config)[] = [
       'ffmpegPath', 'ffprobePath', 'hwAccel', 'vaapiDevice', 'maxTranscodes', 'maxHlsCacheBytes', 'scanIntervalMinutes',
-      'translateTitles', 'ollamaUrl', 'translateModel',
+      'translateTitles', 'ollamaUrl', 'translateModel', 'upscale',
     ];
     const patch: Partial<Config> = {};
     for (const k of allowed) if (k in body) (patch as any)[k] = body[k];

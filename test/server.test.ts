@@ -615,6 +615,26 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     app.store.update({ maxTranscodes: 4 });
   });
 
+  await t.test('upscale setting round-trips through the API and paired devices can flip it', async () => {
+    const initial = await (await call('/api/upscale')).json();
+    assert.equal(initial.enabled, false);
+    assert.equal(typeof initial.available, 'boolean');
+
+    const settings = await (await call('/api/settings')).json();
+    assert.equal(typeof settings.upscale.available, 'boolean');
+
+    // Paired (non-local) device can flip upscaling.
+    app.store.update({ trustLocal: false });
+    try {
+      const put = await call('/api/settings', { method: 'PUT', cookie: deviceCookie, body: { upscale: true } });
+      assert.equal(put.status, 200);
+      const after = await (await call('/api/upscale', { cookie: deviceCookie })).json();
+      assert.equal(after.enabled, true);
+    } finally {
+      app.store.update({ trustLocal: true, upscale: false });
+    }
+  });
+
   await t.test('HEAD on a conversion answers without starting ffmpeg', async () => {
     const res = await call(`/api/items/${ep1}/transcode?vc=none`, { method: 'HEAD' });
     assert.equal(res.status, 200);
