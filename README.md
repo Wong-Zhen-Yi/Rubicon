@@ -135,6 +135,7 @@ If you used the app when it was called Open Video Stream, Rubicon moves the old 
 | `translateTitles` | `false` | Show titles in other scripts in English (see below). **Translate** in Settings → Libraries turns it on. |
 | `ollamaUrl` | `http://127.0.0.1:11434` | Ollama on this computer. Only localhost addresses are accepted. |
 | `translateModel` | `qwen3:4b-instruct` | The Ollama model that translates titles. |
+| `upscale` | `false` | Upscale videos below 1080p to 1080p on the server's GPU with libplacebo before streaming. Requires ffmpeg with `libplacebo` and a Vulkan GPU. Starts off; toggle it on a video's details page or in **Settings → Server**. |
 
 Environment variables override the file: `RUBICON_DATA_DIR`, `RUBICON_HOST`, `RUBICON_PORT`, `RUBICON_FFMPEG`, `RUBICON_FFPROBE`.
 

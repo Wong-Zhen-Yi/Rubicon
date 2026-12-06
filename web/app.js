@@ -1080,7 +1080,11 @@ async function libraryView({ params, query }) {
 
 // ---------- Series ----------
 async function seriesView({ params, query }) {
-  const [data] = await Promise.all([api(`/api/series/${params[0]}`), librariesReady.catch(() => {})]);
+  const [data, upscale] = await Promise.all([
+    api(`/api/series/${params[0]}`),
+    api('/api/upscale').catch(() => null),
+    librariesReady.catch(() => {}),
+  ]);
   const s = data.series;
   const seasons = [...new Set(data.episodes.map((e) => e.season))];
   let current = query.has('season') ? Number(query.get('season')) : (data.nextUp?.season ?? seasons[0]);
@@ -1108,11 +1112,12 @@ async function seriesView({ params, query }) {
   const drawActions = () => {
     const n = data.nextUp;
     const allWatched = data.episodes.every((e) => e.watched);
-    fill(actions, 
+    fill(actions,
       n
         ? h('a.btn.primary', { href: `#/watch/${n.id}${n.position ? `?t=${Math.floor(n.position)}` : ''}` }, icon('play'),
             `${n.position ? 'Resume' : 'Play'} ${episodeCode(n)}`.trim())
         : null,
+      n && upscale?.available && n.height && n.height < 1080 ? upscaleToggle(upscale) : null,
       h('button.btn', {
         type: 'button',
         async onclick() {
@@ -1213,9 +1218,34 @@ function libraryName(id) {
   return state.libraries.find((l) => l.id === id)?.name ?? 'Library';
 }
 
+function upscaleToggle(upscaleState) {
+  const input = h('input', {
+    type: 'checkbox',
+    checked: upscaleState.enabled,
+    async onchange() {
+      const next = input.checked;
+      input.disabled = true;
+      try {
+        await api('/api/settings', { method: 'PUT', body: { upscale: next } });
+        upscaleState.enabled = next;
+      } catch (err) {
+        input.checked = !next;
+        toast(err.message, 'error');
+      } finally {
+        input.disabled = false;
+      }
+    },
+  });
+  return h('label.check', input, 'Upscale to 1080p');
+}
+
 // ---------- Item ----------
 async function itemView({ params }) {
-  const [it] = await Promise.all([api(`/api/items/${params[0]}`), librariesReady.catch(() => {})]);
+  const [it, upscale] = await Promise.all([
+    api(`/api/items/${params[0]}`),
+    api('/api/upscale').catch(() => null),
+    librariesReady.catch(() => {}),
+  ]);
   const m = it.media;
   const isEp = it.kind === 'episode';
   const watchBtn = h('button.btn', {
@@ -1228,9 +1258,11 @@ async function itemView({ params }) {
   }, icon('check'), it.watched ? 'Mark unwatched' : 'Mark watched');
 
   const resume = it.position > 0 && !it.watched;
+  const canUpscale = !!(upscale?.available && m.video?.width && m.video?.height && m.video.width < 1920 && m.video.height < 1080);
   const actions = h('div.actions',
     resume ? h('a.btn.primary', { href: `#/watch/${it.id}?t=${Math.floor(it.position)}` }, icon('play'), `Resume from ${clock(it.position)}`) : null,
     h(resume ? 'a.btn' : 'a.btn.primary', { href: `#/watch/${it.id}` }, icon('play'), resume ? 'Play from start' : 'Play'),
+    canUpscale ? upscaleToggle(upscale) : null,
     watchBtn,
   );
 

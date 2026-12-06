@@ -415,6 +415,8 @@ async function serverTab() {
   const vaapi = h('input', { type: 'text', value: c.vaapiDevice });
   const maxT = h('input', { type: 'number', min: 1, max: 64, value: c.maxTranscodes });
   const interval = h('input', { type: 'number', min: 0, value: c.scanIntervalMinutes });
+  const upscaleAvail = !!s.upscale?.available;
+  const upscale = h('input', { type: 'checkbox', checked: c.upscale, disabled: !upscaleAvail });
   const english = h('input', { type: 'checkbox', checked: c.translateTitles });
   const ollamaUrl = h('input', { type: 'url', value: c.ollamaUrl, disabled: !programs });
   const translateModel = h('input', { type: 'text', value: c.translateModel, disabled: !programs });
@@ -433,6 +435,9 @@ async function serverTab() {
         h('dt', 'Converting with'), h('dd', s.hwAccelActive === c.hwAccel
           ? h('span.ok', HW_LABELS[s.hwAccelActive] ?? s.hwAccelActive)
           : h('span.bad', `${HW_LABELS.none}: ${HW_LABELS[c.hwAccel] ?? c.hwAccel} is not available on this computer`)),
+        h('dt', 'Upscaling'), h('dd', upscaleAvail
+          ? h('span.ok', 'Available')
+          : h('span.bad', `Not available: ${s.upscale?.reason ?? 'unavailable'}`)),
         h('dt', 'Streams converting now'), h('dd', `${s.activeTranscodes} of ${c.maxTranscodes}`),
         h('dt', 'Platform'), h('dd', `${s.platform}, Node ${s.node}`),
         h('dt', 'Data folder'), h('dd', s.dataDir),
@@ -452,6 +457,7 @@ async function serverTab() {
               vaapiDevice: vaapi.value.trim(),
               maxTranscodes: Number(maxT.value),
               scanIntervalMinutes: Number(interval.value),
+              upscale: upscale.checked,
               translateTitles: english.checked,
               ...(programs ? { ollamaUrl: ollamaUrl.value.trim(), translateModel: translateModel.value.trim() } : {}),
             },
@@ -466,6 +472,9 @@ async function serverTab() {
       h('p.muted', { style: { margin: 0 } }, 'Videos the browser cannot play as they are get converted on the fly. A graphics card makes this much lighter on the processor. NVIDIA is used by default; when the chosen graphics card is not available, Rubicon converts with the processor instead.'),
       h('div.form-row', h('label.field', 'Convert with', hw), vaapiRow),
       h('div.form-row', h('label.field', 'Most streams converting at once', maxT), h('label.field', 'Rescan libraries every (minutes, 0 = never)', interval)),
+      h('label.check', upscale, upscaleAvail
+        ? 'Upscale videos below 1080p'
+        : `Upscale videos below 1080p (${s.upscale?.reason ?? 'unavailable'})`),
       h('h2', { style: { marginTop: '10px' } }, 'ffmpeg location'),
       h('p.muted', { style: { margin: 0 } }, programs
         ? 'Leave empty to use the copy in the app’s bin folder or the one on PATH.'
