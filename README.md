@@ -39,7 +39,7 @@ ln -s "$PWD/start.sh" ~/.local/bin/rubicon  # run once from the checkout
 rubicon
 ```
 
-Add `~/.local/bin` to your `PATH` if needed. `rubicon` starts or reuses the background server and opens Rubicon in Electron. Use `rubicon serve` for background server startup on its own, `rubicon restart` to replace the background server, or `./start.sh` for foreground server logs. The commands accept `--no-update`.
+Add `~/.local/bin` to your `PATH` if needed. `rubicon` replaces any background server and Rubicon window already running with new ones, so a launch always shows the installed version. Use `rubicon serve` for background server startup on its own, `rubicon restart` to replace the background server, or `./start.sh` for foreground server logs. The commands accept `--no-update`.
 
 If systemd already manages your server, use `./start.sh open http://127.0.0.1:8420` with the service's address to open its desktop window. A server started with `--headless` (see [Start at sign-in without a window](#start-at-sign-in-without-a-window)) is also found by plain `rubicon` when both use the same data folder.
 
@@ -163,7 +163,7 @@ systemctl --user enable --now rubicon
 
 `--headless` (`node src/main.ts --headless`, `./start.sh --headless` or `rubicon serve --headless`) starts the listener with only pairing and paired devices ready. It doesn't check ffmpeg, scan the library or start playback until a trusted client calls the API: a paired phone, a phone redeeming its pairing link, this computer, or the tray app. From then on it is a normal server. Strangers get the pages and a request to pair, and load nothing.
 
-Don't add an XDG autostart entry that opens the window as well. To open the desktop window on the headless server, run `rubicon`: it asks the running server for its address over the launcher socket in the data folder, so it reuses that server instead of starting a second one on the same port. The service's data folder (its `RUBICON_DATA_DIR`, if set) must match the one `rubicon` uses. Otherwise use `./start.sh open <address>`. `rubicon restart` won't stop a server systemd runs; use `systemctl --user restart rubicon`.
+Don't add an XDG autostart entry that opens the window as well. To open the desktop window on the headless server, run `rubicon`: it asks the running server for its address over the launcher socket in the data folder, so it opens that server instead of starting a second one on the same port. `rubicon` leaves a server systemd runs alone; restart the service first if it should run the installed version. The service's data folder (its `RUBICON_DATA_DIR`, if set) must match the one `rubicon` uses. Otherwise use `./start.sh open <address>`. `rubicon restart` won't stop a server systemd runs; use `systemctl --user restart rubicon`.
 
 **Windows:** use the tray app below and tick **Start with Windows**. To run the server before anyone signs in, wrap `node src\main.ts` (started in this folder) as a Windows service with [NSSM](https://nssm.cc) or [WinSW](https://github.com/winsw/winsw) instead.
 

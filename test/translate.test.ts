@@ -33,6 +33,7 @@ function fakeOllama(answers: Record<string, string>, asked: string[] = []): type
     const body = JSON.parse(String(init?.body));
     assert.equal(body.stream, false);
     assert.equal(body.think, false);
+    assert.equal(body.keep_alive, '15s');
     const title = body.messages.at(-1).content;
     asked.push(title);
     return new Response(JSON.stringify({ message: { content: `"${answers[title] ?? title}"\n` } }), { status: 200 });

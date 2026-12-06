@@ -396,7 +396,7 @@ namespace Rubicon
         {
             string line;
             while ((line = await output.ReadLineAsync().ConfigureAwait(false)) != null)
-                if (line == "Rubicon desktop ready" || line == "Rubicon desktop request forwarded") return true;
+                if (line == "Rubicon desktop ready") return true;
             return false;
         }
 

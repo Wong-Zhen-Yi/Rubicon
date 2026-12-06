@@ -37,10 +37,13 @@ if (desktop) {
       await openDesktop(target.href);
       process.exit(0);
     }
-    const { detachedServerAddress } = await import('./restart.ts');
+    const { detachedServerAddress, stopUnmanagedServer } = await import('./restart.ts');
     if (process.platform === 'linux') await waitForDesktopLauncher(dataDir);
-    const url = await detachedServerAddress(dataDir);
-    if (url) {
+    // Each launch replaces the server already running, so the window always gets the installed version.
+    // A service manager owns its server and restarts it itself, so open that one.
+    if (!(await stopUnmanagedServer(dataDir))) {
+      const url = await detachedServerAddress(dataDir);
+      if (!url) throw new Error('The service did not report its address.');
       await openDesktop(url);
       process.exit(0);
     }
@@ -137,7 +140,7 @@ async function openDesktop(url: string) {
       let output = '';
       window.stdout.on('data', (chunk: string) => {
         output += chunk;
-        if (output.includes('Rubicon desktop ready\n') || output.includes('Rubicon desktop request forwarded\n')) resolve();
+        if (output.includes('Rubicon desktop ready\n')) resolve();
       });
     });
   } catch (err) {

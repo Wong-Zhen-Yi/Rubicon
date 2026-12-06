@@ -4,7 +4,7 @@
 //   electron . [http://127.0.0.1:8420]
 //
 // With no address it uses RUBICON_PORT, or 8420, on this computer. Opening it while a window is already up
-// brings that window forward instead.
+// closes that window and opens a new one, so a launch never leaves a page from an older version on screen.
 import { app, BrowserWindow, Menu, screen, shell } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -38,35 +38,44 @@ function serverUrl(argv) {
 }
 
 let win = null;
-let target = serverUrl(process.argv);
+const target = serverUrl(process.argv);
 let retryTimer = null;
 const notifyLauncher = (message) => {
   if (process.argv.includes('--notify-launcher')) process.stdout.write(`${message}\n`);
 };
 
-if (!app.requestSingleInstanceLock()) {
-  notifyLauncher('Rubicon desktop request forwarded');
-  app.quit(); // The window already open gets our address through 'second-instance'.
-} else {
-  app.on('second-instance', (_event, argv) => {
-    const next = serverUrl(argv);
-    if (!win) return;
-    if (next.origin !== target.origin) {
-      target = next;
-      load();
-    }
-    if (win.isMinimized()) win.restore();
-    win.show();
-    win.focus();
-  });
+const TAKEOVER_MS = 10_000;
 
-  app.whenReady().then(() => {
+/**
+ * Asking for the lock while another window holds it sends that window a 'second-instance' event, and it quits.
+ * Keep asking until it has gone.
+ */
+async function takeOver() {
+  for (const deadline = Date.now() + TAKEOVER_MS; Date.now() < deadline;) {
+    if (app.requestSingleInstanceLock()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return false;
+}
+
+// A newer launch is replacing this window.
+app.on('second-instance', () => {
+  saveBounds();
+  app.exit(0);
+});
+app.on('window-all-closed', () => app.quit());
+
+takeOver().then((owned) => {
+  if (!owned) {
+    console.error('Rubicon could not close the window that is already open.');
+    app.exit(1);
+    return;
+  }
+  return app.whenReady().then(() => {
     if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
     createWindow();
   });
-
-  app.on('window-all-closed', () => app.quit());
-}
+});
 
 function createWindow() {
   const bounds = readBounds();

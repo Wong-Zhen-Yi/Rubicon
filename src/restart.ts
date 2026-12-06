@@ -57,11 +57,17 @@ export async function listenForRestart(
 }
 
 export async function stopDetachedServer(dataDir: string) {
-  const reply = await requestDetachedServer(dataDir, 'stop');
-  if (reply === 'managed') {
+  if (!(await stopUnmanagedServer(dataDir))) {
     throw new Error('A service manager runs the Rubicon server. Restart it there, for example with systemctl --user restart rubicon.');
   }
+}
+
+/** Stops the server this data folder runs, unless a service manager runs it. Returns false in that case. */
+export async function stopUnmanagedServer(dataDir: string) {
+  const reply = await requestDetachedServer(dataDir, 'stop');
+  if (reply === 'managed') return false;
   if (reply !== undefined && reply !== 'stopped') throw new Error('Rubicon did not confirm shutdown.');
+  return true;
 }
 
 export async function detachedServerAddress(dataDir: string) {

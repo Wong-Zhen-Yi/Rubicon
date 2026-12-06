@@ -5,9 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
-import { detachedServerAddress, stopDetachedServer } from '../src/restart.ts';
+import { detachedServerAddress, listenForRestart, stopDetachedServer } from '../src/restart.ts';
 
 const exec = promisify(execFile);
+const answers = (url: string) => fetch(new URL('/api/me', url)).then(({ status }) => status === 200, () => false);
+const startedAt = (stdout: string) => /Open (http:\/\/127\.0\.0\.1:\d+)/.exec(stdout)?.[1];
 
 async function desktopInstall(t: TestContext) {
   const scratch = await mkdtemp(path.join(os.tmpdir(), 'rubicon-launch-test-'));
@@ -81,7 +83,11 @@ test('rubicon opens Electron at its running server address without opening a bro
   await rm(app.electronArgs);
   await app.launch();
   const secondLaunch: string[] = JSON.parse(await readFile(app.electronArgs, 'utf8'));
-  assert.ok(secondLaunch.includes(url), 'reopening Rubicon uses the server already running');
+  const replacement = secondLaunch.find((arg) => arg.startsWith('http://127.0.0.1:'));
+  assert.ok(replacement);
+  assert.notEqual(replacement, url, 'reopening Rubicon starts a new server');
+  assert.equal(await answers(url), false, 'the old server is stopped');
+  assert.equal(await answers(replacement), true);
 });
 
 test('start.sh open launches Electron at the given address without starting a second server', { skip: process.platform !== 'linux' }, async (t) => {
@@ -108,13 +114,15 @@ test('rubicon reports a missing Electron installation without opening a browser'
   await assert.rejects(readFile(app.browserOpened), { code: 'ENOENT' });
 });
 
-test('simultaneous desktop launches share one background server', { skip: process.platform !== 'linux' }, async (t) => {
+test('simultaneous desktop launches leave one background server running', { skip: process.platform !== 'linux' }, async (t) => {
   const app = await desktopInstall(t);
   await app.setElectron("console.log('Rubicon desktop ready');");
 
   const results = await Promise.all([app.launch(), app.launch()]);
-  const startups = results.filter(({ stdout }) => stdout.includes('Rubicon is running in the background'));
-  assert.equal(startups.length, 1);
+  const urls = results.map(({ stdout }) => startedAt(stdout));
+  assert.ok(urls.every(Boolean), 'each launch replaces the server before it');
+  const running = await Promise.all(urls.map((url) => answers(url!)));
+  assert.equal(running.filter(Boolean).length, 1);
 });
 
 test('rubicon reports an Electron startup failure without opening a browser', { skip: process.platform !== 'linux' }, async (t) => {
@@ -124,7 +132,7 @@ test('rubicon reports an Electron startup failure without opening a browser', { 
   await assert.rejects(readFile(app.browserOpened), { code: 'ENOENT' });
 });
 
-test('rubicon opens Electron at a running headless server instead of starting a second one', { skip: process.platform !== 'linux' }, async (t) => {
+test('rubicon replaces a running headless server with a new one', { skip: process.platform !== 'linux' }, async (t) => {
   const app = await desktopInstall(t);
   await app.setElectron(`
     const fs = require('node:fs');
@@ -132,7 +140,7 @@ test('rubicon opens Electron at a running headless server instead of starting a 
     fs.writeFileSync(path.join(process.env.RUBICON_LAUNCH_TEST_DIR, 'electron-args.json'), JSON.stringify(process.argv.slice(2)));
     console.log('Rubicon desktop ready');
   `);
-  // The sign-in server, as a systemd user service would start it.
+  // The sign-in server, started outside a service manager.
   const { INVOCATION_ID: _inherited, ...env }: NodeJS.ProcessEnv = app.env;
   const headless = spawn(process.execPath, ['src/main.ts', '--headless', '--no-update'], { cwd: app.scratch, env, stdio: 'ignore' });
   t.after(() => { headless.kill(); });
@@ -142,11 +150,33 @@ test('rubicon opens Electron at a running headless server instead of starting a 
     if (!url) await new Promise((r) => setTimeout(r, 50));
   }
   assert.ok(url);
+  const exited = new Promise((resolve) => headless.once('exit', resolve));
 
   const { stdout } = await app.launch();
 
+  await exited;
+  assert.match(stdout, /running in the background/);
+  const args: string[] = JSON.parse(await readFile(app.electronArgs, 'utf8'));
+  const replacement = args.find((arg) => arg.startsWith('http://127.0.0.1:'));
+  assert.ok(replacement && !replacement.startsWith(url));
+  assert.equal(await answers(replacement), true);
+});
+
+test('rubicon opens a server run by a service manager instead of starting another', { skip: process.platform !== 'linux' }, async (t) => {
+  const app = await desktopInstall(t);
+  await app.setElectron(`
+    const fs = require('node:fs');
+    const path = require('node:path');
+    fs.writeFileSync(path.join(process.env.RUBICON_LAUNCH_TEST_DIR, 'electron-args.json'), JSON.stringify(process.argv.slice(2)));
+    console.log('Rubicon desktop ready');
+  `);
+  await mkdir(app.data, { recursive: true });
+  let stopped = false;
+  const close = await listenForRestart(app.data, async () => { stopped = true; }, 'http://127.0.0.1:19422', { managed: true });
+  const { stdout } = await app.launch().finally(close);
+
   assert.doesNotMatch(stdout, /running in the background/, 'no second server starts');
   const args: string[] = JSON.parse(await readFile(app.electronArgs, 'utf8'));
-  assert.ok(args.includes(url));
-  assert.equal(headless.exitCode, null);
+  assert.ok(args.includes('http://127.0.0.1:19422'));
+  assert.equal(stopped, false);
 });

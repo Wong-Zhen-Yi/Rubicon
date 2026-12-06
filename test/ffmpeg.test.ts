@@ -72,8 +72,8 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
   scanner.enqueue([lib.id]);
   await scanner.idle();
 
-  const itemByPath = (p: string) => {
-    const row = catalog.listLibraryFiles(lib.id).get(p);
+  const itemByPath = (p: string, libraryId = lib.id) => {
+    const row = catalog.listLibraryFiles(libraryId).get(p);
     assert.ok(row, `scanned item for ${path.basename(p)}`);
     return catalog.findItem(row.id)!;
   };
@@ -302,6 +302,39 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
         if (sessionId) await media.stopSession(sessionId);
         store.update({ maxHlsCacheBytes: prevBudget });
       }
+    });
+
+    await t.test('missing files and unplugged library drives fail fast without spawning ffmpeg', async () => {
+      const offlineDir = path.join(root, 'offline-drive');
+      fs.mkdirSync(offlineDir, { recursive: true });
+      const offlineFile = path.join(offlineDir, 'Offline Movie (2024).mkv');
+      runFfmpeg([
+        '-f', 'lavfi', '-i', 'testsrc=duration=2:size=320x240:rate=24',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', offlineFile,
+      ]);
+      const offlineLib = catalog.createLibrary('Offline', 'movies', [offlineDir]);
+      scanner.enqueue([offlineLib.id]);
+      await scanner.idle();
+      const offlineItem = itemByPath(offlineFile, offlineLib.id);
+
+      // Delete just the file while its library folder stays present -> 404 suggesting a rescan.
+      fs.rmSync(offlineFile);
+      await assert.rejects(
+        () => media.createPlaySession(offlineItem, { transport: 'hls-mse', format: 'hls', vc: ['h264'], ac: ['aac'], containers: ['mp4'] }, null),
+        (err: any) => err.status === 404 && /no longer on disk/i.test(err.message),
+      );
+      await assert.rejects(
+        () => media.itemImage({} as http.IncomingMessage, {} as http.ServerResponse, offlineItem),
+        (err: any) => err.status === 404,
+      );
+
+      // Remove the entire library folder (simulating an unmounted/disconnected drive) -> 503 with drive guidance.
+      fs.rmSync(offlineDir, { recursive: true, force: true });
+      await assert.rejects(
+        () => media.createPlaySession(offlineItem, { transport: 'hls-mse', format: 'hls', vc: ['h264'], ac: ['aac'], containers: ['mp4'] }, null),
+        (err: any) => err.status === 503 && /not connected/i.test(err.message),
+      );
     });
   } finally {
     await media.stopAll();

@@ -180,7 +180,30 @@ export class MediaService {
   }
 
   direct(req: IncomingMessage, res: ServerResponse, item: ItemRow) {
+    this.ensureReadableFile(item);
     this.sendDirectFile(req, res, item.path, item.container);
+  }
+
+  /** Fail fast with an actionable message when a media file or its library folder is unreachable on disk. */
+  private ensureReadableFile(item: Pick<ItemRow, 'path' | 'library_id'>) {
+    try {
+      fs.accessSync(item.path, fs.constants.R_OK);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EACCES' || code === 'EPERM') {
+        throw new HttpError(403, 'Rubicon does not have permission to read this video file.');
+      }
+      const lib = this.catalog.getLibrary(item.library_id);
+      const root = lib?.paths.find((p) => {
+        const rel = path.relative(path.resolve(p), path.resolve(item.path));
+        return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+      });
+      if (root && !fs.existsSync(root)) {
+        throw new HttpError(503, 'The drive or folder for this library is not connected right now. Reconnect or mount it, then try again.');
+      }
+      throw new HttpError(404, 'This video file is no longer on disk. Rescan the library if it was moved or removed.');
+    }
   }
 
   private sendDirectFile(req: IncomingMessage, res: ServerResponse, filePath: string, container: string | null) {
@@ -288,6 +311,7 @@ export class MediaService {
    * WKWebView, Android WebView) never fail with 401 when they omit browser cookies.
    */
   async createPlaySession(item: ItemRow, opts: PlaySessionOptions, ownerToken: string | null) {
+    this.ensureReadableFile(item);
     const transportPref = opts.transport ?? (opts.format === 'hls' ? 'hls-native' : 'progressive');
     const format: TranscodeRequest['format'] =
       opts.format ?? (transportPref === 'hls-native' || transportPref === 'hls-mse' ? 'hls' : 'mp4');
@@ -427,6 +451,7 @@ export class MediaService {
 
   /** Legacy GET /api/items/:id/plan endpoint, kept for existing clients and CLI tools. */
   async plan(item: ItemRow, q: URLSearchParams, ownerToken: string | null = null) {
+    this.ensureReadableFile(item);
     const d = this.decide(item, q);
     if (d.direct) return { mode: 'direct' as const, url: `/api/items/${item.id}/direct`, start: 0, copyVideo: true, copyAudio: true };
     // A copied video stream can only begin on a keyframe; report where it really starts.
@@ -489,6 +514,7 @@ export class MediaService {
 
   async transcode(req: IncomingMessage, res: ServerResponse, item: ItemRow, q: URLSearchParams) {
     if (q.get('format') === 'hls') throw new HttpError(400, 'Request HLS through the playback plan.');
+    this.ensureReadableFile(item);
     const d = this.decide(item, q);
     const request: TranscodeRequest = {
       input: item.path,
@@ -603,7 +629,14 @@ export class MediaService {
     });
 
     let result = await runAttempt(encodeCfg);
-    if (!result.ok && !request.copyVideo && request.format !== 'webm' && encodeCfg.hwAccel !== 'none' && !res.destroyed) {
+    if (
+      !result.ok &&
+      !request.copyVideo &&
+      request.format !== 'webm' &&
+      encodeCfg.hwAccel !== 'none' &&
+      !res.destroyed &&
+      fs.existsSync(request.input)
+    ) {
       console.error(`[transcode] ${encodeCfg.hwAccel} failed for item ${itemId}; retrying with processor.`);
       if (sess) sess.hwFallback = true;
       result = await runAttempt({ ...encodeCfg, hwAccel: 'none' });
@@ -717,7 +750,8 @@ export class MediaService {
           cfg.hwAccel !== 'none' &&
           this.sessions.has(sess.id) &&
           !sess.disposal &&
-          !sess.cacheFull
+          !sess.cacheFull &&
+          fs.existsSync(sess.request!.input)
         ) {
           console.error(`[transcode] ${cfg.hwAccel} failed for item ${sess.itemId}; retrying with processor.`);
           sess.hwFallback = true;
@@ -1049,6 +1083,7 @@ export class MediaService {
     if (item.poster_path && this.poster(req, res, item.poster_path)) return;
     const out = this.store.path('cache', 'thumbs', `item-${item.id}-${item.mtime}.jpg`);
     if (!fs.existsSync(out)) {
+      if (!fs.existsSync(item.path)) throw new HttpError(404, 'No image for this item.');
       const at = item.duration ? Math.min(item.duration * 0.2, 600) : 5;
       try {
         await this.jobs.run(out, () => this.ff.thumbnail(item.path, at, out));

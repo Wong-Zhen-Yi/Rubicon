@@ -144,7 +144,7 @@ export class TitleTranslator {
           model: translateModel,
           stream: false,
           think: false,
-          keep_alive: '2m',
+          keep_alive: '15s', // Free the model's memory soon after the last title.
           options: { temperature: 0 },
           messages: [{ role: 'system', content: PROMPT }, { role: 'user', content: title }],
         }),
