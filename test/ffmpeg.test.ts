@@ -437,6 +437,120 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
       ).trim();
       assert.equal(dims, '1440,1080');
     });
+
+    await t.test('upscale decision rules and runtime fallback', async (st) => {
+      const smallFile = path.join(libDir, 'Small (2024).mp4');
+      const wideFile = path.join(libDir, 'Wide (2024).mp4');
+      const midFile = path.join(libDir, 'Mid (2024).mp4');
+      for (const [file, size] of [
+        [smallFile, '640x480'],
+        [wideFile, '1920x800'],
+        [midFile, '1280x720'],
+      ] as const) {
+        runFfmpeg([
+          '-f', 'lavfi', '-i', `testsrc=duration=2:size=${size}:rate=24`,
+          '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', file,
+        ]);
+      }
+      scanner.enqueue([lib.id]);
+      await scanner.idle();
+      const small = itemByPath(smallFile);
+      const wide = itemByPath(wideFile);
+      const mid = itemByPath(midFile);
+
+      const prevUpscale = store.config.upscale;
+      const origUpscaleWorks = ff.upscaleWorks.bind(ff);
+      const origSpawn = ff.spawnStream.bind(ff);
+      try {
+        ff.upscaleWorks = async () => ({ ok: true, reason: null });
+        await media.refreshUpscale();
+        store.update({ upscale: true });
+
+        await st.test('upscale on: small source is upscaled and loses direct play and copy', () => {
+          const d = media.decide(small, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4'));
+          assert.deepEqual(d.upscaleTo, { width: 1920, height: 1080 });
+          assert.equal(d.copyVideo, false);
+          assert.equal(d.direct, false);
+
+          store.update({ upscale: false });
+          const off = media.decide(small, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4&forceTranscode=1'));
+          store.update({ upscale: true });
+          assert.ok(d.videoKbps > off.videoKbps, `expected upscaled bitrate (${d.videoKbps}) > native (${off.videoKbps})`);
+        });
+
+        await st.test('widescreen 1080p is never upscaled', () => {
+          const d = media.decide(wide, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4'));
+          assert.equal(d.upscaleTo, null);
+        });
+
+        await st.test('maxHeight caps the box', () => {
+          const d720 = media.decide(small, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4&maxHeight=720'));
+          assert.deepEqual(d720.upscaleTo, { width: 1280, height: 720 });
+          const d480 = media.decide(mid, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4&maxHeight=480'));
+          assert.equal(d480.upscaleTo, null);
+        });
+
+        await st.test('setting off or probe failed keeps today\'s decision', async () => {
+          store.update({ upscale: false });
+          const off = media.decide(small, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4'));
+          assert.equal(off.upscaleTo, null);
+          assert.equal(off.copyVideo, true);
+
+          store.update({ upscale: true });
+          ff.upscaleWorks = async () => ({ ok: false, reason: 'no Vulkan GPU' });
+          await media.refreshUpscale();
+          const noGpu = media.decide(small, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4'));
+          assert.equal(noGpu.upscaleTo, null);
+          assert.equal(noGpu.copyVideo, true);
+
+          ff.upscaleWorks = async () => ({ ok: true, reason: null });
+          await media.refreshUpscale();
+        });
+
+        await st.test('failed upscale retries without upscaling', async () => {
+          store.update({ upscale: true });
+          ff.spawnStream = (args: string[]) => {
+            const fcIdx = args.indexOf('-filter_complex');
+            if (fcIdx >= 0 && args[fcIdx + 1]?.includes('libplacebo')) {
+              const bad = [...args];
+              bad[fcIdx + 1] = '[0:V:0]nonexistentfilter[v]';
+              return origSpawn(bad);
+            }
+            return origSpawn(args);
+          };
+          let sessionId = '';
+          try {
+            const plan = await media.createPlaySession(small, {
+              transport: 'hls-mse', format: 'hls', vc: ['h264'], ac: ['aac'], containers: ['mp4'],
+            }, null);
+            sessionId = plan.sessionId;
+            const chunks: Buffer[] = [];
+            let statusCode = 0;
+            const fakeReq = { method: 'GET', headers: {} } as http.IncomingMessage;
+            const fakeRes = {
+              writeHead(code: number) { statusCode = code; return this; },
+              end(body?: string | Buffer) { if (body) chunks.push(Buffer.isBuffer(body) ? body : Buffer.from(body)); },
+            } as unknown as http.ServerResponse;
+            await media.playFile(fakeReq, fakeRes, sessionId, 'index.m3u8');
+            assert.equal(statusCode, 200);
+            const playlist = Buffer.concat(chunks).toString('utf8');
+            assert.match(playlist, /#EXTINF:/);
+            const status = media.playStatus(sessionId);
+            assert.equal(status.upscaleFallback, true);
+            assert.equal(status.error, null);
+          } finally {
+            ff.spawnStream = origSpawn;
+            if (sessionId) await media.stopSession(sessionId);
+          }
+        });
+      } finally {
+        ff.spawnStream = origSpawn;
+        ff.upscaleWorks = origUpscaleWorks;
+        store.update({ upscale: prevUpscale });
+        await media.refreshUpscale();
+      }
+    });
   } finally {
     await media.stopAll();
     db.close();

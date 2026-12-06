@@ -92,6 +92,7 @@ interface PlaySession {
   starting: Promise<void> | null;
   hwAccelUsed: HwAccel;
   hwFallback: boolean;
+  upscaleFallback: boolean;
   done: boolean;
   error: string | null;
   errorStatus: number | null;
@@ -143,6 +144,9 @@ export class MediaService {
   readonly transcodes = new Set<ChildProcess>();
   private sessions = new Map<string, PlaySession>();
   private warnedHw = new Set<string>();
+  private upscaleAvailable = false;
+  private upscaleReason: string | null = null;
+  private upscalePending: Promise<void> | null = null;
   private hlsReaper: NodeJS.Timeout;
   private hlsBudgetCheck: NodeJS.Timeout;
 
@@ -152,6 +156,7 @@ export class MediaService {
     this.store = store;
     // Conversions left behind when the server last stopped.
     fs.rmSync(store.path('cache', 'hls'), { recursive: true, force: true });
+    void this.refreshUpscale();
     this.hlsReaper = setInterval(() => {
       const now = Date.now();
       for (const [id, sess] of this.sessions) {
@@ -165,6 +170,36 @@ export class MediaService {
 
   get busy() {
     return this.sessions.size > 0 || this.transcodes.size > 0 || this.jobs.busy || this.posterJobs.busy;
+  }
+
+  /** Re-run the libplacebo GPU probe and cache the result for synchronous playback decisions. */
+  refreshUpscale(): Promise<void> {
+    const p = this.ff.upscaleWorks().then(
+      (res) => {
+        this.upscaleAvailable = res.ok;
+        this.upscaleReason = res.reason;
+      },
+      () => {
+        this.upscaleAvailable = false;
+        this.upscaleReason = 'ffmpeg lacks libplacebo';
+      },
+    );
+    this.upscalePending = p;
+    return p;
+  }
+
+  /** Wait for any in-flight upscale probe to settle, then return the current status. */
+  async readyUpscaleStatus(): Promise<{ enabled: boolean; available: boolean; reason: string | null }> {
+    if (this.upscalePending) await this.upscalePending;
+    return this.upscaleStatus();
+  }
+
+  upscaleStatus(): { enabled: boolean; available: boolean; reason: string | null } {
+    return {
+      enabled: this.store.config.upscale,
+      available: this.upscaleAvailable,
+      reason: this.upscaleReason,
+    };
   }
 
   item(id: number): ItemRow {
@@ -272,6 +307,18 @@ export class MediaService {
     const videoOk = !!v.codec && videoCodecs.has(v.codec) && (v.height ?? 0) <= maxHeight && !h264UnsupportedPixFmt;
     const audioOk = !audio || (!!audio.codec && audioCodecs.has(audio.codec));
 
+    const boxH = Math.min(1080, maxHeight);
+    const boxW = Math.round((boxH * 16) / 9);
+    const upscaleTo =
+      this.store.config.upscale &&
+      this.upscaleAvailable &&
+      v.width &&
+      v.height &&
+      v.width < boxW &&
+      v.height < boxH
+        ? { width: boxW, height: boxH }
+        : null;
+
     // Direct play streams the file untouched. Browsers ignore extra audio tracks, so only the first one qualifies.
     // Apple/mobile browsers also reject HEVC MP4s tagged as hev1 rather than hvc1; remuxing adds the hvc1 tag.
     const container = item.container ?? '';
@@ -280,20 +327,20 @@ export class MediaService {
       (['mp4', 'm4v', 'mov'].includes(container) && containers.has('mp4') && !hevcDirectUnsafe) ||
       (container === 'webm' && containers.has('webm') && WEBM_VIDEO.has(v.codec ?? ''));
     const directAudio = !audio || audio.index === info.audio[0]?.index;
-    const direct = !force && !burn && directContainer && videoOk && audioOk && directAudio;
+    const direct = !force && !burn && !upscaleTo && directContainer && videoOk && audioOk && directAudio;
 
     const hlsVideoAllowed = hlsMode === 'mse' ? HLS_MSE_VIDEO : HLS_NATIVE_VIDEO;
     const hlsAudioAllowed = hlsMode === 'mse' ? HLS_MSE_AUDIO : HLS_NATIVE_AUDIO;
-    const copyVideo = !force && !burn && videoOk
+    const copyVideo = !force && !burn && !upscaleTo && videoOk
       && (format !== 'webm' || WEBM_VIDEO.has(v.codec ?? ''))
       && (format !== 'hls' || hlsVideoAllowed.has(v.codec ?? ''));
     const copyAudio = !force && audioOk
       && (format !== 'webm' || !audio || WEBM_AUDIO.has(audio.codec ?? ''))
       && (format !== 'hls' || !audio || hlsAudioAllowed.has(audio.codec ?? ''));
-    const target = Math.min(maxHeight, v.height ?? maxHeight);
+    const target = upscaleTo ? boxH : Math.min(maxHeight, v.height ?? maxHeight);
     const videoKbps = BITRATE_BY_HEIGHT.find(([h]) => target >= h)![1];
     return {
-      direct, format, start, copyVideo, copyAudio, maxHeight, videoKbps,
+      direct, format, start, copyVideo, copyAudio, maxHeight, videoKbps, upscaleTo,
       videoStream: v.index,
       audioStream: audio?.index ?? null,
       burnSubtitle: burn ? Number(burn.key.slice(1)) : null,
@@ -350,6 +397,7 @@ export class MediaService {
         starting: null,
         hwAccelUsed: 'none',
         hwFallback: false,
+        upscaleFallback: false,
         done: true,
         error: null,
         errorStatus: null,
@@ -405,12 +453,14 @@ export class MediaService {
         videoKbps: d.videoKbps,
         hevcTag: d.hevcTag,
         aacAdtsToAsc: d.aacAdtsToAsc,
+        upscaleTo: d.upscaleTo,
       },
       dir,
       child: null,
       starting: null,
       hwAccelUsed: 'none',
       hwFallback: false,
+      upscaleFallback: false,
       done: false,
       error: null,
       errorStatus: null,
@@ -485,12 +535,14 @@ export class MediaService {
           videoKbps: d.videoKbps,
           hevcTag: d.hevcTag,
           aacAdtsToAsc: d.aacAdtsToAsc,
+          upscaleTo: d.upscaleTo,
         },
         dir,
         child: null,
         starting: null,
         hwAccelUsed: 'none',
         hwFallback: false,
+        upscaleFallback: false,
         done: false,
         error: null,
         errorStatus: null,
@@ -529,6 +581,7 @@ export class MediaService {
       videoKbps: d.videoKbps,
       hevcTag: d.hevcTag,
       aacAdtsToAsc: d.aacAdtsToAsc,
+      upscaleTo: d.upscaleTo,
     };
     await this.streamProgressive(req, res, item.id, request, null);
   }
@@ -567,9 +620,9 @@ export class MediaService {
       throw new HttpError(503, 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.');
     }
 
-    const runAttempt = (cfg: Config) => new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
-      if (sess) sess.hwAccelUsed = !request.copyVideo && request.format !== 'webm' ? cfg.hwAccel : 'none';
-      const child = this.ff.spawnStream(buildTranscodeArgs(request, cfg));
+    const runAttempt = (cfg: Config, activeReq: TranscodeRequest) => new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
+      if (sess) sess.hwAccelUsed = !activeReq.copyVideo && activeReq.format !== 'webm' ? cfg.hwAccel : 'none';
+      const child = this.ff.spawnStream(buildTranscodeArgs(activeReq, cfg));
       this.transcodes.add(child);
       if (sess) sess.child = child;
       let stderr = '';
@@ -616,30 +669,43 @@ export class MediaService {
         res.off('close', stop);
         if (started) {
           if (code && code !== 255 && !res.destroyed) {
-            console.error(`[transcode] ffmpeg exited with ${code} for item ${itemId}: ${stderr.replaceAll(request.input, '<file>').trim()}`);
+            console.error(`[transcode] ffmpeg exited with ${code} for item ${itemId}: ${stderr.replaceAll(activeReq.input, '<file>').trim()}`);
           }
           if (!res.writableEnded) res.end();
         } else if (res.destroyed) {
           done({ ok: true });
         } else {
-          const detail = stderr.replaceAll(request.input, '<file>').trim();
+          const detail = stderr.replaceAll(activeReq.input, '<file>').trim();
           done({ ok: false, error: `ffmpeg exited with ${code}: ${detail}` });
         }
       });
     });
 
-    let result = await runAttempt(encodeCfg);
+    let activeReq = request;
+    let result = await runAttempt(encodeCfg, activeReq);
     if (
       !result.ok &&
-      !request.copyVideo &&
-      request.format !== 'webm' &&
+      activeReq.upscaleTo &&
+      !res.destroyed &&
+      fs.existsSync(activeReq.input)
+    ) {
+      console.error(`[transcode] upscaling failed for item ${itemId}; retrying without it.`);
+      if (sess) sess.upscaleFallback = true;
+      activeReq = { ...activeReq, upscaleTo: null };
+      if (sess) sess.request = activeReq;
+      result = await runAttempt(encodeCfg, activeReq);
+    }
+    if (
+      !result.ok &&
+      !activeReq.copyVideo &&
+      activeReq.format !== 'webm' &&
       encodeCfg.hwAccel !== 'none' &&
       !res.destroyed &&
-      fs.existsSync(request.input)
+      fs.existsSync(activeReq.input)
     ) {
       console.error(`[transcode] ${encodeCfg.hwAccel} failed for item ${itemId}; retrying with processor.`);
       if (sess) sess.hwFallback = true;
-      result = await runAttempt({ ...encodeCfg, hwAccel: 'none' });
+      result = await runAttempt({ ...encodeCfg, hwAccel: 'none' }, activeReq);
     }
     if (!result.ok && !res.destroyed) {
       console.error(`[transcode] progressive conversion of item ${itemId} failed: ${result.error}`);
@@ -740,6 +806,27 @@ export class MediaService {
         this.startHlsProcess(sess, cfg);
         const deadline = Date.now() + HLS_FIRST_SEGMENT_MS;
         let text = await this.waitForFirstHlsSegment(sess, deadline);
+        // If GPU upscaling failed before producing the first segment, retry once without upscaling.
+        if (
+          !text.includes('#EXTINF') &&
+          sess.done &&
+          sess.error &&
+          sess.request!.upscaleTo &&
+          this.sessions.has(sess.id) &&
+          !sess.disposal &&
+          !sess.cacheFull &&
+          fs.existsSync(sess.request!.input)
+        ) {
+          console.error(`[transcode] upscaling failed for item ${sess.itemId}; retrying without it.`);
+          sess.upscaleFallback = true;
+          sess.request = { ...sess.request!, upscaleTo: null };
+          sess.child = null;
+          try {
+            fs.rmSync(sess.dir!, { recursive: true, force: true });
+          } catch {}
+          this.startHlsProcess(sess, cfg);
+          text = await this.waitForFirstHlsSegment(sess, Date.now() + HLS_FIRST_SEGMENT_MS);
+        }
         // Automatic runtime fallback: if a hardware encoder failed before producing the first segment,
         // retry seamlessly on CPU so the viewer never has to touch server conversion settings.
         if (
@@ -803,9 +890,17 @@ export class MediaService {
     const bandwidth = (sess.videoKbps + 192) * 1000;
     const attrs = [`BANDWIDTH=${bandwidth}`];
     if (sess.width && sess.height && sess.request) {
-      const h = Math.min(sess.height, sess.request.maxHeight);
-      const w = Math.max(2, Math.round((sess.width * h) / sess.height / 2) * 2);
-      const outH = Math.max(2, Math.floor(h / 2) * 2);
+      let w: number;
+      let outH: number;
+      if (sess.request.upscaleTo) {
+        const scale = Math.min(sess.request.upscaleTo.width / sess.width, sess.request.upscaleTo.height / sess.height);
+        w = Math.max(2, Math.floor((sess.width * scale) / 2) * 2);
+        outH = Math.max(2, Math.floor((sess.height * scale) / 2) * 2);
+      } else {
+        const h = Math.min(sess.height, sess.request.maxHeight);
+        w = Math.max(2, Math.round((sess.width * h) / sess.height / 2) * 2);
+        outH = Math.max(2, Math.floor(h / 2) * 2);
+      }
       attrs.push(`RESOLUTION=${w}x${outH}`);
     }
     if (codecs.length) attrs.push(`CODECS="${codecs.join(',')}"`);
@@ -1039,6 +1134,7 @@ export class MediaService {
       transport: sess.transport,
       hwAccel: sess.hwAccelUsed,
       hwFallback: sess.hwFallback,
+      upscaleFallback: sess.upscaleFallback,
       segmentsReady,
       prunedThrough: sess.prunedThrough,
       throttled: sess.pausedByThrottle,

@@ -56,6 +56,7 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
     catalog, auth, pairing, store, ff, scanner, media, host, translator,
     onConfigChange: () => {
       ff.refreshPaths();
+      void media.refreshUpscale();
       scheduleScans();
       catalog.englishTitles = store.config.translateTitles;
       translator.schedule();

@@ -41,3 +41,12 @@ test('new installs convert with NVIDIA graphics first, and list it first', () =>
   assert.equal(new ConfigStore(scratch()).config.hwAccel, 'nvenc');
   assert.equal(HW_ACCELS[0], 'nvenc');
 });
+
+test('upscaling starts off and only accepts booleans', () => {
+  const store = new ConfigStore(scratch());
+  assert.equal(store.config.upscale, false);
+  store.update({ upscale: 'yes' as any });
+  assert.equal(store.config.upscale, false);
+  store.update({ upscale: true });
+  assert.equal(store.config.upscale, true);
+});
