@@ -81,9 +81,11 @@ export class FFmpeg {
     this.ffmpeg = resolveBinary(this.cfg().ffmpegPath, 'ffmpeg');
     this.ffprobe = resolveBinary(this.cfg().ffprobePath, 'ffprobe');
     this.encoderChecks.clear();
+    this.upscaleCheck = null;
   }
 
   private encoderChecks = new Map<string, Promise<boolean>>();
+  private upscaleCheck: Promise<{ ok: boolean; reason: string | null }> | null = null;
 
   /**
    * Whether this ffmpeg can encode H.264 with a graphics encoder on this computer: built with it, and the
@@ -111,6 +113,40 @@ export class FFmpeg {
   async usableHwAccel(): Promise<HwAccel> {
     const { hwAccel } = this.cfg();
     return (await this.encoderWorks(hwAccel)) ? hwAccel : 'none';
+  }
+
+  /**
+   * Whether this ffmpeg can upscale with libplacebo on a Vulkan GPU. Checked once per ffmpeg path:
+   * first confirm the filter is compiled in, then run a one-frame probe through the real upscale filter.
+   */
+  upscaleWorks(): Promise<{ ok: boolean; reason: string | null }> {
+    if (!this.upscaleCheck) {
+      this.upscaleCheck = (async () => {
+        try {
+          const filters = await run(this.ffmpeg, ['-hide_banner', '-filters'], { timeoutMs: 10000 });
+          if (filters.code !== 0 || !/\blibplacebo\b/.test(filters.stdout.toString())) {
+            return { ok: false, reason: 'ffmpeg lacks libplacebo' };
+          }
+          const chain = upscaleFilter({ width: 512, height: 288 });
+          const probe = await run(
+            this.ffmpeg,
+            [
+              '-hide_banner', '-loglevel', 'error', '-nostdin',
+              '-init_hw_device', 'vulkan',
+              '-f', 'lavfi', '-i', 'color=c=black:s=256x144:r=24',
+              '-frames:v', '1',
+              '-filter_complex', `[0:v]${chain}[v]`,
+              '-map', '[v]', '-f', 'null', '-',
+            ],
+            { timeoutMs: 15000 },
+          );
+          return probe.code === 0 ? { ok: true, reason: null } : { ok: false, reason: 'no Vulkan GPU' };
+        } catch {
+          return { ok: false, reason: 'ffmpeg lacks libplacebo' };
+        }
+      })();
+    }
+    return this.upscaleCheck;
   }
 
   async version(): Promise<{ ffmpeg: string | null; ffprobe: string | null }> {
@@ -221,6 +257,16 @@ export class FFmpeg {
 export const TEXT_SUB_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text', 'microdvd', 'subviewer']);
 export const BITMAP_SUB_CODECS = new Set(['hdmv_pgs_subtitle', 'dvd_subtitle', 'dvb_subtitle', 'xsub', 'pgssub']);
 
+export interface UpscaleBox {
+  width: number;
+  height: number;
+}
+
+/** libplacebo GPU upscaler: fits inside `box` preserving aspect ratio with even dimensions, outputting yuv420p. */
+export function upscaleFilter(box: UpscaleBox): string {
+  return `libplacebo=w=${box.width}:h=${box.height}:force_original_aspect_ratio=decrease:force_divisible_by=2:upscaler=ewa_lanczossharp:format=yuv420p`;
+}
+
 export interface TranscodeRequest {
   input: string;
   /** hls writes a playlist and fMP4 segments into hlsDir; the others stream to stdout. */
@@ -241,6 +287,8 @@ export interface TranscodeRequest {
   hevcTag: boolean;
   /** Apply aac_adtstoasc when copying AAC into MP4/fMP4 (fixes ADTS AAC from MPEG-TS, etc.). */
   aacAdtsToAsc?: boolean;
+  /** When set, upscale the video on the GPU with libplacebo to fit inside this box. */
+  upscaleTo?: UpscaleBox | null;
 }
 
 export const HLS_SEGMENT_SECONDS = 4;
@@ -275,7 +323,9 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
   const args = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
   const encodeVideo = !req.copyVideo;
   const hw = encodeVideo && req.format !== 'webm' ? cfg.hwAccel : 'none';
+  const upscale = encodeVideo && !!req.upscaleTo;
 
+  if (upscale) args.push('-init_hw_device', 'vulkan');
   if (hw === 'vaapi') args.push('-vaapi_device', cfg.vaapiDevice);
   if (req.start > 0) args.push('-ss', req.start.toFixed(3));
   args.push('-i', req.input);
@@ -285,7 +335,8 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
   const vIn = req.videoStream != null ? `0:${req.videoStream}` : '0:V:0';
   if (encodeVideo) {
     let chain = req.burnSubtitle !== null ? `[${vIn}][0:${req.burnSubtitle}]overlay` : `[${vIn}]`;
-    chain += (req.burnSubtitle !== null ? ',' : '') + scale + ',format=yuv420p';
+    const resize = req.upscaleTo ? upscaleFilter(req.upscaleTo) : scale;
+    chain += (req.burnSubtitle !== null ? ',' : '') + resize + ',format=yuv420p';
     if (hw === 'vaapi') chain += ',format=nv12,hwupload';
     args.push('-filter_complex', chain + '[v]', '-map', '[v]');
   } else {

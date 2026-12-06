@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { Catalog } from '../src/catalog.ts';
 import { ConfigStore } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
-import { FFmpeg, buildTranscodeArgs, extractInitCodecs } from '../src/ffmpeg.ts';
+import { FFmpeg, buildTranscodeArgs, extractInitCodecs, type TranscodeRequest } from '../src/ffmpeg.ts';
 import { formatHlsPlaylist, MediaService } from '../src/media.ts';
 import { Scanner } from '../src/scanner.ts';
 import { parseM3u8 } from '../web/hls.js';
@@ -20,6 +20,66 @@ const hasFfmpeg =
 function runFfmpeg(args: string[]) {
   execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', ...args], { stdio: 'pipe' });
 }
+
+test('buildTranscodeArgs builds libplacebo upscale filter chains', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-upscale-args-'));
+  const store = new ConfigStore(path.join(root, 'data'));
+  store.update({ hwAccel: 'none' });
+  const baseReq: TranscodeRequest = {
+    input: '/fake/movie.mkv',
+    format: 'hls',
+    hlsDir: path.join(root, 'hls'),
+    start: 0,
+    videoStream: 0,
+    audioStream: 1,
+    burnSubtitle: null,
+    copyVideo: false,
+    copyAudio: true,
+    maxHeight: 1080,
+    videoKbps: 8000,
+    hevcTag: false,
+  };
+  const filterOf = (args: string[]) => {
+    const idx = args.indexOf('-filter_complex');
+    assert.ok(idx >= 0, 'expected -filter_complex');
+    return args[idx + 1];
+  };
+
+  try {
+    await t.test('upscale args use libplacebo inside the box and init Vulkan before the input', () => {
+      const args = buildTranscodeArgs({ ...baseReq, upscaleTo: { width: 1920, height: 1080 } }, store.config);
+      assert.ok(args.indexOf('-init_hw_device') >= 0, 'expected -init_hw_device');
+      assert.ok(args.indexOf('-init_hw_device') < args.indexOf('-i'), '-init_hw_device must precede -i');
+      const filter = filterOf(args);
+      assert.match(filter, /libplacebo=/);
+      assert.match(filter, /w=1920:h=1080/);
+      assert.match(filter, /force_original_aspect_ratio=decrease/);
+      assert.match(filter, /upscaler=ewa_lanczossharp/);
+      assert.doesNotMatch(filter, /scale=-2/);
+    });
+
+    await t.test('no upscale keeps the downscale-only scale step', () => {
+      const args = buildTranscodeArgs({ ...baseReq, upscaleTo: null }, store.config);
+      assert.equal(args.indexOf('-init_hw_device'), -1);
+      const filter = filterOf(args);
+      assert.doesNotMatch(filter, /libplacebo/);
+      assert.match(filter, /scale=-2:/);
+    });
+
+    await t.test('burn-in overlays before upscaling', () => {
+      const args = buildTranscodeArgs({ ...baseReq, burnSubtitle: 3, upscaleTo: { width: 1920, height: 1080 } }, store.config);
+      assert.match(filterOf(args), /overlay.*libplacebo/);
+    });
+
+    await t.test('vaapi uploads after the upscale', () => {
+      const vaapiCfg = { ...store.config, hwAccel: 'vaapi' as const };
+      const args = buildTranscodeArgs({ ...baseReq, upscaleTo: { width: 1920, height: 1080 } }, vaapiCfg);
+      assert.match(filterOf(args), /libplacebo.*hwupload/);
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('ffmpeg transcoding and thumbnails handle mobile and container edge cases', { skip: !hasFfmpeg }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-ffmpeg-test-'));
@@ -335,6 +395,47 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
         () => media.createPlaySession(offlineItem, { transport: 'hls-mse', format: 'hls', vc: ['h264'], ac: ['aac'], containers: ['mp4'] }, null),
         (err: any) => err.status === 503 && /not connected/i.test(err.message),
       );
+    });
+
+    const upscaleProbe = await ff.upscaleWorks();
+    await t.test('libplacebo upscales a 320x240 source to fit 1920x1080', { skip: !upscaleProbe.ok }, async () => {
+      const item = itemByPath(tsFile);
+      const hlsDir = path.join(root, 'hls-upscale');
+      fs.mkdirSync(hlsDir, { recursive: true });
+      const args = buildTranscodeArgs(
+        {
+          input: item.path,
+          format: 'hls',
+          hlsDir,
+          start: 0,
+          videoStream: 0,
+          audioStream: 1,
+          burnSubtitle: null,
+          copyVideo: false,
+          copyAudio: true,
+          maxHeight: 1080,
+          videoKbps: 8000,
+          hevcTag: false,
+          aacAdtsToAsc: true,
+          upscaleTo: { width: 1920, height: 1080 },
+        },
+        { ...store.config, hwAccel: await ff.usableHwAccel() },
+      );
+      runFfmpeg(args);
+      const playlist = fs.readFileSync(path.join(hlsDir, 'index.m3u8'), 'utf8');
+      assert.match(playlist, /#EXTINF:/);
+      const seg = path.join(hlsDir, 'seg00000.m4s');
+      assert.ok(fs.existsSync(seg), 'expected first HLS segment');
+      const init = fs.readFileSync(path.join(hlsDir, 'init.mp4'));
+      const segBuf = fs.readFileSync(seg);
+      const combined = path.join(hlsDir, 'probe.mp4');
+      fs.writeFileSync(combined, Buffer.concat([init, segBuf]));
+      const dims = execFileSync(
+        'ffprobe',
+        ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', combined],
+        { encoding: 'utf8' },
+      ).trim();
+      assert.equal(dims, '1440,1080');
     });
   } finally {
     await media.stopAll();
