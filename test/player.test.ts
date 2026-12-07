@@ -600,6 +600,15 @@ test('mini player toggles cleanly on desktop, ignores browsing keys, and is disa
     document.dispatchEvent(spaceEvent);
     if (spaceEvent.defaultPrevented || pauses !== pausesBefore) throw new Error('Mini player must not hijack Space');
 
+    const pairing = document.createElement('dialog');
+    pairing.className = 'pair';
+    document.body.append(pairing);
+    pairing.showModal();
+    pairing.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', bubbles: true, cancelable: true }));
+    if (expanded !== 0 || !view.isMini()) throw new Error('Pairing must block mini player shortcuts');
+    pairing.close();
+    pairing.remove();
+
     // Pressing 'i' expands back to full mode.
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', cancelable: true }));
     if (expanded !== 1 || view.isMini()) throw new Error('Expected i key to expand mini player');

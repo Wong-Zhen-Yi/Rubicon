@@ -398,6 +398,8 @@ dialog.confirm { width: min(440px, calc(100vw - 32px)); }
 
 /* ---------- Pairing ---------- */
 dialog.pair { width: min(620px, calc(100vw - 32px)); }
+dialog.pair::backdrop,
+dialog.pair-focus::backdrop { background: var(--booth); backdrop-filter: none; }
 .pair-layout { display: grid; gap: 20px; }
 .pair-body { display: grid; grid-template-columns: minmax(180px, 240px) 1fr; gap: 22px; align-items: start; }
 .pair-qr { display: grid; gap: 12px; }
@@ -418,7 +420,6 @@ dialog.pair-focus[open] {
   border: 0; border-radius: 0; box-shadow: none; background: var(--booth);
   display: grid; place-content: center; justify-items: center; gap: clamp(16px, 4vh, 40px); text-align: center;
 }
-dialog.pair-focus::backdrop { background: var(--booth); backdrop-filter: none; }
 dialog.pair-focus h1 { color: var(--dim); font-size: clamp(20px, 3vw, 32px); }
 .pair-focus-code {
   /* Nine monospace characters ("ABCD-EFGH") take about 6.5em, so 13vw keeps the code on one line at any width. */

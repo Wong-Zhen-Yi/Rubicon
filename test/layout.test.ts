@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { once } from 'node:events';
+import { qrSvg } from '../src/qr.ts';
 
 const chrome = [process.env.RUBICON_TEST_CHROME, 'google-chrome', 'chromium']
   .find((bin) => bin && spawnSync(bin, ['--version'], { timeout: 3000 }).status === 0);
@@ -25,6 +26,14 @@ async function runInShellFixture(script: string, width: number, height: number) 
       res.end();
     } else if (req.url === '/styles.css') {
       res.writeHead(200, { 'Content-Type': 'text/css' }).end(await readFile(new URL('../web/styles.css', import.meta.url)));
+    } else if (req.url === '/pair.js' || req.url === '/lib.js') {
+      res.writeHead(200, { 'Content-Type': 'text/javascript' }).end(await readFile(new URL('../web' + req.url, import.meta.url)));
+    } else if (req.url === '/api/pair') {
+      const url = 'http://192.0.2.1/#/pair/ABCDEFGH';
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        code: 'ABCD-EFGH', permanent: true, expiresIn: null, pairedAt: null, device: null,
+        links: [{ label: 'Test network', url, svg: qrSvg(url) }],
+      }));
     } else if (req.url === '/fixture') {
       res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html>
         <link rel="stylesheet" href="/styles.css">
@@ -87,4 +96,26 @@ test('the phone nav bar keeps its height on pages shorter than the screen', { sk
     const long = rail.getBoundingClientRect().height;
     if (short !== long) throw new Error('Nav bar is ' + short + 'px on a short page but ' + long + 'px on a long one');
   `, 390, 700);
+});
+
+test('QR pairing covers the page from the moment it opens until it closes', { skip: !chrome }, async () => {
+  await runInShellFixture(`
+    const { openPairDialog } = await import('/pair.js');
+    const backgroundLink = document.querySelector('.rail a');
+    backgroundLink.focus();
+    openPairDialog();
+    const dialog = document.querySelector('dialog.pair');
+    const pixel = document.createElement('canvas').getContext('2d');
+    pixel.fillStyle = getComputedStyle(dialog, '::backdrop').backgroundColor;
+    pixel.fillRect(0, 0, 1, 1);
+    if (pixel.getImageData(0, 0, 1, 1).data[3] !== 255) throw new Error('Pairing backdrop must be opaque');
+
+    backgroundLink.focus();
+    if (!dialog.contains(document.activeElement)) throw new Error('Only pairing controls should receive focus');
+    for (let i = 0; i < 120 && !dialog.querySelector('.qr-frame svg'); i++) await frame();
+    if (!dialog.querySelector('.qr-frame svg')?.getClientRects().length) throw new Error('The pairing QR code must be visible');
+
+    [...dialog.querySelectorAll('button')].find((button) => button.textContent === 'Done').click();
+    if (dialog.open || document.activeElement !== backgroundLink) throw new Error('Closing pairing should return focus to the page');
+  `, 800, 700);
 });

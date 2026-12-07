@@ -1173,6 +1173,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   window.addEventListener('pagehide', onPageHide);
 
   const onKey = (e) => {
+    if (document.querySelector('dialog.pair:modal')) return;
     const editable = (e.target instanceof HTMLInputElement && e.target.type !== 'range')
       || e.target instanceof HTMLTextAreaElement
       || e.target instanceof HTMLSelectElement
