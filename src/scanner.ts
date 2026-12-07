@@ -83,6 +83,7 @@ export class Scanner {
     const roots = lib.paths;
     const found: FoundFile[] = [];
     const reachableRoots: string[] = [];
+    const unreadableDirs: string[] = [];
     for (const root of roots) {
       try {
         if (!fs.statSync(root).isDirectory()) throw new Error('not a folder');
@@ -92,7 +93,7 @@ export class Scanner {
         continue;
       }
       reachableRoots.push(root);
-      await walk(root, root, found, this.status.errors);
+      await walk(root, root, found, this.status.errors, unreadableDirs);
     }
     this.status.found += found.length;
 
@@ -126,6 +127,7 @@ export class Scanner {
     for (const [file, row] of existing) {
       if (seen.has(file)) continue;
       if (!reachableRoots.some((r) => isInside(r, file))) continue;
+      if (unreadableDirs.some((dir) => isInside(dir, file))) continue;
       removeIds.push(row.id);
     }
     this.catalog.finalizeLibraryScan(lib.id, removeIds);
@@ -196,12 +198,13 @@ function blankStatus(): ScanStatus {
   return { running: false, libraryId: null, libraryName: null, found: 0, processed: 0, added: 0, removed: 0, errors: [], startedAt: null, finishedAt: null };
 }
 
-async function walk(root: string, dir: string, out: FoundFile[], errors: string[]) {
+async function walk(root: string, dir: string, out: FoundFile[], errors: string[], unreadableDirs: string[]) {
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(dir, { withFileTypes: true });
   } catch (err) {
     errors.push(`${dir}: ${(err as Error).message}`);
+    unreadableDirs.push(dir);
     return;
   }
   const names = entries.map((e) => e.name);
@@ -210,7 +213,7 @@ async function walk(root: string, dir: string, out: FoundFile[], errors: string[
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
       if (SKIP_DIRS.has(e.name.toLowerCase())) continue;
-      await walk(root, full, out, errors);
+      await walk(root, full, out, errors, unreadableDirs);
     } else if (e.isFile() || e.isSymbolicLink()) {
       if (!VIDEO_EXTENSIONS.has(path.extname(e.name).toLowerCase())) continue;
       if (/(^|[-._\s])sample$/i.test(stripExt(e.name))) continue;
@@ -283,7 +286,7 @@ function findSubtitles(f: FoundFile) {
   for (const name of f.siblings) {
     const ext = path.extname(name).toLowerCase();
     if (!SUBTITLE_EXTENSIONS.has(ext) || ext === '.sub') continue;
-    if (!name.startsWith(base)) continue;
+    if (!name.startsWith(base) || !/^[._\s-]/.test(name.slice(base.length))) continue;
     const { lang, forced } = subtitleLanguage(base, name);
     subs.push({ path: path.join(path.dirname(f.file), name), lang, forced, format: ext.slice(1) });
   }

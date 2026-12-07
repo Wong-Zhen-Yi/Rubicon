@@ -77,7 +77,7 @@ export function parseMovieName(name: string): MovieInfo {
 export function parseEpisodeName(name: string): EpisodeInfo {
   const base = despace(stripExt(name).replace(/\[[^\]]*\]/g, ' '));
   const patterns: RegExp[] = [
-    /\bS(\d{1,3})\s?E(\d{1,4})(?:\s?-?\s?E?\d{1,4})*\b/i, // S01E02, S01E02E03, S01 E02
+    /\bS(\d{1,3})\s?E(\d{1,4})(?:\s?-?\s?E\d{1,4}|-\d{1,4})*\b/i, // S01E02, S01E02E03, S01E02-03
     /\b(\d{1,2})x(\d{1,3})\b/i, // 1x02
     /\bSeason\s?(\d{1,3})\s?Episode\s?(\d{1,4})\b/i,
   ];

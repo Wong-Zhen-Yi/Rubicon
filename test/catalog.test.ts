@@ -145,6 +145,33 @@ test('a rescan keeps items on an unplugged drive and drops files deleted from re
   assert.ok(catalog.getLibrary(lib.id)!.lastScanAt);
 });
 
+test('a rescan keeps items in an unreadable folder and removes missing items elsewhere', async (t) => {
+  const { dir, catalog, scan } = setup('unreadable');
+  const root = path.join(dir, 'Movies');
+  const folder = path.join(root, 'Offline Folder');
+  const offline = touch(folder, 'Test Movie.mkv');
+  const gone = touch(root, 'Other Movie.mkv');
+  const lib = catalog.createLibrary('Movies', 'movies', [root]);
+  await scan(lib.id);
+  const original = catalog.listLibraryFiles(lib.id).get(offline);
+  assert.ok(original);
+
+  const readdir = fs.promises.readdir;
+  const mock = t.mock.method(fs.promises, 'readdir', async (directory: string, options: { withFileTypes: true }) => {
+    if (directory === folder) throw new Error('Cannot read folder');
+    return readdir(directory, options);
+  });
+  fs.rmSync(gone);
+  const status = await scan(lib.id);
+  assert.equal(status.errors.length, 1);
+  assert.equal(status.removed, 1);
+  assert.deepEqual([...catalog.listLibraryFiles(lib.id)], [[offline, original]]);
+
+  mock.mock.restore();
+  fs.rmSync(offline);
+  assert.equal((await scan(lib.id)).removed, 1);
+});
+
 test('series with no episodes left are removed, and sidecar subtitles refresh without a re-probe', async () => {
   const { dir, user, catalog, scan } = setup('sidecars');
   const root = path.join(dir, 'Shows');
@@ -156,6 +183,7 @@ test('series with no episodes left are removed, and sidecar subtitles refresh wi
 
   fs.rmSync(path.dirname(other), { recursive: true });
   touch(root, 'Test Show', 'Test Show S01E01.en.srt');
+  touch(root, 'Test Show', 'Test Show S01E010.fr.srt');
   await scan(lib.id);
   assert.equal(catalog.listLibraries()[0].count, 1);
   const id = catalog.search(user, 'Test Show').series[0].id;

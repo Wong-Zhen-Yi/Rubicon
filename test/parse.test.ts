@@ -33,6 +33,10 @@ test('episode names', () => {
   const multi = parseEpisodeName('Show.S01E01E02.mkv');
   assert.equal(multi.episode, 1);
   assert.equal(multi.episodeTitle, null);
+  assert.equal(parseEpisodeName('Test Show S01E01-E02.mkv').episodeTitle, null);
+  assert.equal(parseEpisodeName('Test Show S01E01-02.mkv').episodeTitle, null);
+  assert.equal(parseEpisodeName('Test Show.S01E01.1984.mkv').episodeTitle, '1984');
+  assert.equal(parseEpisodeName('Test Show S01E01 - 12 Angry Robots.mkv').episodeTitle, '12 Angry Robots');
   const lead = parseEpisodeName('05 - The Return.mp4');
   assert.equal(lead.episode, 5);
   assert.equal(lead.episodeTitle, 'The Return');
