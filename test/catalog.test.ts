@@ -10,7 +10,11 @@ import type { FFmpeg, ProbeResult } from '../src/ffmpeg.ts';
 import { Scanner } from '../src/scanner.ts';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-catalog-'));
-after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+const databases: ReturnType<typeof openDb>[] = [];
+after(() => {
+  for (const db of databases) db.close();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
 
 const PROBE: ProbeResult = {
   format: { duration: '100', bit_rate: '1000', format_name: 'matroska' },
@@ -32,6 +36,7 @@ function setup(name: string) {
   const dir = path.join(tmp, name);
   fs.mkdirSync(dir, { recursive: true });
   const db = openDb(path.join(dir, 'library.db'));
+  databases.push(db);
   const user = Number(db.prepare("INSERT INTO users (username, password_hash, created_at) VALUES ('household', '!', 0)").run().lastInsertRowid);
   const catalog = new Catalog(db);
   const scanner = new Scanner(catalog, fakeFfmpeg);

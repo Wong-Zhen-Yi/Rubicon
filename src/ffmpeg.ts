@@ -375,13 +375,14 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
     '-max_muxing_queue_size', '4096',
   );
   if (req.format === 'hls') {
-    const dir = req.hlsDir!;
+    // FFmpeg resolves HLS playlist directories using forward slashes on Windows.
+    const dir = process.platform === 'win32' ? req.hlsDir!.replaceAll('\\', '/') : req.hlsDir!;
     args.push(
       '-f', 'hls', '-hls_time', String(HLS_SEGMENT_SECONDS), '-hls_list_size', '0', '-hls_playlist_type', 'event',
       '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4',
       // temp_file: the playlist only ever lists finished segments.
       '-hls_flags', encodeVideo ? 'temp_file+independent_segments' : 'temp_file',
-      '-hls_segment_filename', path.join(dir, 'seg%05d.m4s'), path.join(dir, 'index.m3u8'),
+      '-hls_segment_filename', `${dir}/seg%05d.m4s`, `${dir}/index.m3u8`,
     );
     return args;
   }
