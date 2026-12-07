@@ -51,9 +51,9 @@ On the computer running the server there's nothing to set up: open the page and 
 
 ## Automatic updates
 
-Rubicon starts with the installed version. It checks GitHub in the background after startup and every minute while running. When a new commit reaches the official `master` branch, Rubicon waits for playback sessions, library scans, and current requests to finish. It then fast-forwards the checkout and restarts the server at the same address. Reload an open browser tab or Electron window to pick up the new web interface.
+Rubicon starts with the installed version. It checks GitHub in the background after startup and every minute while running. When a new commit reaches the official `Main` branch, Rubicon waits for playback sessions, library scans, and current requests to finish. It then fast-forwards the checkout and restarts the server at the same address. Reload an open browser tab or Electron window to pick up the new web interface.
 
-The updater currently follows the official `master` branch. GitHub's default branch is `Main`, which contains newer work, so a normal clone of `Main` does not receive automatic updates. To use the updater, check out `master` and track `origin/master`; that branch may not include the latest features on `Main`. The checkout must have no changes to tracked files. Rubicon preserves local commits and edits. It keeps serving the installed version if GitHub is unreachable. If Rubicon runs as a service, its service user needs write access to the checkout.
+Install with `git clone https://github.com/Wong-Zhen-Yi/Rubicon.git` to get automatic updates. The checkout must be on `Main`, track the official `origin/Main`, and have no changes to tracked files. Existing `master` checkouts are not switched automatically; preserve any local changes or commits before switching to `Main`. Rubicon preserves local commits and edits. It keeps serving the installed version if GitHub is unreachable. If Rubicon runs as a service, its service user needs write access to the checkout.
 
 Pass `--no-update` at launch or set `RUBICON_AUTO_UPDATE=0` in the server's environment to turn automatic updates off. `npm run dev` also skips them. Set `RUBICON_UPDATE_INTERVAL_SECONDS` to a whole number from 1 to 86400 to change how often Rubicon checks GitHub.
 

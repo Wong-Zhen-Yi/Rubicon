@@ -32,7 +32,7 @@ function checkout(t: TestContext) {
   const upstream = path.join(tmp, 'upstream');
   const local = path.join(tmp, 'local');
   fs.mkdirSync(upstream);
-  git(upstream, 'init', '-q', '--initial-branch=master');
+  git(upstream, 'init', '-q', '--initial-branch=Main');
   fs.writeFileSync(path.join(upstream, '.gitignore'), 'local.txt\n');
   git(upstream, 'add', '-f', '.gitignore');
   const original = commitFile(upstream, 'app.txt', 'original');
@@ -113,7 +113,7 @@ test('a running server fetches a published commit and waits for playback before 
 
   let fetched = false;
   for (let attempt = 0; attempt < 150 && !fetched; attempt++) {
-    fetched = git(local, 'rev-parse', 'origin/master') === latest;
+    fetched = git(local, 'rev-parse', 'origin/Main') === latest;
     if (!fetched) await delay(100);
   }
   assert.ok(fetched, 'the running server did not check for a published commit');
@@ -270,9 +270,17 @@ test('skips other branches and remotes', async (t) => {
   const { upstream, local, original } = checkout(t);
   git(local, 'switch', '-qc', 'work');
   assert.equal(await updateCheckout(local), 'skipped');
-  git(local, 'switch', '-q', 'master');
+  git(local, 'switch', '-q', 'Main');
   git(local, 'remote', 'set-url', 'origin', upstream);
   assert.equal(await updateCheckout(local), 'skipped');
+  assert.equal(git(local, 'rev-parse', 'HEAD'), original);
+});
+
+test('does not switch an existing master checkout to Main', async (t) => {
+  const { local, original } = checkout(t);
+  git(local, 'switch', '-qc', 'master');
+  assert.equal(await updateCheckout(local), 'skipped');
+  assert.equal(git(local, 'branch', '--show-current'), 'master');
   assert.equal(git(local, 'rev-parse', 'HEAD'), original);
 });
 

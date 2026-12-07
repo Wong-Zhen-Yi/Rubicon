@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 const OFFICIAL_ORIGIN = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)Wong-Zhen-Yi\/Rubicon(?:\.git)?$/i;
-const UPSTREAM = 'refs/remotes/origin/master';
+const UPSTREAM = 'refs/remotes/origin/Main';
 const GIT_TIMEOUT_MS = 8_000;
 const UPDATE_INTERVAL_MS = 60_000;
 const IDLE_CHECK_MS = 5_000;
@@ -32,13 +32,13 @@ async function officialCheckout(git: Git) {
 
 async function canUpdate(git: Git) {
   return await officialCheckout(git) &&
-    await git(['symbolic-ref', '--quiet', 'HEAD']) === 'refs/heads/master' &&
+    await git(['symbolic-ref', '--quiet', 'HEAD']) === 'refs/heads/Main' &&
     await git(['rev-parse', '--symbolic-full-name', '@{upstream}']) === UPSTREAM &&
     await git(['status', '--porcelain=v1', '--untracked-files=no']) === '';
 }
 
 const fetchUpdates = (git: Git) =>
-  git(['fetch', '--no-tags', '--no-recurse-submodules', 'origin', `+refs/heads/master:${UPSTREAM}`]);
+  git(['fetch', '--no-tags', '--no-recurse-submodules', 'origin', `+refs/heads/Main:${UPSTREAM}`]);
 
 const fastForward = (git: Git, commit: string) =>
   git(['-c', 'submodule.recurse=false', 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', commit], 0);
