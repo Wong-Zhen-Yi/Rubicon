@@ -407,7 +407,25 @@ dialog.pair { width: min(620px, calc(100vw - 32px)); }
 .pair-side :where(.muted) { margin: 0; overflow-wrap: anywhere; }
 .pair-invitation { display: grid; gap: 6px; }
 .pair-invitation .btn { justify-self: start; }
-.pair-code { font: 600 30px/1.1 ui-monospace, "Cascadia Mono", Consolas, monospace; letter-spacing: .12em; color: var(--lamp); }
+.pair-code {
+  justify-self: start; padding: 4px 8px; margin-left: -8px; border: 0; border-radius: 8px; background: none; cursor: zoom-in;
+  font: 600 30px/1.1 ui-monospace, "Cascadia Mono", Consolas, monospace; letter-spacing: .12em; color: var(--lamp);
+}
+.pair-code:hover { background: var(--seat); }
+/* The code alone on an opaque screen: nothing behind it may show through, even if the room is left unattended. */
+dialog.pair-focus[open] {
+  width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: var(--gutter);
+  border: 0; border-radius: 0; box-shadow: none; background: var(--booth);
+  display: grid; place-content: center; justify-items: center; gap: clamp(16px, 4vh, 40px); text-align: center;
+}
+dialog.pair-focus::backdrop { background: var(--booth); backdrop-filter: none; }
+dialog.pair-focus h1 { color: var(--dim); font-size: clamp(20px, 3vw, 32px); }
+.pair-focus-code {
+  /* Nine monospace characters ("ABCD-EFGH") take about 6.5em, so 13vw keeps the code on one line at any width. */
+  margin: 0; color: var(--lamp); white-space: nowrap;
+  font: 600 min(13vw, 30vh, 220px)/1 ui-monospace, "Cascadia Mono", Consolas, monospace; letter-spacing: .12em;
+}
+dialog.pair-focus .pair-status { justify-content: center; font-size: 18px; }
 .pair-status { margin: 0; font-size: 14px; color: var(--dim); display: flex; gap: 8px; align-items: center; }
 .pair-status.ok { color: var(--ok); font-weight: 600; }
 .pair-status.bad { color: var(--alarm); }

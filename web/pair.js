@@ -20,7 +20,9 @@ export function openPairDialog(onClose) {
   const invitation = h('input', { type: 'text', readOnly: true, spellcheck: 'false' });
   const copyBtn = h('button.btn', { type: 'button', onclick: copyLink }, 'Copy pairing link');
   const copyStatus = h('p.muted.small', { role: 'status' });
-  const code = h('div.pair-code', { 'aria-label': 'Pairing code' });
+  const codeHint = uid('pair-code-hint');
+  const code = h('button.pair-code', { type: 'button', 'aria-describedby': codeHint, onclick: openFocus });
+  const codeHintEl = h('p.muted.small', { id: codeHint }, 'Click the code to show only the code, full screen.');
   const manual = h('p.muted.small');
   const alternate = h('p.muted.small', 'If the address won’t open, choose another connection and use the updated link or QR code.');
   const help = h('details.pair-help',
@@ -29,6 +31,17 @@ export function openPairDialog(onClose) {
     alternate,
   );
   const status = h('p.pair-status', { role: 'status' });
+  // The code on its own, filling the screen: whoever reads it off may walk away and leave this screen unattended,
+  // so nothing else (the pairing link, the QR code, the library behind) stays visible. Esc or Close goes back.
+  const focusTitle = uid('pair-focus');
+  const focusCode = h('p.pair-focus-code');
+  const focusStatus = h('p.pair-status', { role: 'status' });
+  const focus = h('dialog.pair-focus', { 'aria-labelledby': focusTitle },
+    h('h1', { id: focusTitle }, 'Pairing code'),
+    focusCode,
+    focusStatus,
+    h('button.btn', { type: 'button', autofocus: true, onclick: () => focus.close() }, 'Close'),
+  );
   const permanentNote = h('p.muted.small', 'This pairing link does not expire. Choosing New code replaces it and stops the old link from working.');
   const body = h('div.pair-body', { hidden: true });
   const loading = h('p.pair-status', { role: 'status', hidden: true }, 'Getting a pairing code…');
@@ -81,8 +94,7 @@ export function openPairDialog(onClose) {
       if (s.status === 'paired' && s.pairedAt && s.pairedAt !== entry.pairedAt) {
         entry.pairedAt = s.pairedAt;
         entry.device = s.device;
-        status.className = 'pair-status ok';
-        fill(status, icon('check'), `Paired ${s.device}. You can keep using this link.`);
+        setStatus('ok', icon('check'), `Paired ${s.device}. You can keep using this link.`);
       }
     } catch {}
     if (!closed && current === entry) pollTimer = setTimeout(poll, 2000);
@@ -91,6 +103,50 @@ export function openPairDialog(onClose) {
   const stop = () => {
     clearTimeout(pollTimer);
   };
+
+  const setStatus = (kind, ...content) => {
+    for (const el of [status, focusStatus]) {
+      el.className = kind ? `pair-status ${kind}` : 'pair-status';
+      fill(el, ...content);
+    }
+  };
+
+  let ownFullscreen = false;
+  let opening = false;
+
+  function openFocus() {
+    if (!current || focus.open || opening) return;
+    focusCode.textContent = current.code;
+    const show = () => {
+      opening = false;
+      if (!closed && !focus.open) focus.showModal();
+    };
+    // Fullscreen also hides the browser and the rest of the desktop. A dialog can't be made fullscreen itself, so
+    // the page is. The page then joins the top layer above anything already there, so the dialog opens only after
+    // fullscreen has started, to land on top. Where fullscreen isn't allowed, the dialog still fills the window.
+    const page = document.documentElement;
+    if (document.fullscreenElement || !page.requestFullscreen) return show();
+    opening = true;
+    page.requestFullscreen({ navigationUI: 'hide' }).then(() => {
+      ownFullscreen = true;
+      document.addEventListener('fullscreenchange', leftFullscreen);
+      if (closed) exitOwnFullscreen();
+      show();
+    }, show);
+  }
+
+  // Leaving fullscreen (Esc in most browsers) leaves the code view too, so one Esc is enough.
+  function leftFullscreen() {
+    if (!document.fullscreenElement && focus.open) focus.close();
+  }
+
+  function exitOwnFullscreen() {
+    document.removeEventListener('fullscreenchange', leftFullscreen);
+    if (ownFullscreen && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    ownFullscreen = false;
+  }
+
+  focus.addEventListener('close', exitOwnFullscreen);
 
   const load = async ({ reset = false } = {}) => {
     stop();
@@ -108,16 +164,17 @@ export function openPairDialog(onClose) {
       fill(addressSelect, p.links.map((l, i) => h('option', { value: String(i), 'data-origin': origins[i] }, `${l.label} · ${origins[i]}`)));
       addressSelect.value = String(Math.max(0, origins.indexOf(keep)));
       addressField.hidden = alternate.hidden = p.links.length < 2;
-      code.textContent = p.code;
+      code.textContent = focusCode.textContent = p.code;
+      code.setAttribute('aria-label', `Pairing code ${p.code.replace(/[^A-Z0-9]/gi, '').split('').join(' ')}`);
       newCodeBtn.lastChild.textContent = 'New code';
       showLink();
       error.textContent = '';
       body.hidden = false;
-      status.className = 'pair-status';
-      status.textContent = reset ? 'Created a new permanent pairing link. Waiting for your device…' : 'Waiting for your device…';
+      setStatus('', reset ? 'Created a new permanent pairing link. Waiting for your device…' : 'Waiting for your device…');
       pollTimer = setTimeout(poll, 2000);
     } catch (err) {
       if (closed) return;
+      if (focus.open) focus.close();
       body.hidden = true;
       error.textContent = err.message;
       newCodeBtn.lastChild.textContent = 'Try again';
@@ -138,6 +195,7 @@ export function openPairDialog(onClose) {
       h('div.pair-invitation', h('label.field', 'Pairing link', invitation), copyBtn, copyStatus),
       manual,
       code,
+      codeHintEl,
       help,
       status,
       permanentNote,
@@ -149,9 +207,11 @@ export function openPairDialog(onClose) {
       h('div', loading, body, error),
       h('div.dialog-actions', newCodeBtn, doneBtn),
     ),
+    focus,
   );
   dialog.addEventListener('close', () => {
     closed = true;
+    if (focus.open) focus.close();
     stop();
     dialog.remove();
     onClose?.();
