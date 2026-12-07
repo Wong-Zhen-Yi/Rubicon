@@ -113,6 +113,13 @@ const HLS_CACHE_FULL = 'The temporary HLS cache is full. Try a lower quality or 
 /** Keep ffmpeg paced ahead of playback so 3+ hour videos never thrash I/O or fill the temporary cache. */
 const HLS_THROTTLE_HIGH_SEGMENTS = 45;
 const HLS_THROTTLE_LOW_SEGMENTS = 20;
+/**
+ * Segments listed past the furthest one the player has asked for. ffmpeg's lead beyond this stays unlisted,
+ * so the playlist grows by one segment each time the player takes one, even while ffmpeg is paused. A live
+ * playlist that stops growing for 1.5 target durations breaks RFC 8216 section 6.2.1, and Apple's player
+ * freezes on it. Must stay below HLS_THROTTLE_LOW_SEGMENTS so a paused ffmpeg always has unlisted segments left.
+ */
+const HLS_LIST_AHEAD_SEGMENTS = 15;
 /** Segments kept behind the current playhead before rolling eviction trims watched segments. */
 const HLS_KEEP_BEHIND_SEGMENTS = 15;
 /** Soft per-session cache cap before rolling eviction trims watched segments on long videos. */
@@ -878,6 +885,8 @@ export class MediaService {
     return formatHlsPlaylist(raw, {
       copyVideo: !!sess.request?.copyVideo,
       prunedThrough: sess.prunedThrough,
+      // Rubicon's own MSE player copes with a playlist that pauses, and seeks into every converted segment it lists.
+      listThrough: sess.transport === 'hls-mse' ? undefined : Math.max(-1, sess.lastRequestedSegment) + HLS_LIST_AHEAD_SEGMENTS,
     });
   }
 
@@ -1248,10 +1257,12 @@ function clamp(n: number, lo: number, hi: number) {
 /**
  * Normalize an ffmpeg HLS playlist for playback. When old watched segments have been pruned on a long
  * stream, strips them from the front, bumps EXT-X-MEDIA-SEQUENCE, and drops PLAYLIST-TYPE:EVENT so
- * the playlist stays valid RFC 8216 across multi-hour playback.
+ * the playlist stays valid RFC 8216 across multi-hour playback. Segments after listThrough are left out
+ * (and with them EXT-X-ENDLIST) until the player gets closer.
  */
-export function formatHlsPlaylist(raw: string, opts: { copyVideo: boolean; prunedThrough: number }): string {
+export function formatHlsPlaylist(raw: string, opts: { copyVideo: boolean; prunedThrough: number; listThrough?: number }): string {
   let text = raw.replace(/\r\n/g, '\n');
+  if (opts.listThrough !== undefined) text = listSegmentsThrough(text, opts.listThrough);
   if (!text.includes('#EXT-X-ENDLIST')) {
     const minTarget = opts.copyVideo ? 12 : HLS_SEGMENT_SECONDS + 2;
     text = text.replace(/#EXT-X-TARGETDURATION:(\d+)/, (_, n) => `#EXT-X-TARGETDURATION:${Math.max(Number(n), minTarget)}`);
@@ -1293,4 +1304,27 @@ export function formatHlsPlaylist(raw: string, opts: { copyVideo: boolean; prune
     text = text.replace(/^#EXTM3U\n/, '#EXTM3U\n#EXT-X-START:TIME-OFFSET=0\n');
   }
   return text;
+}
+
+/** Drop segments numbered after `last`, with their tags. A playlist cut short is no longer complete, so it loses EXT-X-ENDLIST. */
+function listSegmentsThrough(text: string, last: number): string {
+  const out: string[] = [];
+  let pending: string[] = [];
+  let cut = false;
+  for (const line of text.split('\n')) {
+    if (line.startsWith('#EXTINF:') || line.startsWith('#EXT-X-DISCONTINUITY') || line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+      pending.push(line);
+    } else if (pending.length && line && !line.startsWith('#')) {
+      const m = /^seg(\d{5})\.m4s$/.exec(line.trim());
+      if (cut || (m && Number(m[1]) > last)) cut = true;
+      else out.push(...pending, line);
+      pending = [];
+    } else if (line === '#EXT-X-ENDLIST' && cut) {
+      continue;
+    } else {
+      out.push(...pending, line);
+      pending = [];
+    }
+  }
+  return out.join('\n');
 }

@@ -291,6 +291,14 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
       assert.match(pruned, /seg00002\.m4s/);
       assert.match(pruned, /seg00003\.m4s/);
 
+      // Segments past listThrough stay unlisted, and a cut-short playlist must not claim to be complete.
+      const listed = formatHlsPlaylist(`${raw}#EXT-X-ENDLIST\n`, { copyVideo: false, prunedThrough: -1, listThrough: 1 });
+      assert.match(listed, /seg00001\.m4s/);
+      assert.doesNotMatch(listed, /seg00002\.m4s|seg00003\.m4s|#EXT-X-ENDLIST/);
+      assert.equal(parseM3u8(listed, 'http://127.0.0.1:8420/api/play/abc/index.m3u8').segments.length, 2);
+      const whole = formatHlsPlaylist(`${raw}#EXT-X-ENDLIST\n`, { copyVideo: false, prunedThrough: -1, listThrough: 3 });
+      assert.match(whole, /seg00003\.m4s\n#EXT-X-ENDLIST/);
+
       const parsed = parseM3u8(pruned, 'http://127.0.0.1:8420/api/play/abc/index.m3u8');
       assert.equal(parsed.mediaSequence, 2);
       assert.equal(parsed.segments.length, 2);
