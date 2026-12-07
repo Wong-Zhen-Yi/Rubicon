@@ -5,7 +5,7 @@ import { now, type LibraryType } from './db.ts';
 import type { FFmpeg, ProbeResult } from './ffmpeg.ts';
 import {
   IMAGE_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS,
-  parseEpisodeName, parseMovieName, parseSeasonFolder, sortTitle, stripExt, subtitleLanguage, cleanTitle,
+  parseEpisodeName, parseMovieName, parseSeasonFolder, parseTitleAndYear, sortTitle, stripExt, subtitleLanguage, cleanTitle,
 } from './parse.ts';
 
 const SKIP_DIRS = new Set(['@eadir', '$recycle.bin', 'system volume information', 'lost+found', '.trash', '#recycle', 'sample', 'samples']);
@@ -29,6 +29,7 @@ interface FoundFile {
   size: number;
   mtime: number;
   siblings: string[]; // names in the same directory
+  images: Map<string, string>;
 }
 
 export class Scanner {
@@ -84,6 +85,7 @@ export class Scanner {
     const found: FoundFile[] = [];
     const reachableRoots: string[] = [];
     const unreadableDirs: string[] = [];
+    const seen = new Set<string>();
     for (const root of roots) {
       try {
         if (!fs.statSync(root).isDirectory()) throw new Error('not a folder');
@@ -93,12 +95,11 @@ export class Scanner {
         continue;
       }
       reachableRoots.push(root);
-      await walk(root, root, found, this.status.errors, unreadableDirs);
+      await walk(root, root, found, this.status.errors, unreadableDirs, seen);
     }
     this.status.found += found.length;
 
     const existing = this.catalog.listLibraryFiles(lib.id);
-    const seen = new Set<string>();
 
     // Probe a few files at once; ffprobe is mostly I/O bound.
     const work = found.slice();
@@ -198,7 +199,7 @@ function blankStatus(): ScanStatus {
   return { running: false, libraryId: null, libraryName: null, found: 0, processed: 0, added: 0, removed: 0, errors: [], startedAt: null, finishedAt: null };
 }
 
-async function walk(root: string, dir: string, out: FoundFile[], errors: string[], unreadableDirs: string[]) {
+async function walk(root: string, dir: string, out: FoundFile[], errors: string[], unreadableDirs: string[], seen: Set<string>) {
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -208,21 +209,29 @@ async function walk(root: string, dir: string, out: FoundFile[], errors: string[
     return;
   }
   const names = entries.map((e) => e.name);
+  const images = new Map<string, string>();
+  for (const name of names) {
+    const lower = name.toLowerCase();
+    if (IMAGE_EXTENSIONS.includes(path.extname(lower))) images.set(lower, name);
+  }
   for (const e of entries) {
     if (e.name.startsWith('.')) continue;
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
       if (SKIP_DIRS.has(e.name.toLowerCase())) continue;
-      await walk(root, full, out, errors, unreadableDirs);
+      await walk(root, full, out, errors, unreadableDirs, seen);
     } else if (e.isFile() || e.isSymbolicLink()) {
       if (!VIDEO_EXTENSIONS.has(path.extname(e.name).toLowerCase())) continue;
       if (/(^|[-._\s])sample$/i.test(stripExt(e.name))) continue;
       try {
         const st = await fs.promises.stat(full);
         if (!st.isFile()) continue;
-        out.push({ root, file: full, size: st.size, mtime: Math.floor(st.mtimeMs), siblings: names });
+        out.push({ root, file: full, size: st.size, mtime: Math.floor(st.mtimeMs), siblings: names, images });
       } catch (err) {
         errors.push(`${full}: ${(err as Error).message}`);
+        // A temporary stat failure should not delete the item and its playback progress.
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') seen.add(full);
       }
     }
   }
@@ -250,7 +259,7 @@ export function describe(type: LibraryType, f: { root: string; file: string }): 
     // "Movies/Heat (1995)/heat.1080p.mkv": the folder name usually carries the clean title and year.
     const parent = dirs[dirs.length - 1];
     if (parent) {
-      const fromDir = parseMovieName(parent);
+      const fromDir = parseTitleAndYear(parent);
       if (fromDir.year && (!info.year || info.year === fromDir.year)) info = fromDir;
     }
     return { kind: 'movie', title: info.title, year: info.year, season: null, episode: null, series: null, seriesYear: null, seriesFolder: null };
@@ -263,7 +272,7 @@ export function describe(type: LibraryType, f: { root: string; file: string }): 
   let seriesFolder: string | null = null;
   if (dirs.length > 0) {
     // Shows/<Series>/<Season N>/file  or  Shows/<Series>/file
-    const parsed = parseMovieName(dirs[0]);
+    const parsed = parseTitleAndYear(dirs[0]);
     seriesName = parsed.title;
     seriesYear = parsed.year;
     seriesFolder = path.join(f.root, dirs[0]);
@@ -296,24 +305,23 @@ function findSubtitles(f: FoundFile) {
 function findPoster(f: FoundFile, type: LibraryType): string | null {
   const dir = path.dirname(f.file);
   const base = stripExt(path.basename(f.file));
-  const own = findImage(dir, [base, `${base}-poster`, `${base}-thumb`]);
-  if (own) return own;
+  const bases = [base, `${base}-poster`, `${base}-thumb`];
   // Generic folder art only belongs to the movie when it has its own folder.
-  if (type === 'movies' && path.resolve(dir) !== path.resolve(f.root)) return findImage(dir, ['poster', 'folder', 'cover', 'movie']);
-  return null;
+  if (type === 'movies' && path.resolve(dir) !== path.resolve(f.root)) bases.push('poster', 'folder', 'cover', 'movie');
+  return findImage(dir, bases, f.images);
 }
 
-function findImage(dir: string, bases: string[]): string | null {
-  let names: string[];
-  try {
-    names = fs.readdirSync(dir);
-  } catch {
-    return null;
+function findImage(dir: string, bases: string[], images?: Map<string, string>): string | null {
+  if (!images) {
+    try {
+      images = new Map(fs.readdirSync(dir).map((name) => [name.toLowerCase(), name]));
+    } catch {
+      return null;
+    }
   }
-  const lower = new Map(names.map((n) => [n.toLowerCase(), n]));
   for (const b of bases) {
     for (const ext of IMAGE_EXTENSIONS) {
-      const hit = lower.get((b + ext).toLowerCase());
+      const hit = images.get((b + ext).toLowerCase());
       if (hit) return path.join(dir, hit);
     }
   }

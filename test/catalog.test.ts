@@ -172,6 +172,32 @@ test('a rescan keeps items in an unreadable folder and removes missing items els
   assert.equal((await scan(lib.id)).removed, 1);
 });
 
+test('a rescan preserves playback progress when a video cannot be statted', async (t) => {
+  const { dir, user, catalog, scan } = setup('unreadable-file');
+  const root = path.join(dir, 'Movies');
+  const unreadable = touch(root, 'Test Movie.mkv');
+  const gone = touch(root, 'Other Movie.mkv');
+  const lib = catalog.createLibrary('Movies', 'movies', [root]);
+  await scan(lib.id);
+  const { id } = catalog.listLibraryFiles(lib.id).get(unreadable)!;
+  catalog.recordProgress(user, id, 30);
+
+  const stat = fs.promises.stat;
+  const mock = t.mock.method(fs.promises, 'stat', async (file: string) => {
+    if (file === unreadable) throw Object.assign(new Error('Temporary I/O error'), { code: 'EIO' });
+    return stat(file);
+  });
+  fs.rmSync(gone);
+  const status = await scan(lib.id);
+  assert.equal(status.errors.length, 1);
+  assert.equal(status.removed, 1);
+  assert.equal(catalog.getItemDetail(user, id)?.position, 30);
+
+  mock.mock.restore();
+  fs.rmSync(unreadable);
+  assert.equal((await scan(lib.id)).removed, 1);
+});
+
 test('series with no episodes left are removed, and sidecar subtitles refresh without a re-probe', async () => {
   const { dir, user, catalog, scan } = setup('sidecars');
   const root = path.join(dir, 'Shows');
@@ -191,4 +217,23 @@ test('series with no episodes left are removed, and sidecar subtitles refresh wi
   const subs = catalog.getItemDetail(user, only.id)!.media.subtitles;
   assert.deepEqual(subs.map((s) => [s.key, s.language, s.external]), [['x0', 'en', true]]);
   assert.equal(catalog.findItem(only.id)!.path, ep);
+});
+
+test('movie artwork uses the scan listing and prefers a file-specific poster', async (t) => {
+  const { dir, catalog, scan } = setup('movie-artwork');
+  const root = path.join(dir, 'Movies');
+  const folder = path.join(root, 'Test Movie');
+  const first = touch(folder, 'Test Movie.mkv');
+  const second = touch(folder, 'Other Movie.mkv');
+  const poster = touch(folder, 'TEST MOVIE-POSTER.JPG');
+  const fallback = touch(folder, 'folder.png');
+  const lib = catalog.createLibrary('Movies', 'movies', [root]);
+  const readdir = t.mock.method(fs, 'readdirSync');
+
+  await scan(lib.id);
+
+  const files = catalog.listLibraryFiles(lib.id);
+  assert.equal(catalog.findImageSource(files.get(first)!.id)?.poster_path, poster);
+  assert.equal(catalog.findImageSource(files.get(second)!.id)?.poster_path, fallback);
+  assert.equal(readdir.mock.calls.filter(({ arguments: [directory] }) => directory === folder).length, 0);
 });

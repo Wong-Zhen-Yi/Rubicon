@@ -58,7 +58,11 @@ export function cleanTitle(s: string) {
 }
 
 export function parseMovieName(name: string): MovieInfo {
-  const base = stripNoise(despace(stripExt(name)));
+  return parseTitleAndYear(stripExt(name));
+}
+
+export function parseTitleAndYear(name: string): MovieInfo {
+  const base = stripNoise(despace(name));
   // A plausible year that is not the very start of the title ("2001 A Space Odyssey 1968").
   const re = /(?:^|[\s(\[])((?:19|20)\d{2})(?:[\s)\]]|$)/g;
   let match: RegExpExecArray | null;
@@ -71,7 +75,7 @@ export function parseMovieName(name: string): MovieInfo {
     const title = cleanTitle(base.slice(0, last.index).replace(/[(\[]\s*$/, ''));
     if (title) return { title, year: Number(last[1]) };
   }
-  return { title: cleanTitle(base.replace(/[()]/g, ' ')) || stripExt(name), year: null };
+  return { title: cleanTitle(base.replace(/[()]/g, ' ')) || name, year: null };
 }
 
 export function parseEpisodeName(name: string): EpisodeInfo {

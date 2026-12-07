@@ -87,3 +87,12 @@ test('isInside', () => {
   assert.equal(isInside(root, path.join(path.sep, 'a', 'bc', 'd.mkv')), false);
   assert.equal(isInside(root, root), false);
 });
+
+test('describe keeps years from dotted library folder names', () => {
+  const root = path.join(path.sep, 'synthetic');
+  const movie = describeFile('movies', { root, file: path.join(root, 'Test.Movie.(2001)', 'video.mkv') });
+  assert.deepEqual([movie.title, movie.year], ['Test Movie', 2001]);
+
+  const episode = describeFile('shows', { root, file: path.join(root, 'Test.Show.(2002)', 'S01E01.mkv') });
+  assert.deepEqual([episode.series, episode.seriesYear], ['Test Show', 2002]);
+});
