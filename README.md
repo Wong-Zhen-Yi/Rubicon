@@ -8,6 +8,8 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 - **Audio track switching, subtitles** (embedded or `.srt`/`.ass`/`.vtt` files next to the video), and burned-in picture subtitles (PGS/VobSub)
 - **Resume, continue watching, next up**, and watched state, shared across your devices: start on the TV, finish on your phone
 - **No accounts or passwords.** The computer running the server is trusted; other devices get in by scanning a QR code shown on it
+- **Optional GPU upscaling** for video below 1080p, with a Vulkan GPU and an ffmpeg build that includes libplacebo
+- **Local title translation** through Ollama, plus a desktop mini player that keeps playing while you browse
 - **A lightweight server and a desktop app.** The server uses Node.js, ffmpeg, and Node's built-in SQLite. The desktop app uses Electron. Paired devices can still use a browser.
 
 ## Requirements
@@ -51,7 +53,7 @@ On the computer running the server there's nothing to set up: open the page and 
 
 Rubicon starts with the installed version. It checks GitHub in the background after startup and every minute while running. When a new commit reaches the official `master` branch, Rubicon waits for playback sessions, library scans, and current requests to finish. It then fast-forwards the checkout and restarts the server at the same address. Reload an open browser tab or Electron window to pick up the new web interface.
 
-Install with `git clone https://github.com/Wong-Zhen-Yi/Rubicon.git` to get automatic updates. The checkout must be on `master`, track the official `origin/master`, and have no changes to tracked files. Rubicon preserves local commits and edits. It keeps serving the installed version if GitHub is unreachable. If Rubicon runs as a service, its service user needs write access to the checkout.
+The updater currently follows the official `master` branch. GitHub's default branch is `Main`, which contains newer work, so a normal clone of `Main` does not receive automatic updates. To use the updater, check out `master` and track `origin/master`; that branch may not include the latest features on `Main`. The checkout must have no changes to tracked files. Rubicon preserves local commits and edits. It keeps serving the installed version if GitHub is unreachable. If Rubicon runs as a service, its service user needs write access to the checkout.
 
 Pass `--no-update` at launch or set `RUBICON_AUTO_UPDATE=0` in the server's environment to turn automatic updates off. `npm run dev` also skips them. Set `RUBICON_UPDATE_INTERVAL_SECONDS` to a whole number from 1 to 86400 to change how often Rubicon checks GitHub.
 
