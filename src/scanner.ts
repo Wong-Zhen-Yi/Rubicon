@@ -28,8 +28,9 @@ interface FoundFile {
   file: string;
   size: number;
   mtime: number;
-  siblings: string[]; // names in the same directory
+  subtitles: ExternalSubtitle[];
   images: Map<string, string>;
+  seriesPoster: string | null;
 }
 
 export class Scanner {
@@ -83,19 +84,19 @@ export class Scanner {
   private async scanLibrary(lib: LibraryInfo) {
     const roots = lib.paths;
     const found: FoundFile[] = [];
-    const reachableRoots: string[] = [];
     const unreadableDirs: string[] = [];
     const seen = new Set<string>();
+    const seriesPoster = lib.type === 'shows' ? undefined : null;
     for (const root of roots) {
       try {
         if (!fs.statSync(root).isDirectory()) throw new Error('not a folder');
       } catch (err) {
         // An unplugged drive or offline share must not wipe the library, so skip removal for it.
         this.status.errors.push(`${root}: ${(err as Error).message}`);
+        unreadableDirs.push(root);
         continue;
       }
-      reachableRoots.push(root);
-      await walk(root, root, found, this.status.errors, unreadableDirs, seen);
+      await walk(root, root, found, this.status.errors, unreadableDirs, seen, seriesPoster);
     }
     this.status.found += found.length;
 
@@ -124,10 +125,17 @@ export class Scanner {
     };
     await Promise.all(Array.from({ length: 4 }, worker));
 
+    // A folder edit during the scan needs another pass before any entries are removed.
+    const current = this.catalog.getLibrary(lib.id);
+    if (!current) return;
+    if (current.paths.length !== roots.length || current.paths.some((root, i) => root !== roots[i])) {
+      this.queue.push(lib.id);
+      return;
+    }
+
     const removeIds: number[] = [];
     for (const [file, row] of existing) {
-      if (seen.has(file)) continue;
-      if (!reachableRoots.some((r) => isInside(r, file))) continue;
+      if (!roots.length || seen.has(file)) continue;
       if (unreadableDirs.some((dir) => isInside(dir, file))) continue;
       removeIds.push(row.id);
     }
@@ -142,7 +150,7 @@ export class Scanner {
     this.catalog.upsertScannedItem(
       {
         libraryId: lib.id,
-        seriesId: this.seriesFor(lib, meta),
+        seriesId: this.seriesFor(lib, meta, f.seriesPoster),
         kind: meta.kind,
         path: f.file,
         size: f.size,
@@ -161,7 +169,7 @@ export class Scanner {
         bitrate: Number(probe.format.bit_rate) || null,
         probeStreams: probe.streams,
         formatName: probe.format.format_name,
-        externalSubs: findSubtitles(f),
+        externalSubs: f.subtitles,
         posterPath: findPoster(f, lib.type),
       },
       existingId,
@@ -172,20 +180,19 @@ export class Scanner {
   private refreshSidecars(id: number, f: FoundFile, lib: LibraryInfo) {
     const meta = describe(lib.type, f);
     this.catalog.refreshItemSidecars(id, {
-      seriesId: this.seriesFor(lib, meta),
+      seriesId: this.seriesFor(lib, meta, f.seriesPoster),
       title: meta.title,
       sortTitle: itemSortTitle(meta, f),
       year: meta.year,
       season: meta.season,
       episode: meta.episode,
-      externalSubs: findSubtitles(f),
+      externalSubs: f.subtitles,
       posterPath: findPoster(f, lib.type),
     });
   }
 
-  private seriesFor(lib: LibraryInfo, meta: Described): number | null {
+  private seriesFor(lib: LibraryInfo, meta: Described, poster: string | null): number | null {
     if (meta.kind !== 'episode') return null;
-    const poster = meta.seriesFolder ? findImage(meta.seriesFolder, ['poster', 'folder', 'cover', 'show']) : null;
     return this.catalog.ensureSeries(lib.id, meta.series!, sortTitle(meta.series!), meta.seriesYear, meta.seriesFolder, poster);
   }
 }
@@ -199,7 +206,10 @@ function blankStatus(): ScanStatus {
   return { running: false, libraryId: null, libraryName: null, found: 0, processed: 0, added: 0, removed: 0, errors: [], startedAt: null, finishedAt: null };
 }
 
-async function walk(root: string, dir: string, out: FoundFile[], errors: string[], unreadableDirs: string[], seen: Set<string>) {
+async function walk(
+  root: string, dir: string, out: FoundFile[], errors: string[], unreadableDirs: string[], seen: Set<string>,
+  seriesPoster: string | null | undefined,
+) {
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -214,19 +224,27 @@ async function walk(root: string, dir: string, out: FoundFile[], errors: string[
     const lower = name.toLowerCase();
     if (IMAGE_EXTENSIONS.includes(path.extname(lower))) images.set(lower, name);
   }
+  // In a shows library, the first folder below the root supplies the poster for all its episodes.
+  if (dir !== root && seriesPoster === undefined) seriesPoster = findImage(dir, ['poster', 'folder', 'cover', 'show'], images);
+  const subtitlesByVideo = new Map<string, ExternalSubtitle[]>();
   for (const e of entries) {
     if (e.name.startsWith('.')) continue;
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
       if (SKIP_DIRS.has(e.name.toLowerCase())) continue;
-      await walk(root, full, out, errors, unreadableDirs, seen);
+      await walk(root, full, out, errors, unreadableDirs, seen, seriesPoster);
     } else if (e.isFile() || e.isSymbolicLink()) {
       if (!VIDEO_EXTENSIONS.has(path.extname(e.name).toLowerCase())) continue;
       if (/(^|[-._\s])sample$/i.test(stripExt(e.name))) continue;
       try {
         const st = await fs.promises.stat(full);
         if (!st.isFile()) continue;
-        out.push({ root, file: full, size: st.size, mtime: Math.floor(st.mtimeMs), siblings: names, images });
+        const base = stripExt(e.name);
+        const subtitles = subtitlesByVideo.get(base) ?? [];
+        subtitlesByVideo.set(base, subtitles);
+        out.push({
+          root, file: full, size: st.size, mtime: Math.floor(st.mtimeMs), subtitles, images, seriesPoster: seriesPoster ?? null,
+        });
       } catch (err) {
         errors.push(`${full}: ${(err as Error).message}`);
         // A temporary stat failure should not delete the item and its playback progress.
@@ -235,6 +253,7 @@ async function walk(root: string, dir: string, out: FoundFile[], errors: string[
       }
     }
   }
+  if (subtitlesByVideo.size) assignSubtitles(dir, names, subtitlesByVideo);
 }
 
 interface Described {
@@ -289,17 +308,19 @@ export function describe(type: LibraryType, f: { root: string; file: string }): 
   return { kind: 'episode', title, year: seriesYear, season, episode: ep.episode, series: seriesName, seriesYear, seriesFolder };
 }
 
-function findSubtitles(f: FoundFile) {
-  const base = stripExt(path.basename(f.file));
-  const subs: ExternalSubtitle[] = [];
-  for (const name of f.siblings) {
+function assignSubtitles(dir: string, names: string[], subtitlesByVideo: Map<string, ExternalSubtitle[]>) {
+  for (const name of names) {
     const ext = path.extname(name).toLowerCase();
     if (!SUBTITLE_EXTENSIONS.has(ext) || ext === '.sub') continue;
-    if (!name.startsWith(base) || !/^[._\s-]/.test(name.slice(base.length))) continue;
+    let base: string | undefined;
+    for (const separator of name.matchAll(/[._\s-]/g)) {
+      const prefix = name.slice(0, separator.index);
+      if (subtitlesByVideo.has(prefix)) base = prefix;
+    }
+    if (base === undefined) continue;
     const { lang, forced } = subtitleLanguage(base, name);
-    subs.push({ path: path.join(path.dirname(f.file), name), lang, forced, format: ext.slice(1) });
+    subtitlesByVideo.get(base)!.push({ path: path.join(dir, name), lang, forced, format: ext.slice(1) });
   }
-  return subs;
 }
 
 function findPoster(f: FoundFile, type: LibraryType): string | null {
@@ -311,14 +332,7 @@ function findPoster(f: FoundFile, type: LibraryType): string | null {
   return findImage(dir, bases, f.images);
 }
 
-function findImage(dir: string, bases: string[], images?: Map<string, string>): string | null {
-  if (!images) {
-    try {
-      images = new Map(fs.readdirSync(dir).map((name) => [name.toLowerCase(), name]));
-    } catch {
-      return null;
-    }
-  }
+function findImage(dir: string, bases: string[], images: Map<string, string>): string | null {
   for (const b of bases) {
     for (const ext of IMAGE_EXTENSIONS) {
       const hit = images.get((b + ext).toLowerCase());

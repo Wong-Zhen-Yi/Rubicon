@@ -541,8 +541,10 @@ export class Catalog implements CatalogStore {
 
     const recentSeries = this.db
       .prepare(
-        `SELECT i.series_id AS id, MAX(p.updated_at) AS t FROM progress p JOIN items i ON i.id = p.item_id
-         WHERE p.user_id = ? AND i.series_id IS NOT NULL GROUP BY i.series_id ORDER BY t DESC LIMIT 20`,
+        `SELECT i.series_id AS id, MAX(${ITEM_LAST_WATCHED}) AS last_watched
+         FROM progress p JOIN items i ON i.id = p.item_id
+         WHERE p.user_id = ? AND i.series_id IS NOT NULL
+         GROUP BY i.series_id HAVING last_watched IS NOT NULL ORDER BY last_watched DESC LIMIT 20`,
       )
       .all(userId) as { id: number }[];
 

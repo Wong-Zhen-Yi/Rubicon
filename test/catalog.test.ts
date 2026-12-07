@@ -48,7 +48,7 @@ function setup(name: string) {
   return { dir, db, user, catalog, scanner, scan };
 }
 
-test('episodes, next up and series artwork use one episode order', async () => {
+test('episodes, next up and series artwork use one episode order', async (t) => {
   const { dir, user, catalog, scan } = setup('order');
   const show = path.join(dir, 'Shows', 'Test Show (2001)');
   touch(show, 'Season 1', 'Test Show S01E02.mkv');
@@ -57,6 +57,7 @@ test('episodes, next up and series artwork use one episode order', async () => {
   touch(show, 'Season 2', 'Test Show S02E01.mkv');
 
   const lib = catalog.createLibrary('Shows', 'shows', [path.join(dir, 'Shows')]);
+  const readdir = t.mock.method(fs, 'readdirSync');
   const status = await scan(lib.id);
   assert.deepEqual(status.errors, []);
   assert.equal(status.added, 4);
@@ -82,6 +83,11 @@ test('episodes, next up and series artwork use one episode order', async () => {
   assert.equal(item.next?.id, detail.episodes[2].id);
   assert.equal(item.media.video?.height, 1080);
   assert.equal(item.media.audio[0].language, 'eng');
+
+  const poster = touch(show, 'POSTER.JPG');
+  await scan(lib.id);
+  assert.equal(catalog.findSeriesImageSource(seriesId)?.posterPath, poster);
+  assert.equal(readdir.mock.calls.filter(({ arguments: [directory] }) => directory === show).length, 0);
 });
 
 test('progress, continue watching, next up and watched state', async () => {
@@ -119,6 +125,25 @@ test('progress, continue watching, next up and watched state', async () => {
   assert.equal(catalog.setItemWatched(user, 9999, true), null);
 });
 
+test('reset shows do not crowd out an in-progress series from Next Up', async () => {
+  const { dir, db, user, catalog, scan } = setup('next-up-resets');
+  const root = path.join(dir, 'Shows');
+  const first = touch(root, 'Test Show', 'S01E01.mkv');
+  const next = touch(root, 'Test Show', 'S01E02.mkv');
+  const resetFiles = Array.from({ length: 20 }, (_, index) =>
+    touch(root, `Reset Show ${index + 1}`, 'S01E01.mkv'));
+  const lib = catalog.createLibrary('Shows', 'shows', [root]);
+  await scan(lib.id);
+
+  const files = catalog.listLibraryFiles(lib.id);
+  const firstId = files.get(first)!.id;
+  catalog.setItemWatched(user, firstId, true);
+  db.prepare('UPDATE progress SET updated_at = 1 WHERE user_id = ? AND item_id = ?').run(user, firstId);
+  for (const file of resetFiles) catalog.setItemWatched(user, files.get(file)!.id, false);
+
+  assert.deepEqual(catalog.getHome(user).nextUp.map((item) => item.id), [files.get(next)!.id]);
+});
+
 test('a rescan keeps items on an unplugged drive and drops files deleted from reachable ones', async () => {
   const { dir, user, catalog, scan } = setup('offline');
   const driveA = path.join(dir, 'DriveA');
@@ -143,6 +168,45 @@ test('a rescan keeps items on an unplugged drive and drops files deleted from re
   assert.equal(catalog.getItemDetail(user, movies[1].id)!.previous?.id, movies[0].id);
   assert.equal(catalog.getItemDetail(user, movies[1].id)!.next, null);
   assert.ok(catalog.getLibrary(lib.id)!.lastScanAt);
+
+  catalog.updateLibrary(lib.id, lib.name, [driveA]);
+  assert.equal((await scan(lib.id)).removed, 1);
+  assert.deepEqual(catalog.browseLibrary(user, lib.id)!.items!.map((item) => item.title), ['Test Movie']);
+});
+
+test('editing folders during a scan retries with the latest folders before removing entries', async (t) => {
+  const { dir, user, catalog, scanner, scan } = setup('edit-folders');
+  const first = path.join(dir, 'First');
+  const second = path.join(dir, 'Second');
+  const added = path.join(dir, 'Added');
+  const original = touch(first, 'Test Movie.mkv');
+  touch(second, 'Other Movie.mkv');
+  const newMovie = touch(added, 'New Movie.mkv');
+  const lib = catalog.createLibrary('Movies', 'movies', [first, second]);
+  await scan(lib.id);
+  const { id } = catalog.listLibraryFiles(lib.id).get(original)!;
+  catalog.recordProgress(user, id, 30);
+
+  const readdir = fs.promises.readdir;
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  t.mock.method(fs.promises, 'readdir', async (directory: string, options: { withFileTypes: true }) => {
+    if (directory === second) {
+      entered.resolve();
+      await resume.promise;
+    }
+    return readdir(directory, options);
+  });
+  catalog.updateLibrary(lib.id, lib.name, [second]);
+  scanner.enqueue([lib.id]);
+  await entered.promise;
+  catalog.updateLibrary(lib.id, lib.name, [second, first, added]);
+  scanner.enqueue([lib.id]);
+  resume.resolve();
+  await scanner.idle();
+
+  assert.ok(catalog.listLibraryFiles(lib.id).has(newMovie));
+  assert.equal(catalog.getItemDetail(user, id)?.position, 30);
 });
 
 test('a rescan keeps items in an unreadable folder and removes missing items elsewhere', async (t) => {
@@ -236,4 +300,21 @@ test('movie artwork uses the scan listing and prefers a file-specific poster', a
   assert.equal(catalog.findImageSource(files.get(first)!.id)?.poster_path, poster);
   assert.equal(catalog.findImageSource(files.get(second)!.id)?.poster_path, fallback);
   assert.equal(readdir.mock.calls.filter(({ arguments: [directory] }) => directory === folder).length, 0);
+});
+
+test('sidecar subtitles attach to the longest matching video name', async () => {
+  const { dir, user, catalog, scan } = setup('subtitle-ownership');
+  const root = path.join(dir, 'Movies');
+  const movie = touch(root, 'Test Movie.mkv');
+  const sequel = touch(root, 'Test Movie 2.mkv');
+  touch(root, 'Test Movie.en.srt');
+  touch(root, 'Test Movie 2.fr.forced.srt');
+  const lib = catalog.createLibrary('Movies', 'movies', [root]);
+
+  await scan(lib.id);
+
+  const files = catalog.listLibraryFiles(lib.id);
+  const tracks = (file: string) => catalog.getItemDetail(user, files.get(file)!.id)!.media.subtitles;
+  assert.deepEqual(tracks(movie).map((s) => s.language), ['en']);
+  assert.deepEqual(tracks(sequel).map((s) => [s.language, s.forced]), [['fr', true]]);
 });
