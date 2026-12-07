@@ -625,11 +625,12 @@ function art(src, label, { wide = false, progress = 0, watched = false, badge = 
   );
 }
 
-export function movieCard(m, deferImage) {
+export function movieCard(m, deferImage, { showRuntime = false } = {}) {
+  const meta = [m.year, showRuntime ? runtime(m.duration) : null].filter(Boolean).join(' · ');
   return h('a.card', { href: `#/item/${m.id}` },
     art(m.image, m.title, { progress: m.duration ? m.position / m.duration : 0, watched: m.watched, deferImage }),
     h('div.card-title', m.title),
-    h('div.card-meta', m.year ?? '\u00a0'),
+    h('div.card-meta', meta || '\u00a0'),
   );
 }
 
@@ -962,7 +963,10 @@ async function libraryView({ params, query }) {
   // A compact list (the default) or a poster grid, whichever was chosen last.
   let layout = prefs.get('libraryView', 'list') === 'grid' ? 'grid' : 'list';
   // Each card or row is built once, when first needed. Sorting and filtering move them, so artwork already shown stays loaded.
-  const builders = { grid: isMovies ? movieCard : seriesCard, list: isMovies ? movieRow : seriesRow };
+  const builders = {
+    grid: isMovies ? (m, defer) => movieCard(m, defer, { showRuntime: true }) : seriesCard,
+    list: isMovies ? movieRow : seriesRow,
+  };
   const nodeFor = (e) => (e.nodes[layout] ??= builders[layout](e.x, deferImage));
   const entries = (data.items ?? data.series).map((x, rank) => ({
     x, rank, nodes: {}, title: [x.title, x.originalTitle].filter(Boolean).join('\n').toLowerCase(),

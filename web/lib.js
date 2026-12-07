@@ -156,8 +156,9 @@ export function clock(sec) {
 }
 
 export function runtime(sec) {
-  if (!sec) return null;
-  const m = Math.max(1, Math.round(sec / 60));
+  if (!Number.isFinite(sec) || sec <= 0) return null;
+  if (sec < 60) return `${Math.max(1, Math.floor(sec))} sec`;
+  const m = Math.round(sec / 60);
   if (m < 60) return `${m} min`;
   return `${Math.floor(m / 60)} h ${m % 60 ? `${m % 60} min` : ''}`.trim();
 }
