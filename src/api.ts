@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import type { Auth } from './auth.ts';
 import type { Catalog } from './catalog.ts';
@@ -6,7 +7,7 @@ import { HW_ACCELS, type Config, type ConfigStore } from './config.ts';
 import type { FFmpeg } from './ffmpeg.ts';
 import { HttpError, type Ctx, type Router } from './http.ts';
 import type { MediaService } from './media.ts';
-import { isLoopbackHost, networkAddresses } from './network.ts';
+import { isLoopbackHost, isPairingAddress, networkAddresses } from './network.ts';
 import { formatCode, type Pairing, type PairingCode } from './pairing.ts';
 import { qrRows, qrSvg } from './qr.ts';
 import type { Scanner } from './scanner.ts';
@@ -101,7 +102,8 @@ export function registerRoutes(r: Router, d: Deps) {
     }
     const { token, device } = auth.pairDevice(name);
     ctx.res.setHeader('Set-Cookie', sessionCookie(ctx, token, DEVICE_COOKIE_AGE));
-    return { device: { id: device.id, name: device.name }, token };
+    // Session lives only in the HttpOnly cookie — never echo the token in JSON.
+    return { device: { id: device.id, name: device.name } };
   });
 
   r.get('/api/devices', (ctx) => auth.devices().map((d) => ({ ...d, current: d.id === ctx.device?.id })));
@@ -153,7 +155,7 @@ export function registerRoutes(r: Router, d: Deps) {
     return { status: 'waiting' };
   }
 
-  /** Prefer Tailscale for pairing, followed by the current address and the other network addresses. */
+  /** Prefer Tailscale for pairing, followed by the current address and other private/VPN addresses. */
   function pairingOrigins(ctx: Ctx): { origin: string; label: string }[] {
     const out: { origin: string; label: string }[] = [];
     const add = (origin: string, label: string) => {
@@ -162,18 +164,23 @@ export function registerRoutes(r: Router, d: Deps) {
     const port = ctx.req.socket.localPort;
     const bind = d.host;
     const allInterfaces = bind === '0.0.0.0' || bind === '::';
-    const addresses = isLoopbackHost(bind) ? [] : networkAddresses();
+    // Never put a public IP on a permanent pairing QR/link.
+    const addresses = isLoopbackHost(bind) ? [] : networkAddresses().filter((a) => isPairingAddress(a.address));
     const tailscale = addresses.find((a) => a.tailscale && (allInterfaces || a.address === bind));
     if (tailscale) add(`http://${tailscale.address}:${port}`, tailscale.label);
 
     const host = ctx.req.headers.host ?? '';
-    if (host && !isLoopbackHost(host.replace(/:\d+$/, ''))) {
-      const proto = ctx.req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
-      add(`${proto}://${host}`, 'The address you’re using now');
+    const hostName = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+    if (host && !isLoopbackHost(hostName)) {
+      // IPv4/IPv6 Host: only private/CGNAT. Hostnames (MagicDNS, LAN DNS) stay allowed.
+      if (net.isIP(hostName) === 0 || isPairingAddress(hostName)) {
+        const proto = ctx.req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+        add(`${proto}://${host}`, 'The address you’re using now');
+      }
     }
     if (allInterfaces) {
       for (const a of addresses) add(`http://${a.address}:${port}`, a.label);
-    } else if (!isLoopbackHost(bind)) {
+    } else if (!isLoopbackHost(bind) && (net.isIP(bind) === 0 || isPairingAddress(bind))) {
       add(`http://${bind}:${port}`, 'This server');
     }
     return out;

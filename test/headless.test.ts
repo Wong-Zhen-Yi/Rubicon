@@ -54,6 +54,8 @@ test('a headless server serves pages and refuses strangers without loading the l
     assert.equal((await fromPhone(app.port, 'GET', '/api/home')).status, 401);
     assert.equal((await fromPhone(app.port, 'GET', '/api/no-such-endpoint')).status, 401);
     assert.equal((await fromPhone(app.port, 'POST', '/api/control/pair')).status, 401);
+    assert.equal((await fromPhone(app.port, 'POST', '/api/pair/redeem', { body: { code: 'ZZZZ-ZZZZ' } })).status, 400);
+    assert.equal((await fromPhone(app.port, 'POST', '/api/pair/redeem', { body: {} })).status, 400);
     assert.equal(app.loaded, false);
     assert.equal(app.isIdle(), false, 'requests just finished');
   } finally {
