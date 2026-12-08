@@ -786,7 +786,8 @@ export class MediaService {
   }
 
   private startHlsProcess(sess: PlaySession, cfg: Config) {
-    if (!this.takeTranscodeSlot()) this.rejectTranscodeBusy(sess);
+    // ensureHlsReady holds a pending slot across encodeConfig(); retries take a fresh one here.
+    if (this.pendingTranscodes === 0 && !this.takeTranscodeSlot()) this.rejectTranscodeBusy(sess);
     const dir = sess.dir!;
     const req = sess.request!;
     fs.mkdirSync(dir, { recursive: true });
@@ -860,8 +861,19 @@ export class MediaService {
       await sess.starting;
     } else if (!sess.child) {
       const startPromise = (async () => {
-        const cfg = await this.encodeConfig();
-        if (!this.sessions.has(sess.id) || sess.disposal) return;
+        // Reserve the slot before probing hardware so concurrent HLS starts cannot overrun maxTranscodes.
+        if (!this.takeTranscodeSlot()) this.rejectTranscodeBusy(sess);
+        let cfg: Config;
+        try {
+          cfg = await this.encodeConfig();
+        } catch (err) {
+          this.releaseTranscodeSlot();
+          throw err;
+        }
+        if (!this.sessions.has(sess.id) || sess.disposal) {
+          this.releaseTranscodeSlot();
+          return;
+        }
         this.startHlsProcess(sess, cfg);
         const deadline = Date.now() + HLS_FIRST_SEGMENT_MS;
         let text = await this.waitForFirstHlsSegment(sess, deadline);

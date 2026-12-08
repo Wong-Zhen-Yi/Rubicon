@@ -143,16 +143,23 @@ function load() {
 
 /** A plain page while the server is down or still starting, then try again. */
 function showUnreachable() {
-  const page = `<!doctype html><meta charset="utf-8"><title>Rubicon</title>
+  const page = `<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rubicon</title>
 <style>
   :root { color-scheme: dark; }
   body { margin: 0; height: 100vh; display: grid; place-content: center; text-align: center;
          background: #141823; color: #e8e6e3; font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 28rem; padding: 24px; }
   h1 { font-size: 20px; font-weight: 600; margin: 0 0 6px; }
   p { margin: 0; color: #9aa0ab; }
 </style>
-<h1>Waiting for the Rubicon server</h1>
-<p>Nothing is answering at ${escapeHtml(target.origin)} yet. This page retries on its own.</p>`;
+<main>
+  <h1>Waiting for the Rubicon server</h1>
+  <p role="status" aria-live="polite">Nothing is answering at ${escapeHtml(target.origin)} yet. This page retries on its own.</p>
+</main>`;
   win?.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(page)).catch(() => {});
   clearTimeout(retryTimer);
   retryTimer = setTimeout(load, 2000);

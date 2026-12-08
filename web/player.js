@@ -1,4 +1,4 @@
-import { api, ApiError, fill, clock, episodeCode, h, icon, languageName, store, toast } from './lib.js';
+import { announce, api, ApiError, fill, clock, episodeCode, h, icon, languageName, store, toast } from './lib.js';
 import { canGoBack, go } from './app.js';
 import { attachHlsMse, supportsMseHls } from './hls.js';
 
@@ -120,7 +120,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   const spinner = h('div.spinner', { role: 'status', 'aria-label': 'Loading' });
   const flashEl = h('div.p-flash', { 'aria-hidden': 'true' });
   const center = h('div.p-center', spinner, flashEl);
-  const errorBox = h('div.player-error', { hidden: true, 'aria-live': 'polite' });
+  const errorBox = h('div.player-error', { hidden: true, role: 'alert', 'aria-live': 'assertive' });
 
   const menuBtns = {
     options: h('button.icon-btn.p-options', { type: 'button', 'aria-label': 'Playback options', onclick: () => openMenu('options') }, icon('gear')),
@@ -513,6 +513,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
       ),
     );
     showControls();
+    announce(connection ? `Connection lost. ${message}` : `This video will not play. ${message}`, { assertive: true });
     primary.focus({ preventScroll: true });
   }
 

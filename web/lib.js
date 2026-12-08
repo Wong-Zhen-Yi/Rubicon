@@ -205,13 +205,13 @@ export function languageName(code) {
 // ---------- Announcements and toasts ----------
 const canPopover = Object.hasOwn(HTMLElement.prototype, 'popover');
 
-/** Read a message out to screen readers without moving focus. */
-export function announce(message) {
+/** Read a message out to screen readers without moving focus. Use assertive for failures. */
+export function announce(message, { assertive = false } = {}) {
   if (typeof document.ariaNotify === 'function') {
-    document.ariaNotify(message);
+    document.ariaNotify(message, assertive ? { priority: 'high' } : undefined);
     return;
   }
-  const live = document.getElementById('announcer');
+  const live = document.getElementById(assertive ? 'announcer-assertive' : 'announcer');
   if (!live) return;
   // Clear first so the same message twice in a row is still announced.
   live.textContent = '';

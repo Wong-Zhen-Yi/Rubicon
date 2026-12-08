@@ -556,7 +556,8 @@ async function boot() {
     const detail = err instanceof TypeError || /failed to fetch/i.test(err.message || '')
       ? 'Check that Rubicon is running on this computer, then try again.'
       : err.message;
-    fill(app, h('div.auth', h('div.auth-card', h('h1', 'Cannot reach the server'), h('p', detail), h('button.btn', { type: 'button', onclick: boot }, 'Try again'))));
+    fill(app, h('div.auth', h('div.auth-card', h('h1', 'Cannot reach the server'), h('p', { role: 'alert' }, detail), h('button.btn', { type: 'button', onclick: boot }, 'Try again'))));
+    announce(`Cannot reach the server. ${detail}`, { assertive: true });
   }
 }
 
