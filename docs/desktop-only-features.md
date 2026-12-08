@@ -19,7 +19,7 @@ Features in Rubicon that work on desktop (or the local server computer) and are 
    - The same goes for the **Ollama address** and **Translation model** under **Settings → Server → English titles**. Any device can press **Translate** or switch English titles on and off.
 
 6. **Desktop player controls and keyboard shortcuts** (`web/player.js`, `web/styles.css`)
-   - Inline volume slider, playback mode label (`Direct play` / `Converting`), hover seek-time preview, double-click fullscreen, shelf Previous/Next arrow buttons (hidden on `@media (hover: none)`), and keyboard shortcuts (`Space`/`k`, `j`/`l`/arrows, `f`, `m`, `n`/`p`, `i`, `Escape`).
+   - Inline volume slider, playback mode label (`Direct play` / `Converting…` while preparing, then `Converted…` / `Repackaged`), hover seek-time preview, double-click fullscreen, shelf Previous/Next arrow buttons (hidden on `@media (hover: none)`), and keyboard shortcuts (`Space`/`k`, `j`/`l`/arrows, `f`, `m`, `n`/`p`, `i`, `Escape`).
 
 7. **Desktop app window and system tray** (`desktop/main.js`, `tray/`)
    - Native Electron window launcher and Windows system tray integration.

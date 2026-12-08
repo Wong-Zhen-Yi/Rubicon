@@ -337,11 +337,19 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
       assert.match(parsed.audio ?? '', /^mp4a\.40\.\d+$/);
       assert.equal(parsed.codecs.length, 2);
 
-      // MSE HLS only stream-copies H.264+AAC; AC3/Opus audio is transcoded to AAC.
+      // MSE HLS stream-copies H.264/VP9/AV1 when the browser lists them; Opus audio still becomes AAC.
       const opusItem = itemByPath(opusFile);
-      const mse = media.decide(opusItem, new URLSearchParams('format=hls&vc=h264,hevc&ac=aac,ac3,opus'), 'mse');
-      assert.equal(mse.copyVideo, false);
-      assert.equal(mse.copyAudio, false);
+      const mseNoVp9 = media.decide(opusItem, new URLSearchParams('format=hls&vc=h264,hevc&ac=aac,ac3,opus'), 'mse');
+      assert.equal(mseNoVp9.copyVideo, false);
+      assert.equal(mseNoVp9.copyAudio, false);
+      const mseVp9 = media.decide(opusItem, new URLSearchParams('format=hls&vc=h264,vp9,av1&ac=aac,opus'), 'mse');
+      assert.equal(mseVp9.copyVideo, true);
+      assert.equal(mseVp9.copyAudio, false);
+      const plan = await media.createPlaySession(opusItem, {
+        transport: 'hls-mse', format: 'hls', vc: ['h264', 'vp9', 'av1'], ac: ['aac', 'opus'], containers: ['mp4'],
+      }, null);
+      assert.match(plan.mimeType ?? '', /vp09/);
+      await media.stopSession(plan.sessionId);
     });
 
     await t.test('HLS automatically falls back to CPU when a hardware encoder fails at runtime', async () => {
