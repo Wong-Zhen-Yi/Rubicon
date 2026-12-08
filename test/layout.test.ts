@@ -119,3 +119,46 @@ test('QR pairing covers the page from the moment it opens until it closes', { sk
     if (dialog.open || document.activeElement !== backgroundLink) throw new Error('Closing pairing should return focus to the page');
   `, 800, 700);
 });
+
+test('loadPairingQr fills a splash QR frame from the permanent pairing link', { skip: !chrome }, async () => {
+  await runInShellFixture(`
+    const { loadPairingQr } = await import('/pair.js');
+    const splash = document.createElement('div');
+    splash.className = 'auth splash';
+    splash.innerHTML = '<div class="splash-card"><div class="splash-pair"><div class="qr-frame"></div><p class="muted small">Scan to pair a device</p></div></div>';
+    document.getElementById('app').replaceChildren(splash);
+    const qr = splash.querySelector('.qr-frame');
+    const ok = await loadPairingQr(qr);
+    if (!ok) throw new Error('loadPairingQr should succeed against /api/pair');
+    if (!qr.querySelector('svg')?.getClientRects().length) throw new Error('Splash QR code must be visible');
+    if (qr.querySelector('svg').getAttribute('aria-label') !== 'Rubicon pairing QR code') {
+      throw new Error('Splash QR needs an accessible name');
+    }
+  `, 800, 700);
+});
+
+test('loadPairingQr returns false when pairing is unavailable', { skip: !chrome }, async () => {
+  await runInShellFixture(`
+    const { loadPairingQr } = await import('/pair.js');
+    const qr = document.createElement('div');
+    qr.className = 'qr-frame';
+    document.body.append(qr);
+    const originalFetch = window.fetch;
+    window.fetch = async (url, init) => {
+      if (String(url).includes('/api/pair') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ error: 'Rubicon only listens on this computer.' }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return originalFetch(url, init);
+    };
+    try {
+      const ok = await loadPairingQr(qr);
+      if (ok) throw new Error('loadPairingQr should fail when /api/pair returns an error');
+      if (qr.querySelector('svg')) throw new Error('Failed pairing must leave the QR frame empty');
+    } finally {
+      window.fetch = originalFetch;
+    }
+  `, 800, 700);
+});

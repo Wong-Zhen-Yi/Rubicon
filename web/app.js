@@ -1,5 +1,5 @@
 import { ApiError, announce, api, fill, clock, episodeCode, h, icon, languageName, prefs, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
-import { homeShortcutHelp, openPairDialog } from './pair.js';
+import { homeShortcutHelp, loadPairingQr, openPairDialog } from './pair.js';
 import { playerView } from './player.js';
 import { settingsView } from './settings.js';
 
@@ -247,7 +247,8 @@ async function render() {
       activePlayer.view.setMini(false);
       syncMiniClass();
       setBusy(false);
-      if (activePlayer.view.title) document.title = `${activePlayer.view.title} – Rubicon`;
+      // Never put library titles in document.title: browsers keep them in history.
+      document.title = 'Rubicon';
       return;
     }
     closeActivePlayer();
@@ -263,7 +264,7 @@ async function render() {
       activePlayer = { itemId: targetId, view: out };
       fill(host, out.el);
       syncMiniClass();
-      if (out?.title) document.title = `${out.title} – Rubicon`;
+      document.title = 'Rubicon';
     } catch (err) {
       if (seq !== renderSeq) return;
       setBusy(false);
@@ -308,11 +309,7 @@ async function render() {
     setBusy(false);
     if (out?.el) await show(out.el);
     if (seq !== renderSeq) return;
-    const heading = main.querySelector('h1');
-    const title = out?.title ?? heading?.textContent;
-    if (title) {
-      document.title = `${title} – Rubicon`;
-    }
+    document.title = 'Rubicon';
   } catch (err) {
     if (seq !== renderSeq) return;
     setBusy(false);
@@ -562,22 +559,36 @@ async function boot() {
 
 /**
  * On touch devices the splash is shown once. On desktop it is a privacy screen
- * controlled by Settings → Devices.
+ * controlled by Settings → Devices. On the computer running the server, the permanent
+ * pairing QR appears so a phone can join before anyone opens the library.
  */
 function showSplash(me) {
   document.title = 'Rubicon';
   const enter = h('button.btn.primary.large', { type: 'button', onclick: () => start(me) }, 'Open library');
+  const pair = me.local
+    ? h('div.splash-pair', { hidden: true },
+      h('div.qr-frame'),
+      h('p.muted.small', 'Scan to pair a device'),
+    )
+    : null;
   fill(app,
     h('div.auth.splash',
       h('div.splash-card',
         h('img', { src: '/icon.svg', alt: '', width: 72, height: 72 }),
         h('h1', 'Rubicon'),
+        pair,
         enter,
       ),
     ),
   );
   if (touchDevice.matches) store.set('mobileSplashSeen', true);
   enter.focus();
+  if (pair) {
+    const qr = pair.querySelector('.qr-frame');
+    loadPairingQr(qr).then((ok) => {
+      if (ok && app.contains(pair)) pair.hidden = false;
+    });
+  }
 }
 
 const touchDevice = matchMedia('(hover: none) and (pointer: coarse)');

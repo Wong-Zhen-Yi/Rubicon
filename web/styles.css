@@ -146,6 +146,9 @@ label.check { display: flex; gap: 8px; align-items: center; }
 .splash-card { display: grid; justify-items: center; gap: 20px; text-align: center; }
 .splash-card h1 { font-size: clamp(44px, 9vw, 72px); letter-spacing: 0.02em; }
 .splash-card .btn { margin-top: 8px; }
+.splash-pair { display: grid; gap: 10px; justify-items: center; }
+.splash-pair .qr-frame { width: min(220px, 70vw); }
+.splash-pair .muted { margin: 0; }
 @media (prefers-reduced-motion: no-preference) {
   .splash-card { animation: splash-in .5s ease-out both; }
 }

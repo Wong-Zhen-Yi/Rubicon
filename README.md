@@ -66,7 +66,7 @@ There are no accounts or passwords. Who can watch is decided like this:
 - **The computer running the server** is always trusted when you open the page there as `localhost` or by one of its IP addresses.
 - **Every other device** (phone, tablet, TV, another computer) has to be paired once, and is then remembered.
 
-On the computer running the server, choose **Pair a device** in the Rubicon sidebar or the Windows tray app. The QR code and pairing link use Tailscale by default when available. If the other device is off Tailscale, choose a local-network address it can reach.
+On the computer running the server, the privacy splash shows the pairing QR when Rubicon opens. You can also choose **Pair a device** in the Rubicon sidebar or the Windows tray app for a new code or another network address. The QR code and pairing link use Tailscale by default when available. If the other device is off Tailscale, choose a local-network address it can reach.
 
 - **Another PC:** Choose **Copy pairing link** and open it in the other PC's browser. The browser pairs and opens the library. Use the same browser and server address next time.
 - **Phone or tablet:** Scan the QR code with the camera and open the link.
@@ -74,7 +74,7 @@ On the computer running the server, choose **Pair a device** in the Rubicon side
 
 The same link or code stays active permanently across restarts and can pair multiple devices, even after you close the pairing window. While open, the window shows the most recently paired device. Choose **New code** to replace the link and stop the old one from working.
 
-**Settings → Devices** lists paired devices, removes them, and holds device preferences such as autoplay. A device that goes unused for 90 days is forgotten and has to be paired again. Everyone shares one watch history.
+**Settings → Devices** lists paired devices, removes them, and holds device preferences such as autoplay. A device that goes unused for 90 days is forgotten and has to be paired again. Everyone shares one watch history. The browser tab title stays **Rubicon**, so movie and show names do not appear in the device’s browsing history.
 
 Pairing needs the server to accept connections from other devices (`host` set to `0.0.0.0`, the default). The active pairing code is stored in `library.db`. Paired devices have almost the same access as the server computer, including settings, so only pair devices you trust. The one exception is the ffmpeg location: it names a program the server runs, so it can only be changed on the server computer.
 
