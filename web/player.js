@@ -76,13 +76,14 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   const duration = it.duration || 0;
   const fallbackPath = it.kind === 'episode' && it.seriesId ? `/series/${it.seriesId}` : `/item/${it.id}`;
   const audioTracks = it.media.audio;
+  const defaultAudio = audioTracks.find((a) => a.default) ?? audioTracks[0];
   const subTracks = it.media.subtitles;
   const hasAudio = audioTracks.length > 0;
   const caps = capabilities(hasAudio);
   const initial = defaultTransport(caps, hasAudio);
 
   const opts = {
-    audio: pickAudio(audioTracks),
+    audio: pickAudio(audioTracks, defaultAudio),
     maxHeight: store.get('maxHeight', 0),
     noDirect: false,
     force: false,
@@ -329,12 +330,15 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     offset = plan.start;
     modeLabel.textContent = describeMode(plan);
 
+    // HLS can start at an earlier keyframe when the server copies video.
+    const hlsStart = plan.copyVideo ? Math.max(0, body.start - offset) : 0;
     if (plan.transport === 'hls-mse') {
       watchForStall(stallBudget(plan));
       hlsController = attachHlsMse(video, plan.url, {
         fallbackMime: plan.mimeType,
         onReady: () => {
           if (destroyed || id !== loadId) return;
+          if (hlsStart > video.currentTime) video.currentTime = hlsStart;
           if (video.paused && !awaitingGesture) void attemptPlay(id);
         },
         onError: (info) => {
@@ -342,12 +346,13 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
           void recover(info);
         },
       });
-      void attemptPlay(id);
+      if (!hlsStart) void attemptPlay(id);
       return;
     }
 
-    video.onloadedmetadata = plan.mode === 'direct' && at > 0
-      ? () => { if (id === loadId) video.currentTime = at; }
+    const mediaStart = plan.mode === 'direct' ? at : plan.transport === 'hls-native' ? hlsStart : 0;
+    video.onloadedmetadata = mediaStart > 0
+      ? () => { if (id === loadId) video.currentTime = mediaStart; }
       : null;
     video.src = plan.url;
     watchForStall(stallBudget(plan));
@@ -862,8 +867,10 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
       ];
     } else if (kind === 'audio') {
       heading = 'Audio';
+      const selectedAudio = opts.audio ?? defaultAudio?.index;
       items = audioTracks.map((a, i) =>
-        choice(opts.audio === a.index || (opts.audio === null && i === 0), trackLabel(a, i), [a.codec?.toUpperCase(), a.channels ? `${a.channels} ch` : null].filter(Boolean).join(', '), () => {
+        choice(selectedAudio === a.index, trackLabel(a, i), [a.codec?.toUpperCase(), a.channels ? `${a.channels} ch` : null].filter(Boolean).join(', '), () => {
+          if (selectedAudio === a.index) return;
           opts.audio = a.index;
           store.set('audioLang', a.language ?? null);
           load(position());
@@ -1303,11 +1310,11 @@ function exitFullscreen() {
   } catch {}
 }
 
-function pickAudio(tracks) {
+function pickAudio(tracks, defaultAudio) {
   const lang = store.get('audioLang', null);
   if (!lang || tracks.length < 2) return null;
   const hit = tracks.find((a) => a.language === lang);
-  return hit && hit !== (tracks.find((a) => a.default) ?? tracks[0]) ? hit.index : null;
+  return hit && hit !== defaultAudio ? hit.index : null;
 }
 
 function trackLabel(t, i) {

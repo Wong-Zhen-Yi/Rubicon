@@ -164,6 +164,45 @@ test('playback options, prev/next video, and 10s seeking fit on a 320px screen',
   `, 320);
 });
 
+test('mobile audio menu keeps the selected track and switches tracks at the same position', { skip: !chrome }, async () => {
+  await runPlayer(`
+    const requests = [];
+    respond(async (url, options) => {
+      if (url.endsWith('/play')) {
+        requests.push(JSON.parse(options.body));
+        return json(playlist('audio-' + requests.length, { start: requests.length === 1 ? 0 : 32 }));
+      }
+      return json({});
+    }, { media: { subtitles: [], audio: [
+      { index: 1, title: 'Commentary' },
+      { index: 2, title: 'Main audio', default: true },
+    ] } });
+    const view = await mount();
+    const video = view.el.querySelector('video');
+    await until(() => video.src.endsWith('/audio-1/master.m3u8'));
+    video.dispatchEvent(new Event('playing'));
+    Object.defineProperty(video, 'currentTime', { value: 37.5, writable: true });
+    const openAudio = () => {
+      view.el.querySelector('button[aria-label="Playback options"]').click();
+      [...view.el.querySelectorAll('[role="menuitem"]')].find((b) => b.textContent === 'Audio track').click();
+      return view.el.querySelectorAll('[role="menuitemradio"]');
+    };
+    const main = openAudio()[1];
+    if (main.getAttribute('aria-checked') !== 'true') throw new Error('Default audio must be selected');
+    main.click();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (requests.length !== 1) throw new Error('Selecting the active track must keep the existing stream');
+    openAudio()[0].click();
+    await until(() => video.src.endsWith('/audio-2/master.m3u8'));
+    if (requests[1].audio !== 1) throw new Error('Expected a new stream for the commentary track');
+    if (requests[1].start !== 37.5) throw new Error('Expected the stream to request the current position');
+    video.currentTime = 0;
+    video.dispatchEvent(new Event('loadedmetadata'));
+    if (video.currentTime !== 5.5) throw new Error('Expected playback to skip keyframe preroll');
+    view.cleanup();
+  `, 320);
+});
+
 test('mobile << and >> buttons navigate to previous and next videos', { skip: !chrome }, async () => {
   await runPlayer(`
     respond(async () => json(playlist('nav')), {
@@ -535,17 +574,22 @@ test('MSE HLS plays a real transcoded MKV video from a paired server in headless
         if (btn) { btn.click(); return false; }
         return document.querySelector('.shell');
       });
-      location.hash = '#/watch/${itemId}';
+      let initialTime;
+      document.addEventListener('playing', (event) => {
+        initialTime = event.target.currentTime;
+      }, { capture: true, once: true });
+      location.hash = '#/watch/${itemId}?t=2.5';
       const video = await wait(() => document.querySelector('.player video'));
       await wait(() => {
         const errBox = document.querySelector('.player-error');
         if (errBox && !errBox.hidden) throw new Error('Player showed error: ' + errBox.textContent);
-        return video.readyState >= 2 && video.videoWidth > 0 && video.currentTime > 0.2;
+        return video.readyState >= 2 && video.videoWidth > 0 && video.currentTime > initialTime + 0.2;
       }, 20000);
       const result = {
         width: video.videoWidth,
         height: video.videoHeight,
         currentTime: video.currentTime,
+        initialTime,
         src: video.src,
         mode: document.querySelector('.p-mode')?.textContent,
       };
@@ -556,7 +600,8 @@ test('MSE HLS plays a real transcoded MKV video from a paired server in headless
     ws.close();
     assert.equal(playback.width, 320);
     assert.equal(playback.height, 240);
-    assert.ok(playback.currentTime > 0.2, `expected video to advance, got ${playback.currentTime}`);
+    assert.ok(playback.initialTime >= 2.45, `expected playback to skip preroll, started at ${playback.initialTime}`);
+    assert.ok(playback.currentTime > playback.initialTime + 0.2, `expected video to advance, got ${playback.currentTime}`);
     assert.match(playback.src, /^blob:/, 'Chrome plays transcoded MKV via MSE HLS blob URL');
     assert.equal(playback.mode, 'Converting audio');
   } finally {

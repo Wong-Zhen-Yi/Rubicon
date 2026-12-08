@@ -81,6 +81,41 @@ test('buildTranscodeArgs builds libplacebo upscale filter chains', async (t) => 
   }
 });
 
+test('HLS audio sample counts stay aligned with timestamps as playback progresses', { skip: !hasFfmpeg }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-hls-drift-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const input = path.join(root, 'clock-drift.mkv');
+  runFfmpeg([
+    '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=25:duration=60',
+    '-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=59.5',
+    '-af', 'asetpts=1.008*PTS', '-c:v', 'libx264', '-g', '100', '-c:a', 'pcm_s16le', input,
+  ]);
+
+  const store = new ConfigStore(path.join(root, 'data'));
+  const hlsDir = path.join(root, 'hls');
+  fs.mkdirSync(hlsDir);
+  runFfmpeg(buildTranscodeArgs({
+    input, hlsDir, format: 'hls', start: 0, audioStream: 1, burnSubtitle: null,
+    copyVideo: true, copyAudio: false, maxHeight: 90, videoKbps: 400, hevcTag: false,
+  }, store.config));
+
+  const segments = fs.readdirSync(hlsDir).filter((name) => name.endsWith('.m4s')).sort();
+  const joined = path.join(root, 'joined.mp4');
+  fs.writeFileSync(joined, Buffer.concat(
+    ['init.mp4', ...segments].map((name) => fs.readFileSync(path.join(hlsDir, name))),
+  ));
+  const { packets } = JSON.parse(execFileSync('ffprobe', [
+    '-v', 'error', '-select_streams', 'a:0', '-show_entries', 'packet=dts',
+    '-of', 'json', joined,
+  ], { encoding: 'utf8' })) as { packets: { dts: number }[] };
+  const samplesPerFrame = 1024; // AAC-LC frames on the 48 kHz output clock.
+  const actual = packets.at(-1)!.dts - packets[0].dts;
+  assert.ok(actual > 55 * 48_000, 'fixture must cover nearly a minute');
+  const expected = (packets.length - 1) * samplesPerFrame;
+  const drift = Math.abs(actual - expected) / 48_000;
+  assert.ok(drift < 0.02, `audio sample clock drifted by ${drift.toFixed(3)} s`);
+});
+
 test('ffmpeg transcoding and thumbnails handle mobile and container edge cases', { skip: !hasFfmpeg }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-ffmpeg-test-'));
   const dataDir = path.join(root, 'data');
@@ -89,9 +124,9 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
 
   const tsFile = path.join(libDir, 'Broadcast (2024).ts');
   runFfmpeg([
-    '-f', 'lavfi', '-i', 'testsrc=duration=6:size=320x240:rate=24',
-    '-f', 'lavfi', '-i', 'sine=frequency=440:duration=6',
-    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', tsFile,
+    '-f', 'lavfi', '-i', 'testsrc=duration=18:size=320x240:rate=24000/1001',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:duration=18',
+    '-c:v', 'libx264', '-g', '96', '-sc_threshold', '0', '-pix_fmt', 'yuv420p', '-c:a', 'aac', tsFile,
   ]);
 
   const oddFile = path.join(libDir, 'Odd Height (2024).mkv');
@@ -160,6 +195,32 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
       assert.ok(fs.statSync(thumb).size > 500);
     });
 
+    await t.test('skipping forward in MPEG-TS starts HLS audio and video together', async (st) => {
+      const item = itemByPath(tsFile);
+      const plan = await media.createPlaySession(item, {
+        transport: 'hls-mse', vc: ['h264'], ac: ['aac'], start: 10,
+      }, null);
+      st.after(() => media.stopSession(plan.sessionId));
+      const response = {
+        writeHead(code: number) { assert.equal(code, 200); return this; },
+        end() {},
+      } as unknown as http.ServerResponse;
+      await media.playFile({ method: 'GET', headers: {} } as http.IncomingMessage, response, plan.sessionId, 'index.m3u8');
+
+      const hlsDir = store.path('cache', 'hls', plan.sessionId);
+      const firstFragment = path.join(root, 'ts-skip-first.mp4');
+      fs.writeFileSync(firstFragment, Buffer.concat(
+        ['init.mp4', 'seg00000.m4s'].map((name) => fs.readFileSync(path.join(hlsDir, name))),
+      ));
+      const { streams } = JSON.parse(execFileSync('ffprobe', [
+        '-v', 'error', '-show_entries', 'stream=codec_type,start_time', '-of', 'json', firstFragment,
+      ], { encoding: 'utf8' })) as { streams: { codec_type: string; start_time: string }[] };
+      const video = Number(streams.find((s) => s.codec_type === 'video')?.start_time);
+      const audio = Number(streams.find((s) => s.codec_type === 'audio')?.start_time);
+      assert.ok(Math.abs(video - audio) < 0.1, JSON.stringify(streams));
+      assert.equal(plan.start, 10);
+    });
+
     await t.test('odd-height non-4:2:0 H.264 re-encodes to even dimensions in HLS', async () => {
       const item = itemByPath(oddFile);
       const q = new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4&maxHeight=4320');
@@ -173,6 +234,24 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
       runFfmpeg(args);
       const playlist = fs.readFileSync(path.join(hlsDir, 'index.m3u8'), 'utf8');
       assert.match(playlist, /#EXTINF:/);
+    });
+
+    await t.test('HLS seeks trim audio and video to the same start when video is re-encoded', () => {
+      const item = itemByPath(oddFile);
+      const d = media.decide(item, new URLSearchParams('format=hls&vc=h264&ac=aac&start=2'));
+      const hlsDir = path.join(root, 'hls-seek-sync');
+      fs.mkdirSync(hlsDir);
+      runFfmpeg(buildTranscodeArgs({ input: item.path, ...d, hlsDir }, store.config));
+
+      const firstFragment = path.join(hlsDir, 'first-fragment.mp4');
+      fs.writeFileSync(firstFragment, Buffer.concat(
+        ['init.mp4', 'seg00000.m4s'].map((name) => fs.readFileSync(path.join(hlsDir, name))),
+      ));
+      const { streams } = JSON.parse(execFileSync('ffprobe', [
+        '-v', 'error', '-show_entries', 'stream=codec_type,start_time', '-of', 'json', firstFragment,
+      ], { encoding: 'utf8' }));
+      const startOf = (type: string) => Number(streams.find((s: { codec_type: string }) => s.codec_type === type)?.start_time);
+      assert.ok(Math.abs(startOf('video') - startOf('audio')) < 0.05, JSON.stringify(streams));
     });
 
     await t.test('HLS does not copy unsupported codecs and forceTranscode re-encodes audio too', async () => {

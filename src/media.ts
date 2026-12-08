@@ -338,10 +338,14 @@ export class MediaService {
 
     const hlsVideoAllowed = hlsMode === 'mse' ? HLS_MSE_VIDEO : HLS_NATIVE_VIDEO;
     const hlsAudioAllowed = hlsMode === 'mse' ? HLS_MSE_AUDIO : HLS_NATIVE_AUDIO;
-    const copyVideo = !force && !burn && !upscaleTo && videoOk
+    // Transport streams can seek into the middle of a GOP. Video copy then waits for
+    // the next keyframe while audio starts at the seek point.
+    const transportStreamSeek = start > 0 && ['ts', 'm2ts', 'mts'].includes(container);
+    const copyVideo = !force && !burn && !upscaleTo && videoOk && !transportStreamSeek
       && (format !== 'webm' || WEBM_VIDEO.has(v.codec ?? ''))
       && (format !== 'hls' || hlsVideoAllowed.has(v.codec ?? ''));
-    const copyAudio = !force && audioOk
+    // With input seeking, copied audio keeps keyframe preroll that encoded video discards.
+    const copyAudio = !force && audioOk && (!audio || !start || copyVideo)
       && (format !== 'webm' || !audio || WEBM_AUDIO.has(audio.codec ?? ''))
       && (format !== 'hls' || !audio || hlsAudioAllowed.has(audio.codec ?? ''));
     const target = upscaleTo ? boxH : Math.min(maxHeight, v.height ?? maxHeight);

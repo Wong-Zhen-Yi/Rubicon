@@ -366,8 +366,13 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
   if (req.copyAudio) {
     args.push('-c:a', 'copy');
     if (req.aacAdtsToAsc) args.push('-bsf:a', 'aac_adtstoasc');
-  } else if (req.format === 'webm') args.push('-c:a', 'libopus', '-b:a', '128k', '-ac', '2');
-  else args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000');
+  } else if (req.format === 'webm') {
+    args.push('-c:a', 'libopus', '-b:a', '128k', '-ac', '2');
+  } else {
+    // Keep the decoded sample count aligned with the HLS audio timestamps.
+    if (req.format === 'hls') args.push('-af', 'aresample=async=1000');
+    args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000');
+  }
 
   args.push(
     '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
