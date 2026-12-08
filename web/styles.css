@@ -291,6 +291,8 @@ label.check { display: flex; gap: 8px; align-items: center; }
   position: absolute; inset: 0; display: grid; place-items: center; padding: 12px; text-align: center;
   font-family: var(--display); font-stretch: condensed; font-size: 18px; line-height: 1.15; color: var(--dim); overflow-wrap: anywhere;
 }
+/* Once the poster is on screen, drop the title under it so cards and detail pages aren't named twice. */
+.art:has(img.loaded) .fallback { display: none; }
 .card:hover .art { border-color: var(--dim); }
 @media (hover: hover) and (prefers-reduced-motion: no-preference) {
   .card .art { transition: translate .2s ease, border-color .2s, box-shadow .2s; }
@@ -419,10 +421,12 @@ a:hover .play-hint, a:focus-visible .play-hint { opacity: 1; scale: 1; }
 .episode .art { aspect-ratio: 16 / 9; }
 .episode > a { min-width: 0; }
 .episode .ep-title { font-weight: 600; overflow-wrap: anywhere; }
+.episode .ep-code { display: none; }
 .ep-compact-info, .ep-options { display: none; }
 @media (max-width: 760px) {
   .episode { position: relative; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 6px 0; }
   .episode .num, .episode .ep-details, .episode > .icon-btn { display: none; }
+  .episode .ep-code { display: inline; }
   .ep-compact-info, .ep-options { display: block; min-width: 0; }
   .ep-play {
     display: grid; grid-template-columns: clamp(64px, 20vw, 116px) minmax(0, 1fr);

@@ -120,6 +120,18 @@ test('QR pairing covers the page from the moment it opens until it closes', { sk
   `, 800, 700);
 });
 
+test('opening Pair a device twice keeps a single dialog', { skip: !chrome }, async () => {
+  await runInShellFixture(`
+    const { openPairDialog } = await import('/pair.js');
+    openPairDialog();
+    openPairDialog();
+    if (document.querySelectorAll('dialog.pair').length !== 1) {
+      throw new Error('A second Pair a device click must not open another dialog');
+    }
+    document.querySelector('dialog.pair .dialog-actions .btn.primary').click();
+  `, 800, 700);
+});
+
 test('loadPairingQr fills a splash QR frame from the permanent pairing link', { skip: !chrome }, async () => {
   await runInShellFixture(`
     const { loadPairingQr } = await import('/pair.js');
