@@ -79,8 +79,11 @@ export class Pairing {
     this.active = null;
   }
 
-  /** Records a pairing and returns the device name. Throws if the code is invalid. */
-  redeem(input: unknown, userAgent: string | undefined): string {
+  /**
+   * Rate-limits and checks a code without recording a pairing. Used by the headless server so a
+   * wrong redeem probe never loads the library stack.
+   */
+  assertRedeemable(input: unknown): void {
     const t = Date.now();
     this.failures = this.failures.filter((f) => t - f < 60_000);
     if (this.failures.length >= MAX_FAILURES_PER_MINUTE) {
@@ -91,14 +94,20 @@ export class Pairing {
       this.failures.push(t);
       throw new HttpError(400, 'That pairing code is invalid or was replaced. Check the pairing link on the server and try again.');
     }
-    this.active.pairedAt = Math.max(t, (this.active.pairedAt ?? 0) + 1);
-    this.active.device = deviceName(userAgent);
+  }
+
+  /** Records a pairing and returns the device name. Throws if the code is invalid. */
+  redeem(input: unknown, userAgent: string | undefined): string {
+    this.assertRedeemable(input);
+    const t = Date.now();
+    this.active!.pairedAt = Math.max(t, (this.active!.pairedAt ?? 0) + 1);
+    this.active!.device = deviceName(userAgent);
     if (this.db) {
       this.db
         .prepare('UPDATE pairing_codes SET paired_at = ?, device = ? WHERE code = ?')
-        .run(this.active.pairedAt, this.active.device, this.active.code);
+        .run(this.active!.pairedAt, this.active!.device, this.active!.code);
     }
-    return this.active.device;
+    return this.active!.device;
   }
 }
 

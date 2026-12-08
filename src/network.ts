@@ -61,15 +61,20 @@ function octets(ip: string) {
   return ip.split('.').map(Number);
 }
 
-function isPrivate(ip: string) {
+export function isPrivate(ip: string) {
   const [a, b] = octets(ip);
   return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 
 /** 100.64.0.0/10, used by Tailscale and carrier-grade NAT. */
-function isCgnat(ip: string) {
+export function isCgnat(ip: string) {
   const [a, b] = octets(ip);
   return a === 100 && b >= 64 && b <= 127;
+}
+
+/** Addresses safe to put on a pairing QR/link: private LAN or Tailscale/CGNAT, never a public IP. */
+export function isPairingAddress(ip: string) {
+  return isPrivate(ip) || isCgnat(ip);
 }
 
 /** Whether an IP address (as a socket reports it) belongs to this computer: loopback or any of its adapters. */

@@ -147,6 +147,21 @@ export async function startServer(opts: StartOptions = {}) {
       if (!library && !user && !controlOk && !PUBLIC_ROUTES.has(routeKey)) {
         throw new HttpError(401, control ? 'Control token required.' : 'Pair this device to continue.');
       }
+      // Cookie sessions need a custom header on writes; browsers will not add one cross-site without CORS.
+      if (!bearer && method !== 'GET' && method !== 'HEAD' && !req.headers['x-requested-with']) {
+        throw new HttpError(403, 'Missing X-Requested-With header.');
+      }
+
+      // Public redeem: check the code before loadOnce so a wrong/empty probe never starts ffmpeg/scans.
+      let peekedBody: unknown;
+      if (!library && !user && !controlOk && routeKey === 'POST /api/pair/redeem') {
+        peekedBody = await readJson(req);
+        const code = peekedBody && typeof peekedBody === 'object' && 'code' in peekedBody
+          ? (peekedBody as { code: unknown }).code
+          : undefined;
+        pairing.assertRedeemable(code);
+      }
+
       const lib = library ?? await loadOnce();
       const match = lib.router.match(method, url.pathname);
       if (match === null) throw new HttpError(404, 'No such API endpoint.');
@@ -165,15 +180,11 @@ export async function startServer(opts: StartOptions = {}) {
           throw new HttpError(401, 'Pair this device to continue.');
         }
       }
-      // Cookie sessions need a custom header on writes; browsers will not add one cross-site without CORS.
-      if (!bearer && method !== 'GET' && method !== 'HEAD' && !req.headers['x-requested-with']) {
-        throw new HttpError(403, 'Missing X-Requested-With header.');
-      }
 
       let bodyPromise: Promise<any> | undefined;
       const ctx: Ctx = {
         req, res, params: match.params, query: url.searchParams, user, local, device, token,
-        body: () => (bodyPromise ??= readJson(req)),
+        body: () => (bodyPromise ??= peekedBody !== undefined ? Promise.resolve(peekedBody) : readJson(req)),
       };
       const result = await match.handler(ctx);
       if (!res.headersSent && !res.writableEnded) sendJson(res, 200, result ?? { ok: true });
