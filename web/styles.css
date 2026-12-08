@@ -359,9 +359,9 @@ a:hover .play-hint, a:focus-visible .play-hint { opacity: 1; scale: 1; }
 .list-item { display: flex; gap: 16px; align-items: center; padding: 14px 16px; background: var(--wall); flex-wrap: wrap; }
 .list-item + .list-item { border-top: 1px solid var(--line); }
 .list-item .grow { flex: 1 1 240px; min-width: 0; }
-.list-item .paths { font-size: 13px; color: var(--dim); overflow-wrap: anywhere; }
+.list-item .paths { font-size: 13px; color: var(--dim); overflow-wrap: anywhere; white-space: pre-line; }
 .status { padding: 12px 16px; border-radius: 10px; background: var(--wall); border: 1px solid var(--line); display: grid; gap: 4px; }
-.status .err { color: var(--alarm); font-size: 13px; overflow-wrap: anywhere; }
+.status .err { color: var(--alarm); font-size: 13px; overflow-wrap: anywhere; white-space: pre-line; }
 .status progress { width: 100%; accent-color: var(--lamp); height: 6px; }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 20px; margin: 0; }
 .kv dt { color: var(--dim); }

@@ -19,7 +19,7 @@ export interface Device {
   lastSeen: number;
 }
 
-const DEVICE_TTL = 60 * 60 * 24 * 90; // A paired device is forgotten after 90 days unused.
+const DEVICE_TTL = 60 * 60 * 12; // A paired device is forgotten after 12 hours unused.
 
 export class Auth {
   private db: DatabaseSync;
@@ -74,10 +74,19 @@ export class Auth {
   }
 
   devices(): Device[] {
+    const t = now();
     const rows = this.db
       .prepare('SELECT rowid AS id, device, created_at, last_seen FROM sessions ORDER BY last_seen DESC')
       .all() as { id: number; device: string | null; created_at: number; last_seen: number }[];
-    return rows.map((r) => ({ id: r.id, name: r.device ?? 'A device', pairedAt: r.created_at, lastSeen: r.last_seen }));
+    const out: Device[] = [];
+    for (const r of rows) {
+      if (t - r.last_seen > DEVICE_TTL) {
+        this.db.prepare('DELETE FROM sessions WHERE rowid = ?').run(r.id);
+        continue;
+      }
+      out.push({ id: r.id, name: r.device ?? 'A device', pairedAt: r.created_at, lastSeen: r.last_seen });
+    }
+    return out;
   }
 
   removeDevice(id: number): string | null {

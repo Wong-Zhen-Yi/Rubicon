@@ -6,10 +6,20 @@ import path from 'node:path';
 const socketRecord = (dataDir: string) => path.join(dataDir, 'restart-socket');
 const launcherSocket = 'launcher.sock';
 
+/** Refuse a second live server for the same data folder (two processes would share library.db). */
+export async function assertNoLiveServer(dataDir: string) {
+  if (process.platform === 'win32') return;
+  const address = await detachedServerAddress(dataDir);
+  if (address !== undefined) {
+    throw new Error('Rubicon is already running for this data folder. Use rubicon restart, or stop the other server first.');
+  }
+}
+
 /** The private socket gives the launcher the live server address and can shut the server down. */
 export async function listenForRestart(
   dataDir: string, shutdown: () => Promise<void>, desktopUrl: string | undefined, { managed = false } = {},
 ) {
+  await assertNoLiveServer(dataDir);
   const dir = await mkdtemp(path.join(tmpdir(), 'rubicon-'));
   const socketPath = path.join(dir, launcherSocket);
   const record = socketRecord(dataDir);

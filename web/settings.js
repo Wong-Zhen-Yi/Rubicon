@@ -58,9 +58,9 @@ async function librariesTab() {
                 h('div.muted.small', `${l.count} ${l.type === 'movies' ? 'movies' : 'shows'}, ${l.lastScanAt ? `last scanned ${new Date(l.lastScanAt * 1000).toLocaleString()}` : 'not scanned yet'}`),
               ),
               h('div.toolbar',
-                h('button.btn.small', { type: 'button', onclick: () => scanOne(l) }, 'Scan'),
-                h('button.btn.small', { type: 'button', onclick: () => editLibrary(l, draw) }, 'Edit'),
-                h('button.btn.small.danger', { type: 'button', onclick: () => removeLibrary(l) }, 'Remove'),
+                h('button.btn.small', { type: 'button', 'aria-label': `Scan ${l.name}`, onclick: () => scanOne(l) }, 'Scan'),
+                h('button.btn.small', { type: 'button', 'aria-label': `Edit ${l.name}`, onclick: () => editLibrary(l, draw) }, 'Edit'),
+                h('button.btn.small.danger', { type: 'button', 'aria-label': `Remove ${l.name}`, onclick: () => removeLibrary(l) }, 'Remove'),
               ),
             )))
         : emptyState(
@@ -72,8 +72,12 @@ async function librariesTab() {
   };
 
   const scanAll = async () => {
-    await api('/api/scan', { method: 'POST' });
-    poll();
+    try {
+      await api('/api/scan', { method: 'POST' });
+      poll();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   };
   // Turns English titles on the first time, then translates whatever has no English version yet.
   const translateAll = async () => {
@@ -106,8 +110,12 @@ async function librariesTab() {
   };
 
   const scanOne = async (l) => {
-    await api(`/api/libraries/${l.id}/scan`, { method: 'POST' });
-    poll();
+    try {
+      await api(`/api/libraries/${l.id}/scan`, { method: 'POST' });
+      poll();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   };
   const removeLibrary = async (l) => {
     const ok = await confirmDialog({
@@ -329,8 +337,8 @@ async function devicesTab() {
     fill(panel,
       h('div.form-row', { style: { justifyContent: 'space-between' } },
         h('p.muted', { style: { margin: 0, flex: '1 1 300px' } }, local
-          ? 'Pair another computer with a browser link, or use the QR code or pairing code on any device.'
-          : 'Devices that can watch on this server. New devices are paired from the computer running it.'),
+          ? 'Pair another computer with a browser link, or use the QR code or pairing code on any device. Unused devices are forgotten after 12 hours.'
+          : 'Devices that can watch on this server. Unused ones are forgotten after 12 hours. New devices are paired from the computer running it.'),
         local
           ? h('div.toolbar', { style: { flex: '0 0 auto' } },
               h('button.btn.primary', { type: 'button', onclick: () => openPairDialog(draw) }, icon('qr'), 'Pair a device'))
@@ -426,7 +434,7 @@ async function serverTab() {
   const hw = h('select', s.hwAccelOptions.map((o) => h('option', { value: o, selected: o === c.hwAccel }, HW_LABELS[o] ?? o)));
   const vaapi = h('input', { type: 'text', value: c.vaapiDevice });
   const maxT = h('input', { type: 'number', min: 1, max: 64, value: c.maxTranscodes });
-  const interval = h('input', { type: 'number', min: 0, value: c.scanIntervalMinutes });
+  const interval = h('input', { type: 'number', min: 0, max: 7 * 24 * 60, value: c.scanIntervalMinutes });
   const upscaleAvail = !!s.upscale?.available;
   const upscale = h('input', { type: 'checkbox', checked: c.upscale, disabled: !upscaleAvail });
   const english = h('input', { type: 'checkbox', checked: c.translateTitles });
@@ -451,6 +459,9 @@ async function serverTab() {
           ? h('span.ok', 'Available')
           : h('span.bad', `Not available: ${s.upscale?.reason ?? 'unavailable'}`)),
         h('dt', 'Streams converting now'), h('dd', `${s.activeTranscodes} of ${c.maxTranscodes}`),
+        h('dt', 'Version'), h('dd', s.commit
+          ? `${s.commit.slice(0, 7)}${s.autoUpdate ? ' · checking for updates' : ' · automatic updates off'}`
+          : 'Not installed from Git · automatic updates unavailable'),
         h('dt', 'Platform'), h('dd', `${s.platform}, Node ${s.node}`),
         h('dt', 'Data folder'), h('dd', s.dataDir),
         h('dt', 'Address'), h('dd', `${c.host}:${c.port} (change in ${s.configFile}, then restart)`),

@@ -1,9 +1,9 @@
 import { fork, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { access } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { createConnection, createServer } from 'node:net';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -38,7 +38,7 @@ if (desktop) {
       process.exit(0);
     }
     const { detachedServerAddress, stopUnmanagedServer } = await import('./restart.ts');
-    if (process.platform === 'linux') await waitForDesktopLauncher(dataDir);
+    if (process.platform === 'linux' || process.platform === 'darwin') await waitForDesktopLauncher(dataDir);
     // Each launch replaces the server already running, so the window always gets the installed version.
     // A service manager owns its server and restarts it itself, so open that one.
     if (!(await stopUnmanagedServer(dataDir))) {
@@ -105,20 +105,33 @@ child.once('disconnect', reportFailure);
 child.unref(); // The IPC channel keeps this launcher alive until startup finishes.
 
 async function waitForDesktopLauncher(dataDir: string) {
-  // An abstract socket is released by the kernel when the launcher exits, even if it crashes.
-  const key = createHash('sha256').update(dataDir).digest('hex');
-  const address = `\0rubicon-launch-${process.getuid?.()}-${key}`;
+  // Linux: abstract socket vanishes if the launcher crashes. macOS: filesystem socket in tmp.
+  const { unlink } = await import('node:fs/promises');
+  const key = createHash('sha256').update(dataDir).digest('hex').slice(0, 24);
+  const address = process.platform === 'linux'
+    ? `\0rubicon-launch-${process.getuid?.()}-${key}`
+    : path.join(tmpdir(), `rubicon-launch-${process.getuid?.() ?? 0}-${key}.sock`);
   const deadline = Date.now() + 20_000;
   while (true) {
     const lock = createServer((socket) => socket.destroy());
-    const listening = once(lock, 'listening');
-    lock.listen(address);
     try {
-      await listening;
+      await new Promise<void>((resolve, reject) => {
+        lock.once('error', reject);
+        lock.listen(address, resolve);
+      });
       lock.unref();
       return;
     } catch (err) {
+      lock.close();
       if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw err;
+      if (!address.startsWith('\0')) {
+        const stale = await new Promise<boolean>((resolve) => {
+          const probe = createConnection(address);
+          probe.once('connect', () => { probe.destroy(); resolve(false); });
+          probe.once('error', () => resolve(true));
+        });
+        if (stale) await unlink(address).catch(() => {});
+      }
       if (Date.now() >= deadline) throw new Error('Another Rubicon launch is still in progress.');
       await delay(100);
     }

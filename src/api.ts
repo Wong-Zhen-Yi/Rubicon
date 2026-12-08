@@ -11,6 +11,7 @@ import { formatCode, type Pairing, type PairingCode } from './pairing.ts';
 import { qrRows, qrSvg } from './qr.ts';
 import type { Scanner } from './scanner.ts';
 import { isLocalOllama, type TitleTranslator } from './translate.ts';
+import { autoUpdatesEnabled, installedCommit } from './update.ts';
 
 export interface Deps {
   catalog: Catalog;
@@ -28,7 +29,7 @@ export interface Deps {
 }
 
 const SESSION_COOKIE = 'rubicon_session';
-// Browsers cap cookies at 400 days; the server forgets a device after 90 days unused (auth.ts).
+// Browsers cap cookies at 400 days; the server forgets a device after 12 hours unused (auth.ts).
 const DEVICE_COOKIE_AGE = 60 * 60 * 24 * 400;
 
 function intParam(ctx: Ctx, key: string): number {
@@ -327,6 +328,8 @@ export function registerRoutes(r: Router, d: Deps) {
       hwAccelActive: await d.ff.usableHwAccel(),
       upscale: { available: upscale.available, reason: upscale.reason },
       canChangePrograms: ctx.local,
+      commit: (await installedCommit()) ?? null,
+      autoUpdate: autoUpdatesEnabled(),
     };
   });
 

@@ -49,7 +49,7 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
   const scheduleScans = () => {
     clearInterval(scanTimer);
     const minutes = store.config.scanIntervalMinutes;
-    if (minutes > 0) scanTimer = setInterval(() => scanner.enqueueAll(), minutes * 60_000);
+    if (minutes > 0) scanTimer = setInterval(() => scanner.enqueueAll(), minutes * 60_000).unref();
   };
   const router = new Router();
   registerRoutes(router, {
@@ -77,6 +77,9 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
 export async function startServer(opts: StartOptions = {}) {
   const serveWeb = createStaticHandler(WEB_ROOT, opts.liveWeb);
   const store = new ConfigStore(opts.dataDir);
+  // Desktop launch and rubicon restart stop the previous server first; a second serve must not share the DB.
+  const { assertNoLiveServer } = await import('./restart.ts');
+  await assertNoLiveServer(store.dataDir);
   const cfg = store.config;
   const db = openDb(store.path('library.db'));
   const auth = new Auth(db);

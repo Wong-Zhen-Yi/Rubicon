@@ -227,7 +227,7 @@ test('rubicon serve returns after startup and leaves the server running', { skip
   await response.arrayBuffer();
   assert.throws(() => launch(address[2]), (err: Error & { status?: number; stderr?: string }) => {
     assert.equal(err.status, 1);
-    assert.match(err.stderr ?? '', /Port is already in use/);
+    assert.match(err.stderr ?? '', /already running for this data folder|Port is already in use/);
     return true;
   });
 });
@@ -274,6 +274,29 @@ test('skips other branches and remotes', async (t) => {
   git(local, 'remote', 'set-url', 'origin', upstream);
   assert.equal(await updateCheckout(local), 'skipped');
   assert.equal(git(local, 'rev-parse', 'HEAD'), original);
+});
+
+test('accepts common official origin URL forms', async (t) => {
+  for (const url of [
+    'https://github.com/Wong-Zhen-Yi/Rubicon.git/',
+    'https://www.github.com/Wong-Zhen-Yi/Rubicon',
+    'git@github.com:Wong-Zhen-Yi/Rubicon.git',
+    'ssh://git@github.com/Wong-Zhen-Yi/Rubicon.git',
+  ]) {
+    const { upstream, local, latest } = checkout(t);
+    git(local, 'remote', 'set-url', 'origin', url);
+    git(local, 'config', `url.${pathToFileURL(upstream).href}.insteadOf`, url);
+    assert.equal(await updateCheckout(local), 'updated', url);
+    assert.equal(git(local, 'rev-parse', 'HEAD'), latest, url);
+  }
+});
+
+test('updates when one of several origin URLs is official', async (t) => {
+  const { local, latest, upstream } = checkout(t);
+  git(local, 'remote', 'set-url', 'origin', upstream);
+  git(local, 'remote', 'set-url', '--add', 'origin', origin);
+  assert.equal(await updateCheckout(local), 'updated');
+  assert.equal(git(local, 'rev-parse', 'HEAD'), latest);
 });
 
 test('does not switch an existing master checkout to Main', async (t) => {

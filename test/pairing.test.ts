@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { startServer } from '../src/main.ts';
+import { Auth } from '../src/auth.ts';
 import { openDb } from '../src/db.ts';
 import { deviceName, formatCode, normalize, Pairing } from '../src/pairing.ts';
 import { qrEncode, qrRows } from '../src/qr.ts';
@@ -121,6 +122,26 @@ test('the web and tray pairing codes default to Tailscale when available', async
   } finally {
     await app.close();
   }
+});
+
+test('unused paired devices are forgotten after 12 hours', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rubicon-device-ttl-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+
+  const db = openDb(path.join(dir, 'library.db'));
+  t.after(() => db.close());
+  const auth = new Auth(db);
+  const { token } = auth.pairDevice('Safari on iPhone');
+  assert.equal(auth.deviceForToken(token)?.name, 'Safari on iPhone');
+  assert.equal(auth.devices().length, 1);
+
+  // Still paired at exactly 12 hours (TTL is exclusive); one more second forgets it.
+  t.mock.timers.tick(12 * 60 * 60_000);
+  assert.equal(auth.devices().length, 1);
+  t.mock.timers.tick(1000);
+  assert.equal(auth.deviceForToken(token), null);
+  assert.equal(auth.devices().length, 0);
 });
 
 test('pairing explains why no QR address is available', async (t) => {

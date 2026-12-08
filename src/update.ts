@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
-const OFFICIAL_ORIGIN = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)Wong-Zhen-Yi\/Rubicon(?:\.git)?$/i;
+const OFFICIAL_ORIGIN = /^(?:https:\/\/(?:www\.)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)Wong-Zhen-Yi\/Rubicon(?:\.git)?\/?$/i;
 const UPSTREAM = 'refs/remotes/origin/Main';
 const GIT_TIMEOUT_MS = 8_000;
 const UPDATE_INTERVAL_MS = 60_000;
@@ -26,8 +26,10 @@ type Git = ReturnType<typeof checkoutGit>;
 
 async function officialCheckout(git: Git) {
   // Skip ZIP installs, including copies placed inside somebody else's Git repository.
-  return await git(['rev-parse', '--show-prefix']) === '' &&
-    OFFICIAL_ORIGIN.test(await git(['config', '--get-all', 'remote.origin.url']));
+  if (await git(['rev-parse', '--show-prefix']) !== '') return false;
+  // --get-all can list several push/fetch URLs; any official one is enough.
+  const urls = (await git(['config', '--get-all', 'remote.origin.url'])).split(/\r?\n/).filter(Boolean);
+  return urls.some((url) => OFFICIAL_ORIGIN.test(url));
 }
 
 async function canUpdate(git: Git) {
@@ -100,6 +102,8 @@ export function watchForUpdates(runningCommit: string, isIdle: () => boolean, re
         if (await canUpdate(git) && !stopped) {
           await fetchUpdates(git);
           fetchedCommit = await git(['rev-parse', UPSTREAM]);
+          // Retry a commit that failed to fast-forward earlier (locks, antivirus, brief IO errors).
+          failedCommit = undefined;
         }
       }
       if (stopped || !isIdle()) return;

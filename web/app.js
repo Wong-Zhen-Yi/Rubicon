@@ -472,7 +472,7 @@ function showPairScreen(notice = '') {
           h('p', 'Connect to the computer running Rubicon to watch here.'),
         ),
         h('ol.pair-steps',
-          h('li', 'On that computer, choose ', h('strong', 'Pair a device'), ' in Rubicon’s sidebar or Windows tray menu.'),
+          h('li', 'On that computer, choose ', h('strong', 'Pair a device'), ' in Rubicon’s sidebar or tray menu.'),
           h('li', 'Enter the 8-character code below, or open the pairing link in this browser.'),
         ),
         form,
@@ -553,7 +553,10 @@ async function boot() {
     if (!splashSeen && store.get('splash', true)) return showSplash(me);
     await start(me);
   } catch (err) {
-    fill(app, h('div.auth', h('div.auth-card', h('h1', 'Cannot reach the server'), h('p', err.message), h('button.btn', { type: 'button', onclick: boot }, 'Try again'))));
+    const detail = err instanceof TypeError || /failed to fetch/i.test(err.message || '')
+      ? 'Check that Rubicon is running on this computer, then try again.'
+      : err.message;
+    fill(app, h('div.auth', h('div.auth-card', h('h1', 'Cannot reach the server'), h('p', detail), h('button.btn', { type: 'button', onclick: boot }, 'Try again'))));
   }
 }
 
@@ -630,9 +633,11 @@ function art(src, label, { wide = false, progress = 0, watched = false, badge = 
     h('div.fallback', label),
     img,
     playable ? h('span.play-hint', { 'aria-hidden': 'true' }, icon('play')) : null,
-    watched ? h('span.seen', { title: 'Watched' }, icon('check')) : null,
-    badge ? h('span.badge-count', { title: `${badge} unwatched` }, String(badge)) : null,
-    progress > 0 && progress < 1 ? h('div.bar', h('i', { style: { width: `${(progress * 100).toFixed(1)}%` } })) : null,
+    watched ? h('span.seen', { title: 'Watched', role: 'img', 'aria-label': 'Watched' }, icon('check')) : null,
+    badge ? h('span.badge-count', { title: `${badge} unwatched`, 'aria-label': `${badge} unwatched` }, String(badge)) : null,
+    progress > 0 && progress < 1
+      ? h('div.bar', { role: 'img', 'aria-label': `${Math.round(progress * 100)}% watched` }, h('i', { style: { width: `${(progress * 100).toFixed(1)}%` } }))
+      : null,
   );
 }
 
@@ -1170,9 +1175,13 @@ async function seriesView({ params, query }) {
       h('button.btn', {
         type: 'button',
         async onclick() {
-          await api(`/api/series/${s.id}/watched`, { method: 'POST', body: { watched: !allWatched } });
-          toast(allWatched ? 'Marked as unwatched' : 'Marked as watched');
-          refresh();
+          try {
+            await api(`/api/series/${s.id}/watched`, { method: 'POST', body: { watched: !allWatched } });
+            toast(allWatched ? 'Marked as unwatched' : 'Marked as watched');
+            refresh();
+          } catch (err) {
+            toast(err.message, 'error');
+          }
         },
       }, icon('check'), allWatched ? 'Mark unwatched' : 'Mark all watched'),
     );
@@ -1223,8 +1232,12 @@ function episodeRow(e, onChange) {
     h('div.muted.small', metadata),
   ];
   const setWatched = async () => {
-    await api(`/api/items/${e.id}/watched`, { method: 'POST', body: { watched: !e.watched } });
-    onChange();
+    try {
+      await api(`/api/items/${e.id}/watched`, { method: 'POST', body: { watched: !e.watched } });
+      onChange();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   };
   const toggle = h('button.icon-btn', {
     type: 'button',
@@ -1300,9 +1313,13 @@ async function itemView({ params }) {
   const watchBtn = h('button.btn', {
     type: 'button',
     async onclick() {
-      await api(`/api/items/${it.id}/watched`, { method: 'POST', body: { watched: !it.watched } });
-      toast(it.watched ? 'Marked as unwatched' : 'Marked as watched');
-      render();
+      try {
+        await api(`/api/items/${it.id}/watched`, { method: 'POST', body: { watched: !it.watched } });
+        toast(it.watched ? 'Marked as unwatched' : 'Marked as watched');
+        render();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     },
   }, icon('check'), it.watched ? 'Mark unwatched' : 'Mark watched');
 
@@ -1374,7 +1391,15 @@ async function searchView({ query }) {
     const term = input.value.trim();
     updateEntry({}, `#/search${term ? `?q=${encodeURIComponent(term)}` : ''}`);
     if (!term) return fill(results, hint());
-    const data = await api(`/api/search?q=${encodeURIComponent(term)}`);
+    let data;
+    try {
+      data = await api(`/api/search?q=${encodeURIComponent(term)}`);
+    } catch (err) {
+      if (term !== input.value.trim()) return;
+      fill(results, emptyState('Search failed', err.message, h('button.btn', { type: 'button', onclick: () => void run() }, 'Try again')));
+      toast(err.message, 'error');
+      return;
+    }
     if (term !== input.value.trim()) return;
     const parts = [];
     if (data.movies.length) parts.push(gridSection('Movies', data.movies.map((item) => movieCard(item))));

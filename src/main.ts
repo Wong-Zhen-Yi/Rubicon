@@ -89,11 +89,13 @@ async function serve({ background, port }: WorkerSettings) {
   if (background) options.log = (line) => logs.push(line);
   const app = await startServer(options).catch(async (err) => {
     const portInUse = (err as NodeJS.ErrnoException).code === 'EADDRINUSE';
+    const alreadyRunning = err instanceof Error && err.message.includes('already running');
     const portError = 'Port is already in use. Set a different "port" in the config file or RUBICON_PORT.';
+    const message = portInUse ? portError : alreadyRunning ? err.message : 'Rubicon could not start. Run ./start.sh to see the error.';
     if (background) {
-      await reportStartup({ error: portInUse ? portError : 'Rubicon could not start. Run ./start.sh to see the error.' });
+      await reportStartup({ error: message });
     } else {
-      console.error(portInUse ? portError : err);
+      console.error(portInUse || alreadyRunning ? message : err);
     }
     process.exit(1);
   });
@@ -112,9 +114,9 @@ async function serve({ background, port }: WorkerSettings) {
     process.exit(code);
   };
   let desktopUrl: string | undefined;
-  // A headless server, often run by a systemd user service, also answers the launcher's socket, so `rubicon`
-  // opens the desktop window on it instead of starting a second server on the same port.
-  if ((background || headless) && process.platform !== 'win32') {
+  // Every Unix server advertises itself on the data-folder socket so a second instance cannot share the DB,
+  // and so `rubicon` / `rubicon restart` can replace foreground and background servers alike.
+  if (process.platform !== 'win32' && app.server && app.store) {
     const endpoint = app.server.address();
     if (endpoint && typeof endpoint !== 'string') {
       const { address, family, port } = endpoint;
@@ -128,9 +130,12 @@ async function serve({ background, port }: WorkerSettings) {
         stopping = true;
         await close();
       }, desktopUrl, { managed: !background && await startedBySystemd() });
-    } catch {
+    } catch (err) {
       await close();
-      await reportStartup({ error: 'Rubicon could not set up the local restart socket.' });
+      const message = err instanceof Error ? err.message : '';
+      await reportStartup({
+        error: message.includes('already running') ? message : 'Rubicon could not set up the local restart socket.',
+      });
       process.exit(1);
     }
   }

@@ -260,14 +260,18 @@ export function toast(message, kind = '') {
       else dismiss();
     }, kind === 'error' ? 8000 : 4500);
   };
-  const el = h('div.toast', { class: kind || undefined },
+  const el = h('div.toast', {
+    class: kind || undefined,
+    ...(kind === 'error' ? { role: 'alert' } : {}),
+  },
     h('span.toast-text', message),
     h('button.toast-close', { type: 'button', 'aria-label': 'Dismiss notification', onclick: dismiss }, icon('close')),
   );
   host.append(el);
   while (host.childElementCount > 3) host.firstElementChild.remove();
   raiseToasts(host);
-  announce(message);
+  // Error toasts use role=alert (assertive); success stays on the polite announcer.
+  if (kind !== 'error') announce(message);
   arm();
 }
 

@@ -101,8 +101,16 @@ export function openPairDialog(onClose) {
     fill(manual, 'Or open ', h('strong', origin), ' in the other device’s browser and enter this code.');
   };
 
+  const clearPoll = () => clearTimeout(pollTimer);
+
+  const schedulePoll = () => {
+    clearPoll();
+    if (closed || !current || document.hidden) return;
+    pollTimer = setTimeout(poll, 2000);
+  };
+
   const poll = async () => {
-    if (!current || closed) return;
+    if (!current || closed || document.hidden) return;
     const entry = current;
     try {
       const s = await api(`/api/pair/${entry.code}`);
@@ -114,11 +122,18 @@ export function openPairDialog(onClose) {
         setStatus('ok', icon('check'), `Paired ${s.device}. You can keep using this link.`);
       }
     } catch {}
-    if (!closed && current === entry) pollTimer = setTimeout(poll, 2000);
+    if (!closed && current === entry) schedulePoll();
   };
 
+  const onVisibility = () => {
+    if (document.hidden) clearPoll();
+    else if (current && !closed) schedulePoll();
+  };
+  document.addEventListener('visibilitychange', onVisibility);
+
   const stop = () => {
-    clearTimeout(pollTimer);
+    clearPoll();
+    document.removeEventListener('visibilitychange', onVisibility);
   };
 
   const setStatus = (kind, ...content) => {
@@ -166,7 +181,7 @@ export function openPairDialog(onClose) {
   focus.addEventListener('close', exitOwnFullscreen);
 
   const load = async ({ reset = false } = {}) => {
-    stop();
+    clearPoll();
     current = null;
     newCodeBtn.disabled = true;
     body.hidden = true;
@@ -188,7 +203,7 @@ export function openPairDialog(onClose) {
       error.textContent = '';
       body.hidden = false;
       setStatus('', reset ? 'Created a new permanent pairing link. Waiting for your device…' : 'Waiting for your device…');
-      pollTimer = setTimeout(poll, 2000);
+      schedulePoll();
     } catch (err) {
       if (closed) return;
       if (focus.open) focus.close();

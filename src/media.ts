@@ -149,6 +149,8 @@ export class MediaService {
   private posterJobs = new JobPool(1);
   private posterFailures = new Set<string>();
   readonly transcodes = new Set<ChildProcess>();
+  /** Slots reserved across an await before the ffmpeg child is added to `transcodes`. */
+  private pendingTranscodes = 0;
   private sessions = new Map<string, PlaySession>();
   private warnedHw = new Set<string>();
   private upscaleAvailable = false;
@@ -175,7 +177,43 @@ export class MediaService {
   }
 
   get busy() {
-    return this.sessions.size > 0 || this.transcodes.size > 0 || this.jobs.busy || this.posterJobs.busy;
+    const now = Date.now();
+    // HLS/transcode sessions always count. Direct-play uses no ffmpeg, but a recently used token means a
+    // tab is still watching — only long-abandoned direct sessions (no requests for HLS_IDLE_MS) stop
+    // blocking idle restarts, instead of waiting out the multi-hour direct reaper.
+    const playback = [...this.sessions.values()].some(
+      (s) => s.mode !== 'direct' || now - s.lastUsed < HLS_IDLE_MS,
+    );
+    return playback || this.transcodes.size > 0 || this.pendingTranscodes > 0
+      || this.jobs.busy || this.posterJobs.busy;
+  }
+
+  private transcodeSlotsFull() {
+    return this.transcodes.size + this.pendingTranscodes >= this.store.config.maxTranscodes;
+  }
+
+  private takeTranscodeSlot() {
+    if (this.transcodeSlotsFull()) return false;
+    this.pendingTranscodes++;
+    return true;
+  }
+
+  private releaseTranscodeSlot() {
+    if (this.pendingTranscodes > 0) this.pendingTranscodes--;
+  }
+
+  private beginTranscode(child: ChildProcess) {
+    this.transcodes.add(child);
+    this.releaseTranscodeSlot();
+  }
+
+  private rejectTranscodeBusy(sess: PlaySession | null = null): never {
+    const message = 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.';
+    if (sess) {
+      sess.errorStatus = 503;
+      sess.error = message;
+    }
+    throw new HttpError(503, message);
   }
 
   /** Re-run the libplacebo GPU probe and cache the result for synchronous playback decisions. */
@@ -614,26 +652,34 @@ export class MediaService {
       'X-Transcode-Audio': request.copyAudio ? 'copy' : 'encode',
     };
     if (req.method === 'HEAD') {
-      if (this.transcodes.size >= this.store.config.maxTranscodes) {
-        throw new HttpError(503, 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.');
-      }
+      if (this.transcodeSlotsFull()) this.rejectTranscodeBusy();
       res.writeHead(200, headers);
       res.end();
       return;
     }
-    const encodeCfg = await this.encodeConfig();
-    if (this.transcodes.size >= this.store.config.maxTranscodes) {
-      if (sess) {
-        sess.errorStatus = 503;
-        sess.error = 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.';
-      }
-      throw new HttpError(503, 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.');
+    if (!this.takeTranscodeSlot()) this.rejectTranscodeBusy(sess);
+    let encodeCfg: Config;
+    try {
+      encodeCfg = await this.encodeConfig();
+    } catch (err) {
+      this.releaseTranscodeSlot();
+      throw err;
     }
 
     const runAttempt = (cfg: Config, activeReq: TranscodeRequest) => new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
+      // The first attempt uses the slot taken above; a hardware/upscale retry needs a fresh one.
+      if (this.pendingTranscodes === 0 && !this.takeTranscodeSlot()) {
+        return resolve({ ok: false, error: 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.' });
+      }
       if (sess) sess.hwAccelUsed = !activeReq.copyVideo && activeReq.format !== 'webm' ? cfg.hwAccel : 'none';
-      const child = this.ff.spawnStream(buildTranscodeArgs(activeReq, cfg));
-      this.transcodes.add(child);
+      let child: ChildProcess;
+      try {
+        child = this.ff.spawnStream(buildTranscodeArgs(activeReq, cfg));
+      } catch (err) {
+        this.releaseTranscodeSlot();
+        return resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      this.beginTranscode(child);
       if (sess) sess.child = child;
       let stderr = '';
       let started = false;
@@ -740,11 +786,7 @@ export class MediaService {
   }
 
   private startHlsProcess(sess: PlaySession, cfg: Config) {
-    if (this.transcodes.size >= this.store.config.maxTranscodes) {
-      sess.errorStatus = 503;
-      sess.error = 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.';
-      throw new HttpError(503, sess.error);
-    }
+    if (!this.takeTranscodeSlot()) this.rejectTranscodeBusy(sess);
     const dir = sess.dir!;
     const req = sess.request!;
     fs.mkdirSync(dir, { recursive: true });
@@ -754,9 +796,15 @@ export class MediaService {
     sess.errorStatus = null;
     sess.prunedThrough = -1;
     sess.pausedByThrottle = false;
-    const child = this.ff.spawnStream(buildTranscodeArgs(req, cfg));
+    let child: ChildProcess;
+    try {
+      child = this.ff.spawnStream(buildTranscodeArgs(req, cfg));
+    } catch (err) {
+      this.releaseTranscodeSlot();
+      throw err;
+    }
     sess.child = child;
-    this.transcodes.add(child);
+    this.beginTranscode(child);
     this.hlsBudgetCheck ??= setInterval(() => this.enforceHlsBudget(), 1000).unref();
     let stderr = '';
     child.stderr!.on('data', (b: Buffer) => {
@@ -1058,12 +1106,18 @@ export class MediaService {
         }
       }
     })();
-    // Finished conversions still have cached segments until the session is disposed.
-    if (sess.dir && this.hlsBudgetCheck && ![...this.sessions.values()].some((s) => s.dir && s.child && !s.disposal)) {
-      clearInterval(this.hlsBudgetCheck);
-      this.hlsBudgetCheck = undefined;
-    }
+    this.stopHlsBudgetIfIdle();
     return sess.disposal;
+  }
+
+  /** Stop the 1s HLS cache scanner once no HLS session still has a cache directory. */
+  private stopHlsBudgetIfIdle() {
+    if (!this.hlsBudgetCheck) return;
+    // Keep scanning while any live session owns an HLS dir (including after ffmpeg exits, until dispose).
+    const needs = [...this.sessions.values()].some((s) => s.dir && !s.disposal);
+    if (needs) return;
+    clearInterval(this.hlsBudgetCheck);
+    this.hlsBudgetCheck = undefined;
   }
 
   /** Serve a file belonging to a tokenized playback session: direct, master/event HLS, segments or progressive stream. */

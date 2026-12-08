@@ -513,6 +513,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
       ),
     );
     showControls();
+    primary.focus({ preventScroll: true });
   }
 
   video.addEventListener('playing', () => {
