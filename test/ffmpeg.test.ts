@@ -174,6 +174,47 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
   };
 
   try {
+    await t.test('HLS cache checks stop when the last started session is discarded', async (st) => {
+      const setInterval = globalThis.setInterval;
+      const clearInterval = globalThis.clearInterval;
+      const checks = new Set<NodeJS.Timeout>();
+      st.mock.method(globalThis, 'setInterval', (callback: () => void, delay: number) => {
+        const timer = setInterval(callback, delay);
+        if (delay === 1000) checks.add(timer);
+        return timer;
+      });
+      st.mock.method(globalThis, 'clearInterval', (timer: NodeJS.Timeout) => {
+        checks.delete(timer);
+        clearInterval(timer);
+      });
+      const service = new MediaService(catalog, ff, new ConfigStore(path.join(root, 'timer-data')));
+      try {
+        assert.equal(checks.size, 0, 'an idle server schedules no HLS cache checks');
+        const item = itemByPath(tsFile);
+        const plan = () => service.createPlaySession(item, { transport: 'hls-mse', vc: ['h264'], ac: ['aac'] }, null);
+        const first = await plan();
+        const second = await plan();
+        assert.equal(checks.size, 0, 'planning alone schedules no HLS cache checks');
+
+        const req = { method: 'GET', headers: {} } as http.IncomingMessage;
+        const res = { writeHead(code: number) { assert.equal(code, 200); }, end() {} } as unknown as http.ServerResponse;
+        await service.playFile(req, res, first.sessionId, 'index.m3u8');
+        await service.playFile(req, res, second.sessionId, 'index.m3u8');
+        assert.equal(checks.size, 1, 'conversions share one cache check');
+        await service.stopSession(first.sessionId);
+        assert.equal(checks.size, 1, 'the remaining session still needs cache checks');
+        await service.stopSession(second.sessionId);
+        assert.equal(checks.size, 0, 'the idle timer is cleared again');
+
+        const next = await plan();
+        await service.playFile(req, res, next.sessionId, 'index.m3u8');
+        assert.equal(checks.size, 1, 'playback after idle restarts cache checks');
+      } finally {
+        await service.stopAll();
+      }
+      assert.equal(checks.size, 0, 'shutdown clears the timer');
+    });
+
     await t.test('MPEG-TS ADTS AAC copies cleanly to HLS and thumbnail falls back when seeking fails', async () => {
       const item = itemByPath(tsFile);
       const q = new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4');

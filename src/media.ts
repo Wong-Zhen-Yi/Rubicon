@@ -155,7 +155,7 @@ export class MediaService {
   private upscaleReason: string | null = null;
   private upscalePending: Promise<void> | null = null;
   private hlsReaper: NodeJS.Timeout;
-  private hlsBudgetCheck: NodeJS.Timeout;
+  private hlsBudgetCheck?: NodeJS.Timeout;
 
   constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore) {
     this.catalog = catalog;
@@ -172,7 +172,6 @@ export class MediaService {
       }
     }, 60_000);
     this.hlsReaper.unref();
-    this.hlsBudgetCheck = setInterval(() => this.enforceHlsBudget(), 1000).unref();
   }
 
   get busy() {
@@ -758,6 +757,7 @@ export class MediaService {
     const child = this.ff.spawnStream(buildTranscodeArgs(req, cfg));
     sess.child = child;
     this.transcodes.add(child);
+    this.hlsBudgetCheck ??= setInterval(() => this.enforceHlsBudget(), 1000).unref();
     let stderr = '';
     child.stderr!.on('data', (b: Buffer) => {
       stderr = (stderr + b.toString()).slice(-4000);
@@ -1034,7 +1034,7 @@ export class MediaService {
   }
 
   private disposeSessionFiles(sess: PlaySession): Promise<void> {
-    return sess.disposal ??= (async () => {
+    sess.disposal ??= (async () => {
       const child = sess.child;
       if (child && !sess.done) {
         await new Promise<void>((resolve) => {
@@ -1058,6 +1058,12 @@ export class MediaService {
         }
       }
     })();
+    // Finished conversions still have cached segments until the session is disposed.
+    if (sess.dir && this.hlsBudgetCheck && ![...this.sessions.values()].some((s) => s.dir && s.child && !s.disposal)) {
+      clearInterval(this.hlsBudgetCheck);
+      this.hlsBudgetCheck = undefined;
+    }
+    return sess.disposal;
   }
 
   /** Serve a file belonging to a tokenized playback session: direct, master/event HLS, segments or progressive stream. */
@@ -1247,7 +1253,6 @@ export class MediaService {
 
   async stopAll() {
     clearInterval(this.hlsReaper);
-    clearInterval(this.hlsBudgetCheck);
     const sessionChildren = new Set([...this.sessions.values()].map((sess) => sess.child));
     for (const c of this.transcodes) if (!sessionChildren.has(c)) c.kill('SIGKILL');
     await Promise.all([...this.sessions.keys()].map((id) => this.stopSession(id)));
