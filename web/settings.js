@@ -63,7 +63,11 @@ async function librariesTab() {
                 h('button.btn.small.danger', { type: 'button', onclick: () => removeLibrary(l) }, 'Remove'),
               ),
             )))
-        : emptyState('No libraries yet', 'Add a folder of movies or TV shows to get started. For shows, use one folder per show with season folders inside, like Shows/Severance/Season 1.'),
+        : emptyState(
+            'No libraries yet',
+            'Add a folder of movies or TV shows to get started. For shows, use one folder per show with season folders inside, like Shows/Severance/Season 1.',
+            h('button.btn.primary', { type: 'button', onclick: () => editLibrary(null, draw) }, icon('plus'), 'Add library'),
+          ),
     );
   };
 
@@ -344,7 +348,15 @@ async function devicesTab() {
                 h('button.btn.small.danger', { type: 'button', onclick: () => remove(d) }, d.current ? 'Unpair this device' : 'Remove'),
               ),
             )))
-        : emptyState('No paired devices yet'),
+        : emptyState(
+            'No paired devices yet',
+            local
+              ? 'Pair a phone, tablet or another computer to watch here. Use Pair a device for the QR code or link.'
+              : 'New devices are paired from the computer running Rubicon.',
+            local
+              ? h('button.btn.primary', { type: 'button', onclick: () => openPairDialog(draw) }, icon('qr'), 'Pair a device')
+              : null,
+          ),
       thisDevice(),
     );
   };

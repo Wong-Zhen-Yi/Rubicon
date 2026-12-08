@@ -124,11 +124,11 @@ h3 { font-size: 17px; }
 .icon-btn:disabled { opacity: .35; cursor: default; }
 .icon-btn svg { width: 22px; height: 22px; }
 
-input[type=text], input[type=password], input[type=search], input[type=number], select {
+input[type=text], input[type=password], input[type=search], input[type=number], input[type=url], select {
   height: 40px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line);
   background: var(--booth); width: 100%;
 }
-input:focus, select:focus { border-color: var(--lamp); outline: none; }
+input:focus-visible, select:focus-visible { border-color: var(--lamp); }
 label.field { display: grid; gap: 6px; font-size: 13.5px; color: var(--dim); }
 label.check { display: flex; gap: 8px; align-items: center; }
 .form { display: grid; gap: 16px; }

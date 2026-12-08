@@ -137,7 +137,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     ? h('div.t', h('div.series', [it.seriesTitle, episodeCode(it)].filter(Boolean).join('  ')), h('div.name', it.title))
     : h('div.t', h('div.name', it.title));
   const top = h('div.p-top',
-    h('button.icon-btn', { type: 'button', 'aria-label': 'Back', onclick: leave }, icon('back')),
+    h('button.icon-btn', { type: 'button', 'aria-label': 'Back', title: 'Back (Esc)', onclick: leave }, icon('back')),
     title,
     menuBtns.options,
   );
@@ -146,29 +146,42 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   const buf = h('div.buf');
   const knob = h('div.knob');
   const hoverTime = h('div.hover-time', { hidden: true });
-  const seek = h('div.seek', { role: 'slider', tabIndex: 0, 'aria-label': 'Seek', 'aria-valuemin': '0', 'aria-valuemax': String(Math.floor(duration)) },
-    h('div.track', buf, fillBar), knob, hoverTime);
+  const seek = h('div.seek', {
+    role: 'slider',
+    tabIndex: 0,
+    'aria-label': 'Seek',
+    'aria-valuemin': '0',
+    'aria-valuemax': String(Math.floor(duration)),
+    'aria-valuenow': '0',
+    'aria-valuetext': `0:00 of ${clock(duration)}`,
+  }, h('div.track', buf, fillBar), knob, hoverTime);
   const timeLabel = h('span.time', '0:00 / ' + clock(duration));
   const modeLabel = h('span.p-mode');
-  const playBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Play', onclick: togglePlay }, icon('play'));
+  const playBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Play', title: 'Play (k)', onclick: togglePlay }, icon('play'));
   const prevBtn = h('button.icon-btn', {
     type: 'button',
     'aria-label': it.previous ? `Previous video: ${it.previous.title}` : 'Previous video',
-    title: it.previous ? `Previous: ${it.previous.title}` : 'No previous video',
+    title: it.previous ? `Previous: ${it.previous.title} (p)` : 'No previous video',
     disabled: !it.previous,
     onclick: () => playItem(it.previous),
   }, icon('prev'));
-  const rewBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Back 10 seconds', title: 'Back 10 seconds', onclick: () => skipBy(-10) }, icon('rew10'));
-  const fwdBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Forward 10 seconds', title: 'Forward 10 seconds', onclick: () => skipBy(10) }, icon('fwd10'));
+  const rewBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Back 10 seconds', title: 'Back 10 seconds (j)', onclick: () => skipBy(-10) }, icon('rew10'));
+  const fwdBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Forward 10 seconds', title: 'Forward 10 seconds (l)', onclick: () => skipBy(10) }, icon('fwd10'));
   const nextBtn = h('button.icon-btn', {
     type: 'button',
     'aria-label': it.next ? `Next video: ${it.next.title}` : 'Next video',
-    title: it.next ? `Next: ${it.next.title}` : 'No next video',
+    title: it.next ? `Next: ${it.next.title} (n)` : 'No next video',
     disabled: !it.next,
     onclick: () => playItem(it.next),
   }, icon('next'));
-  const muteBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Mute', onclick: () => { video.muted = !video.muted; } }, icon(video.muted ? 'mute' : 'vol'));
-  const vol = h('input.p-vol', { type: 'range', min: 0, max: 1, step: 0.05, value: video.volume, 'aria-label': 'Volume' });
+  const muteBtn = h('button.icon-btn', { type: 'button', onclick: () => { video.muted = !video.muted; } }, icon(video.muted ? 'mute' : 'vol'));
+  function syncMuteBtn() {
+    fill(muteBtn, icon(video.muted ? 'mute' : 'vol'));
+    muteBtn.setAttribute('aria-label', video.muted ? 'Unmute' : 'Mute');
+    muteBtn.title = video.muted ? 'Unmute (m)' : 'Mute (m)';
+  }
+  syncMuteBtn();
+  const vol = h('input.p-vol', { type: 'range', min: 0, max: 1, step: 0.05, value: video.volume, 'aria-label': 'Volume', title: 'Volume (↑↓)' });
   vol.addEventListener('input', () => {
     video.volume = Number(vol.value);
     video.muted = video.volume === 0;
@@ -183,7 +196,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   }
   syncAutoplayBtn();
   const miniBtn = h('button.icon-btn.p-mini-btn', { type: 'button', 'aria-label': 'Mini player', title: 'Mini player (i)', onclick: requestMinimize }, icon('mini'));
-  const fsBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Full screen', onclick: toggleFullscreen }, icon('full'));
+  const fsBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Full screen', title: 'Full screen (f)', onclick: toggleFullscreen }, icon('full'));
   for (const b of [muteBtn, autoplayBtn, menuBtns.audio, menuBtns.subs, menuBtns.quality, miniBtn]) b?.classList.add('p-desktop');
 
   const bottom = h('div.p-bottom',
@@ -211,9 +224,9 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     h('span.p-mini-name', it.title),
     miniTitleSub ? h('span.p-mini-sub', miniTitleSub) : null,
   );
-  const miniPlayBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Play', onclick: togglePlay }, icon('play'));
+  const miniPlayBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Play', title: 'Play (k)', onclick: togglePlay }, icon('play'));
   const miniNextBtn = it.next
-    ? h('button.icon-btn.p-mini-next', { type: 'button', 'aria-label': `Next video: ${it.next.title}`, title: `Next: ${it.next.title}`, onclick: () => playItem(it.next) }, icon('next'))
+    ? h('button.icon-btn.p-mini-next', { type: 'button', 'aria-label': `Next video: ${it.next.title}`, title: `Next: ${it.next.title} (n)`, onclick: () => playItem(it.next) }, icon('next'))
     : null;
   const miniExpandBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Expand player', title: 'Expand player (i)', onclick: requestExpand }, icon('expand'));
   const miniCloseBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Close mini player', title: 'Close mini player', onclick: requestClose }, icon('close'));
@@ -512,8 +525,10 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     clearStall();
     fill(playBtn, icon('pause'));
     playBtn.setAttribute('aria-label', 'Pause');
+    playBtn.title = 'Pause (k)';
     fill(miniPlayBtn, icon('pause'));
     miniPlayBtn.setAttribute('aria-label', 'Pause');
+    miniPlayBtn.title = 'Pause (k)';
     startRaf();
     kickIdle();
   });
@@ -521,8 +536,10 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     stopRaf();
     fill(playBtn, icon('play'));
     playBtn.setAttribute('aria-label', 'Play');
+    playBtn.title = 'Play (k)';
     fill(miniPlayBtn, icon('play'));
     miniPlayBtn.setAttribute('aria-label', 'Play');
+    miniPlayBtn.title = 'Play (k)';
     showControls();
     syncUi(true);
     report();
@@ -550,7 +567,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   video.addEventListener('timeupdate', () => syncUi(false));
   video.addEventListener('progress', () => syncUi(false));
   video.addEventListener('volumechange', () => {
-    fill(muteBtn, icon(video.muted ? 'mute' : 'vol'));
+    syncMuteBtn();
     vol.value = video.muted ? 0 : video.volume;
     store.set('volume', video.volume);
     store.set('muted', video.muted);
@@ -1153,6 +1170,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     const on = !!fullscreenElement() || videoFs;
     fill(fsBtn, icon(on ? 'exitfull' : 'full'));
     fsBtn.setAttribute('aria-label', on ? 'Exit full screen' : 'Full screen');
+    fsBtn.title = on ? 'Exit full screen (f)' : 'Full screen (f)';
     if (fullscreenElement()) lockLandscape();
     else unlockOrientation();
     const nowFs = !!fullscreenElement();

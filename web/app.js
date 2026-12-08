@@ -268,7 +268,7 @@ async function render() {
       if (seq !== renderSeq) return;
       setBusy(false);
       if (err instanceof ApiError && err.status === 401) return;
-      fill(main, emptyState('Something went wrong', err.message, h('button.btn', { onclick: render }, 'Try again')));
+      fill(main, emptyState('Something went wrong', err.message, h('button.btn', { type: 'button', onclick: render }, 'Try again')));
     }
     return;
   }
@@ -317,7 +317,7 @@ async function render() {
     if (seq !== renderSeq) return;
     setBusy(false);
     if (err instanceof ApiError && err.status === 401) return;
-    await show(emptyState('Something went wrong', err.message, h('button.btn', { onclick: render }, 'Try again')));
+    await show(emptyState('Something went wrong', err.message, h('button.btn', { type: 'button', onclick: render }, 'Try again')));
   }
 }
 
@@ -556,7 +556,7 @@ async function boot() {
     if (!splashSeen && store.get('splash', true)) return showSplash(me);
     await start(me);
   } catch (err) {
-    fill(app, h('div.auth', h('div.auth-card', h('h1', 'Cannot reach the server'), h('p', err.message), h('button.btn', { onclick: boot }, 'Try again'))));
+    fill(app, h('div.auth', h('div.auth-card', h('h1', 'Cannot reach the server'), h('p', err.message), h('button.btn', { type: 'button', onclick: boot }, 'Try again'))));
   }
 }
 
@@ -739,7 +739,7 @@ function shelf(title, link, cards, frames = false, cleanups = null) {
   return h('section.shelf',
     h('div.shelf-head',
       h('h2', { id: headingId }, title),
-      h('div.shelf-tools', link ? h('a.see-all', { href: link }, 'See all') : null, nav),
+      h('div.shelf-tools', link ? h('a.see-all', { href: link, 'aria-label': `See all: ${title}` }, 'See all') : null, nav),
     ),
     track,
   );
@@ -849,23 +849,20 @@ const LIBRARY_SORTS = {
 const newSeed = () => Math.floor(Math.random() * 2 ** 32);
 
 /**
- * Shuffle with a seeded generator (mulberry32), so the same seed and library give the same order.
- * The seed goes in the address, so coming back from a title keeps the shuffle you were browsing.
+ * Shuffle by scoring each title from the seed (mulberry32). The same seed keeps the same order for
+ * titles that stay in the library; adding or removing one does not reshuffle the rest. The seed goes
+ * in the address, so coming back from a title keeps the shuffle you were browsing.
  */
 function shuffled(entries, seed) {
-  let s = seed >>> 0;
-  const rand = () => {
+  const base = seed >>> 0;
+  const score = (id) => {
+    let s = (base ^ Math.imul(id | 0, 0x9e3779b1)) >>> 0;
     s = (s + 0x6d2b79f5) >>> 0;
     let t = Math.imul(s ^ (s >>> 15), s | 1);
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+    return ((t ^ (t >>> 14)) >>> 0);
   };
-  const out = entries.slice();
-  for (let i = out.length - 1; i > 0; i--) {
-    const j = Math.floor(rand() * (i + 1));
-    [out[i], out[j]] = [out[j], out[i]];
-  }
-  return out;
+  return entries.toSorted((a, b) => score(a.x.id) - score(b.x.id) || a.rank - b.rank);
 }
 
 /** Entries carry `rank`, their place in title order, which also breaks ties. */
@@ -974,11 +971,22 @@ async function libraryView({ params, query }) {
   let sorted = sortEntries(entries, spec, dir, seed);
 
   const grid = h('div', { class: layout === 'list' ? 'title-list' : 'grid' });
-  const noMatches = emptyState('No matches', 'Clear the filter to see the whole library.');
-  noMatches.hidden = true;
   const count = h('div.sub');
   const noun = (n) => (isMovies ? (n === 1 ? 'movie' : 'movies') : n === 1 ? 'show' : 'shows');
-  const filter = h('input', { type: 'search', placeholder: `Filter ${lib.name}`, 'aria-label': `Filter ${lib.name}` });
+  const filter = h('input', { type: 'search', placeholder: `Filter ${lib.name}`, 'aria-label': `Filter ${lib.name}`, enterKeyHint: 'search' });
+  const noMatches = emptyState(
+    'No matches',
+    'Clear the filter to see the whole library.',
+    h('button.btn', {
+      type: 'button',
+      onclick() {
+        filter.value = '';
+        filter.dispatchEvent(new Event('input'));
+        filter.focus();
+      },
+    }, 'Clear filter'),
+  );
+  noMatches.hidden = true;
   const draw = () => {
     const q = filter.value.trim().toLowerCase();
     const shown = q ? sorted.filter((e) => e.title.includes(q)) : sorted;
@@ -994,21 +1002,30 @@ async function libraryView({ params, query }) {
     return shown.length;
   };
   let filterFrame = 0;
+  let filterAnnounce = 0;
   filter.addEventListener('input', () => {
     cancelAnimationFrame(filterFrame);
     filterFrame = requestAnimationFrame(draw);
+    clearTimeout(filterAnnounce);
+    filterAnnounce = setTimeout(() => {
+      const q = filter.value.trim().toLowerCase();
+      const n = q ? sorted.filter((e) => e.title.includes(q)).length : sorted.length;
+      announce(q ? (n ? `${n} ${noun(n)}` : 'No matches') : `${n} ${noun(n)}`);
+    }, 200);
   });
 
   const sortBy = h('select', { 'aria-label': 'Sort by' }, sorts.map((s) => h('option', { value: s.key, selected: s === spec }, s.label)));
   const order = h('select', { 'aria-label': 'Order' });
-  // A random order has no direction, so the order menu gives way to a button that shuffles again.
+  // A random order has no direction, so the order menu gives way to a shuffle control.
   const reshuffle = h('button.btn', {
     type: 'button',
+    title: 'New random order',
+    'aria-label': 'New random order',
     onclick() {
       seed = newSeed();
-      resort();
+      resort({ fromTop: true });
     },
-  }, icon('shuffle'), 'Shuffle again');
+  }, icon('shuffle'), 'Shuffle');
   const fillOrder = () => {
     order.hidden = !!spec.shuffle;
     reshuffle.hidden = !spec.shuffle;
@@ -1016,7 +1033,7 @@ async function libraryView({ params, query }) {
     const dirs = spec.dir === 'asc' ? ['asc', 'desc'] : ['desc', 'asc'];
     fill(order, dirs.map((d, i) => h('option', { value: d, selected: d === dir }, spec.orders[i])));
   };
-  const resort = () => {
+  const resort = ({ fromTop = false } = {}) => {
     sorted = sortEntries(entries, spec, dir, seed);
     const n = draw();
     // Keep the choice in the address, so going back to this page restores it. replaceState doesn't reload the page.
@@ -1024,8 +1041,9 @@ async function libraryView({ params, query }) {
     if (spec !== sorts[0]) qs.set('sort', spec.key);
     if (spec.shuffle) qs.set('seed', String(seed));
     else if (dir !== spec.dir) qs.set('order', dir);
-    updateEntry({}, `#/library/${lib.id}${qs.toString() ? `?${qs}` : ''}`);
-    prefs.set(sortKey, { sort: spec.key, order: dir, seed: spec.shuffle ? seed : undefined });
+    updateEntry(fromTop ? { scrollY: 0 } : {}, `#/library/${lib.id}${qs.toString() ? `?${qs}` : ''}`);
+    prefs.set(sortKey, { sort: spec.key, order: spec.shuffle ? undefined : dir, seed: spec.shuffle ? seed : undefined });
+    if (fromTop) window.scrollTo(0, 0);
     announce(spec.shuffle
       ? `Shuffled, ${n} ${noun(n)}`
       : `Sorted by ${spec.label.toLowerCase()}, ${spec.orders[dir === spec.dir ? 0 : 1].toLowerCase()}, ${n} ${noun(n)}`);
@@ -1035,7 +1053,7 @@ async function libraryView({ params, query }) {
     dir = spec.dir;
     if (spec.shuffle) seed = newSeed();
     fillOrder();
-    resort();
+    resort({ fromTop: !!spec.shuffle });
   });
   order.addEventListener('change', () => {
     dir = order.value;
@@ -1043,6 +1061,11 @@ async function libraryView({ params, query }) {
   });
   fillOrder();
   draw();
+  // Prefs or ?sort=random without a seed still pick one; put it in the address so refresh keeps this order.
+  if (spec.shuffle && query.get('seed') !== String(seed)) {
+    updateEntry({}, `#/library/${lib.id}?sort=${encodeURIComponent(spec.key)}&seed=${seed}`);
+    prefs.set(sortKey, { sort: spec.key, seed });
+  }
 
   const layoutButtons = [['list', 'List'], ['grid', 'Posters']].map(([key, label]) => h('button.icon-btn', {
     type: 'button',
@@ -1074,6 +1097,7 @@ async function libraryView({ params, query }) {
   return { el, cleanup() {
     active = false;
     cancelAnimationFrame(filterFrame);
+    clearTimeout(filterAnnounce);
     artworkObserver.disconnect();
     for (const img of loadingImages) img.removeAttribute('src');
     loadingImages.clear();
@@ -1099,7 +1123,17 @@ async function seriesView({ params, query }) {
   const drawSeason = () => {
     fill(tabs, 
       ...seasons.map((n) =>
-        h('button', { type: 'button', 'aria-pressed': String(n === current), onclick: () => { current = n; drawSeason(); } }, seasonName(n)),
+        h('button', {
+          type: 'button',
+          'aria-pressed': String(n === current),
+          onclick: () => {
+            if (n === current) return;
+            current = n;
+            drawSeason();
+            updateEntry({}, `#/series/${s.id}?season=${encodeURIComponent(n)}`);
+            announce(seasonName(n));
+          },
+        }, seasonName(n)),
       ),
     );
     fill(list, ...data.episodes.filter((e) => e.season === current).map((e) => episodeRow(e, () => refresh())));
@@ -1336,7 +1370,18 @@ async function searchView({ query }) {
     if (data.series.length) parts.push(gridSection('Shows', data.series.map((series) => seriesCard(series))));
     if (data.episodes.length) parts.push(gridSection('Episodes', data.episodes.map((e) => frameCard(e, { play: false })), true));
     const total = data.movies.length + data.series.length + data.episodes.length;
-    fill(results, ...(parts.length ? parts : [emptyState(`Nothing matches “${term}”`, 'Check the spelling, or try part of the title.')]));
+    fill(results, ...(parts.length ? parts : [emptyState(
+      `Nothing matches “${term}”`,
+      'Check the spelling, or try part of the title.',
+      h('button.btn', {
+        type: 'button',
+        onclick() {
+          input.value = '';
+          input.dispatchEvent(new Event('input'));
+          input.focus();
+        },
+      }, 'Clear search'),
+    )]));
     announce(total ? `${total} result${total === 1 ? '' : 's'}` : 'No results');
   };
   input.addEventListener('input', () => {
