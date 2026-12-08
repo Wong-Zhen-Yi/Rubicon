@@ -29,6 +29,14 @@ export function homeShortcutHelp({ atHome = false } = {}) {
 }
 
 export function openPairDialog(onClose) {
+  // A second click must not stack another modal on top of the first.
+  const existing = document.querySelector('dialog.pair');
+  if (existing) {
+    if (onClose) existing.addEventListener('close', () => onClose(), { once: true });
+    existing.querySelector('.dialog-actions .btn.primary')?.focus();
+    return;
+  }
+
   const titleId = uid('pair');
   const dialog = h('dialog.pair', { 'aria-labelledby': titleId, closedby: 'any' });
   const qr = h('div.qr-frame');

@@ -751,7 +751,7 @@ function watchHref(it) {
 
 let shelfSeq = 0;
 /** A horizontal row of cards with Previous and Next buttons. The row itself stays natively scrollable. */
-function shelf(title, link, cards, frames = false, cleanups = null) {
+function shelf(title, link, cards, frames = false, cleanups = null, seeAllName = null) {
   const headingId = `shelf-${++shelfSeq}`;
   const track = h('div.row', { class: frames ? 'frames' : undefined, role: 'list', 'aria-labelledby': headingId });
   // Wrap rather than set role on the card itself, which would hide that it is a link.
@@ -799,7 +799,7 @@ function shelf(title, link, cards, frames = false, cleanups = null) {
   return h('section.shelf',
     h('div.shelf-head',
       h('h2', { id: headingId }, title),
-      h('div.shelf-tools', link ? h('a.see-all', { href: link, 'aria-label': `See all: ${title}` }, 'See all') : null, nav),
+      h('div.shelf-tools', link ? h('a.see-all', { href: link, 'aria-label': `See all ${seeAllName || title}` }, 'See all') : null, nav),
     ),
     track,
   );
@@ -871,7 +871,7 @@ async function homeView() {
   for (const r of data.recent) {
     const cards = r.items ? r.items.map((item) => movieCard(item)) : r.series.map((series) => seriesCard(series));
     if (!cards.length) continue;
-    el.append(shelf(`Recently added to ${r.library.name}`, `#/library/${r.library.id}?sort=added`, cards, false, cleanups));
+    el.append(shelf(`Recently added to ${r.library.name}`, `#/library/${r.library.id}?sort=added`, cards, false, cleanups, r.library.name));
   }
   if (!featured && !el.querySelector('.shelf')) {
     el.append(emptyState('Your libraries are empty', 'Scanning may still be running. Check Settings → Libraries for progress.', h('a.btn', { href: '#/settings/libraries' }, 'Open libraries')));
@@ -1277,10 +1277,15 @@ function episodeRow(e, onChange) {
   const watching = e.position > 0 && !e.watched;
   const detailsHref = `#/item/${e.id}`;
   const watchedAction = e.watched ? 'Mark unwatched' : 'Mark watched';
-  const metadata = [episodeCode(e), runtime(e.duration), watching ? `${clock(e.duration - e.position)} left` : null].filter(Boolean).join(', ');
+  const code = episodeCode(e);
+  const rest = [runtime(e.duration), watching ? `${clock(e.duration - e.position)} left` : null].filter(Boolean).join(', ');
+  // Desktop already shows the episode number in `.num`; keep S01E01 only in the phone layout where that column is hidden.
   const episodeInfo = () => [
     h('div.ep-title', e.title),
-    h('div.muted.small', metadata),
+    h('div.muted.small',
+      code ? h('span.ep-code', rest ? `${code}, ` : code) : null,
+      rest,
+    ),
   ];
   const setWatched = async () => {
     try {
