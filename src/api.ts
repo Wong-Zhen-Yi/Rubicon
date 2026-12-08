@@ -197,6 +197,11 @@ export function registerRoutes(r: Router, d: Deps) {
   r.get('/api/items/:id', (ctx) => {
     const out = catalog.getItemDetail(ctx.user!.id, intParam(ctx, 'id'));
     if (!out) throw new HttpError(404, 'That item is no longer in the library.');
+    // Paired phones only need the file name; the server folder path stays on this computer.
+    if (!ctx.local) {
+      const { path: _path, ...rest } = out;
+      return rest;
+    }
     return out;
   });
 

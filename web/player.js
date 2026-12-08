@@ -963,7 +963,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
         h('div', { style: { fontWeight: 600 } }, [episodeCode(n), n.title].filter(Boolean).join('  ')),
         h('div.actions',
           h('button.btn.primary', { type: 'button', onclick: () => playItem(it.next) }, icon('play'), 'Play now'),
-          h('button.btn', { type: 'button', onclick: () => { clearInterval(upNextTimer); upNextTimer = 0; fill(upNextHost, ); } }, 'Cancel'),
+          h('button.btn', { type: 'button', onclick: () => { clearInterval(upNextTimer); upNextTimer = 0; fill(upNextHost); kickIdle(); } }, 'Cancel'),
         ),
         h('div.muted.small', count),
       ),
@@ -1050,7 +1050,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     showControls();
     if (mini) return;
     idleTimer = setTimeout(() => {
-      if (!mini && !video.paused && !menuOpen && !seek.classList.contains('dragging')) root.classList.add('idle');
+      if (!mini && !video.paused && !menuOpen && !upNextTimer && !seek.classList.contains('dragging')) root.classList.add('idle');
     }, 3000);
   }
   root.addEventListener('pointermove', kickIdle);

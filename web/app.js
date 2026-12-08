@@ -23,6 +23,7 @@ let activePlayer = null;
 let miniPlayerSeq = 0;
 const compactNavigation = matchMedia('(max-width: 760px)');
 compactNavigation.addEventListener('change', renderRail);
+window.addEventListener('resize', syncPhoneChrome, { passive: true });
 
 function syncMiniClass() {
   document.body.classList.toggle('has-mini-player', Boolean(activePlayer && activePlayer.view.isMini()));
@@ -135,7 +136,8 @@ window.addEventListener('scroll', () => {
     if (location.hash === hash) saveScroll();
   }, 150);
 }, { passive: true });
-document.addEventListener('click', (e) => {
+// pointerdown so a tap on non-interactive page chrome dismisses menus on iPhone (click often never fires there).
+document.addEventListener('pointerdown', (e) => {
   for (const menu of document.querySelectorAll('.rail details[open], .ep-options[open]')) {
     if (!menu.contains(e.target)) menu.open = false;
   }
@@ -346,6 +348,37 @@ function ensureShell() {
     h('div.player-host'),
   );
   renderRail();
+  syncPhoneChrome();
+}
+
+/** Keep the load bar under the sticky phone nav, and open rail menus under their tabs. */
+function syncPhoneChrome() {
+  const rail = document.querySelector('.rail');
+  if (!rail) return;
+  document.documentElement.style.setProperty(
+    '--phone-rail-bottom',
+    compactNavigation.matches ? `${Math.round(rail.getBoundingClientRect().height)}px` : '0px',
+  );
+  for (const menu of document.querySelectorAll('.rail details[open]')) placeRailMenu(menu);
+}
+
+function placeRailMenu(disclosure) {
+  const menu = disclosure.querySelector('.rail-menu');
+  if (!menu || !compactNavigation.matches) return;
+  const tab = disclosure.getBoundingClientRect();
+  const safeL = 8;
+  const safeR = 8;
+  // Narrow enough to sit under a tab; still roomy for library names.
+  const width = Math.min(16 * 16, window.innerWidth - safeL - safeR);
+  menu.style.width = `${width}px`;
+  menu.style.maxWidth = `${width}px`;
+  menu.style.top = `${Math.round(tab.bottom + 4)}px`;
+  let left = tab.left + tab.width / 2 - width / 2;
+  // The rightmost tab (More) right-aligns so the panel stays attached to it.
+  if (disclosure === disclosure.parentElement?.lastElementChild) left = tab.right - width;
+  left = Math.min(Math.max(left, safeL), window.innerWidth - safeR - width);
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.right = 'auto';
 }
 
 export async function refreshLibraries() {
@@ -383,6 +416,7 @@ function renderRail() {
     );
   }
   markRail(currentRoute().path);
+  syncPhoneChrome();
 }
 
 function railDisclosure(label, glyph, links) {
@@ -393,7 +427,12 @@ function railDisclosure(label, glyph, links) {
       closeDisclosure(disclosure);
     },
   }, links);
-  const disclosure = h('details', { onkeydown: dismissDisclosureOnEscape }, trigger, panel);
+  const disclosure = h('details', {
+    onkeydown: dismissDisclosureOnEscape,
+    ontoggle() {
+      if (disclosure.open) placeRailMenu(disclosure);
+    },
+  }, trigger, panel);
   return disclosure;
 }
 
@@ -479,7 +518,8 @@ function showPairScreen(notice = '') {
       ),
     ),
   );
-  code.focus();
+  // On phones the keyboard would cover the pairing steps; let the viewer tap the field when ready.
+  if (!touchDevice.matches) code.focus();
 }
 
 function pairingCodeIn(path) {
@@ -517,7 +557,10 @@ async function redeemPairing(code) {
   // Keep the pairing code out of the address bar and history.
   history.replaceState(null, '', location.pathname);
   document.title = 'Rubicon';
-  fill(app, h('div.auth', h('div.auth-card', h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }), h('h1', 'Pairing…'))));
+  fill(app, h('div.auth', h('div.auth-card',
+    h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }),
+    h('h1', { role: 'status' }, 'Pairing…'),
+  )));
   try {
     await api('/api/pair/redeem', { method: 'POST', body: { code } });
     await finishPairing(await api('/api/me'));
@@ -802,18 +845,22 @@ async function homeView() {
   const data = await api('/api/home');
   const el = h('div');
 
+  // Phone nav already says Home; keep an h1 for assistive tech. Desktop keeps a visible title when there is no spotlight.
+  const homeTitle = (featured) => (compactNavigation.matches || featured
+    ? h('h1.visually-hidden', 'Home')
+    : h('div.page-head', h('h1', 'Home')));
+
   // `recent` has an entry for every library, so this doesn't need to wait for the library list.
   if (!data.recent.length) {
     el.append(
-      h('div.page-head', h('h1', 'Home')),
+      homeTitle(false),
       emptyState('Add your first library', 'Point the server at a folder of movies or TV shows and it will index them.', h('a.btn.primary', { href: '#/settings/libraries' }, icon('plus'), 'Add a library')),
     );
     return { el };
   }
 
   const featured = data.continueWatching[0] ? [data.continueWatching[0], 'Continue watching'] : data.nextUp[0] ? [data.nextUp[0], 'Next up'] : null;
-  // With a spotlight the page heading is for screen readers only; the panel is the visual header.
-  el.append(featured ? h('h1.visually-hidden', 'Home') : h('div.page-head', h('h1', 'Home')));
+  el.append(homeTitle(featured));
   if (featured) el.append(spotlight(...featured));
 
   // The featured item is already on screen in the spotlight, so leave it out of its shelf.
@@ -1101,10 +1148,13 @@ async function libraryView({ params, query }) {
 
   const el = h('div',
     h('div.page-head',
-      h('div', h('h1', lib.name), count),
+      // Layout toggle sits with the title so the sort row stays one line on phones.
+      h('div.library-head',
+        h('div', h('h1', lib.name), count),
+        h('div.layout-toggle', { role: 'group', 'aria-label': 'Layout' }, layoutButtons),
+      ),
       h('div.toolbar',
         h('label.search-field.compact', icon('search'), filter), sortBy, order, reshuffle,
-        h('div.layout-toggle', { role: 'group', 'aria-label': 'Layout' }, layoutButtons),
       ),
     ),
     entries.length
@@ -1211,7 +1261,7 @@ async function seriesView({ params, query }) {
         ),
       ),
     ),
-    seasons.length > 1 ? tabs : h('div', { style: { height: '28px' } }),
+    seasons.length > 1 ? tabs : null,
     list,
   );
   return { el };
@@ -1366,7 +1416,7 @@ async function itemView({ params }) {
     h('section.tech',
       h('h2', 'File details'),
       h('dl',
-        h('dt', 'File'), h('dd', it.path ?? it.fileName),
+        h('dt', 'File'), h('dd', it.path ?? it.fileName ?? 'Unknown'),
         h('dt', 'Size'), h('dd', bytes(m.size)),
         h('dt', 'Video'), h('dd', m.video ? [m.video.codec?.toUpperCase(), m.video.width && `${m.video.width}×${m.video.height}`, m.video.pixFmt?.includes('10') ? '10-bit' : null].filter(Boolean).join(', ') : 'None'),
         h('dt', 'Audio'), h('dd', audio.length ? audio.join(' / ') : 'None'),
@@ -1384,7 +1434,11 @@ function channels(n) {
 // ---------- Search ----------
 async function searchView({ query }) {
   const q = query.get('q') ?? '';
-  const input = h('input', { type: 'search', value: q, placeholder: 'Movies, shows or episodes', 'aria-label': 'Search', autofocus: true, enterKeyHint: 'search' });
+  // Autofocus opens the keyboard on phones and covers the first results; let the viewer tap when ready.
+  const input = h('input', {
+    type: 'search', value: q, placeholder: 'Movies, shows or episodes', 'aria-label': 'Search',
+    autofocus: touchDevice.matches ? undefined : true, enterKeyHint: 'search',
+  });
   const results = h('div');
   const hint = () => h('p.muted.search-hint', 'Search by title across every library.');
   let timer;
