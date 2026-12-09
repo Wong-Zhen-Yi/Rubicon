@@ -118,6 +118,29 @@ async function runPlayer(script: string, width?: number) {
   }
 }
 
+test('media session metadata stays private (no library titles)', { skip: !chrome }, async () => {
+  await runPlayer(`
+    respond(async () => json(playlist('privacy')), {
+      title: 'Secret Movie Title',
+      seriesTitle: 'Secret Show',
+      kind: 'episode',
+      season: 1,
+      episode: 3,
+    });
+    const view = await mount();
+    const meta = navigator.mediaSession?.metadata;
+    if (!meta) throw new Error('Expected Media Session metadata');
+    if (meta.title !== 'Rubicon') throw new Error('Media Session title leaked: ' + meta.title);
+    if (meta.artist !== 'Rubicon') throw new Error('Media Session artist leaked: ' + meta.artist);
+    if (document.title !== 'Rubicon' && document.title !== '') {
+      // Fixture page has no <title>; app routes set Rubicon. Never allow a library name.
+      if (/Secret/.test(document.title)) throw new Error('document.title leaked: ' + document.title);
+    }
+    view.cleanup();
+    if (navigator.mediaSession?.metadata) throw new Error('Media Session metadata should clear on cleanup');
+  `);
+});
+
 test('playback options, prev/next video, and 10s seeking fit on a 320px screen', { skip: !chrome }, async () => {
   await runPlayer(`
     respond(async () => json(playlist('mobile')), {
@@ -603,7 +626,7 @@ test('MSE HLS plays a real transcoded MKV video from a paired server in headless
     assert.ok(playback.initialTime >= 2.45, `expected playback to skip preroll, started at ${playback.initialTime}`);
     assert.ok(playback.currentTime > playback.initialTime + 0.2, `expected video to advance, got ${playback.currentTime}`);
     assert.match(playback.src, /^blob:/, 'Chrome plays transcoded MKV via MSE HLS blob URL');
-    assert.equal(playback.mode, 'Converting audio');
+    assert.equal(playback.mode, 'Converted audio');
   } finally {
     clearTimeout(timer);
     browser?.kill();
@@ -839,6 +862,180 @@ test('mini player keeps playing uninterrupted while browsing folders and restore
     assert.equal(outcome.sameAfterExpand, true, 'expanding should reuse the live video element');
     assert.equal(outcome.bodyClassCleared, true, 'closing mini player should clear body.has-mini-player');
   } finally {
+    clearTimeout(timer);
+    browser?.kill();
+    await app.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('going back from video restores the folder scroll position on mobile', { skip: !chrome || !hasFfmpeg }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'rubicon-scroll-back-'));
+  const mediaDir = path.join(root, 'media', 'Shows', 'Test Show', 'Season 1');
+  const profile = path.join(root, 'chrome-profile');
+  fs.mkdirSync(mediaDir, { recursive: true });
+  const sample = path.join(root, 'sample.mkv');
+  const mk = spawnSync('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=24',
+    '-f', 'lavfi', '-i', 'sine=frequency=440',
+    '-t', '1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', sample,
+  ]);
+  assert.equal(mk.status, 0, mk.stderr.toString());
+  for (let ep = 1; ep <= 24; ep++) {
+    fs.copyFileSync(sample, path.join(mediaDir, `Test Show - S01E${String(ep).padStart(2, '0')} - Episode ${ep}.mkv`));
+  }
+
+  const app = await startServer({
+    dataDir: path.join(root, 'data'),
+    port: 0,
+    host: '127.0.0.1',
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${app.port}`;
+  let browser: ReturnType<typeof spawn> | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const add = await fetch(base + '/api/libraries', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'test' },
+      body: JSON.stringify({ name: 'Shows', type: 'shows', paths: [path.join(root, 'media', 'Shows')] }),
+    });
+    assert.equal(add.status, 200);
+    await app.scanner.idle();
+
+    browser = spawn(chrome!, [
+      '--headless=new', '--no-sandbox', '--no-first-run', '--disable-background-networking',
+      '--autoplay-policy=no-user-gesture-required',
+      '--window-size=390,844',
+      '--remote-debugging-port=0',
+      '--user-data-dir=' + profile,
+      `${base}/`,
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+
+    let stderr = '';
+    const wsUrl = await new Promise<string>((resolve, reject) => {
+      const onData = (chunk: Buffer) => {
+        stderr += chunk.toString();
+        const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr);
+        if (m) {
+          browser!.stderr!.off('data', onData);
+          resolve(m[1]);
+        }
+      };
+      browser!.stderr!.on('data', onData);
+      browser!.once('exit', (code) => reject(new Error(`Chrome exited (${code}): ${stderr}`)));
+      timer = setTimeout(() => reject(new Error(`Timed out waiting for Chrome DevTools: ${stderr}`)), 10000);
+    });
+    clearTimeout(timer);
+
+    const debugPort = new URL(wsUrl).port;
+    let pageWs = '';
+    for (let i = 0; i < 80 && !pageWs; i++) {
+      const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
+      const page = targets.find((t: any) => t.type === 'page' && t.url?.startsWith(base) && t.webSocketDebuggerUrl);
+      if (page) pageWs = page.webSocketDebuggerUrl;
+      else await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(pageWs, 'Chrome page target');
+
+    const ws = new WebSocket(pageWs);
+    await once(ws, 'open');
+    let nextCdpId = 1;
+    const cdp = (method: string, params: Record<string, unknown> = {}) => new Promise<any>((resolve, reject) => {
+      const id = nextCdpId++;
+      const onMsg = (ev: MessageEvent) => {
+        const msg = JSON.parse(String(ev.data));
+        if (msg.id !== id) return;
+        ws.removeEventListener('message', onMsg);
+        if (msg.error) reject(new Error(msg.error.message));
+        else resolve(msg.result);
+      };
+      ws.addEventListener('message', onMsg);
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+
+    const evalAsync = async (expression: string) => {
+      for (let attempt = 0; attempt < 20; attempt++) {
+        try {
+          const res = await cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+          if (res.exceptionDetails) {
+            throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Evaluation failed');
+          }
+          return res.result?.value;
+        } catch (err) {
+          if (attempt < 19 && /Execution context was destroyed|Cannot find context/i.test((err as Error).message)) {
+            await new Promise((r) => setTimeout(r, 150));
+            continue;
+          }
+          throw err;
+        }
+      }
+    };
+
+    const outcome = await evalAsync(`(async () => {
+      const wait = async (fn, ms = 15000) => {
+        const end = Date.now() + ms;
+        while (Date.now() < end) {
+          const v = fn();
+          if (v) return v;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        throw new Error('Timed out. Hash=' + location.hash + ' Body=' + document.body.innerText.slice(0, 200));
+      };
+      await wait(() => {
+        const btn = [...document.querySelectorAll('button')].find((b) => b.textContent.includes('Open library'));
+        if (btn) { btn.click(); return false; }
+        return !!document.querySelector('.shell');
+      });
+      location.hash = '#/library/1';
+      await wait(() => document.querySelector('a.title-row, a.card'));
+      document.querySelector('a.title-row, a.card').click();
+      await wait(() => location.hash.startsWith('#/series/') && document.querySelector('.episodes'));
+      // show() may still be waiting on title artwork (up to 250ms) and then scrolls to restoreY.
+      await wait(() => !document.querySelector('.main[aria-busy="true"]') && !document.querySelector('.loadbar.on'));
+      await new Promise((r) => setTimeout(r, 400));
+
+      // Mark the live folder DOM so we can tell Back reused it instead of rebuilding.
+      document.querySelector('.episodes').dataset.scrollProbe = 'keep';
+      const maxY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+      const targetY = Math.min(1200, Math.floor(maxY * 0.7));
+      window.scrollTo(0, targetY);
+      await wait(() => Math.round(window.scrollY) >= Math.min(targetY, maxY) - 2);
+      await new Promise((r) => setTimeout(r, 200));
+      const savedY = Math.round(window.scrollY);
+      // Safari can drop history.state.scrollY after throttling replaceState; memory must still restore.
+      try { history.replaceState({ idx: history.state.idx }, '', location.href); } catch {}
+      const eps = [...document.querySelectorAll('a.ep-play')];
+      // Hash assign skips the click flush that would rewrite history.state.
+      location.hash = eps[Math.min(10, eps.length - 1)].getAttribute('href');
+      await wait(() => location.hash.startsWith('#/watch/') && document.querySelector('.player'));
+
+      // Mobile browsers often park the window at the top under a fixed player.
+      window.scrollTo(0, 0);
+
+      document.querySelector('button[aria-label="Back"]').click();
+      await wait(() => location.hash.startsWith('#/series/'));
+      await new Promise((r) => setTimeout(r, 300));
+      return {
+        savedY,
+        targetY,
+        maxY,
+        epCount: eps.length,
+        finalY: Math.round(window.scrollY),
+        keptFolder: document.querySelector('.episodes')?.dataset.scrollProbe === 'keep',
+        hash: location.hash,
+      };
+    })()`);
+
+    ws.close();
+    assert.ok(outcome.maxY > 300, `expected a scrollable folder, maxY=${outcome.maxY}, eps=${outcome.epCount}`);
+    assert.ok(outcome.savedY > 200, `expected a scrolled folder, got ${outcome.savedY} (target ${outcome.targetY})`);
+    assert.equal(outcome.keptFolder, true, 'folder DOM should stay mounted under the player');
+    assert.ok(
+      Math.abs(outcome.finalY - outcome.savedY) <= 2,
+      `expected scroll ${outcome.savedY} after Back, got ${outcome.finalY}`,
+    );  } finally {
     clearTimeout(timer);
     browser?.kill();
     await app.close();

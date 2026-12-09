@@ -11,12 +11,16 @@ const SEGMENT_TIMEOUT_MS = 15_000;
 const PLAYLIST_TIMEOUT_MS = 12_000;
 const FIRST_PLAYLIST_TIMEOUT_MS = 65_000;
 
-/** Whether this browser can decode H.264/AAC fMP4 segments through MediaSource Extensions. */
+/** Whether this browser can decode fMP4 HLS through MediaSource Extensions (H.264, and AV1/VP9 where available). */
 export function supportsMseHls(hasAudio = true) {
   if (typeof MediaSource === 'undefined' || typeof MediaSource.isTypeSupported !== 'function') return false;
+  const video = [
+    'avc1.640029', 'avc1.640028', 'avc1.4d401f',
+    'av01.0.08M.08', 'vp09.00.40.08',
+  ];
   const candidates = hasAudio
-    ? ['video/mp4; codecs="avc1.640029, mp4a.40.2"', 'video/mp4; codecs="avc1.640028, mp4a.40.2"', 'video/mp4; codecs="avc1.4d401f, mp4a.40.2"']
-    : ['video/mp4; codecs="avc1.640029"', 'video/mp4; codecs="avc1.640028"', 'video/mp4; codecs="avc1.4d401f"'];
+    ? video.map((c) => `video/mp4; codecs="${c}, mp4a.40.2"`)
+    : video.map((c) => `video/mp4; codecs="${c}"`);
   return candidates.some((mime) => {
     try {
       return MediaSource.isTypeSupported(mime);

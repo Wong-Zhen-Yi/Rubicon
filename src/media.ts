@@ -52,8 +52,12 @@ const WEBM_AUDIO = new Set(['opus', 'vorbis']);
 /** Codecs Apple's native HLS fMP4 player reliably decodes when stream-copied. */
 const HLS_NATIVE_VIDEO = new Set(['h264', 'hevc']);
 const HLS_NATIVE_AUDIO = new Set(['aac', 'ac3', 'eac3']);
-/** Codecs universally supported by MediaSource Extensions fMP4 playback on Android and desktop browsers. */
-const HLS_MSE_VIDEO = new Set(['h264']);
+/**
+ * Codecs MSE fMP4 can stream-copy when the browser listed them in `vc`.
+ * H.264 is universal; VP9 and AV1 are widely supported in desktop/Android Chrome and Firefox.
+ * The client still gates copy with its own canPlayType list, so unsupported browsers keep re-encoding.
+ */
+const HLS_MSE_VIDEO = new Set(['h264', 'vp9', 'av1']);
 const HLS_MSE_AUDIO = new Set(['aac']);
 
 export type PlayTransport = 'direct' | 'hls-native' | 'hls-mse' | 'progressive';
@@ -397,6 +401,7 @@ export class MediaService {
       hasAudio: !!audio,
       width: v.width,
       height: v.height,
+      videoCodec: v.codec ?? null,
     };
   }
 
@@ -525,12 +530,6 @@ export class MediaService {
         ? `/api/play/${id}/index.m3u8`
         : `/api/play/${id}/stream`;
 
-    const mimeType = d.format === 'webm'
-      ? 'video/webm; codecs="vp8, opus"'
-      : d.hasAudio
-        ? 'video/mp4; codecs="avc1.640029, mp4a.40.2"'
-        : 'video/mp4; codecs="avc1.640029"';
-
     return {
       sessionId: id,
       mode: 'transcode' as const,
@@ -543,7 +542,7 @@ export class MediaService {
       duration: item.duration ?? 0,
       copyVideo: d.copyVideo,
       copyAudio: d.copyAudio,
-      mimeType,
+      mimeType: sessionMimeType(d),
     };
   }
 
@@ -1327,6 +1326,20 @@ export class MediaService {
 
 function clamp(n: number, lo: number, hi: number) {
   return Math.min(hi, Math.max(lo, n));
+}
+
+/**
+ * Fallback MIME for MSE before the init segment is parsed. When video is stream-copied, match the
+ * source codec so a failed init parse does not open an H.264 SourceBuffer for AV1/VP9/HEVC.
+ * Re-encodes always land on H.264 (or VP8 for WebM).
+ */
+function sessionMimeType(d: { format: string; copyVideo: boolean; hasAudio: boolean; videoCodec: string | null }) {
+  if (d.format === 'webm') return 'video/webm; codecs="vp8, opus"';
+  const video = d.copyVideo
+    ? ({ av1: 'av01.0.08M.08', vp9: 'vp09.00.40.08', hevc: 'hvc1.1.6.L120.90' } as Record<string, string>)[d.videoCodec ?? '']
+      ?? 'avc1.640029'
+    : 'avc1.640029';
+  return d.hasAudio ? `video/mp4; codecs="${video}, mp4a.40.2"` : `video/mp4; codecs="${video}"`;
 }
 
 /**

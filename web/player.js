@@ -118,6 +118,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   video.muted = store.get('muted', false);
   const subs = h('div.subs', { 'aria-live': 'off' });
   const spinner = h('div.spinner', { role: 'status', 'aria-label': 'Loading' });
+  const setSpinnerLabel = (label) => spinner.setAttribute('aria-label', label);
   const flashEl = h('div.p-flash', { 'aria-hidden': 'true' });
   const center = h('div.p-center', spinner, flashEl);
   const errorBox = h('div.player-error', { hidden: true, role: 'alert', 'aria-live': 'assertive' });
@@ -294,6 +295,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     at = Math.max(0, Math.min(at, Math.max(0, duration - 2)));
     pendingSeek = at;
     spinner.hidden = false;
+    setSpinnerLabel('Loading');
     errorBox.hidden = true;
 
     const codecSet = opts.format === 'webm' && caps.webm ? caps.webm : caps.mp4;
@@ -341,7 +343,8 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
 
     planning = false;
     offset = plan.start;
-    modeLabel.textContent = describeMode(plan);
+    modeLabel.textContent = describeMode(plan, { active: true });
+    setSpinnerLabel(describeMode(plan, { active: true }));
 
     // HLS can start at an earlier keyframe when the server copies video.
     const hlsStart = plan.copyVideo ? Math.max(0, body.start - offset) : 0;
@@ -461,6 +464,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     if (video.paused) {
       awaitingGesture = false;
       if (video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+        setSpinnerLabel('Buffering');
         spinner.hidden = false;
         watchForStall(stallBudget(plan));
       }
@@ -522,6 +526,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     awaitingGesture = false;
     pendingSeek = null;
     spinner.hidden = true;
+    if (plan) modeLabel.textContent = describeMode(plan, { active: false });
     retries = 0;
     expiredRetries = 0;
     clearStall();
@@ -555,6 +560,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   video.addEventListener('waiting', () => {
     if (planning || !errorBox.hidden) return;
     if (!navigator.onLine) return onOffline();
+    setSpinnerLabel(plan && plan.mode === 'transcode' && !plan.copyVideo ? 'Converting video' : 'Buffering');
     spinner.hidden = false;
   });
   video.addEventListener('canplay', () => {
@@ -1261,14 +1267,12 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   }
 
   // ---------- Media Session ----------
+  // Keep library titles out of Media Session: Chrome (especially on phones) stores them in media history.
   const msActions = ['play', 'pause', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack'];
   if ('mediaSession' in navigator) {
     try {
       if (typeof MediaMetadata !== 'undefined') {
-        navigator.mediaSession.metadata = new MediaMetadata({
-          title: it.title,
-          artist: it.seriesTitle ? [it.seriesTitle, episodeCode(it)].filter(Boolean).join(' ') : 'Rubicon',
-        });
+        navigator.mediaSession.metadata = new MediaMetadata({ title: 'Rubicon', artist: 'Rubicon' });
       }
       navigator.mediaSession.setActionHandler('play', () => { if (video.paused) togglePlay(); });
       navigator.mediaSession.setActionHandler('pause', () => { if (!video.paused) togglePlay(); });
@@ -1300,6 +1304,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
       for (const action of msActions) {
         try { navigator.mediaSession.setActionHandler(action, null); } catch {}
       }
+      try { navigator.mediaSession.metadata = null; } catch {}
     }
     document.removeEventListener('keydown', onKey);
     document.removeEventListener('fullscreenchange', onFs);
@@ -1343,11 +1348,12 @@ function trackLabel(t, i) {
   return t.title || lang || `Track ${i + 1}`;
 }
 
-function describeMode(plan) {
+/** Playback path label. `active` is true while the stream is still being prepared. */
+function describeMode(plan, { active = false } = {}) {
   if (plan.mode === 'direct') return 'Direct play';
-  if (plan.copyVideo && plan.copyAudio) return 'Repackaging';
-  if (plan.copyVideo) return 'Converting audio';
-  return 'Converting video';
+  if (plan.copyVideo && plan.copyAudio) return active ? 'Repackaging' : 'Repackaged';
+  if (plan.copyVideo) return active ? 'Converting audio' : 'Converted audio';
+  return active ? 'Converting video' : 'Converted video';
 }
 
 // ---------- WebVTT ----------

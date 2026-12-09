@@ -91,16 +91,28 @@ function playerCallbacks(itemId) {
  * Every history entry the app renders carries `idx`, how many app pages lie behind it, and `scrollY`, where
  * the page was scrolled to. `idx` tells the player whether history.back() stays inside the app, and
  * `scrollY` puts a page back where it was when the user returns to it with Back.
+ *
+ * Scroll is also kept in memory by `idx`. Safari throttles replaceState during long scrolls, so relying on
+ * history.state alone can lose the place in a folder; the map is what Back falls back to.
  */
 if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
 let entryIdx = -1;
 let replacing = false;
+/** Route key (`path` or `path?qs`) of the content page currently in `.main`, including under the player. */
+let contentKey = null;
+const scrollByIdx = new Map();
+let ignoreScrollSave = false;
+
+function routeKey(path, query) {
+  const qs = query.toString();
+  return qs ? `${path}?${qs}` : path;
+}
 
 /** Navigate to an app path. `replace` swaps the current history entry instead of adding one. */
 export function go(path, { replace = false } = {}) {
   if (!replace) {
     clearTimeout(scrollTimer);
-    saveScroll();
+    saveScroll(true);
     location.hash = '#' + path;
     return;
   }
@@ -118,29 +130,49 @@ export function updateEntry(patch, url) {
   try {
     history.replaceState({ ...history.state, ...patch }, '', url);
   } catch {
-    // Safari throttles replaceState; losing one update is harmless.
+    // Safari throttles replaceState; memory scroll (scrollByIdx) still keeps the place.
   }
 }
 
-// Remember the scroll position on the entry itself, so Back (including Android's back button) restores it.
+// Remember the scroll position so Back (including Android's back button) restores it.
 // The player and the loading placeholder aren't the page the entry belongs to, so their scroll isn't kept.
-function saveScroll() {
+// `flush` writes history.state; scroll ticks only update memory to avoid Safari's replaceState throttle.
+function saveScroll(flush = false) {
+  if (ignoreScrollSave) return;
   if ((activePlayer && !activePlayer.view.isMini()) || document.querySelector('.main > .skeleton')) return;
-  updateEntry({ scrollY: Math.round(window.scrollY) });
+  const y = Math.round(window.scrollY);
+  if (entryIdx >= 0) scrollByIdx.set(entryIdx, y);
+  if (flush) updateEntry({ scrollY: y });
 }
+
+function restoreScroll(y) {
+  ignoreScrollSave = true;
+  window.scrollTo(0, y);
+  if (entryIdx >= 0) scrollByIdx.set(entryIdx, y);
+  // Let the scroll event from scrollTo settle before saving positions again.
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => { ignoreScrollSave = false; });
+  });
+}
+
 let scrollTimer = 0;
 window.addEventListener('scroll', () => {
   clearTimeout(scrollTimer);
   const hash = location.hash;
   scrollTimer = setTimeout(() => {
-    if (location.hash === hash) saveScroll();
+    if (location.hash === hash) saveScroll(false);
   }, 150);
 }, { passive: true });
 // pointerdown so a tap on non-interactive page chrome dismisses menus on iPhone (click often never fires there).
+// Also flush scroll on a link press before the address changes — more reliable than waiting for click on iOS.
 document.addEventListener('pointerdown', (e) => {
   for (const menu of document.querySelectorAll('.rail details[open], .ep-options[open]')) {
     if (!menu.contains(e.target)) menu.open = false;
   }
+  const link = e.target.closest?.('a[href^="#"]');
+  if (!link || e.button !== 0) return;
+  clearTimeout(scrollTimer);
+  saveScroll(true);
 }, true);
 // Following a link saves at once, before the page changes. A tap soon after scrolling would otherwise
 // leave the save above still waiting, and it gives up once the address has changed.
@@ -148,7 +180,7 @@ document.addEventListener('click', (e) => {
   const link = e.target.closest?.('a[href^="#"]');
   if (!link || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   clearTimeout(scrollTimer);
-  saveScroll();
+  saveScroll(true);
 }, true);
 
 function currentRoute() {
@@ -218,12 +250,6 @@ function routeFocus(main) {
 let firstRender = true;
 async function render() {
   const seq = ++renderSeq;
-  if (cleanup) {
-    try {
-      cleanup();
-    } catch {}
-    cleanup = null;
-  }
   const { path, query } = currentRoute();
   const pairing = pairingCodeIn(path);
   if (pairing) return redeemPairing(pairing);
@@ -236,13 +262,16 @@ async function render() {
     updateEntry({ idx: entryIdx });
   }
   replacing = false;
-  const restoreY = Number(entry?.scrollY) || 0;
+  const restoreY = Number(entry?.scrollY) || scrollByIdx.get(entryIdx) || 0;
   const hit = routes.map(([re, view]) => [path.match(re), view]).find(([m]) => m);
+  const isPlayer = hit && hit[1] === playerView;
+  const key = routeKey(path, query);
   ensureShell();
   markRail(path);
   const main = document.querySelector('.main');
 
-  if (hit && hit[1] === playerView) {
+  if (isPlayer) {
+    // Leave the folder/title page in `.main` so Back can put the viewer exactly where they were.
     const [m] = hit;
     const targetId = Number(m[1]);
     if (activePlayer && activePlayer.itemId === targetId) {
@@ -271,10 +300,36 @@ async function render() {
       if (seq !== renderSeq) return;
       setBusy(false);
       if (err instanceof ApiError && err.status === 401) return;
+      if (cleanup) {
+        try { cleanup(); } catch {}
+        cleanup = null;
+      }
+      contentKey = null;
       fill(main, emptyState('Something went wrong', err.message, h('button.btn', { type: 'button', onclick: render }, 'Try again')));
     }
     return;
   }
+
+  // Back from the player (or expanding the mini player away): the folder is still in `.main`.
+  // Title/series pages may have no cleanup function; contentKey alone means that page owns `.main`.
+  if (
+    contentKey === key
+    && main.firstElementChild
+    && !main.firstElementChild.classList.contains('skeleton')
+  ) {
+    if (activePlayer && !activePlayer.view.isMini()) closeActivePlayer();
+    else syncMiniClass();
+    setBusy(false);
+    restoreScroll(restoreY);
+    document.title = 'Rubicon';
+    return;
+  }
+
+  if (cleanup) {
+    try { cleanup(); } catch {}
+    cleanup = null;
+  }
+  contentKey = null;
 
   if (activePlayer && !activePlayer.view.isMini()) closeActivePlayer();
   else syncMiniClass();
@@ -286,13 +341,15 @@ async function render() {
     firstRender = false;
     await (initial ? (fn) => fn() : swapView)(async () => {
       fill(main, el);
-      window.scrollTo(0, restoreY);
+      restoreScroll(restoreY);
       // Let the title artwork decode (briefly) so the poster doesn't morph into an empty box.
       const hero = main.querySelector('.title-layout > .art img');
       if (hero && document.startViewTransition) {
         await Promise.race([hero.decode().catch(() => {}), new Promise((r) => setTimeout(r, 250))]);
       }
     });
+    // View transitions can settle the scroll after the update callback; put it back.
+    restoreScroll(restoreY);
     if (!initial) routeFocus(main);
   };
   if (!hit) {
@@ -308,6 +365,7 @@ async function render() {
       return;
     }
     cleanup = out?.cleanup ?? null;
+    contentKey = key;
     setBusy(false);
     if (out?.el) await show(out.el);
     if (seq !== renderSeq) return;
@@ -465,6 +523,7 @@ function showPairScreen(notice = '') {
     try { cleanup(); } catch {}
     cleanup = null;
   }
+  contentKey = null;
   const error = h('p.error-text', { id: 'pair-error', role: 'alert' }, notice);
   const code = h('input.code-input', {
     type: 'text', name: 'code', autocomplete: 'one-time-code', autocapitalize: 'characters', autocorrect: 'off',
@@ -1037,6 +1096,9 @@ async function libraryView({ params, query }) {
   const grid = h('div', { class: layout === 'list' ? 'title-list' : 'grid' });
   const count = h('div.sub');
   const noun = (n) => (isMovies ? (n === 1 ? 'movie' : 'movies') : n === 1 ? 'show' : 'shows');
+  /** Cap how many titles land in the DOM at once so a big folder does not become an endless scroll wall. */
+  const PAGE = 20;
+  let visible = PAGE;
   const filter = h('input', { type: 'search', placeholder: `Filter ${lib.name}`, 'aria-label': `Filter ${lib.name}`, enterKeyHint: 'search' });
   const noMatches = emptyState(
     'No matches',
@@ -1051,23 +1113,41 @@ async function libraryView({ params, query }) {
     }, 'Clear filter'),
   );
   noMatches.hidden = true;
+  const more = h('button.btn.library-more', {
+    type: 'button',
+    hidden: true,
+    onclick() {
+      visible += PAGE;
+      const n = draw();
+      announce(`${Math.min(visible, n)} of ${n} ${noun(n)}`);
+    },
+  });
   const draw = () => {
     const q = filter.value.trim().toLowerCase();
-    const shown = q ? sorted.filter((e) => e.title.includes(q)) : sorted;
+    const matched = q ? sorted.filter((e) => e.title.includes(q)) : sorted;
+    const shown = matched.slice(0, visible);
     reorder(grid, shown.map(nodeFor));
-    noMatches.hidden = !entries.length || shown.length > 0;
-    grid.hidden = entries.length > 0 && shown.length === 0;
+    noMatches.hidden = !entries.length || matched.length > 0;
+    grid.hidden = entries.length > 0 && matched.length === 0;
+    const remaining = matched.length - shown.length;
+    more.hidden = remaining <= 0;
+    more.textContent = remaining > 0
+      ? `Show more (${Math.min(PAGE, remaining)} of ${remaining} left)`
+      : '';
     for (const [img, load] of failedImages) {
       if (!grid.contains(img)) continue;
       failedImages.delete(img);
       deferImage(img, load);
     }
-    count.textContent = `${shown.length} ${noun(shown.length)}`;
-    return shown.length;
+    count.textContent = matched.length > shown.length
+      ? `${shown.length} of ${matched.length} ${noun(matched.length)}`
+      : `${matched.length} ${noun(matched.length)}`;
+    return matched.length;
   };
   let filterFrame = 0;
   let filterAnnounce = 0;
   filter.addEventListener('input', () => {
+    visible = PAGE;
     cancelAnimationFrame(filterFrame);
     filterFrame = requestAnimationFrame(draw);
     clearTimeout(filterAnnounce);
@@ -1099,6 +1179,7 @@ async function libraryView({ params, query }) {
   };
   const resort = ({ fromTop = false } = {}) => {
     sorted = sortEntries(entries, spec, dir, seed);
+    visible = PAGE;
     const n = draw();
     // Keep the choice in the address, so going back to this page restores it. replaceState doesn't reload the page.
     const qs = new URLSearchParams();
@@ -1107,7 +1188,10 @@ async function libraryView({ params, query }) {
     else if (dir !== spec.dir) qs.set('order', dir);
     updateEntry(fromTop ? { scrollY: 0 } : {}, `#/library/${lib.id}${qs.toString() ? `?${qs}` : ''}`);
     prefs.set(sortKey, { sort: spec.key, order: spec.shuffle ? undefined : dir, seed: spec.shuffle ? seed : undefined });
-    if (fromTop) window.scrollTo(0, 0);
+    if (fromTop) {
+      if (entryIdx >= 0) scrollByIdx.set(entryIdx, 0);
+      window.scrollTo(0, 0);
+    }
     announce(spec.shuffle
       ? `Shuffled, ${n} ${noun(n)}`
       : `Sorted by ${spec.label.toLowerCase()}, ${spec.orders[dir === spec.dir ? 0 : 1].toLowerCase()}, ${n} ${noun(n)}`);
@@ -1158,7 +1242,7 @@ async function libraryView({ params, query }) {
       ),
     ),
     entries.length
-      ? [grid, noMatches]
+      ? [grid, more, noMatches]
       : emptyState('This library is empty', lib.lastScanAt ? 'No videos were found in its folders.' : 'The first scan has not finished yet.', h('a.btn', { href: '#/settings/libraries' }, 'Check library folders')),
   );
   return { el, cleanup() {
@@ -1423,13 +1507,22 @@ async function itemView({ params }) {
       h('dl',
         h('dt', 'File'), h('dd', it.path ?? it.fileName ?? 'Unknown'),
         h('dt', 'Size'), h('dd', bytes(m.size)),
-        h('dt', 'Video'), h('dd', m.video ? [m.video.codec?.toUpperCase(), m.video.width && `${m.video.width}×${m.video.height}`, m.video.pixFmt?.includes('10') ? '10-bit' : null].filter(Boolean).join(', ') : 'None'),
+        h('dt', 'Video'), h('dd', m.video ? videoDetail(m.video) : 'None'),
         h('dt', 'Audio'), h('dd', audio.length ? audio.join(' / ') : 'None'),
         h('dt', 'Subtitles'), h('dd', subs.length ? subs.join(' / ') : 'None'),
       ),
     ),
   );
   return { el };
+}
+
+/** Codec, size, and the bit depth / chroma that force a re-encode when browsers only decode 8-bit 4:2:0. */
+function videoDetail(v) {
+  const bits = v.pixFmt?.includes('10') || /\b10\b/.test(v.profile || '') ? '10-bit' : null;
+  const chroma = /444/.test(v.pixFmt || '') || /4:4:4/.test(v.profile || '') ? '4:4:4'
+    : /422/.test(v.pixFmt || '') || /4:2:2/.test(v.profile || '') ? '4:2:2'
+    : null;
+  return [v.codec?.toUpperCase(), v.width && `${v.width}×${v.height}`, bits, chroma].filter(Boolean).join(', ');
 }
 
 function channels(n) {
