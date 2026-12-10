@@ -56,9 +56,11 @@ export function registerRoutes(r: Router, d: Deps) {
   const { catalog, auth, pairing, store, scanner, media } = d;
 
   // ---- Access: this computer is trusted; other devices pair by scanning a QR code ---------
+  // canPair lets the splash skip POST /api/pair when no QR address exists (avoids a console 409).
   r.get('/api/me', (ctx) => ({
     local: ctx.local,
     device: ctx.device ? { id: ctx.device.id, name: ctx.device.name } : null,
+    ...(ctx.local ? { canPair: pairingOrigins(ctx).length > 0 } : {}),
   }));
 
   /** Only the computer running the server (or its tray app) can let new devices in. */

@@ -49,7 +49,8 @@ export class Scanner {
   /** Queue libraries for scanning; returns immediately. */
   enqueue(libraryIds: number[]) {
     for (const id of libraryIds) if (!this.queue.includes(id) && this.status.libraryId !== id) this.queue.push(id);
-    if (!this.status.running) void this.drain();
+    // An empty queue (startup or Scan all with no libraries) must not invent a finished scan.
+    if (!this.status.running && this.queue.length) void this.drain();
   }
 
   enqueueAll() {

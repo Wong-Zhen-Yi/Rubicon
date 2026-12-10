@@ -128,7 +128,8 @@ async function librariesTab() {
     try {
       await api(`/api/libraries/${l.id}`, { method: 'DELETE' });
       toast(`Removed ${l.name}`);
-      draw();
+      await draw();
+      poll();
     } catch (err) {
       toast(err.message, 'error');
     }
@@ -177,8 +178,9 @@ function translationStatus(t, asked) {
 }
 
 function scanStatus(s) {
-  if (!s.running && !s.finishedAt) return h('div');
-  const errors = s.errors.slice(-5);
+  // A finished scan with no libraries left is noise next to "No libraries yet".
+  if (!s.running && (!s.finishedAt || !state.libraries.length)) return h('div');
+  const errors = s.errors.slice(-5).map(shortScanError);
   return h('div.status',
     s.running
       ? h('div', `Scanning ${s.libraryName ?? ''}: ${s.processed} of ${s.found} files checked`)
@@ -186,6 +188,22 @@ function scanStatus(s) {
     s.running ? h('progress', { max: Math.max(1, s.found), value: s.processed }) : null,
     errors.length ? h('div.err', `${s.errors.length} problem${s.errors.length === 1 ? '' : 's'}. Latest:`, h('br'), errors.join('\n')) : null,
   );
+}
+
+/** Keep the file name; drop absolute paths (including ones ffprobe echoes into the message). */
+function shortScanError(line) {
+  const sep = line.indexOf(': ');
+  if (sep < 0) return line;
+  const where = line.slice(0, sep);
+  if (!where.includes('/') && !where.includes('\\')) return line;
+  const base = where.replace(/\\/g, '/').split('/').pop();
+  let msg = line.slice(sep + 2);
+  if (msg.includes(where)) msg = msg.split(where).join(base);
+  // "ffprobe failed (1): Broken File.mkv: Invalid data…" → keep the useful tail.
+  const echoed = `${base}: `;
+  const i = msg.lastIndexOf(echoed);
+  if (i >= 0) msg = msg.slice(i + echoed.length);
+  return `${base}: ${msg}`;
 }
 
 function editLibrary(lib, onSaved) {

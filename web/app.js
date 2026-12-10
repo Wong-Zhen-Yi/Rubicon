@@ -689,7 +689,8 @@ function showSplash(me) {
   );
   if (touchDevice.matches) store.set('mobileSplashSeen', true);
   enter.focus();
-  if (pair) {
+  // Skip the pair POST when /api/me already knows no QR address exists (loopback-only host).
+  if (pair && me.canPair) {
     const qr = pair.querySelector('.qr-frame');
     loadPairingQr(qr).then((ok) => {
       if (ok && app.contains(pair)) pair.hidden = false;
@@ -1332,7 +1333,7 @@ async function seriesView({ params, query }) {
       h('div.title-layout',
         art(s.image, s.title),
         h('div.title-info',
-          h('a.crumb', { href: `#/library/${s.libraryId}` }, libraryName(s.libraryId)),
+          h('a.crumb', { href: `#/library/${s.libraryId}` }, libraryName(s.libraryId, s.libraryName)),
           h('h1', s.title),
           s.originalTitle ? h('p.original-title', { lang: '' }, s.originalTitle) : null,
           h('div.facts',
@@ -1416,8 +1417,8 @@ function backButton(fallback) {
   }, icon('back'), 'Back');
 }
 
-function libraryName(id) {
-  return state.libraries.find((l) => l.id === id)?.name ?? 'Library';
+function libraryName(id, fromApi = null) {
+  return fromApi || state.libraries.find((l) => l.id === id)?.name || 'Library';
 }
 
 function upscaleToggle(upscaleState) {
@@ -1483,7 +1484,7 @@ async function itemView({ params }) {
         h('div.title-info',
           isEp
             ? h('a.crumb', { href: `#/series/${it.seriesId}?season=${it.season ?? ''}` }, [it.seriesTitle, episodeCode(it)].filter(Boolean).join('  '))
-            : h('a.crumb', { href: `#/library/${it.libraryId}` }, libraryName(it.libraryId)),
+            : h('a.crumb', { href: `#/library/${it.libraryId}` }, libraryName(it.libraryId, it.libraryName)),
           h('h1', it.title),
           it.originalTitle ? h('p.original-title', { lang: '' }, it.originalTitle) : null,
           h('div.facts',

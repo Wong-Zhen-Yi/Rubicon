@@ -499,7 +499,8 @@ export class Catalog implements CatalogStore {
     const title = (this.englishTitles && s.title_en) || s.title;
     return {
       series: {
-        id: s.id, libraryId: s.library_id, title, originalTitle: title !== s.title ? s.title : null, year: s.year,
+        id: s.id, libraryId: s.library_id, libraryName: this.getLibrary(s.library_id)?.name ?? null,
+        title, originalTitle: title !== s.title ? s.title : null, year: s.year,
         image: `/api/series/${s.id}/image`,
       },
       episodes,
@@ -525,6 +526,7 @@ export class Catalog implements CatalogStore {
     }
     return {
       ...this.item(row),
+      libraryName: this.getLibrary(row.library_id)?.name ?? null,
       fileName: path.basename(row.path),
       path: row.path,
       media: mediaInfo(row),

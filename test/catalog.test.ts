@@ -81,6 +81,8 @@ test('episodes, next up and series artwork use one episode order', async (t) => 
   const item = catalog.getItemDetail(user, detail.episodes[1].id)!;
   assert.equal(item.previous?.id, detail.episodes[0].id);
   assert.equal(item.next?.id, detail.episodes[2].id);
+  assert.equal(item.libraryName, 'Shows');
+  assert.equal(detail.series.libraryName, 'Shows');
   assert.equal(item.media.video?.height, 1080);
   assert.equal(item.media.audio[0].language, 'eng');
 
