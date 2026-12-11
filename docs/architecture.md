@@ -62,6 +62,7 @@ To change one of these routes, change its schema and the shapes in `test/contrac
 | `GET /api/items/:id/subtitles/:key` | a text subtitle track as WebVTT |
 | `POST /api/items/:id/progress` | saves the position; 90% or more counts as watched |
 | `POST /api/items/:id/watched`, `POST /api/series/:id/watched` | marks watched or unwatched |
+| `GET /api/events` | a stream of watch-state changes (see [Live watch state](#live-watch-state)) |
 
 ### Library
 
@@ -104,6 +105,24 @@ One class, `MediaService`, about 1,400 lines, holds three jobs that only meet in
 
 **What ties them together.** Progressive streaming (`streamProgressive`) and HLS share the `maxTranscodes` slot count and the same two retries: without upscaling, then without the graphics encoder. That shared pool of slots, and `sessions`, are the state a split has to pass around.
 
+## Live watch state
+
+`Catalog` calls `onWatchChange` after every write to watch state, and `WatchEvents` (`src/events.ts`) sends it to each open `GET /api/events` as server-sent events. The shapes are in `src/contracts/events.ts`. Events hold item IDs and numbers only, never a title or path:
+
+```
+id: 1767225600
+event: watch
+data: {"items":[{"itemId":12,"position":63.5,"resume":63.5,"watched":0,"updatedAt":1767225600}]}
+```
+
+The stream is an ordinary route with the ordinary checks: this computer, or a paired device. Beyond that:
+
+- It ends when its device is unpaired, or within 25 seconds of the device expiring. Holding it open doesn't count as using the device, so an idle page is still forgotten after 12 hours.
+- It doesn't count as the server being busy (`ctx.keepOpen`), so an open page doesn't delay an automatic update.
+- A client that reconnects with `Last-Event-ID` or `?since=` is sent what changed in between.
+
+In the browser, `web/live.js` listens while the page is on screen. Cards showing the item are redrawn in place. A view reloads its data only when an item is started, finished or unmarked. If the stream can't be opened, pages show what they loaded, as before.
+
 ## How the encoder is chosen
 
 `src/encoders.ts` has an adapter for NVENC, Quick Sync, VAAPI, AMF, VideoToolbox and the processor. It is the only file that knows one from another. An adapter holds its ffmpeg options and declares what it can do: codecs, 10-bit video, HDR tone mapping, largest picture, burned-in subtitles, upscaling.
@@ -136,5 +155,5 @@ These are what `web/` reads without a guard, so changing one breaks the page. Th
 1. **Most of the API has no written contract.** Playback and pairing have one now. Library and settings shapes are still whatever the handlers return and `web/` reads. There is no version anywhere, and a server that updates itself every minute can drop a field an installed app depends on. A browser tab reloads; an app doesn't.
 2. **Pairing is built for browsers.** The device token is only ever sent as an HttpOnly cookie, writes need a CSRF header, and a device unused for 12 hours is forgotten. Bearer tokens are accepted, but nothing hands one out. Over plain HTTP the token can be read on the network, and iOS and Android block plain HTTP by default.
 3. **Playback choices are a browser's choices.** The client lists codec names from `canPlayType`, with no level, bit depth, HDR or size. The server allows a short list of codecs through HLS, always as 8-bit H.264 when converting, with one quality and one audio track per session. A native player that can decode 10-bit HEVC gets it converted anyway, and changing audio or quality means a new session.
-4. **Nothing is pushed.** Watch state only moves when a client asks. A phone showing Home doesn't know the TV has moved on, and an app would have to poll. The last write wins, so a client coming back online can overwrite newer progress with older.
+4. **Only watch state is pushed.** Scans and settings still have to be polled, and a phone's system closes the stream when an app goes to the background. The last write wins, so a client coming back online can overwrite newer progress with older.
 5. **Behaviour lives in `web/`.** The order of fallbacks after a playback error (`recover` in `player.js`), resuming, autoplay and sorting are browser code, and `GET /api/libraries/:id` sends a whole library because the page does its own sorting and paging. Every new client would have to write these again.

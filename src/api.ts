@@ -5,6 +5,8 @@ import type { Auth } from './auth.ts';
 import type { Catalog } from './catalog.ts';
 import { HW_ACCELS, type Config, type ConfigStore } from './config.ts';
 import { checkResponse, ContractError, readRequest, type PairingStatus, type RequestOf, type ResponseOf, type RouteKey } from './contracts/index.ts';
+import { now } from './db.ts';
+import { WatchEvents } from './events.ts';
 import type { FFmpeg } from './ffmpeg.ts';
 import { HttpError, type Ctx, type Router } from './http.ts';
 import type { MediaService } from './media.ts';
@@ -75,6 +77,16 @@ export function registerRoutes(r: Router, d: Deps) {
     });
   }
 
+  const events = new WatchEvents((ctx) => ctx.local
+    || auth.devices().some((dev) => dev.id === ctx.device?.id && dev.pairedAt === ctx.device.pairedAt));
+  catalog.onWatchChange = (changes) => events.publish(changes);
+
+  /** Ends everything an unpaired device still has open. */
+  function revoke(token: string) {
+    events.closeOwner(token);
+    return media.revokeOwner(token);
+  }
+
   // ---- Access: this computer is trusted; other devices pair by scanning a QR code ---------
   // canPair lets the splash skip POST /api/pair when no QR address exists (avoids a console 409).
   route('GET /api/me', (ctx) => ({
@@ -120,7 +132,7 @@ export function registerRoutes(r: Router, d: Deps) {
     const name = pairing.redeem(code, ctx.req.headers['user-agent']);
     if (ctx.device && ctx.token) {
       auth.forget(ctx.token); // Pairing again replaces this browser's old entry.
-      await media.revokeOwner(ctx.token);
+      await revoke(ctx.token);
     }
     const { token, device } = auth.pairDevice(name);
     ctx.res.setHeader('Set-Cookie', sessionCookie(ctx, token, DEVICE_COOKIE_AGE));
@@ -132,14 +144,14 @@ export function registerRoutes(r: Router, d: Deps) {
   route('DELETE /api/devices/:id', async (ctx) => {
     const removedToken = auth.removeDevice(intParam(ctx, 'id'));
     if (!removedToken) throw new HttpError(404, 'That device is not paired.');
-    await media.revokeOwner(removedToken);
+    await revoke(removedToken);
     return { ok: true };
   });
   /** Unpairs the browser making the request. */
   route('POST /api/devices/forget', async (ctx) => {
     if (ctx.device && ctx.token) {
       auth.forget(ctx.token);
-      await media.revokeOwner(ctx.token);
+      await revoke(ctx.token);
     }
     ctx.res.setHeader('Set-Cookie', sessionCookie(ctx, '', 0));
     return { ok: true };
@@ -258,6 +270,13 @@ export function registerRoutes(r: Router, d: Deps) {
     const id = intParam(ctx, 'id');
     const { watched, season } = await body();
     return catalog.setSeriesWatched(ctx.user!.id, id, watched, season);
+  });
+
+  /** Watch-state changes as they happen, as server-sent events (src/contracts/events.ts). */
+  r.get('/api/events', (ctx) => {
+    const last = ctx.req.headers['last-event-id'] ?? ctx.query.get('since');
+    const since = typeof last === 'string' && /^\d{1,12}$/.test(last) ? Number(last) : null;
+    events.open(ctx, now(), since === null ? [] : catalog.watchStateSince(ctx.user!.id, since));
   });
 
   // ---- Media delivery ---------------------------------------------------------------------

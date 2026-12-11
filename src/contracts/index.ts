@@ -5,6 +5,7 @@ import * as playback from './playback.ts';
 import { ContractError, object, string, type Infer, type Schema } from './schema.ts';
 
 export { ContractError } from './schema.ts';
+export type * from './events.ts';
 export type * from './pairing.ts';
 export type * from './playback.ts';
 

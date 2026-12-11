@@ -6,7 +6,7 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 - **Plays files as they are when the browser can**, and converts them with ffmpeg on the fly when it can't (MKV, HEVC, 10-bit, AC3/DTS audio, and so on)
 - **Hardware conversion** with NVIDIA NVENC, Intel Quick Sync, VAAPI, AMD AMF or Apple VideoToolbox
 - **Audio track switching, subtitles** (embedded or `.srt`/`.ass`/`.vtt` files next to the video), and burned-in picture subtitles (PGS/VobSub)
-- **Resume, continue watching, next up**, and watched state, shared across your devices: start on the TV, finish on your phone
+- **Resume, continue watching, next up**, and watched state, shared across your devices: start on the TV, finish on your phone. Open pages follow along as another device plays
 - **No accounts or passwords.** The computer running the server is trusted; other devices get in by scanning a QR code shown on it
 - **Optional GPU upscaling** for video below 1080p, with a Vulkan GPU and an ffmpeg build that includes libplacebo
 - **Local title translation** through Ollama, plus a desktop mini player that keeps playing while you browse
@@ -231,8 +231,9 @@ npm test        # unit tests, plus integration tests that use ffmpeg and Chrome 
 | `src/scanner.ts`, `src/parse.ts` | Library scanning and file name parsing |
 | `src/media.ts`, `src/ffmpeg.ts`, `src/encoders.ts` | Playback decisions, streaming, conversion, subtitles, thumbnails |
 | `src/auth.ts`, `src/db.ts`, `src/config.ts` | Paired devices and the shared profile, SQLite schema, config file |
+| `src/events.ts` | Pushes watch-state changes to open pages |
 | `src/pairing.ts`, `src/qr.ts`, `src/network.ts` | Permanent pairing codes, the QR encoder, which addresses to offer |
-| `web/` | Browser client: `app.js` (views), `player.js`, `settings.js` |
+| `web/` | Browser client: `app.js` (views), `player.js`, `settings.js`, `live.js` (live watch state) |
 | `desktop/` | Electron desktop app that shows the web client (`main.js`) |
 | `tray/` | Windows tray app (C# 5 / WinForms, built by `build.ps1` with the in-box `csc.exe`) |
 

@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { now, tx, type ItemRow, type LibraryRow, type LibraryType, type SeriesRow } from './db.ts';
+import type { WatchState } from './contracts/index.ts';
 import { BITMAP_SUB_CODECS, TEXT_SUB_CODECS, type ProbeStream } from './ffmpeg.ts';
 
 export interface ExternalSubtitle {
@@ -399,6 +400,8 @@ export class Catalog implements CatalogStore {
   private db: DatabaseSync;
   /** Show English titles from the translations table in place of the originals (config translateTitles). */
   englishTitles = false;
+  /** Called after watch state changes, whichever device changed it. */
+  onWatchChange: (changes: WatchState[]) => void = () => {};
 
   constructor(db: DatabaseSync) {
     this.db = db;
@@ -629,11 +632,14 @@ export class Catalog implements CatalogStore {
     const position = Math.max(0, Number(rawPosition) || 0);
     const duration = item.duration || Number(durationHint) || 0;
     const finished = duration > 0 && position / duration >= 0.9;
+    const resume = finished ? 0 : position;
+    const updatedAt = now();
     this.db.prepare(
       `INSERT INTO progress (user_id, item_id, position, watched, updated_at) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT (user_id, item_id) DO UPDATE SET position = excluded.position, watched = excluded.watched, updated_at = excluded.updated_at`,
-    ).run(userId, item.id, finished ? 0 : position, finished ? 1 : 0, now());
-    return { watched: finished, position: finished ? 0 : position };
+    ).run(userId, item.id, resume, finished ? 1 : 0, updatedAt);
+    this.onWatchChange([{ itemId: item.id, position, resume, watched: finished ? 1 : 0, updatedAt }]);
+    return { watched: finished, position: resume };
   }
 
   setItemWatched(userId: number, itemId: number, watched: boolean) {
@@ -651,16 +657,25 @@ export class Catalog implements CatalogStore {
     return { watched, count: ids.length };
   }
 
+  /** Watch state changed at or after a time in seconds. */
+  watchStateSince(userId: number, since: number): WatchState[] {
+    const rows = this.db
+      .prepare('SELECT item_id, position, watched, updated_at FROM progress WHERE user_id = ? AND updated_at >= ?')
+      .all(userId, since) as { item_id: number; position: number; watched: number; updated_at: number }[];
+    return rows.map((r) => ({ itemId: r.item_id, position: r.position, resume: r.position, watched: r.watched ? 1 : 0, updatedAt: r.updated_at }));
+  }
+
   private setWatchedIds(userId: number, ids: number[], watched: boolean) {
     if (!ids.length) return;
+    const t = now();
     tx(this.db, () => {
       const stmt = this.db.prepare(
         `INSERT INTO progress (user_id, item_id, position, watched, updated_at) VALUES (?, ?, 0, ?, ?)
          ON CONFLICT (user_id, item_id) DO UPDATE SET position = 0, watched = excluded.watched, updated_at = excluded.updated_at`,
       );
-      const t = now();
       for (const id of ids) stmt.run(userId, id, watched ? 1 : 0, t);
     });
+    this.onWatchChange(ids.map((itemId) => ({ itemId, position: 0, resume: 0, watched: watched ? 1 : 0, updatedAt: t })));
   }
 
   // ---- Scanner Persistence ----------------------------------------------------------------

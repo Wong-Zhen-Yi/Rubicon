@@ -158,7 +158,7 @@ test('a route whose answer drifts from its contract fails instead of sending it'
   const router = new Router();
   const device = { id: 1, name: 'Test phone', pairedAt: 1, lastSeen: 2 };
   let devices: object[] = [device];
-  registerRoutes(router, { auth: { devices: () => devices } } as unknown as Deps);
+  registerRoutes(router, { auth: { devices: () => devices }, catalog: {} } as unknown as Deps);
   const route = router.match('GET', '/api/devices');
   assert.ok(route && route !== 'method');
   const answer = async () => route.handler({} as Ctx);
