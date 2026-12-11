@@ -229,7 +229,8 @@ npm test        # unit tests, plus integration tests that use ffmpeg and Chrome 
 | `src/api.ts` | JSON API routes |
 | `src/contracts/` | The JSON that playback and pairing routes take and return, as types and a validator |
 | `src/scanner.ts`, `src/parse.ts` | Library scanning and file name parsing |
-| `src/media.ts`, `src/ffmpeg.ts`, `src/encoders.ts` | Playback decisions, streaming, conversion, subtitles, thumbnails |
+| `src/media.ts`, `src/media/` | Playback decisions, streaming, conversion, subtitles, thumbnails |
+| `src/ffmpeg.ts`, `src/encoders.ts` | Running ffmpeg, and choosing an encoder |
 | `src/auth.ts`, `src/db.ts`, `src/config.ts` | Paired devices and the shared profile, SQLite schema, config file |
 | `src/events.ts` | Pushes watch-state changes to open pages |
 | `src/pairing.ts`, `src/qr.ts`, `src/network.ts` | Permanent pairing codes, the QR encoder, which addresses to offer |

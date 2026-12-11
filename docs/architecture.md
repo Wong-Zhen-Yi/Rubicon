@@ -87,23 +87,29 @@ Only a local caller is sent an item's full path.
 | `GET /api/prefs`, `PUT /api/prefs/:key` | view choices shared by every device |
 | `GET /api/fs` | the folder picker |
 
-## Playback: what `src/media.ts` does
+## Playback
 
-One class, `MediaService`, about 1,400 lines, holds three jobs that only meet in a few places, plus artwork and subtitles.
+`MediaService` in `src/media.ts` is what the routes call. It starts playback by asking each part in turn, and passes everything else on.
 
-**Probing.** Files are probed when scanned, not when played: `src/scanner.ts` runs ffprobe, the streams are stored in `items.probe_json`, and `mediaInfo` in `src/catalog.ts` reads them back. What `media.ts` still checks at play time is whether the file can be read (`ensureReadableFile`), where the nearest keyframe is (`FFmpeg.keyframeAtOrBefore`), and whether the GPU can upscale (`refreshUpscale`, `readyUpscaleStatus`).
+| File in `src/media/` | Job |
+| --- | --- |
+| `probe.ts` | Checks made at play time: whether the file can be read, and whether this computer can upscale |
+| `decision.ts` | `decide` turns an item and what the client says it can play into one plan: play the file as it is, or which of video and audio to copy and which to convert, at what size and bitrate. It does no I/O |
+| `sessions.ts` | `PlaySessions`: every playback in progress, and the HLS conversions behind them |
+| `playlist.ts` | Rewrites ffmpeg's HLS playlist for Apple players and for streams whose start has been deleted |
+| `transcoder.ts` | `Transcoder`: the limit on conversions at once, the encoder for each, and streaming MP4 or WebM straight to a response |
+| `artwork.ts` | Subtitles, thumbnails and posters |
 
-**Deciding.** `decide` turns an item and what the client says it can play into one plan: direct play, or which of video and audio to copy and which to convert, at what size and bitrate. It does no I/O. Its only state is the upscale setting and the result of the upscale check. `createPlaySession` (current) and `plan` (older) both call it, and build nearly the same session object three times over.
+Files are probed with ffprobe when scanned, not when played: `src/scanner.ts` stores the streams in `items.probe_json`, and `mediaInfo` in `src/catalog.ts` reads them back.
 
-**HLS sessions.** The largest part. `sessions` maps an ID to a `PlaySession`. A session's ffmpeg starts when its playlist is first asked for (`ensureHlsReady`, `startHlsProcess`). After that the code:
+A session's ffmpeg starts when its playlist is first asked for. After that `PlaySessions`:
 
-- pauses ffmpeg when it gets 45 segments ahead of the player, and resumes it at 20 (`updateThrottle`, not on Windows, which has no SIGSTOP)
-- deletes segments already watched (`pruneWatchedSegments`)
-- keeps the whole cache within `maxHlsCacheBytes`, ending the largest session if it must (`enforceHlsBudget`)
-- rewrites ffmpeg's playlist for Apple players and pruned streams (`formatHlsPlaylist`)
+- pauses ffmpeg when it gets 45 segments ahead of the player, and resumes it at 20. Not on Windows, which can't pause a process this way; there the cache limit alone holds it back
+- deletes segments already watched
+- keeps the whole cache within `maxHlsCacheBytes`, ending the largest session if it must
 - stops sessions nobody has used for 45 minutes, or 4 hours for direct play
 
-**What ties them together.** Progressive streaming (`streamProgressive`) and HLS share the `maxTranscodes` slot count and the same two retries: without upscaling, then without the graphics encoder. That shared pool of slots, and `sessions`, are the state a split has to pass around.
+`PlaySessions` and the progressive stream share one `Transcoder`, so `maxTranscodes` covers both. Both retry a conversion that fails before producing anything: first without upscaling, then on the processor.
 
 ## Live watch state
 
