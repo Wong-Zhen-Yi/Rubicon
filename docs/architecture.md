@@ -106,13 +106,15 @@ One class, `MediaService`, about 1,400 lines, holds three jobs that only meet in
 
 ## How the encoder is chosen
 
-- `hwAccel` in the config names one vendor: `nvenc` (the default), `qsv`, `vaapi`, `amf`, `videotoolbox`, or `none` for the processor. There is no automatic choice between vendors.
-- `FFmpeg.encoderWorks` checks it by encoding one blank frame with the real encoder options. This happens the first time a conversion or the Settings page needs to know, and is remembered until settings change.
-- `FFmpeg.usableHwAccel` gives that vendor if it works, otherwise `none`. `MediaService.encodeConfig` puts the result in a copy of the config.
-- `buildTranscodeArgs` compares that vendor name in five places: the device argument, the pixel upload, the encoder arguments (`h264EncoderArgs`) and two keyframe flags. Adding an encoder means finding all five.
-- If ffmpeg still fails before producing output, the session is retried on the processor.
+`src/encoders.ts` has an adapter for NVENC, Quick Sync, VAAPI, AMF, VideoToolbox and the processor. It is the only file that knows one from another. An adapter holds its ffmpeg options and declares what it can do: codecs, 10-bit video, HDR tone mapping, largest picture, burned-in subtitles, upscaling.
 
-Output is always H.264, or VP8 for browsers without H.264. Decoding and filtering run on the processor for every vendor, so 10-bit video, burned-in subtitles and upscaling work the same with all of them. HDR is never tone mapped. Nothing records the limits that do differ, such as the 4096-pixel width of hardware H.264 encoders: an 8K conversion starts the graphics encoder, fails, and is then retried.
+1. `decide` works out what a conversion needs, as `EncoderNeeds`.
+2. `FFmpeg.pickEncoder` tries the encoder chosen in settings (`hwAccel`, `nvenc` by default), then the other graphics encoders, and takes the first that can do the job and runs on this computer. The processor is last and always works. Choosing `none` means only the processor.
+3. If ffmpeg still fails before producing output, the session is retried on the processor.
+
+Running on this computer is tested by encoding one blank frame with the real encoder options. The test starts when the server loads its library and is repeated only after settings change. Encoders after the first that works aren't tested, because nothing would use them.
+
+Output is always H.264, or VP8 for browsers without H.264, which only the processor encodes. Decoding and filtering run on the processor for every encoder, so in practice the codec and the picture size are what differ: graphics encoders stop at 4096 pixels across, so an 8K conversion goes straight to the processor. HDR is never tone mapped, and no adapter claims to.
 
 ## What the web client assumes
 

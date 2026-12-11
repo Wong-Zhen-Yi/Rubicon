@@ -128,7 +128,7 @@ If you used the app when it was called Open Video Stream, Rubicon moves the old 
 | `host` | `0.0.0.0` | Address to listen on. `127.0.0.1` keeps it to this computer. |
 | `port` | `8420` | Port to listen on. |
 | `ffmpegPath`, `ffprobePath` | empty | Full paths to the binaries. Empty means `bin/`, then PATH. |
-| `hwAccel` | `none` | `none`, `nvenc`, `qsv`, `vaapi`, `amf` or `videotoolbox`. |
+| `hwAccel` | `nvenc` | `none` (the processor), `nvenc`, `qsv`, `vaapi`, `amf` or `videotoolbox`. If the chosen encoder isn't available, Rubicon uses another graphics encoder that works, or the processor. |
 | `vaapiDevice` | `/dev/dri/renderD128` | VAAPI render node (Linux). |
 | `maxTranscodes` | `4` | Most streams converting at once. |
 | `maxHlsCacheBytes` | `4294967296` (4 GiB) | Temporary HLS cache budget. Rubicon checks it periodically and stops the largest conversions when the cache exceeds it. |
@@ -207,9 +207,9 @@ When you press play, the browser reports which codecs it can decode and the serv
 
 1. **Direct play.** MP4/WebM files the browser supports are streamed untouched, with normal seeking.
 2. **Repackaging.** The video is fine but the container or audio isn't (an H.264 MKV with AC3 audio, say). ffmpeg copies the video and converts only the audio, which barely uses the CPU.
-3. **Converting.** The video codec isn't supported, or you picked a lower quality, or you're burning in picture subtitles. ffmpeg re-encodes to H.264, using the GPU if `hwAccel` is set.
+3. **Converting.** The video codec isn't supported, or you picked a lower quality, or you're burning in picture subtitles. ffmpeg re-encodes to H.264, using the GPU unless `hwAccel` is `none`.
 
-Rubicon creates a short-lived playback session per stream with a random session URL, so mobile media players (iOS Safari, Chrome/Firefox on iOS, in-app browsers, and Android WebViews) do not fail when they omit cookies on media requests. When a video needs repackaging or conversion, Apple browsers play it as native HLS (`master.m3u8`), and Android and desktop browsers stream the same fMP4 HLS segments through MediaSource Extensions (`web/hls.js`) with automatic segment retries and buffer eviction. If a hardware encoder fails at runtime, the server falls back to the processor automatically. Browsers without H.264/AAC or MediaSource support can still fall back to progressive MP4 or WebM (VP8 + Opus).
+Rubicon creates a short-lived playback session per stream with a random session URL, so mobile media players (iOS Safari, Chrome/Firefox on iOS, in-app browsers, and Android WebViews) do not fail when they omit cookies on media requests. When a video needs repackaging or conversion, Apple browsers play it as native HLS (`master.m3u8`), and Android and desktop browsers stream the same fMP4 HLS segments through MediaSource Extensions (`web/hls.js`) with automatic segment retries and buffer eviction. If the chosen encoder isn't available, the server tries the computer's other graphics encoders and then the processor. If an encoder fails while converting, the processor takes over. Browsers without H.264/AAC or MediaSource support can still fall back to progressive MP4 or WebM (VP8 + Opus).
 
 Converted video is sent as it's produced. Seeking within what has arrived is instant; seeking further restarts ffmpeg at the new point. The player shows which mode it's using in the bottom bar.
 
@@ -229,7 +229,7 @@ npm test        # unit tests, plus integration tests that use ffmpeg and Chrome 
 | `src/api.ts` | JSON API routes |
 | `src/contracts/` | The JSON that playback and pairing routes take and return, as types and a validator |
 | `src/scanner.ts`, `src/parse.ts` | Library scanning and file name parsing |
-| `src/media.ts`, `src/ffmpeg.ts` | Playback decisions, streaming, conversion, subtitles, thumbnails |
+| `src/media.ts`, `src/ffmpeg.ts`, `src/encoders.ts` | Playback decisions, streaming, conversion, subtitles, thumbnails |
 | `src/auth.ts`, `src/db.ts`, `src/config.ts` | Paired devices and the shared profile, SQLite schema, config file |
 | `src/pairing.ts`, `src/qr.ts`, `src/network.ts` | Permanent pairing codes, the QR encoder, which addresses to offer |
 | `web/` | Browser client: `app.js` (views), `player.js`, `settings.js` |

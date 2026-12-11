@@ -56,6 +56,7 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
     catalog, auth, pairing, store, ff, scanner, media, host, translator,
     onConfigChange: () => {
       ff.refreshPaths();
+      void ff.pickEncoder();
       void media.refreshUpscale();
       scheduleScans();
       catalog.englishTitles = store.config.translateTitles;
@@ -63,6 +64,7 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
     },
   });
   const start = () => {
+    void ff.pickEncoder(); // Test the graphics encoder now, so the first conversion doesn't wait for it.
     scheduleScans();
     scanner.enqueueAll();
   };

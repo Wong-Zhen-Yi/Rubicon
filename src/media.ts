@@ -8,6 +8,7 @@ import type { Config, ConfigStore, HwAccel } from './config.ts';
 import { mediaInfo, parseExternalSubs, type Catalog, type ImageSource } from './catalog.ts';
 import type { PlayRequest, PlayStatus } from './contracts/index.ts';
 import type { ItemRow } from './db.ts';
+import type { EncoderNeeds } from './encoders.ts';
 import { buildTranscodeArgs, extractInitCodecs, HLS_SEGMENT_SECONDS, type FFmpeg, type TranscodeRequest } from './ffmpeg.ts';
 import { HttpError, sendFile } from './http.ts';
 
@@ -377,8 +378,15 @@ export class MediaService {
       && (format !== 'hls' || !audio || hlsAudioAllowed.has(audio.codec ?? ''));
     const target = upscaleTo ? boxH : Math.min(maxHeight, v.height ?? maxHeight);
     const videoKbps = BITRATE_BY_HEIGHT.find(([h]) => target >= h)![1];
+    const needs: EncoderNeeds = {
+      codec: format === 'webm' ? 'vp8' : 'h264',
+      ...outputSize(v, { maxHeight, upscaleTo }),
+      tenBit: is10Bit(v.pixFmt),
+      burnSubtitles: !!burn,
+      upscale: !!upscaleTo,
+    };
     return {
-      direct, format, start, copyVideo, copyAudio, maxHeight, videoKbps, upscaleTo,
+      needs, direct, format, start, copyVideo, copyAudio, maxHeight, videoKbps, upscaleTo,
       videoStream: v.index,
       audioStream: audio?.index ?? null,
       burnSubtitle: burn ? Number(burn.key.slice(1)) : null,
@@ -493,6 +501,7 @@ export class MediaService {
         hevcTag: d.hevcTag,
         aacAdtsToAsc: d.aacAdtsToAsc,
         upscaleTo: d.upscaleTo,
+        needs: d.needs,
       },
       dir,
       child: null,
@@ -569,6 +578,7 @@ export class MediaService {
           hevcTag: d.hevcTag,
           aacAdtsToAsc: d.aacAdtsToAsc,
           upscaleTo: d.upscaleTo,
+          needs: d.needs,
         },
         dir,
         child: null,
@@ -615,6 +625,7 @@ export class MediaService {
       hevcTag: d.hevcTag,
       aacAdtsToAsc: d.aacAdtsToAsc,
       upscaleTo: d.upscaleTo,
+      needs: d.needs,
     };
     await this.streamProgressive(req, res, item.id, request, null);
   }
@@ -645,7 +656,7 @@ export class MediaService {
     if (!this.takeTranscodeSlot()) this.rejectTranscodeBusy(sess);
     let encodeCfg: Config;
     try {
-      encodeCfg = await this.encodeConfig();
+      encodeCfg = await this.encodeConfig(request);
     } catch (err) {
       this.releaseTranscodeSlot();
       throw err;
@@ -656,7 +667,7 @@ export class MediaService {
       if (this.pendingTranscodes === 0 && !this.takeTranscodeSlot()) {
         return resolve({ ok: false, error: 'The server is already converting as many videos as it is allowed to. Try again when another stream stops.' });
       }
-      if (sess) sess.hwAccelUsed = !activeReq.copyVideo && activeReq.format !== 'webm' ? cfg.hwAccel : 'none';
+      if (sess) sess.hwAccelUsed = cfg.hwAccel;
       let child: ChildProcess;
       try {
         child = this.ff.spawnStream(buildTranscodeArgs(activeReq, cfg));
@@ -738,8 +749,6 @@ export class MediaService {
     }
     if (
       !result.ok &&
-      !activeReq.copyVideo &&
-      activeReq.format !== 'webm' &&
       encodeCfg.hwAccel !== 'none' &&
       !res.destroyed &&
       fs.existsSync(activeReq.input)
@@ -759,15 +768,17 @@ export class MediaService {
     }
   }
 
-  /** Settings for a conversion, with the graphics encoder swapped for the processor when it can't run here. */
-  private async encodeConfig() {
+  /** Settings for a conversion, with `hwAccel` set to the encoder that can do it on this computer. */
+  private async encodeConfig(req: TranscodeRequest): Promise<Config> {
     const cfg = this.store.config;
-    const hwAccel = await this.ff.usableHwAccel();
-    if (hwAccel !== cfg.hwAccel && !this.warnedHw.has(cfg.hwAccel)) {
+    if (req.copyVideo) return { ...cfg, hwAccel: 'none' };
+    const needs = req.needs ?? { codec: req.format === 'webm' ? 'vp8' : 'h264' };
+    const encoder = await this.ff.pickEncoder(needs);
+    if (encoder.id !== cfg.hwAccel && !this.warnedHw.has(cfg.hwAccel) && !(await this.ff.chosenEncoderWorks())) {
       this.warnedHw.add(cfg.hwAccel);
-      console.error(`[transcode] The ${cfg.hwAccel} encoder is not available on this computer; converting with the processor.`);
+      console.error(`[transcode] The ${cfg.hwAccel} encoder is not available on this computer; converting with ${encoder.id === 'none' ? 'the processor' : encoder.id}.`);
     }
-    return { ...cfg, hwAccel };
+    return { ...cfg, hwAccel: encoder.id };
   }
 
   private startHlsProcess(sess: PlaySession, cfg: Config) {
@@ -776,7 +787,7 @@ export class MediaService {
     const dir = sess.dir!;
     const req = sess.request!;
     fs.mkdirSync(dir, { recursive: true });
-    sess.hwAccelUsed = req.copyVideo ? 'none' : cfg.hwAccel;
+    sess.hwAccelUsed = cfg.hwAccel;
     sess.done = false;
     sess.error = null;
     sess.errorStatus = null;
@@ -850,7 +861,7 @@ export class MediaService {
         if (!this.takeTranscodeSlot()) this.rejectTranscodeBusy(sess);
         let cfg: Config;
         try {
-          cfg = await this.encodeConfig();
+          cfg = await this.encodeConfig(sess.request!);
         } catch (err) {
           this.releaseTranscodeSlot();
           throw err;
@@ -889,7 +900,6 @@ export class MediaService {
           !text.includes('#EXTINF') &&
           sess.done &&
           sess.error &&
-          !sess.request!.copyVideo &&
           cfg.hwAccel !== 'none' &&
           this.sessions.has(sess.id) &&
           !sess.disposal &&
@@ -948,18 +958,8 @@ export class MediaService {
     const bandwidth = (sess.videoKbps + 192) * 1000;
     const attrs = [`BANDWIDTH=${bandwidth}`];
     if (sess.width && sess.height && sess.request) {
-      let w: number;
-      let outH: number;
-      if (sess.request.upscaleTo) {
-        const scale = Math.min(sess.request.upscaleTo.width / sess.width, sess.request.upscaleTo.height / sess.height);
-        w = Math.max(2, Math.floor((sess.width * scale) / 2) * 2);
-        outH = Math.max(2, Math.floor((sess.height * scale) / 2) * 2);
-      } else {
-        const h = Math.min(sess.height, sess.request.maxHeight);
-        w = Math.max(2, Math.round((sess.width * h) / sess.height / 2) * 2);
-        outH = Math.max(2, Math.floor(h / 2) * 2);
-      }
-      attrs.push(`RESOLUTION=${w}x${outH}`);
+      const { width, height } = outputSize(sess, sess.request);
+      attrs.push(`RESOLUTION=${width}x${height}`);
     }
     if (codecs.length) attrs.push(`CODECS="${codecs.join(',')}"`);
     const lines = ['#EXTM3U', '#EXT-X-VERSION:7'];
@@ -1308,6 +1308,25 @@ export class MediaService {
     for (const c of this.transcodes) if (!sessionChildren.has(c)) c.kill('SIGKILL');
     await Promise.all([...this.sessions.keys()].map((id) => this.stopSession(id)));
   }
+}
+
+/** The size a picture has once converted: shrunk to fit `maxHeight`, or enlarged to fit the upscale box. */
+function outputSize(
+  v: { width: number | null; height: number | null },
+  req: Pick<TranscodeRequest, 'maxHeight' | 'upscaleTo'>,
+): { width: number | null; height: number | null } {
+  if (!v.width || !v.height) return { width: null, height: null };
+  if (req.upscaleTo) {
+    const scale = Math.min(req.upscaleTo.width / v.width, req.upscaleTo.height / v.height);
+    return { width: Math.max(2, Math.floor((v.width * scale) / 2) * 2), height: Math.max(2, Math.floor((v.height * scale) / 2) * 2) };
+  }
+  const h = Math.min(v.height, req.maxHeight);
+  return { width: Math.max(2, Math.round((v.width * h) / v.height / 2) * 2), height: Math.max(2, Math.floor(h / 2) * 2) };
+}
+
+/** Whether an ffmpeg pixel format has more than 8 bits per channel (yuv420p10le, p010le, gbrp12be). */
+function is10Bit(pixFmt: string | null): boolean {
+  return /(p|gray)0?1[0246](le|be)?$/.test(pixFmt ?? '');
 }
 
 function clamp(n: number, lo: number, hi: number) {

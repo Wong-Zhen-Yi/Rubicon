@@ -359,7 +359,7 @@ export function registerRoutes(r: Router, d: Deps) {
       versions: await d.ff.version(),
       activeTranscodes: media.transcodes.size,
       hwAccelOptions: HW_ACCELS,
-      hwAccelActive: await d.ff.usableHwAccel(),
+      hwAccelActive: (await d.ff.pickEncoder()).id,
       upscale: { available: upscale.available, reason: upscale.reason },
       canChangePrograms: ctx.local,
       commit: (await installedCommit()) ?? null,

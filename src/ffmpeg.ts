@@ -2,7 +2,8 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Config, HwAccel } from './config.ts';
+import type { Config } from './config.ts';
+import { encoderFor, encoderOrder, EncoderRegistry, SOFTWARE, type EncoderAdapter, type EncoderNeeds } from './encoders.ts';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EXE = process.platform === 'win32' ? '.exe' : '';
@@ -80,39 +81,38 @@ export class FFmpeg {
   refreshPaths() {
     this.ffmpeg = resolveBinary(this.cfg().ffmpegPath, 'ffmpeg');
     this.ffprobe = resolveBinary(this.cfg().ffprobePath, 'ffprobe');
-    this.encoderChecks.clear();
+    this.encoders.reset();
     this.upscaleCheck = null;
   }
 
-  private encoderChecks = new Map<string, Promise<boolean>>();
+  private encoders = new EncoderRegistry((adapter) => this.encoderRuns(adapter));
   private upscaleCheck: Promise<{ ok: boolean; reason: string | null }> | null = null;
 
   /**
    * Whether this ffmpeg can encode H.264 with a graphics encoder on this computer: built with it, and the
-   * card and driver are there. Checked once by encoding a single blank frame with the same encoder options
-   * used for real streams.
+   * card and driver are there. Encodes a single blank frame with the same options used for real streams.
    */
-  encoderWorks(hw: HwAccel, vaapiDevice = this.cfg().vaapiDevice): Promise<boolean> {
-    if (hw === 'none') return Promise.resolve(true);
-    const key = `${this.ffmpeg}\n${hw}\n${hw === 'vaapi' ? vaapiDevice : ''}`;
-    let check = this.encoderChecks.get(key);
-    if (!check) {
-      const args = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
-      if (hw === 'vaapi') args.push('-vaapi_device', vaapiDevice);
-      args.push('-f', 'lavfi', '-i', 'color=c=black:s=256x144:r=24', '-frames:v', '1');
-      if (hw === 'vaapi') args.push('-vf', 'format=nv12,hwupload');
-      else args.push('-vf', 'format=yuv420p');
-      args.push(...h264EncoderArgs(hw, 1000, 144), '-f', 'null', '-');
-      check = run(this.ffmpeg, args, { timeoutMs: 15000 }).then((r) => r.code === 0, () => false);
-      this.encoderChecks.set(key, check);
-    }
-    return check;
+  private async encoderRuns(encoder: EncoderAdapter): Promise<boolean> {
+    const args = [
+      '-hide_banner', '-loglevel', 'error', '-nostdin', ...encoder.deviceArgs(this.cfg()),
+      '-f', 'lavfi', '-i', 'color=c=black:s=256x144:r=24', '-frames:v', '1',
+      '-vf', ['format=yuv420p', ...encoder.uploadFilters].join(','),
+      ...encoder.encodeArgs('h264', 1000, 144), '-f', 'null', '-',
+    ];
+    return (await run(this.ffmpeg, args, { timeoutMs: 15000 })).code === 0;
   }
 
-  /** The configured graphics encoder, or the processor when that encoder can't run here. */
-  async usableHwAccel(): Promise<HwAccel> {
-    const { hwAccel } = this.cfg();
-    return (await this.encoderWorks(hwAccel)) ? hwAccel : 'none';
+  /** Whether the graphics encoder chosen in the settings runs here. Tested once; later calls reuse the answer. */
+  chosenEncoderWorks(): Promise<boolean> {
+    return this.encoders.available(encoderFor(this.cfg().hwAccel));
+  }
+
+  /**
+   * The encoder for a conversion: the one chosen in the settings if it runs here and can do it, otherwise any
+   * other graphics encoder that does, otherwise the processor.
+   */
+  pickEncoder(needs: EncoderNeeds = { codec: 'h264' }): Promise<EncoderAdapter> {
+    return this.encoders.pick(needs, encoderOrder(this.cfg().hwAccel));
   }
 
   /**
@@ -289,31 +289,11 @@ export interface TranscodeRequest {
   aacAdtsToAsc?: boolean;
   /** When set, upscale the video on the GPU with libplacebo to fit inside this box. */
   upscaleTo?: UpscaleBox | null;
+  /** What the encoder has to be able to do, when the video is encoded. */
+  needs?: EncoderNeeds;
 }
 
 export const HLS_SEGMENT_SECONDS = 4;
-
-function h264EncoderArgs(hw: HwAccel, kbps: number, maxHeight: number): string[] {
-  const rate = ['-b:v', `${kbps}k`, '-maxrate', `${Math.round(kbps * 1.5)}k`, '-bufsize', `${kbps * 2}k`];
-  switch (hw) {
-    case 'nvenc':
-      return ['-c:v', 'h264_nvenc', '-preset', 'p4', '-profile:v', 'high', ...rate];
-    case 'qsv':
-      return ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-profile:v', 'high', ...rate];
-    case 'vaapi':
-      return ['-c:v', 'h264_vaapi', '-profile:v', 'high', ...rate];
-    case 'amf':
-      return ['-c:v', 'h264_amf', '-quality', 'speed', '-profile:v', 'high', ...rate];
-    case 'videotoolbox':
-      return ['-c:v', 'h264_videotoolbox', '-profile:v', 'high', ...rate];
-    default:
-      return [
-        '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'high',
-        '-level:v', maxHeight > 1080 ? '5.1' : '4.2', '-crf', '22',
-        '-maxrate', `${kbps}k`, '-bufsize', `${kbps * 2}k`,
-      ];
-  }
-}
 
 /**
  * Write fragmented MP4 or live WebM to stdout so playback can start during conversion, or an HLS playlist
@@ -322,11 +302,11 @@ function h264EncoderArgs(hw: HwAccel, kbps: number, maxHeight: number): string[]
 export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[] {
   const args = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
   const encodeVideo = !req.copyVideo;
-  const hw = encodeVideo && req.format !== 'webm' ? cfg.hwAccel : 'none';
+  const encoder = encodeVideo && req.format !== 'webm' ? encoderFor(cfg.hwAccel) : SOFTWARE;
   const upscale = encodeVideo && !!req.upscaleTo;
 
   if (upscale) args.push('-init_hw_device', 'vulkan');
-  if (hw === 'vaapi') args.push('-vaapi_device', cfg.vaapiDevice);
+  args.push(...encoder.deviceArgs(cfg));
   if (req.start > 0) args.push('-ss', req.start.toFixed(3));
   args.push('-i', req.input);
 
@@ -336,8 +316,7 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
   if (encodeVideo) {
     let chain = req.burnSubtitle !== null ? `[${vIn}][0:${req.burnSubtitle}]overlay` : `[${vIn}]`;
     const resize = req.upscaleTo ? upscaleFilter(req.upscaleTo) : scale;
-    chain += (req.burnSubtitle !== null ? ',' : '') + resize + ',format=yuv420p';
-    if (hw === 'vaapi') chain += ',format=nv12,hwupload';
+    chain += (req.burnSubtitle !== null ? ',' : '') + [resize, 'format=yuv420p', ...encoder.uploadFilters].join(',');
     args.push('-filter_complex', chain + '[v]', '-map', '[v]');
   } else {
     args.push('-map', vIn);
@@ -349,14 +328,12 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
     args.push('-c:v', 'copy');
     if (req.hevcTag) args.push('-tag:v', 'hvc1');
   } else if (req.format === 'webm') {
-    args.push('-c:v', 'libvpx', '-deadline', 'realtime', '-cpu-used', '5', '-b:v', `${req.videoKbps}k`, '-g', '48');
+    args.push(...encoder.encodeArgs('vp8', req.videoKbps, req.maxHeight), '-g', '48');
   } else {
-    args.push(...h264EncoderArgs(hw, req.videoKbps, req.maxHeight));
+    args.push(...encoder.encodeArgs('h264', req.videoKbps, req.maxHeight));
     if (req.format === 'hls') {
       // Align keyframes to HLS segment boundaries regardless of frame rate or VFR.
-      args.push('-force_key_frames', `expr:gte(t,n_forced*${HLS_SEGMENT_SECONDS})`);
-      if (hw === 'none') args.push('-sc_threshold', '0');
-      else if (hw === 'nvenc') args.push('-forced-idr', '1');
+      args.push('-force_key_frames', `expr:gte(t,n_forced*${HLS_SEGMENT_SECONDS})`, ...encoder.hlsKeyframeArgs);
     } else {
       // Keyframe every ~2s keeps progressive fragments small so playback starts quickly.
       args.push('-g', '48', '-keyint_min', '24');

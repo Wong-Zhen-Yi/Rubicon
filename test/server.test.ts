@@ -202,7 +202,7 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     await encoded.arrayBuffer();
   });
 
-  await t.test('conversion falls back to the processor when the chosen graphics encoder is not available', async () => {
+  await t.test('conversion falls back to another encoder when the chosen graphics encoder is not available', async () => {
     // AMF is Windows-only, so ffmpeg on this machine can't use it. Conversions must still work.
     const before = app.store.config.hwAccel;
     app.store.update({ hwAccel: 'amf' });
@@ -213,7 +213,8 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
       assert.equal(buf.subarray(4, 8).toString(), 'ftyp');
       assert.ok(buf.length > 10_000, `got ${buf.length} bytes`);
       const settings = await (await call('/api/settings', { cookie: deviceCookie })).json();
-      assert.equal(settings.hwAccelActive, 'none');
+      assert.equal(settings.config.hwAccel, 'amf');
+      assert.notEqual(settings.hwAccelActive, 'amf');
     } finally {
       app.store.update({ hwAccel: before });
     }

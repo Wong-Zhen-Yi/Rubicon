@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { Catalog } from '../src/catalog.ts';
 import { ConfigStore } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
+import { encoderFor } from '../src/encoders.ts';
 import { FFmpeg, buildTranscodeArgs, extractInitCodecs, type TranscodeRequest } from '../src/ffmpeg.ts';
 import { formatHlsPlaylist, MediaService } from '../src/media.ts';
 import { Scanner } from '../src/scanner.ts';
@@ -355,10 +356,10 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
     await t.test('HLS automatically falls back to CPU when a hardware encoder fails at runtime', async () => {
       const oddItem = itemByPath(oddFile);
       const prevHw = store.config.hwAccel;
-      const origUsable = ff.usableHwAccel.bind(ff);
+      const pickEncoder = ff.pickEncoder.bind(ff);
       store.update({ hwAccel: 'amf' });
       // Simulate an encoder that passed startup checks but fails on a real video (e.g. NVENC session limit or unsupported input).
-      ff.usableHwAccel = async () => 'amf';
+      ff.pickEncoder = async () => encoderFor('amf');
       let sessionId = '';
       try {
         const plan = await media.createPlaySession(oddItem, {
@@ -382,7 +383,7 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
         assert.equal(status.error, null);
       } finally {
         if (sessionId) await media.stopSession(sessionId);
-        ff.usableHwAccel = origUsable;
+        ff.pickEncoder = pickEncoder;
         store.update({ hwAccel: prevHw });
       }
     });
@@ -555,7 +556,7 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
           aacAdtsToAsc: true,
           upscaleTo: { width: 1920, height: 1080 },
         },
-        { ...store.config, hwAccel: await ff.usableHwAccel() },
+        { ...store.config, hwAccel: (await ff.pickEncoder()).id },
       );
       runFfmpeg(args);
       const playlist = fs.readFileSync(path.join(hlsDir, 'index.m3u8'), 'utf8');
