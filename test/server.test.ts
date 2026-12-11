@@ -525,6 +525,7 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     t.mock.timers.tick(30 * 24 * 60 * 60_000);
     assert.equal((await (await call(`/api/pair/${p.code}`)).json()).status, 'paired');
+    t.mock.timers.reset(); // Devices unused for 12 hours are forgotten, and the rest of this test still needs one.
 
     // Requesting a reset replaces the permanent link and invalidates the old one.
     const replacedCode = await (await call('/api/control/pair', { method: 'POST', headers: TRAY, body: { reset: true } })).json();
