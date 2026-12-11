@@ -56,6 +56,7 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
     catalog, auth, pairing, store, ff, scanner, media, host, translator,
     onConfigChange: () => {
       ff.refreshPaths();
+      void ff.pickEncoder();
       void media.refreshUpscale();
       scheduleScans();
       catalog.englishTitles = store.config.translateTitles;
@@ -63,6 +64,7 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
     },
   });
   const start = () => {
+    void ff.pickEncoder(); // Test the graphics encoder now, so the first conversion doesn't wait for it.
     scheduleScans();
     scanner.enqueueAll();
   };
@@ -119,6 +121,13 @@ export async function startServer(opts: StartOptions = {}) {
   let lastActivity = Date.now();
   const server = http.createServer(async (req, res) => {
     activeRequests++;
+    let counted = true;
+    const finished = () => {
+      if (!counted) return;
+      counted = false;
+      activeRequests--;
+      lastActivity = Date.now();
+    };
     const complete = new Promise<void>((resolve) => res.once('close', resolve));
     const url = new URL(req.url ?? '/', 'http://localhost');
     const method = req.method ?? 'GET';
@@ -185,6 +194,7 @@ export async function startServer(opts: StartOptions = {}) {
       const ctx: Ctx = {
         req, res, params: match.params, query: url.searchParams, user, local, device, token,
         body: () => (bodyPromise ??= peekedBody !== undefined ? Promise.resolve(peekedBody) : readJson(req)),
+        keepOpen: finished,
       };
       const result = await match.handler(ctx);
       if (!res.headersSent && !res.writableEnded) sendJson(res, 200, result ?? { ok: true });
@@ -196,10 +206,7 @@ export async function startServer(opts: StartOptions = {}) {
       else res.destroy();
     } finally {
       // Streaming responses can outlive their handlers. An aborted response can also close before its handler returns.
-      void complete.then(() => {
-        activeRequests--;
-        lastActivity = Date.now();
-      });
+      void complete.then(finished);
     }
   });
 

@@ -26,6 +26,8 @@ export interface Ctx {
   device: Device | null;
   token: string | undefined;
   body<T = any>(): Promise<T>;
+  /** Call for an answer that stays open as long as the client likes, so it doesn't count as the server being busy. */
+  keepOpen(): void;
 }
 
 export type Handler = (ctx: Ctx) => unknown | Promise<unknown>;

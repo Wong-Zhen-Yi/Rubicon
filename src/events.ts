@@ -1,0 +1,70 @@
+import type { Ctx } from './http.ts';
+import { ready, watch, type WatchState } from './contracts/events.ts';
+
+const HEARTBEAT_MS = 25_000;
+/** A client that stops reading is cut off once this much is waiting for it. It reconnects when it can. */
+const MAX_BACKLOG_BYTES = 1 << 20;
+
+/** Tells every open page about watch-state changes as they happen, using server-sent events. */
+export class WatchEvents {
+  private streams = new Set<Ctx>();
+  private heartbeat?: NodeJS.Timeout;
+  private stillPaired: (ctx: Ctx) => boolean;
+  private heartbeatMs: number;
+
+  /** `stillPaired` must not count as the device being used: an open page alone doesn't keep a device paired. */
+  constructor(stillPaired: (ctx: Ctx) => boolean, heartbeatMs = HEARTBEAT_MS) {
+    this.stillPaired = stillPaired;
+    this.heartbeatMs = heartbeatMs;
+  }
+
+  /** Answers a request with a stream that stays open. `missed` is what changed since the client was last connected. */
+  open(ctx: Ctx, at: number, missed: WatchState[]) {
+    ctx.res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store, no-transform',
+      'X-Accel-Buffering': 'no', // Reverse proxies would otherwise hold events back.
+    });
+    if (ctx.req.method === 'HEAD') return void ctx.res.end();
+    ctx.keepOpen();
+    this.streams.add(ctx);
+    ctx.res.on('close', () => {
+      this.streams.delete(ctx);
+      if (!this.streams.size) {
+        clearInterval(this.heartbeat);
+        this.heartbeat = undefined;
+      }
+    });
+    ctx.res.on('error', () => ctx.res.destroy());
+    this.heartbeat ??= setInterval(() => this.beat(), this.heartbeatMs).unref();
+    ctx.res.write(`retry: 5000\n${message('ready', at, ready.check({ at }, 'ready'))}`);
+    if (missed.length) ctx.res.write(message('watch', at, watch.check({ items: missed }, 'watch')));
+  }
+
+  publish(items: WatchState[]) {
+    if (!items.length || !this.streams.size) return;
+    this.send(message('watch', items[0].updatedAt, watch.check({ items }, 'watch')));
+  }
+
+  /** Ends the streams of a device that was just unpaired. */
+  closeOwner(token: string) {
+    for (const ctx of this.streams) if (ctx.device && ctx.token === token) ctx.res.destroy();
+  }
+
+  private beat() {
+    for (const ctx of this.streams) if (!this.stillPaired(ctx)) ctx.res.destroy();
+    this.send(':\n\n');
+  }
+
+  private send(text: string) {
+    for (const ctx of this.streams) {
+      if (ctx.res.destroyed) continue;
+      if (ctx.res.writableLength > MAX_BACKLOG_BYTES) ctx.res.destroy();
+      else ctx.res.write(text);
+    }
+  }
+}
+
+function message(event: string, id: number, data: unknown) {
+  return `id: ${id}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}

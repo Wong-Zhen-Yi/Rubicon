@@ -1,4 +1,5 @@
 import { ApiError, announce, api, fill, clock, episodeCode, h, icon, languageName, prefs, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
+import { applyChange, keepFocus, liveCard, onStateChange, redrawCards, watchLive } from './live.js';
 import { homeShortcutHelp, loadPairingQr, openPairDialog } from './pair.js';
 import { playerView } from './player.js';
 import { settingsView } from './settings.js';
@@ -18,12 +19,29 @@ const routes = [
 ];
 
 let cleanup = null;
+/** The page in `.main` hears about watch-state changes here (see live.js). */
+let onWatch = null;
 let renderSeq = 0;
 let activePlayer = null;
 let miniPlayerSeq = 0;
 const compactNavigation = matchMedia('(max-width: 760px)');
 compactNavigation.addEventListener('change', renderRail);
 window.addEventListener('resize', syncPhoneChrome, { passive: true });
+
+const live = watchLive((changes) => {
+  redrawCards(changes);
+  onWatch?.(changes);
+});
+
+/** Forget the page in `.main`, before it is replaced. */
+function dropView() {
+  if (cleanup) {
+    try { cleanup(); } catch {}
+    cleanup = null;
+  }
+  onWatch = null;
+  contentKey = null;
+}
 
 function syncMiniClass() {
   document.body.classList.toggle('has-mini-player', Boolean(activePlayer && activePlayer.view.isMini()));
@@ -300,11 +318,7 @@ async function render() {
       if (seq !== renderSeq) return;
       setBusy(false);
       if (err instanceof ApiError && err.status === 401) return;
-      if (cleanup) {
-        try { cleanup(); } catch {}
-        cleanup = null;
-      }
-      contentKey = null;
+      dropView();
       fill(main, emptyState('Something went wrong', err.message, h('button.btn', { type: 'button', onclick: render }, 'Try again')));
     }
     return;
@@ -325,11 +339,7 @@ async function render() {
     return;
   }
 
-  if (cleanup) {
-    try { cleanup(); } catch {}
-    cleanup = null;
-  }
-  contentKey = null;
+  dropView();
 
   if (activePlayer && !activePlayer.view.isMini()) closeActivePlayer();
   else syncMiniClass();
@@ -365,6 +375,7 @@ async function render() {
       return;
     }
     cleanup = out?.cleanup ?? null;
+    onWatch = out?.onWatch ?? null;
     contentKey = key;
     setBusy(false);
     if (out?.el) await show(out.el);
@@ -518,12 +529,9 @@ function markRail(path) {
 // ---------- Pairing this device ----------
 // There are no accounts. The computer running the server is trusted; other browsers pair with its link or code.
 function showPairScreen(notice = '') {
+  live.stop();
   closeActivePlayer();
-  if (cleanup) {
-    try { cleanup(); } catch {}
-    cleanup = null;
-  }
-  contentKey = null;
+  dropView();
   const error = h('p.error-text', { id: 'pair-error', role: 'alert' }, notice);
   const code = h('input.code-input', {
     type: 'text', name: 'code', autocomplete: 'one-time-code', autocapitalize: 'characters', autocorrect: 'off',
@@ -636,6 +644,7 @@ let librariesReady = Promise.resolve();
 async function start(me) {
   state.me = me;
   fill(app);
+  live.start();
   // Load the library list and the first page at the same time rather than one after the other.
   librariesReady = refreshLibraries();
   render();
@@ -745,7 +754,11 @@ function art(src, label, { wide = false, progress = 0, watched = false, badge = 
   );
 }
 
-export function movieCard(m, deferImage, { showRuntime = false } = {}) {
+export function movieCard(m, deferImage, opts) {
+  return liveCard(m, (it, defer) => drawMovieCard(it, defer, opts), deferImage);
+}
+
+function drawMovieCard(m, deferImage, { showRuntime = false } = {}) {
   const meta = [m.year, showRuntime ? runtime(m.duration) : null].filter(Boolean).join(' · ');
   return h('a.card', { href: `#/item/${m.id}` },
     art(m.image, m.title, { progress: m.duration ? m.position / m.duration : 0, watched: m.watched, deferImage }),
@@ -765,6 +778,10 @@ export function seriesCard(s, deferImage) {
 
 /** One line of the compact library list: small artwork, the whole title (it wraps, never cut short) and facts. */
 function movieRow(m, deferImage) {
+  return liveCard(m, drawMovieRow, deferImage);
+}
+
+function drawMovieRow(m, deferImage) {
   const progress = m.duration && !m.watched ? m.position / m.duration : 0;
   return h('a.title-row', { href: `#/item/${m.id}` },
     art(m.image, '', { progress, deferImage }),
@@ -793,13 +810,17 @@ function seriesRow(s, deferImage) {
 }
 
 /** 16:9 card that plays straight away: used for continue watching, next up and episodes. */
-export function frameCard(it, { play = true } = {}) {
+export function frameCard(it, opts) {
+  return liveCard(it, (x, defer) => drawFrameCard(x, defer, opts));
+}
+
+function drawFrameCard(it, deferImage, { play = true } = {}) {
   const isEp = it.kind === 'episode';
   const title = isEp ? it.seriesTitle ?? it.title : it.title;
   const meta = isEp ? [episodeCode(it), it.title].filter(Boolean).join('  ') : [it.year, runtime(it.duration)].filter(Boolean).join(', ');
   const left = it.duration && it.position ? `${clock(it.duration - it.position)} left` : null;
   return h('a.card', { href: play ? watchHref(it) : `#/item/${it.id}` },
-    art(it.image, title, { wide: true, progress: it.duration ? it.position / it.duration : 0, watched: it.watched, playable: play }),
+    art(it.image, title, { wide: true, progress: it.duration ? it.position / it.duration : 0, watched: it.watched, playable: play, deferImage }),
     h('div.card-title', title),
     h('div.card-meta', [meta, left].filter(Boolean).join(', ')),
   );
@@ -875,6 +896,10 @@ function gridSection(title, cards, frames = false) {
 
 /** The large panel at the top of Home: whatever the viewer is most likely to want next. */
 function spotlight(it, eyebrow) {
+  return liveCard(it, (x, defer) => drawSpotlight(x, defer, eyebrow));
+}
+
+function drawSpotlight(it, deferImage, eyebrow) {
   const isEp = it.kind === 'episode';
   const title = isEp ? it.seriesTitle ?? it.title : it.title;
   const sub = isEp ? [episodeCode(it), it.title].filter(Boolean).join('  ') : [it.year, runtime(it.duration)].filter(Boolean).join(', ');
@@ -896,14 +921,41 @@ function spotlight(it, eyebrow) {
         h('a.btn.large.glass', { href: isEp && it.seriesId ? `#/series/${it.seriesId}` : `#/item/${it.id}` }, icon('info'), isEp ? 'Show details' : 'Details'),
       ),
     ),
-    h('a.spotlight-art', { href: watchHref(it), tabIndex: -1, 'aria-hidden': 'true' }, art(it.image, title, { wide: true, playable: true, eager: true })),
+    h('a.spotlight-art', { href: watchHref(it), tabIndex: -1, 'aria-hidden': 'true' }, art(it.image, title, { wide: true, playable: true, eager: true, deferImage })),
   );
 }
 
 // ---------- Home ----------
 async function homeView() {
-  const data = await api('/api/home');
   const el = h('div');
+  const data = await api('/api/home');
+  let cleanups = drawHome(el, data);
+  const changes = onStateChange(data.continueWatching, async () => {
+    const fresh = await api('/api/home').catch(() => null);
+    if (!fresh || !el.isConnected) return;
+    // Put every shelf back where it was scrolled to.
+    const tracks = () => [...el.querySelectorAll('.shelf')].map((x) => [x.querySelector('h2').textContent, x.querySelector('.row')]);
+    const scrolled = new Map(tracks().map(([name, track]) => [name, track.scrollLeft]));
+    const focused = el.contains(document.activeElement) ? document.activeElement.getAttribute('href')?.split('?')[0] : null;
+    cleanups.forEach((fn) => fn());
+    el.replaceChildren();
+    cleanups = drawHome(el, fresh);
+    for (const [name, track] of tracks()) if (scrolled.get(name)) track.scrollLeft = scrolled.get(name);
+    if (focused) [...el.querySelectorAll('a')].find((x) => x.getAttribute('href').split('?')[0] === focused)?.focus({ preventScroll: true });
+  });
+  return {
+    el,
+    onWatch: changes.handle,
+    cleanup() {
+      changes.cancel();
+      cleanups.forEach((fn) => fn());
+    },
+  };
+}
+
+/** Fills `el` with the Home page. Returns what to call before it is removed or drawn again. */
+function drawHome(el, data) {
+  const cleanups = [];
 
   // Phone nav already says Home; keep an h1 for assistive tech. Desktop keeps a visible title when there is no spotlight.
   const homeTitle = (featured) => (compactNavigation.matches || featured
@@ -916,7 +968,7 @@ async function homeView() {
       homeTitle(false),
       emptyState('Add your first library', 'Point the server at a folder of movies or TV shows and it will index them.', h('a.btn.primary', { href: '#/settings/libraries' }, icon('plus'), 'Add a library')),
     );
-    return { el };
+    return cleanups;
   }
 
   const featured = data.continueWatching[0] ? [data.continueWatching[0], 'Continue watching'] : data.nextUp[0] ? [data.nextUp[0], 'Next up'] : null;
@@ -924,7 +976,6 @@ async function homeView() {
   if (featured) el.append(spotlight(...featured));
 
   // The featured item is already on screen in the spotlight, so leave it out of its shelf.
-  const cleanups = [];
   const rest = (list) => list.filter((x) => x !== featured?.[0]);
   if (rest(data.continueWatching).length) el.append(shelf('Continue watching', null, rest(data.continueWatching).map((x) => frameCard(x)), true, cleanups));
   if (rest(data.nextUp).length) el.append(shelf('Next up', null, rest(data.nextUp).map((x) => frameCard(x)), true, cleanups));
@@ -936,7 +987,7 @@ async function homeView() {
   if (!featured && !el.querySelector('.shelf')) {
     el.append(emptyState('Your libraries are empty', 'Scanning may still be running. Check Settings → Libraries for progress.', h('a.btn', { href: '#/settings/libraries' }, 'Open libraries')));
   }
-  return { el, cleanup: () => cleanups.forEach((fn) => fn()) };
+  return cleanups;
 }
 
 // ---------- Library ----------
@@ -1246,8 +1297,33 @@ async function libraryView({ params, query }) {
       ? [grid, more, noMatches]
       : emptyState('This library is empty', lib.lastScanAt ? 'No videos were found in its folders.' : 'The first scan has not finished yet.', h('a.btn', { href: '#/settings/libraries' }, 'Check library folders')),
   );
-  return { el, cleanup() {
+  // Shows count their episodes, which only the server knows.
+  const changes = onStateChange([], async () => {
+    const fresh = await api(`/api/libraries/${lib.id}`).catch(() => null);
+    if (!fresh?.series || !active) return;
+    const byId = new Map(fresh.series.map((x) => [x.id, x]));
+    for (const e of entries) {
+      const x = byId.get(e.x.id);
+      if (!x || (x.watched === e.x.watched && x.episodes === e.x.episodes)) continue;
+      Object.assign(e.x, x);
+      e.nodes = {};
+    }
+    draw();
+  });
+  const onWatch = (items) => {
+    if (!isMovies) return changes.handle(items);
+    const byId = new Map(items.map((c) => [c.itemId, c]));
+    for (const e of entries) {
+      const change = byId.get(e.x.id);
+      if (!change) continue;
+      applyChange(e.x, change);
+      // Cards on the page have been redrawn. One kept from the other layout, or filtered out, is built again.
+      for (const key of Object.keys(e.nodes)) if (!e.nodes[key].isConnected) delete e.nodes[key];
+    }
+  };
+  return { el, onWatch, cleanup() {
     active = false;
+    changes.cancel();
     cancelAnimationFrame(filterFrame);
     clearTimeout(filterAnnounce);
     artworkObserver.disconnect();
@@ -1294,8 +1370,8 @@ async function seriesView({ params, query }) {
     const fresh = await api(`/api/series/${s.id}`);
     data.episodes = fresh.episodes;
     data.nextUp = fresh.nextUp;
-    drawSeason();
-    drawActions();
+    keepFocus(list, drawSeason);
+    keepFocus(actions, drawActions);
   };
 
   const actions = h('div.actions');
@@ -1349,7 +1425,23 @@ async function seriesView({ params, query }) {
     seasons.length > 1 ? tabs : null,
     list,
   );
-  return { el };
+  const changes = onStateChange(data.episodes, () => el.isConnected && refresh().catch(() => {}));
+  return {
+    el,
+    onWatch(items) {
+      const next = items.find((c) => c.itemId === data.nextUp?.id);
+      if (next) {
+        applyChange(data.nextUp, next);
+        keepFocus(actions, drawActions);
+      }
+      const ids = new Set(data.episodes.map((e) => e.id));
+      const here = items.filter((c) => ids.has(c.itemId));
+      // Episodes of the other seasons aren't on the page for redrawCards to find.
+      for (const c of here) applyChange(data.episodes.find((e) => e.id === c.itemId), c);
+      changes.handle(here);
+    },
+    cleanup: changes.cancel,
+  };
 }
 
 function seasonName(n) {
@@ -1359,6 +1451,10 @@ function seasonName(n) {
 }
 
 function episodeRow(e, onChange) {
+  return liveCard(e, (x, defer) => drawEpisodeRow(x, defer, onChange));
+}
+
+function drawEpisodeRow(e, deferImage, onChange) {
   const watching = e.position > 0 && !e.watched;
   const detailsHref = `#/item/${e.id}`;
   const watchedAction = e.watched ? 'Mark unwatched' : 'Mark watched';
@@ -1390,7 +1486,7 @@ function episodeRow(e, onChange) {
   return h('div.episode',
     h('div.num', e.episode ?? '–'),
     h('a.ep-play', { href: watchHref(e), 'aria-label': `${watching ? 'Resume' : 'Play'} ${e.title}` },
-      art(e.image, episodeCode(e) || e.title, { wide: true, progress: e.duration ? e.position / e.duration : 0, watched: e.watched, playable: true }),
+      art(e.image, episodeCode(e) || e.title, { wide: true, progress: e.duration ? e.position / e.duration : 0, watched: e.watched, playable: true, deferImage }),
       h('div.ep-compact-info', episodeInfo()),
     ),
     h('a.ep-details', { href: detailsHref }, episodeInfo()),
@@ -1451,27 +1547,40 @@ async function itemView({ params }) {
   ]);
   const m = it.media;
   const isEp = it.kind === 'episode';
-  const watchBtn = h('button.btn', {
-    type: 'button',
-    async onclick() {
-      try {
-        await api(`/api/items/${it.id}/watched`, { method: 'POST', body: { watched: !it.watched } });
-        toast(it.watched ? 'Marked as unwatched' : 'Marked as watched');
-        render();
-      } catch (err) {
-        toast(err.message, 'error');
-      }
-    },
-  }, icon('check'), it.watched ? 'Mark unwatched' : 'Mark watched');
-
-  const resume = it.position > 0 && !it.watched;
   const canUpscale = !!(upscale?.available && m.video?.width && m.video?.height && m.video.width < 1920 && m.video.height < 1080);
-  const actions = h('div.actions',
-    resume ? h('a.btn.primary', { href: `#/watch/${it.id}?t=${Math.floor(it.position)}` }, icon('play'), `Resume from ${clock(it.position)}`) : null,
-    h(resume ? 'a.btn' : 'a.btn.primary', { href: `#/watch/${it.id}` }, icon('play'), resume ? 'Play from start' : 'Play'),
-    canUpscale ? upscaleToggle(upscale) : null,
-    watchBtn,
-  );
+  const actions = h('div.actions');
+  const facts = h('div.facts');
+  /** Everything that depends on how much has been watched. */
+  function drawState() {
+    const watchBtn = h('button.btn', {
+      type: 'button',
+      async onclick() {
+        const watched = !it.watched;
+        try {
+          await api(`/api/items/${it.id}/watched`, { method: 'POST', body: { watched } });
+          toast(watched ? 'Marked as watched' : 'Marked as unwatched');
+          applyChange(it, { resume: 0, watched, updatedAt: null });
+          keepFocus(actions, drawState);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      },
+    }, icon('check'), it.watched ? 'Mark unwatched' : 'Mark watched');
+    const resume = it.position > 0 && !it.watched;
+    fill(actions,
+      resume ? h('a.btn.primary', { href: `#/watch/${it.id}?t=${Math.floor(it.position)}` }, icon('play'), `Resume from ${clock(it.position)}`) : null,
+      h(resume ? 'a.btn' : 'a.btn.primary', { href: `#/watch/${it.id}` }, icon('play'), resume ? 'Play from start' : 'Play'),
+      canUpscale ? upscaleToggle(upscale) : null,
+      watchBtn,
+    );
+    fill(facts,
+      it.year ? h('span', String(it.year)) : null,
+      runtime(it.duration) ? h('span', runtime(it.duration)) : null,
+      resolutionLabel(m.video?.height) ? h('span', resolutionLabel(m.video?.height)) : null,
+      it.watched ? h('span', 'Watched') : null,
+    );
+  }
+  drawState();
 
   const audio = m.audio.map((a) => [languageName(a.language), a.title, a.codec?.toUpperCase(), a.channels ? channels(a.channels) : null].filter(Boolean).join(', '));
   const subs = m.subtitles.map((s) => [languageName(s.language) ?? 'Unknown', s.title, s.forced ? 'forced' : null, s.external ? 'file' : null, s.kind === 'bitmap' ? 'picture' : null].filter(Boolean).join(', '));
@@ -1487,12 +1596,7 @@ async function itemView({ params }) {
             : h('a.crumb', { href: `#/library/${it.libraryId}` }, libraryName(it.libraryId, it.libraryName)),
           h('h1', it.title),
           it.originalTitle ? h('p.original-title', { lang: '' }, it.originalTitle) : null,
-          h('div.facts',
-            it.year ? h('span', String(it.year)) : null,
-            runtime(it.duration) ? h('span', runtime(it.duration)) : null,
-            resolutionLabel(m.video?.height) ? h('span', resolutionLabel(m.video?.height)) : null,
-            it.watched ? h('span', 'Watched') : null,
-          ),
+          facts,
           actions,
           isEp && (it.previous || it.next)
             ? h('div.ep-nav.muted.small',
@@ -1514,7 +1618,15 @@ async function itemView({ params }) {
       ),
     ),
   );
-  return { el };
+  return {
+    el,
+    onWatch(items) {
+      const change = items.find((c) => c.itemId === it.id);
+      if (!change || (change.resume === it.position && !!change.watched === it.watched)) return;
+      applyChange(it, change);
+      keepFocus(actions, drawState);
+    },
+  };
 }
 
 /** Codec, size, and the bit depth / chroma that force a re-encode when browsers only decode 8-bit 4:2:0. */

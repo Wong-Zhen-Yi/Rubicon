@@ -6,7 +6,7 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 - **Plays files as they are when the browser can**, and converts them with ffmpeg on the fly when it can't (MKV, HEVC, 10-bit, AC3/DTS audio, and so on)
 - **Hardware conversion** with NVIDIA NVENC, Intel Quick Sync, VAAPI, AMD AMF or Apple VideoToolbox
 - **Audio track switching, subtitles** (embedded or `.srt`/`.ass`/`.vtt` files next to the video), and burned-in picture subtitles (PGS/VobSub)
-- **Resume, continue watching, next up**, and watched state, shared across your devices: start on the TV, finish on your phone
+- **Resume, continue watching, next up**, and watched state, shared across your devices: start on the TV, finish on your phone. Open pages follow along as another device plays
 - **No accounts or passwords.** The computer running the server is trusted; other devices get in by scanning a QR code shown on it
 - **Optional GPU upscaling** for video below 1080p, with a Vulkan GPU and an ffmpeg build that includes libplacebo
 - **Local title translation** through Ollama, plus a desktop mini player that keeps playing while you browse
@@ -128,7 +128,7 @@ If you used the app when it was called Open Video Stream, Rubicon moves the old 
 | `host` | `0.0.0.0` | Address to listen on. `127.0.0.1` keeps it to this computer. |
 | `port` | `8420` | Port to listen on. |
 | `ffmpegPath`, `ffprobePath` | empty | Full paths to the binaries. Empty means `bin/`, then PATH. |
-| `hwAccel` | `none` | `none`, `nvenc`, `qsv`, `vaapi`, `amf` or `videotoolbox`. |
+| `hwAccel` | `nvenc` | `none` (the processor), `nvenc`, `qsv`, `vaapi`, `amf` or `videotoolbox`. If the chosen encoder isn't available, Rubicon uses another graphics encoder that works, or the processor. |
 | `vaapiDevice` | `/dev/dri/renderD128` | VAAPI render node (Linux). |
 | `maxTranscodes` | `4` | Most streams converting at once. |
 | `maxHlsCacheBytes` | `4294967296` (4 GiB) | Temporary HLS cache budget. Rubicon checks it periodically and stops the largest conversions when the cache exceeds it. |
@@ -207,9 +207,9 @@ When you press play, the browser reports which codecs it can decode and the serv
 
 1. **Direct play.** MP4/WebM files the browser supports are streamed untouched, with normal seeking.
 2. **Repackaging.** The video is fine but the container or audio isn't (an H.264 MKV with AC3 audio, say). ffmpeg copies the video and converts only the audio, which barely uses the CPU.
-3. **Converting.** The video codec isn't supported, or you picked a lower quality, or you're burning in picture subtitles. ffmpeg re-encodes to H.264, using the GPU if `hwAccel` is set.
+3. **Converting.** The video codec isn't supported, or you picked a lower quality, or you're burning in picture subtitles. ffmpeg re-encodes to H.264, using the GPU unless `hwAccel` is `none`.
 
-Rubicon creates a short-lived playback session per stream with a random session URL, so mobile media players (iOS Safari, Chrome/Firefox on iOS, in-app browsers, and Android WebViews) do not fail when they omit cookies on media requests. When a video needs repackaging or conversion, Apple browsers play it as native HLS (`master.m3u8`), and Android and desktop browsers stream the same fMP4 HLS segments through MediaSource Extensions (`web/hls.js`) with automatic segment retries and buffer eviction. If a hardware encoder fails at runtime, the server falls back to the processor automatically. Browsers without H.264/AAC or MediaSource support can still fall back to progressive MP4 or WebM (VP8 + Opus).
+Rubicon creates a short-lived playback session per stream with a random session URL, so mobile media players (iOS Safari, Chrome/Firefox on iOS, in-app browsers, and Android WebViews) do not fail when they omit cookies on media requests. When a video needs repackaging or conversion, Apple browsers play it as native HLS (`master.m3u8`), and Android and desktop browsers stream the same fMP4 HLS segments through MediaSource Extensions (`web/hls.js`) with automatic segment retries and buffer eviction. If the chosen encoder isn't available, the server tries the computer's other graphics encoders and then the processor. If an encoder fails while converting, the processor takes over. Browsers without H.264/AAC or MediaSource support can still fall back to progressive MP4 or WebM (VP8 + Opus).
 
 Converted video is sent as it's produced. Seeking within what has arrived is instant; seeking further restarts ffmpeg at the new point. The player shows which mode it's using in the bottom bar.
 
@@ -220,18 +220,21 @@ npm run dev     # restarts on file changes
 npm test        # unit tests, plus integration tests that use ffmpeg and Chrome when available
 ```
 
-Node runs the TypeScript in `src/` directly (type stripping), so there is no build step. The web client in `web/` is plain JavaScript modules with no framework or bundler.
+[docs/architecture.md](docs/architecture.md) explains how the parts fit together. Node runs the TypeScript in `src/` directly (type stripping), so there is no build step. The web client in `web/` is plain JavaScript modules with no framework or bundler.
 
 | Path | What it does |
 | --- | --- |
 | `src/main.ts`, `src/update.ts` | Startup, Git updates and shutdown |
 | `src/server.ts` | HTTP server, auth gate, and loading the library on demand for headless starts |
 | `src/api.ts` | JSON API routes |
+| `src/contracts/` | The JSON that playback and pairing routes take and return, as types and a validator |
 | `src/scanner.ts`, `src/parse.ts` | Library scanning and file name parsing |
-| `src/media.ts`, `src/ffmpeg.ts` | Playback decisions, streaming, conversion, subtitles, thumbnails |
+| `src/media.ts`, `src/media/` | Playback decisions, streaming, conversion, subtitles, thumbnails |
+| `src/ffmpeg.ts`, `src/encoders.ts` | Running ffmpeg, and choosing an encoder |
 | `src/auth.ts`, `src/db.ts`, `src/config.ts` | Paired devices and the shared profile, SQLite schema, config file |
+| `src/events.ts` | Pushes watch-state changes to open pages |
 | `src/pairing.ts`, `src/qr.ts`, `src/network.ts` | Permanent pairing codes, the QR encoder, which addresses to offer |
-| `web/` | Browser client: `app.js` (views), `player.js`, `settings.js` |
+| `web/` | Browser client: `app.js` (views), `player.js`, `settings.js`, `live.js` (live watch state) |
 | `desktop/` | Electron desktop app that shows the web client (`main.js`) |
 | `tray/` | Windows tray app (C# 5 / WinForms, built by `build.ps1` with the in-box `csc.exe`) |
 

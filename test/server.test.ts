@@ -202,7 +202,7 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     await encoded.arrayBuffer();
   });
 
-  await t.test('conversion falls back to the processor when the chosen graphics encoder is not available', async () => {
+  await t.test('conversion falls back to another encoder when the chosen graphics encoder is not available', async () => {
     // AMF is Windows-only, so ffmpeg on this machine can't use it. Conversions must still work.
     const before = app.store.config.hwAccel;
     app.store.update({ hwAccel: 'amf' });
@@ -213,7 +213,8 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
       assert.equal(buf.subarray(4, 8).toString(), 'ftyp');
       assert.ok(buf.length > 10_000, `got ${buf.length} bytes`);
       const settings = await (await call('/api/settings', { cookie: deviceCookie })).json();
-      assert.equal(settings.hwAccelActive, 'none');
+      assert.equal(settings.config.hwAccel, 'amf');
+      assert.notEqual(settings.hwAccelActive, 'amf');
     } finally {
       app.store.update({ hwAccel: before });
     }
@@ -525,6 +526,7 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     t.mock.timers.tick(30 * 24 * 60 * 60_000);
     assert.equal((await (await call(`/api/pair/${p.code}`)).json()).status, 'paired');
+    t.mock.timers.reset(); // Devices unused for 12 hours are forgotten, and the rest of this test still needs one.
 
     // Requesting a reset replaces the permanent link and invalidates the old one.
     const replacedCode = await (await call('/api/control/pair', { method: 'POST', headers: TRAY, body: { reset: true } })).json();

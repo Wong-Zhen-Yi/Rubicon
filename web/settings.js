@@ -472,7 +472,7 @@ async function serverTab() {
         h('dt', 'ffprobe'), h('dd', s.versions.ffprobe ? h('span.ok', s.versions.ffprobe) : h('span.bad', `Not found at “${s.ffmpegResolved.ffprobe}”`)),
         h('dt', 'Converting with'), h('dd', s.hwAccelActive === c.hwAccel
           ? h('span.ok', HW_LABELS[s.hwAccelActive] ?? s.hwAccelActive)
-          : h('span.bad', `${HW_LABELS.none}: ${HW_LABELS[c.hwAccel] ?? c.hwAccel} is not available on this computer`)),
+          : h('span.bad', `${HW_LABELS[s.hwAccelActive] ?? s.hwAccelActive}: ${HW_LABELS[c.hwAccel] ?? c.hwAccel} is not available on this computer`)),
         h('dt', 'Upscaling'), h('dd', upscaleAvail
           ? h('span.ok', 'Available')
           : h('span.bad', `Not available: ${s.upscale?.reason ?? 'unavailable'}`)),

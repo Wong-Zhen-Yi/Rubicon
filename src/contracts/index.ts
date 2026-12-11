@@ -1,0 +1,66 @@
+// What the server and its clients agree on: the JSON each playback and pairing route takes and returns.
+// src/api.ts registers these routes through this table, so a route that drifts from it fails.
+import * as pairing from './pairing.ts';
+import * as playback from './playback.ts';
+import { ContractError, object, string, type Infer, type Schema } from './schema.ts';
+
+export { ContractError } from './schema.ts';
+export type * from './events.ts';
+export type * from './pairing.ts';
+export type * from './playback.ts';
+
+/** What any route sends when it fails. The message can be shown to people. */
+export const errorResponse = object({ error: string });
+
+export interface Contract {
+  /** The JSON body, for routes that read one. */
+  request?: Schema<any>;
+  response: Schema<any>;
+}
+
+export const api = {
+  // Pairing and devices
+  'GET /api/me': { response: pairing.me },
+  'POST /api/pair': { request: pairing.pairRequest, response: pairing.webPairingCode },
+  'GET /api/pair/:code': { response: pairing.pairingStatus },
+  'DELETE /api/pair/:code': { response: pairing.ok },
+  'POST /api/pair/redeem': { request: pairing.redeemRequest, response: pairing.redeemed },
+  'GET /api/devices': { response: pairing.devices },
+  'DELETE /api/devices/:id': { response: pairing.ok },
+  'POST /api/devices/forget': { response: pairing.ok },
+  'POST /api/control/pair': { request: pairing.pairRequest, response: pairing.trayPairingCode },
+  'GET /api/control/pair/:code': { response: pairing.pairingStatus },
+  'DELETE /api/control/pair/:code': { response: pairing.ok },
+  // Playback
+  'POST /api/items/:id/play': { request: playback.playRequest, response: playback.playSession },
+  'GET /api/play/:sid/status': { response: playback.playStatus },
+  'DELETE /api/play/:sid': { response: pairing.ok },
+  'GET /api/items/:id/plan': { response: playback.plan },
+  'DELETE /api/hls/:sid': { response: pairing.ok },
+  // Watch state
+  'POST /api/items/:id/progress': { request: playback.progressRequest, response: playback.progress },
+  'POST /api/items/:id/watched': { request: playback.watchedRequest, response: playback.watched },
+  'POST /api/series/:id/watched': { request: playback.seriesWatchedRequest, response: playback.seriesWatched },
+} satisfies Record<string, Contract>;
+
+export type RouteKey = keyof typeof api;
+export type RequestOf<K extends RouteKey> = (typeof api)[K] extends { request: infer S } ? Infer<S> : never;
+export type ResponseOf<K extends RouteKey> = Infer<(typeof api)[K]['response']>;
+
+/** What the client sent, checked and cleaned up. Throws a ContractError. */
+export function readRequest<K extends RouteKey>(key: K, body: unknown): RequestOf<K> {
+  const contract: Contract = api[key];
+  if (!contract.request) throw new Error(`${key} takes no body.`);
+  return contract.request.check(body, '') as RequestOf<K>;
+}
+
+/** Checks an answer before it is sent, and returns it unchanged. Throws a ContractError. */
+export function checkResponse<K extends RouteKey>(key: K, value: ResponseOf<K>): ResponseOf<K> {
+  try {
+    (api[key] as Contract).response.check(value, '');
+  } catch (err) {
+    if (err instanceof ContractError) err.message = `${key} broke its contract: ${err.message}`;
+    throw err;
+  }
+  return value;
+}

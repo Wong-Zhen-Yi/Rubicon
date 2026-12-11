@@ -4,6 +4,9 @@ import path from 'node:path';
 import type { Auth } from './auth.ts';
 import type { Catalog } from './catalog.ts';
 import { HW_ACCELS, type Config, type ConfigStore } from './config.ts';
+import { checkResponse, ContractError, readRequest, type PairingStatus, type RequestOf, type ResponseOf, type RouteKey } from './contracts/index.ts';
+import { now } from './db.ts';
+import { WatchEvents } from './events.ts';
 import type { FFmpeg } from './ffmpeg.ts';
 import { HttpError, type Ctx, type Router } from './http.ts';
 import type { MediaService } from './media.ts';
@@ -55,9 +58,38 @@ const MAX_PREF_BYTES = 512;
 export function registerRoutes(r: Router, d: Deps) {
   const { catalog, auth, pairing, store, scanner, media } = d;
 
+  /** Registers a route listed in src/contracts: `body` reads the request, and the answer is checked before it's sent. */
+  function route<K extends RouteKey>(
+    key: K,
+    handler: (ctx: Ctx, body: () => Promise<RequestOf<K>>) => ResponseOf<K> | Promise<ResponseOf<K>>,
+  ) {
+    const [method, pattern] = key.split(' ');
+    r.add(method, pattern, async (ctx) => {
+      const body = async () => {
+        const sent = await ctx.body();
+        try {
+          return readRequest(key, sent);
+        } catch (err) {
+          throw err instanceof ContractError ? new HttpError(400, err.message) : err;
+        }
+      };
+      return checkResponse(key, await handler(ctx, body));
+    });
+  }
+
+  const events = new WatchEvents((ctx) => ctx.local
+    || auth.devices().some((dev) => dev.id === ctx.device?.id && dev.pairedAt === ctx.device.pairedAt));
+  catalog.onWatchChange = (changes) => events.publish(changes);
+
+  /** Ends everything an unpaired device still has open. */
+  function revoke(token: string) {
+    events.closeOwner(token);
+    return media.revokeOwner(token);
+  }
+
   // ---- Access: this computer is trusted; other devices pair by scanning a QR code ---------
   // canPair lets the splash skip POST /api/pair when no QR address exists (avoids a console 409).
-  r.get('/api/me', (ctx) => ({
+  route('GET /api/me', (ctx) => ({
     local: ctx.local,
     device: ctx.device ? { id: ctx.device.id, name: ctx.device.name } : null,
     ...(ctx.local ? { canPair: pairingOrigins(ctx).length > 0 } : {}),
@@ -69,7 +101,7 @@ export function registerRoutes(r: Router, d: Deps) {
   }
 
   /** Returns the permanent pairing link and QR code, or replaces it when `{ reset: true }` is sent. */
-  r.post('/api/pair', async (ctx) => {
+  route('POST /api/pair', async (ctx, body) => {
     requireLocal(ctx);
     const origins = pairingOrigins(ctx);
     if (!origins.length) {
@@ -81,26 +113,26 @@ export function registerRoutes(r: Router, d: Deps) {
       throw new HttpError(409, 'Rubicon couldn’t find a network address for pairing. '
         + 'Connect this computer to a network the other device can reach, then try again.');
     }
-    const body = await ctx.body();
-    return pairingOut(origins, 'svg', !!body.reset);
+    const { reset } = await body();
+    return pairingOut(origins, reset, (url) => ({ svg: qrSvg(url) }));
   });
-  r.get('/api/pair/:code', (ctx) => {
+  route('GET /api/pair/:code', (ctx) => {
     requireLocal(ctx);
     return pairingStatus(pairing.find(ctx.params.code));
   });
-  r.delete('/api/pair/:code', (ctx) => {
+  route('DELETE /api/pair/:code', (ctx) => {
     requireLocal(ctx);
     pairing.cancel(ctx.params.code);
     return { ok: true };
   });
 
   /** Public: a new device sends the code from the QR link (or typed in) and is remembered from then on. */
-  r.post('/api/pair/redeem', async (ctx) => {
-    const body = await ctx.body();
-    const name = pairing.redeem(body.code, ctx.req.headers['user-agent']);
+  route('POST /api/pair/redeem', async (ctx, body) => {
+    const { code } = await body();
+    const name = pairing.redeem(code, ctx.req.headers['user-agent']);
     if (ctx.device && ctx.token) {
       auth.forget(ctx.token); // Pairing again replaces this browser's old entry.
-      await media.revokeOwner(ctx.token);
+      await revoke(ctx.token);
     }
     const { token, device } = auth.pairDevice(name);
     ctx.res.setHeader('Set-Cookie', sessionCookie(ctx, token, DEVICE_COOKIE_AGE));
@@ -108,50 +140,50 @@ export function registerRoutes(r: Router, d: Deps) {
     return { device: { id: device.id, name: device.name } };
   });
 
-  r.get('/api/devices', (ctx) => auth.devices().map((d) => ({ ...d, current: d.id === ctx.device?.id })));
-  r.delete('/api/devices/:id', async (ctx) => {
+  route('GET /api/devices', (ctx) => auth.devices().map((d) => ({ ...d, current: d.id === ctx.device?.id })));
+  route('DELETE /api/devices/:id', async (ctx) => {
     const removedToken = auth.removeDevice(intParam(ctx, 'id'));
     if (!removedToken) throw new HttpError(404, 'That device is not paired.');
-    await media.revokeOwner(removedToken);
+    await revoke(removedToken);
     return { ok: true };
   });
   /** Unpairs the browser making the request. */
-  r.post('/api/devices/forget', async (ctx) => {
+  route('POST /api/devices/forget', async (ctx) => {
     if (ctx.device && ctx.token) {
       auth.forget(ctx.token);
-      await media.revokeOwner(ctx.token);
+      await revoke(ctx.token);
     }
     ctx.res.setHeader('Set-Cookie', sessionCookie(ctx, '', 0));
     return { ok: true };
   });
 
   // The Windows tray app authenticates with a per-run control token (checked in server.ts).
-  r.post('/api/control/pair', async (ctx) => {
-    const body = await ctx.body();
-    return pairingOut(pairingOrigins(ctx), 'rows', !!body.reset);
+  route('POST /api/control/pair', async (ctx, body) => {
+    const { reset } = await body();
+    return pairingOut(pairingOrigins(ctx), reset, (url) => ({ rows: qrRows(url) }));
   });
-  r.get('/api/control/pair/:code', (ctx) => pairingStatus(pairing.find(ctx.params.code)));
-  r.delete('/api/control/pair/:code', (ctx) => {
+  route('GET /api/control/pair/:code', (ctx) => pairingStatus(pairing.find(ctx.params.code)));
+  route('DELETE /api/control/pair/:code', (ctx) => {
     pairing.cancel(ctx.params.code);
     return { ok: true };
   });
 
-  function pairingOut(origins: { origin: string; label: string }[], format: 'svg' | 'rows', reset = false) {
+  function pairingOut<Qr>(origins: { origin: string; label: string }[], reset: boolean, qr: (url: string) => Qr) {
     const entry = reset ? pairing.rotate() : pairing.current();
     return {
       code: formatCode(entry.code),
-      permanent: true,
+      permanent: true as const,
       expiresIn: null,
       pairedAt: entry.pairedAt,
       device: entry.device,
       links: origins.map(({ origin, label }) => {
         const url = `${origin}/#/pair/${entry.code}`;
-        return format === 'svg' ? { label, url, svg: qrSvg(url) } : { label, url, rows: qrRows(url) };
+        return { label, url, ...qr(url) };
       }),
     };
   }
 
-  function pairingStatus(entry: PairingCode | null) {
+  function pairingStatus(entry: PairingCode | null): PairingStatus {
     if (!entry) return { status: 'expired' };
     if (entry.pairedAt !== null) return { status: 'paired', device: entry.device, pairedAt: entry.pairedAt };
     return { status: 'waiting' };
@@ -219,42 +251,49 @@ export function registerRoutes(r: Router, d: Deps) {
   r.get('/api/search', (ctx) => catalog.search(ctx.user!.id, ctx.query.get('q') ?? ''));
 
   // ---- Watch state ------------------------------------------------------------------------
-  r.post('/api/items/:id/progress', async (ctx) => {
+  route('POST /api/items/:id/progress', async (ctx, body) => {
     const id = intParam(ctx, 'id');
-    const body = await ctx.body();
-    const out = catalog.recordProgress(ctx.user!.id, id, body.position, body.duration);
+    const { position = 0, duration } = await body();
+    const out = catalog.recordProgress(ctx.user!.id, id, position, duration);
     if (!out) throw new HttpError(404, 'That item is no longer in the library.');
     return out;
   });
 
-  r.post('/api/items/:id/watched', async (ctx) => {
+  route('POST /api/items/:id/watched', async (ctx, body) => {
     const id = intParam(ctx, 'id');
-    const out = catalog.setItemWatched(ctx.user!.id, id, !!(await ctx.body()).watched);
+    const out = catalog.setItemWatched(ctx.user!.id, id, (await body()).watched);
     if (!out) throw new HttpError(404, 'That item is no longer in the library.');
     return out;
   });
 
-  r.post('/api/series/:id/watched', async (ctx) => {
+  route('POST /api/series/:id/watched', async (ctx, body) => {
     const id = intParam(ctx, 'id');
-    const body = await ctx.body();
-    return catalog.setSeriesWatched(ctx.user!.id, id, !!body.watched, body.season);
+    const { watched, season } = await body();
+    return catalog.setSeriesWatched(ctx.user!.id, id, watched, season);
+  });
+
+  /** Watch-state changes as they happen, as server-sent events (src/contracts/events.ts). */
+  r.get('/api/events', (ctx) => {
+    const last = ctx.req.headers['last-event-id'] ?? ctx.query.get('since');
+    const since = typeof last === 'string' && /^\d{1,12}$/.test(last) ? Number(last) : null;
+    events.open(ctx, now(), since === null ? [] : catalog.watchStateSince(ctx.user!.id, since));
   });
 
   // ---- Media delivery ---------------------------------------------------------------------
-  r.post('/api/items/:id/play', async (ctx) =>
-    media.createPlaySession(media.item(intParam(ctx, 'id')), await ctx.body(), ctx.local ? null : (ctx.token ?? null)),
+  route('POST /api/items/:id/play', async (ctx, body) =>
+    media.createPlaySession(media.item(intParam(ctx, 'id')), await body(), ctx.local ? null : (ctx.token ?? null)),
   );
-  r.get('/api/play/:sid/status', (ctx) => media.playStatus(ctx.params.sid));
+  route('GET /api/play/:sid/status', (ctx) => media.playStatus(ctx.params.sid));
   r.get('/api/play/:sid/:file', (ctx) => media.playFile(ctx.req, ctx.res, ctx.params.sid, ctx.params.file));
-  r.delete('/api/play/:sid', async (ctx) => {
+  route('DELETE /api/play/:sid', async (ctx) => {
     await media.stopSession(ctx.params.sid);
     return { ok: true };
   });
   r.get('/api/items/:id/direct', (ctx) => media.direct(ctx.req, ctx.res, media.item(intParam(ctx, 'id'))));
-  r.get('/api/items/:id/plan', (ctx) => media.plan(media.item(intParam(ctx, 'id')), ctx.query, ctx.local ? null : (ctx.token ?? null)));
+  route('GET /api/items/:id/plan', (ctx) => media.plan(media.item(intParam(ctx, 'id')), ctx.query, ctx.local ? null : (ctx.token ?? null)));
   r.get('/api/items/:id/transcode', (ctx) => media.transcode(ctx.req, ctx.res, media.item(intParam(ctx, 'id')), ctx.query));
   r.get('/api/hls/:sid/:file', (ctx) => media.hlsFile(ctx.req, ctx.res, ctx.params.sid, ctx.params.file));
-  r.delete('/api/hls/:sid', async (ctx) => {
+  route('DELETE /api/hls/:sid', async (ctx) => {
     await media.stopHls(ctx.params.sid);
     return { ok: true };
   });
@@ -339,7 +378,7 @@ export function registerRoutes(r: Router, d: Deps) {
       versions: await d.ff.version(),
       activeTranscodes: media.transcodes.size,
       hwAccelOptions: HW_ACCELS,
-      hwAccelActive: await d.ff.usableHwAccel(),
+      hwAccelActive: (await d.ff.pickEncoder()).id,
       upscale: { available: upscale.available, reason: upscale.reason },
       canChangePrograms: ctx.local,
       commit: (await installedCommit()) ?? null,
