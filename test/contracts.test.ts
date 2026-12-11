@@ -1,0 +1,192 @@
+// The JSON on the wire, for the playback and pairing routes. The shapes are written out by hand rather than taken
+// from src/contracts, so changing a route and its contract together still fails here.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { registerRoutes, type Deps } from '../src/api.ts';
+import { api, checkResponse, ContractError, errorResponse, readRequest } from '../src/contracts/index.ts';
+import { Router, type Ctx } from '../src/http.ts';
+import { startServer } from '../src/main.ts';
+
+const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
+
+/** { a: 1, b: [null] } becomes { a: 'number', b: ['null'] }. Keeps the order of the fields. */
+function shapeOf(v: unknown): unknown {
+  if (v === null) return 'null';
+  if (Array.isArray(v)) return v.length ? [shapeOf(v[0])] : [];
+  if (typeof v === 'object') return Object.fromEntries(Object.entries(v as object).map(([k, x]) => [k, shapeOf(x)]));
+  return typeof v;
+}
+
+const OK = { ok: 'boolean' };
+const CODE = { code: 'string', permanent: 'boolean', expiresIn: 'null', pairedAt: 'null', device: 'null' };
+const SESSION = { url: 'string', statusUrl: 'string', stopUrl: 'string', start: 'number', duration: 'number', copyVideo: 'boolean', copyAudio: 'boolean', mimeType: 'string' };
+const STATUS = {
+  state: 'string', mode: 'string', transport: 'string', hwAccel: 'string', hwFallback: 'boolean', upscaleFallback: 'boolean',
+  segmentsReady: 'number', prunedThrough: 'number', throttled: 'boolean', done: 'boolean', error: 'null', errorStatus: 'null',
+};
+
+test('every playback and pairing route answers in the shape clients rely on', { skip: !hasFfmpeg && 'ffmpeg not installed' }, async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-contracts-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const make = (file: string, ...args: string[]) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const r = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=size=160x120:rate=24',
+      '-f', 'lavfi', '-i', 'sine', '-t', '2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', ...args, file]);
+    assert.equal(r.status, 0, r.stderr.toString());
+  };
+  make(path.join(tmp, 'Movies', 'Test Movie (2001)', 'Test Movie (2001).mp4'), '-c:a', 'aac');
+  make(path.join(tmp, 'Shows', 'Test Show', 'Season 1', 'Test Show S01E01.mkv'), '-c:a', 'ac3');
+
+  const app = await startServer({ dataDir: path.join(tmp, 'data'), port: 0, host: '127.0.0.1', quiet: true, controlToken: 'tray' });
+  t.after(() => app.close());
+  const base = `http://127.0.0.1:${app.port}`;
+  const seen = new Set<string>();
+
+  /** Calls a route and returns its JSON. Opening the page by a LAN address gives pairing an address to offer. */
+  async function call(key: string, params: Record<string, string | number> = {}, opts: { body?: unknown; cookie?: string; status?: number; headers?: Record<string, string> } = {}) {
+    const [method, pattern] = key.split(' ');
+    const [route, query = ''] = pattern.split('?');
+    const p = route.replace(/:(\w+)/g, (_, k) => String(params[k]));
+    const res = await new Promise<{ status: number; json: any; cookie?: string }>((resolve, reject) => {
+      const req = http.request(base + p + (query && `?${query}`), {
+        method,
+        headers: {
+          'X-Requested-With': 'test', 'Content-Type': 'application/json', Host: '192.168.50.5:1234',
+          ...(route.startsWith('/api/control/') ? { Authorization: 'Bearer tray' } : {}),
+          ...(opts.cookie ? { Cookie: opts.cookie } : {}), ...opts.headers,
+        },
+      }, (r) => {
+        let data = '';
+        r.setEncoding('utf8').on('data', (c) => (data += c)).on('end', () =>
+          resolve({ status: r.statusCode!, json: JSON.parse(data), cookie: r.headers['set-cookie']?.[0].split(';')[0] }));
+      });
+      req.on('error', reject);
+      req.end(opts.body === undefined ? undefined : JSON.stringify(opts.body));
+    });
+    assert.equal(res.status, opts.status ?? 200, `${key}: ${JSON.stringify(res.json)}`);
+    if (res.status === 200) seen.add(`${method} ${route}`);
+    else errorResponse.check(res.json, key);
+    return res;
+  }
+  async function expect(shape: unknown, ...args: Parameters<typeof call>) {
+    const res = await call(...args);
+    // Compared as text, so that a field out of order fails too.
+    assert.equal(JSON.stringify(shapeOf(res.json)), JSON.stringify(shape), args[0]);
+    return res;
+  }
+
+  for (const [name, type] of [['Movies', 'movies'], ['Shows', 'shows']]) {
+    await call('POST /api/libraries', {}, { body: { name, type, paths: [path.join(tmp, name)] } });
+  }
+  await app.scanner.idle();
+  const movie = (await call('GET /api/libraries/:id', { id: 1 })).json.items[0].id;
+  const series = (await call('GET /api/libraries/:id', { id: 2 })).json.series[0].id;
+  const episode = (await call('GET /api/series/:id', { id: series })).json.episodes[0].id;
+
+  await t.test('pairing', async () => {
+    await expect({ local: 'boolean', device: 'null', canPair: 'boolean' }, 'GET /api/me');
+    const { json: p } = await expect({ ...CODE, links: [{ label: 'string', url: 'string', svg: 'string' }] }, 'POST /api/pair', {}, { body: {} });
+    await expect({ ...CODE, links: [{ label: 'string', url: 'string', rows: ['string'] }] }, 'POST /api/control/pair', {}, { body: {} });
+    await expect({ status: 'string' }, 'GET /api/pair/:code', { code: p.code });
+    await expect({ status: 'string' }, 'GET /api/control/pair/:code', { code: 'NOPE' });
+    const redeemed = await expect({ device: { id: 'number', name: 'string' } }, 'POST /api/pair/redeem', {}, { body: { code: p.code } });
+    await expect({ status: 'string', device: 'string', pairedAt: 'number' }, 'GET /api/pair/:code', { code: p.code });
+    await call('POST /api/pair/redeem', {}, { body: { code: 'ZZZZ-ZZZZ' }, status: 400 });
+    await call('POST /api/pair/redeem', {}, { body: ['not an object'], status: 400 });
+
+    const DEVICE = { id: 'number', name: 'string', pairedAt: 'number', lastSeen: 'number', current: 'boolean' };
+    const { json: devices } = await expect([DEVICE], 'GET /api/devices');
+    app.store.update({ trustLocal: false });
+    try {
+      await expect({ local: 'boolean', device: { id: 'number', name: 'string' } }, 'GET /api/me', {}, { cookie: redeemed.cookie });
+      await call('GET /api/me', {}, { status: 401 });
+    } finally {
+      app.store.update({ trustLocal: true });
+    }
+    await expect(OK, 'DELETE /api/devices/:id', { id: devices[0].id });
+    await expect(OK, 'POST /api/devices/forget');
+    await expect(OK, 'DELETE /api/control/pair/:code', { code: 'NOPE' });
+    await expect(OK, 'DELETE /api/pair/:code', { code: p.code });
+  });
+
+  await t.test('playback', async () => {
+    const PLAY = { sessionId: 'string', mode: 'string', transport: 'string' };
+    const { json: direct } = await expect({ ...PLAY, ...SESSION }, 'POST /api/items/:id/play', { id: movie },
+      { body: { vc: ['h264'], ac: ['aac'], containers: ['mp4'], burn: null, audio: null, somethingNewer: 1 } });
+    assert.equal(direct.mode, 'direct');
+    await expect(STATUS, 'GET /api/play/:sid/status', { sid: direct.sessionId });
+
+    const { url, ...rest } = SESSION;
+    const { json: hls } = await expect({ ...PLAY, url, playlistUrl: 'string', ...rest }, 'POST /api/items/:id/play', { id: episode },
+      { body: { transport: 'hls-mse', format: 'hls', vc: ['h264'], ac: ['aac'], containers: ['mp4'] } });
+    assert.equal(hls.mode, 'transcode');
+    await expect(STATUS, 'GET /api/play/:sid/status', { sid: hls.sessionId });
+    const { json: progressive } = await expect({ ...PLAY, ...SESSION }, 'POST /api/items/:id/play', { id: episode }, { body: {} });
+    assert.equal(progressive.transport, 'progressive');
+    for (const s of [direct, hls, progressive]) await expect(OK, 'DELETE /api/play/:sid', { sid: s.sessionId });
+
+    const PLAN = { mode: 'string', url: 'string', start: 'number', copyVideo: 'boolean', copyAudio: 'boolean' };
+    await expect(PLAN, 'GET /api/items/:id/plan?containers=mp4', { id: movie });
+    await expect(PLAN, 'GET /api/items/:id/plan', { id: episode });
+    const { json: older } = await expect(PLAN, 'GET /api/items/:id/plan?format=hls', { id: episode });
+    await expect(OK, 'DELETE /api/hls/:sid', { sid: older.url.split('/')[3] });
+
+    await call('POST /api/items/:id/play', { id: 999 }, { body: {}, status: 404 });
+    await call('POST /api/items/:id/play', { id: movie }, { body: { vc: 'h264' }, status: 400 });
+  });
+
+  await t.test('watch state', async () => {
+    await expect({ watched: 'boolean', position: 'number' }, 'POST /api/items/:id/progress', { id: movie }, { body: { position: 1, duration: 2 } });
+    await expect({ watched: 'boolean', position: 'number' }, 'POST /api/items/:id/progress', { id: movie }, { body: { position: null } });
+    await expect({ watched: 'boolean' }, 'POST /api/items/:id/watched', { id: movie }, { body: { watched: true } });
+    await expect({ watched: 'boolean', count: 'number' }, 'POST /api/series/:id/watched', { id: series }, { body: { watched: true } });
+    const season = async (value: unknown) => (await call('POST /api/series/:id/watched', { id: series }, { body: { watched: true, season: value } })).json.count;
+    assert.equal(await season(1), 1);
+    assert.equal(await season(null), 0, 'null is the episodes without a season, not the whole show');
+    await call('POST /api/series/:id/watched', { id: series }, { body: { watched: true, season: {} }, status: 400 });
+  });
+
+  assert.deepEqual(Object.keys(api).filter((key) => !seen.has(key)), [], 'every route in the contract is tried above');
+});
+
+test('a route whose answer drifts from its contract fails instead of sending it', async () => {
+  const router = new Router();
+  const device = { id: 1, name: 'Test phone', pairedAt: 1, lastSeen: 2 };
+  let devices: object[] = [device];
+  registerRoutes(router, { auth: { devices: () => devices } } as unknown as Deps);
+  const route = router.match('GET', '/api/devices');
+  assert.ok(route && route !== 'method');
+  const answer = async () => route.handler({} as Ctx);
+
+  assert.deepEqual(await answer(), [{ ...device, current: false }]);
+  devices = [{ ...device, token: 'secret-value' }];
+  await assert.rejects(answer, (err: Error) => err instanceof ContractError && /GET \/api\/devices.*\[0\]\.token should be left out/.test(err.message) && !err.message.includes('secret-value'));
+  devices = [{ ...device, name: undefined }];
+  await assert.rejects(answer, /\[0\]\.name should be text/);
+  devices = [{ ...device, pairedAt: '1' }];
+  await assert.rejects(answer, /\[0\]\.pairedAt should be a number/);
+});
+
+test('answers are sent exactly as the route made them', () => {
+  const value = { watched: true, position: 0 };
+  assert.equal(checkResponse('POST /api/items/:id/progress', value), value);
+  assert.throws(() => checkResponse('POST /api/items/:id/progress', { watched: true, position: NaN }), /position should be a number/);
+  assert.throws(() => checkResponse('GET /api/pair/:code', { status: 'paired' } as any), ContractError);
+});
+
+test('requests keep the leniency clients have always had', () => {
+  const play = (body: unknown) => readRequest('POST /api/items/:id/play', body);
+  assert.deepEqual(play({}), { noDirect: false, forceTranscode: false });
+  assert.deepEqual(
+    play({ transport: 'carrier-pigeon', format: 'avi', maxHeight: '720', start: 'soon', audio: '2', burn: null, noDirect: 1 }),
+    { format: 'mp4', maxHeight: 720, audio: 2, noDirect: true, forceTranscode: false },
+  );
+  assert.throws(() => play({ audio: 'loud' }), /audio should be a number/);
+  for (const body of [null, 'text', []]) assert.throws(() => play(body), ContractError);
+  assert.deepEqual(readRequest('POST /api/pair', {}), { reset: false });
+});

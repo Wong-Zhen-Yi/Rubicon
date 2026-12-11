@@ -6,6 +6,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Auth } from './auth.ts';
 import type { Config, ConfigStore, HwAccel } from './config.ts';
 import { mediaInfo, parseExternalSubs, type Catalog, type ImageSource } from './catalog.ts';
+import type { PlayRequest, PlayStatus } from './contracts/index.ts';
 import type { ItemRow } from './db.ts';
 import { buildTranscodeArgs, extractInitCodecs, HLS_SEGMENT_SECONDS, type FFmpeg, type TranscodeRequest } from './ffmpeg.ts';
 import { HttpError, sendFile } from './http.ts';
@@ -61,21 +62,6 @@ const HLS_MSE_VIDEO = new Set(['h264', 'vp9', 'av1']);
 const HLS_MSE_AUDIO = new Set(['aac']);
 
 export type PlayTransport = 'direct' | 'hls-native' | 'hls-mse' | 'progressive';
-
-export interface PlaySessionOptions {
-  /** Preferred delivery transport when conversion is needed. */
-  transport?: 'hls-native' | 'hls-mse' | 'progressive';
-  format?: 'hls' | 'mp4' | 'webm';
-  vc?: string[];
-  ac?: string[];
-  containers?: string[];
-  audio?: number | null;
-  burn?: string | null;
-  maxHeight?: number;
-  start?: number;
-  noDirect?: boolean;
-  forceTranscode?: boolean;
-}
 
 interface PlaySession {
   id: string;
@@ -410,7 +396,7 @@ export class MediaService {
    * Media URLs carry an unguessable 192-bit session ID so OS media engines (iOS AVPlayer,
    * WKWebView, Android WebView) never fail with 401 when they omit browser cookies.
    */
-  async createPlaySession(item: ItemRow, opts: PlaySessionOptions, ownerToken: string | null) {
+  async createPlaySession(item: ItemRow, opts: Partial<PlayRequest>, ownerToken: string | null) {
     this.ensureReadableFile(item);
     const transportPref = opts.transport ?? (opts.format === 'hls' ? 'hls-native' : 'progressive');
     const format: TranscodeRequest['format'] =
@@ -478,7 +464,7 @@ export class MediaService {
     const start = d.copyVideo ? await this.ff.keyframeAtOrBefore(item.path, d.start, d.videoStream) : d.start;
     const isHls = d.format === 'hls';
     const dir = isHls ? this.store.path('cache', 'hls', id) : null;
-    const transport: PlayTransport = isHls ? (transportPref === 'hls-mse' ? 'hls-mse' : 'hls-native') : 'progressive';
+    const transport: Exclude<PlayTransport, 'direct'> = isHls ? (transportPref === 'hls-mse' ? 'hls-mse' : 'hls-native') : 'progressive';
 
     const sess: PlaySession = {
       id,
@@ -1189,7 +1175,7 @@ export class MediaService {
   }
 
   /** Diagnostic status for a playback session, so the client can surface real server errors instead of guessing. */
-  playStatus(id: string) {
+  playStatus(id: string): PlayStatus {
     const sess = this.sessions.get(id);
     if (!sess) throw new HttpError(404, 'That stream has ended.');
     sess.lastUsed = Date.now();

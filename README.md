@@ -220,13 +220,14 @@ npm run dev     # restarts on file changes
 npm test        # unit tests, plus integration tests that use ffmpeg and Chrome when available
 ```
 
-Node runs the TypeScript in `src/` directly (type stripping), so there is no build step. The web client in `web/` is plain JavaScript modules with no framework or bundler.
+[docs/architecture.md](docs/architecture.md) explains how the parts fit together. Node runs the TypeScript in `src/` directly (type stripping), so there is no build step. The web client in `web/` is plain JavaScript modules with no framework or bundler.
 
 | Path | What it does |
 | --- | --- |
 | `src/main.ts`, `src/update.ts` | Startup, Git updates and shutdown |
 | `src/server.ts` | HTTP server, auth gate, and loading the library on demand for headless starts |
 | `src/api.ts` | JSON API routes |
+| `src/contracts/` | The JSON that playback and pairing routes take and return, as types and a validator |
 | `src/scanner.ts`, `src/parse.ts` | Library scanning and file name parsing |
 | `src/media.ts`, `src/ffmpeg.ts` | Playback decisions, streaming, conversion, subtitles, thumbnails |
 | `src/auth.ts`, `src/db.ts`, `src/config.ts` | Paired devices and the shared profile, SQLite schema, config file |

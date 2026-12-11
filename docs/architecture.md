@@ -1,6 +1,6 @@
 # Architecture
 
-How Rubicon fits together, written as an audit before the server was given typed contracts, encoder adapters and live sync. Function names are given instead of line numbers, which go stale.
+How Rubicon fits together. It began as an audit, made before the server had typed contracts, encoder adapters and live sync. Function names are given instead of line numbers, which go stale.
 
 The server owns all state and every side effect: the SQLite database, the scan, ffmpeg and the HLS cache. Clients are the browser app in `web/`, which the Electron window in `desktop/` also shows, and the pairing window of the Windows tray app in `tray/`. Nothing else talks to the API, apart from the test harness in `agent-harness/`.
 
@@ -27,6 +27,14 @@ With `--headless`, `src/server.ts` loads everything except pairing on the first 
 ## HTTP routes
 
 All are registered in `registerRoutes` (`src/api.ts`).
+
+### Contracts
+
+`src/contracts/` describes the JSON that the pairing, playback and watch-state routes take and return. It imports nothing, so a client written in TypeScript can use the same files. `src/contracts/schema.ts` is the validator, and each schema in `pairing.ts` and `playback.ts` is also a TypeScript type.
+
+`src/api.ts` registers those routes by their key in the contract table (`route('GET /api/devices', …)`). What a client sends is checked and cleaned up before the handler sees it: unknown fields are dropped, and a body of the wrong shape gets a 400. What the handler returns is checked before it is sent and has to match exactly. A missing, extra or mistyped field is a 500, and the log names the field but not its value.
+
+To change one of these routes, change its schema and the shapes in `test/contracts.test.ts`, which are written out by hand so that changing a route and its schema together still fails. The library, settings and media-file routes have no contract yet.
 
 ### Pairing and devices
 
@@ -108,7 +116,7 @@ Output is always H.264, or VP8 for browsers without H.264. Decoding and filterin
 
 ## What the web client assumes
 
-Nothing checks these shapes. They are what `web/` reads without a guard, so changing one breaks the page.
+These are what `web/` reads without a guard, so changing one breaks the page. The contracts above enforce the playback and pairing ones; nothing checks the rest.
 
 - **Any error** is JSON with an `error` string that can be shown to the viewer. `401` anywhere but `/api/me` and `/api/pair/redeem` means "no longer paired" and returns to the pairing screen.
 - **`POST /api/items/:id/play`** gives `mode` (`direct` or `transcode`), `transport`, `url`, `start`, `copyVideo`, `copyAudio`, `statusUrl` and `stopUrl`. In `transcode` mode `start` is where the stream really begins, and the player adds it to the video's own clock. `mimeType` is used for `hls-mse`.
@@ -123,7 +131,7 @@ Nothing checks these shapes. They are what `web/` reads without a guard, so chan
 
 ## The top five obstacles to a native or mobile client
 
-1. **The API has no written contract.** Response shapes are whatever the handlers return and `web/` reads. There are no types to share and no version, and a server that updates itself every minute can drop a field an installed app depends on. A browser tab reloads; an app doesn't.
+1. **Most of the API has no written contract.** Playback and pairing have one now. Library and settings shapes are still whatever the handlers return and `web/` reads. There is no version anywhere, and a server that updates itself every minute can drop a field an installed app depends on. A browser tab reloads; an app doesn't.
 2. **Pairing is built for browsers.** The device token is only ever sent as an HttpOnly cookie, writes need a CSRF header, and a device unused for 12 hours is forgotten. Bearer tokens are accepted, but nothing hands one out. Over plain HTTP the token can be read on the network, and iOS and Android block plain HTTP by default.
 3. **Playback choices are a browser's choices.** The client lists codec names from `canPlayType`, with no level, bit depth, HDR or size. The server allows a short list of codecs through HLS, always as 8-bit H.264 when converting, with one quality and one audio track per session. A native player that can decode 10-bit HEVC gets it converted anyway, and changing audio or quality means a new session.
 4. **Nothing is pushed.** Watch state only moves when a client asks. A phone showing Home doesn't know the TV has moved on, and an app would have to poll. The last write wins, so a client coming back online can overwrite newer progress with older.
