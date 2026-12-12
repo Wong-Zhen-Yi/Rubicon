@@ -124,7 +124,7 @@ test('the web and tray pairing codes default to Tailscale when available', async
   }
 });
 
-test('unused paired devices are forgotten after 12 hours', async (t) => {
+test('paired devices stay paired however long they go unused', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rubicon-device-ttl-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -136,12 +136,14 @@ test('unused paired devices are forgotten after 12 hours', async (t) => {
   assert.equal(auth.deviceForToken(token)?.name, 'Safari on iPhone');
   assert.equal(auth.devices().length, 1);
 
-  // Still paired at exactly 12 hours (TTL is exclusive); one more second forgets it.
-  t.mock.timers.tick(12 * 60 * 60_000);
+  // A phone left alone for months must not fall back to the pairing code screen.
+  t.mock.timers.tick(180 * 24 * 60 * 60_000);
   assert.equal(auth.devices().length, 1);
-  t.mock.timers.tick(1000);
+  assert.equal(auth.deviceForToken(token)?.name, 'Safari on iPhone');
+
+  // Only removing it in Settings unpairs it.
+  auth.removeDevice(auth.devices()[0].id);
   assert.equal(auth.deviceForToken(token), null);
-  assert.equal(auth.devices().length, 0);
 });
 
 test('pairing explains why no QR address is available', async (t) => {

@@ -2,16 +2,17 @@ import { api, confirmDialog, fill, h, icon, store, toast, uid } from './lib.js';
 import { emptyState, go, refreshLibraries, state } from './app.js';
 import { homeShortcutHelp, openPairDialog } from './pair.js';
 
+// Devices comes first, and is where Settings opens, so paired devices are easy to check.
 const TABS = [
-  ['libraries', 'Libraries'],
   ['devices', 'Devices'],
+  ['libraries', 'Libraries'],
   ['server', 'Server'],
 ];
 
 export async function settingsView({ params }) {
-  const tab = params[0] ?? 'libraries';
+  const tab = params[0] ?? TABS[0][0];
   if (!TABS.some(([k]) => k === tab)) {
-    go('/settings/libraries');
+    go(`/settings/${TABS[0][0]}`);
     return {};
   }
   const view = { libraries: librariesTab, devices: devicesTab, server: serverTab }[tab];
@@ -355,8 +356,8 @@ async function devicesTab() {
     fill(panel,
       h('div.form-row', { style: { justifyContent: 'space-between' } },
         h('p.muted', { style: { margin: 0, flex: '1 1 300px' } }, local
-          ? 'Pair another computer with a browser link, or use the QR code or pairing code on any device. Unused devices are forgotten after 12 hours.'
-          : 'Devices that can watch on this server. Unused ones are forgotten after 12 hours. New devices are paired from the computer running it.'),
+          ? 'Pair another computer with a browser link, or use the QR code or pairing code on any device. Devices stay paired until you remove them here.'
+          : 'Devices that can watch on this server. They stay paired until removed. New devices are paired from the computer running it.'),
         local
           ? h('div.toolbar', { style: { flex: '0 0 auto' } },
               h('button.btn.primary', { type: 'button', onclick: () => openPairDialog(draw) }, icon('qr'), 'Pair a device'))

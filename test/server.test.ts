@@ -486,6 +486,16 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     assert.equal((await call(`/api/devices/${other.id}`, { method: 'DELETE', cookie: deviceCookie })).status, 404);
   });
 
+  await t.test('a paired device stays paired after months unused, and its cookie is renewed', async (t) => {
+    app.store.update({ trustLocal: false });
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    t.mock.timers.tick(200 * 24 * 60 * 60_000);
+    const me = await call('/api/me', { cookie: deviceCookie });
+    t.mock.timers.reset();
+    assert.equal(me.status, 200);
+    assert.match(me.headers.get('set-cookie') ?? '', /^rubicon_session=.+Max-Age=34560000/);
+  });
+
   await t.test('pairing links are permanent, reusable, and replaceable on demand', async (t) => {
     app.store.update({ trustLocal: true });
     // Opened on this computer by IP address: that address is offered first in the QR code.
@@ -526,7 +536,7 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     t.mock.timers.tick(30 * 24 * 60 * 60_000);
     assert.equal((await (await call(`/api/pair/${p.code}`)).json()).status, 'paired');
-    t.mock.timers.reset(); // Devices unused for 12 hours are forgotten, and the rest of this test still needs one.
+    t.mock.timers.reset();
 
     // Requesting a reset replaces the permanent link and invalidates the old one.
     const replacedCode = await (await call('/api/control/pair', { method: 'POST', headers: TRAY, body: { reset: true } })).json();

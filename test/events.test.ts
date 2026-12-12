@@ -157,7 +157,7 @@ test('watch state is pushed to paired devices', { skip: !hasFfmpeg && 'ffmpeg no
     assert.equal(await b.next(), null);
   });
 
-  await t.test('an open stream does not hold up an update, or keep its device paired', async () => {
+  await t.test('an open stream does not hold up an update, or count as using its device', async () => {
     const cookie = await pair();
     const s = await listen(url, { Cookie: cookie });
     await s.next();
@@ -170,7 +170,7 @@ test('watch state is pushed to paired devices', { skip: !hasFfmpeg && 'ffmpeg no
   });
 });
 
-test('a stream ends when its device has gone unused too long', async () => {
+test('a stream ends when its device is unpaired', async () => {
   let paired = true;
   const events = new WatchEvents(() => paired, 10);
   const written: string[] = [];

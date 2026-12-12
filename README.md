@@ -74,7 +74,7 @@ On the computer running the server, the privacy splash shows the pairing QR when
 
 The same link or code stays active permanently across restarts and can pair multiple devices, even after you close the pairing window. While open, the window shows the most recently paired device. Choose **New code** to replace the link and stop the old one from working.
 
-**Settings → Devices** lists paired devices, removes them, and holds device preferences such as autoplay. A device that goes unused for 12 hours is forgotten and has to be paired again. Everyone shares one watch history. The browser tab title stays **Rubicon**, so movie and show names do not appear in the device’s browsing history.
+**Settings → Devices**, the page Settings opens on, lists every paired device with when it was last used, removes them, and holds device preferences such as autoplay. A paired device stays paired, however long it goes unused, until it is removed there, so a phone never has to ask for the pairing code again. Everyone shares one watch history. The browser tab title stays **Rubicon**, so movie and show names do not appear in the device’s browsing history.
 
 Pairing needs the server to accept connections from other devices (`host` set to `0.0.0.0`, the default). The active pairing code is stored in `library.db`. Paired devices have almost the same access as the server computer, including settings, so only pair devices you trust. The one exception is the ffmpeg location: it names a program the server runs, so it can only be changed on the server computer.
 
