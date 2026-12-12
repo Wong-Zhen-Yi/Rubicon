@@ -8,7 +8,7 @@ import { checkResponse, ContractError, readRequest, type PairingStatus, type Req
 import { now } from './db.ts';
 import { WatchEvents } from './events.ts';
 import type { FFmpeg } from './ffmpeg.ts';
-import { HttpError, type Ctx, type Router } from './http.ts';
+import { HttpError, parseCookies, type Ctx, type Router } from './http.ts';
 import type { MediaService } from './media.ts';
 import { isLoopbackHost, isPairingAddress, networkAddresses } from './network.ts';
 import { formatCode, type Pairing, type PairingCode } from './pairing.ts';
@@ -33,7 +33,7 @@ export interface Deps {
 }
 
 const SESSION_COOKIE = 'rubicon_session';
-// Browsers cap cookies at 400 days; the server forgets a device after 12 hours unused (auth.ts).
+// Browsers cap cookies at 400 days, so GET /api/me renews it. The server keeps a device until it is removed.
 const DEVICE_COOKIE_AGE = 60 * 60 * 24 * 400;
 
 function intParam(ctx: Ctx, key: string): number {
@@ -89,11 +89,18 @@ export function registerRoutes(r: Router, d: Deps) {
 
   // ---- Access: this computer is trusted; other devices pair by scanning a QR code ---------
   // canPair lets the splash skip POST /api/pair when no QR address exists (avoids a console 409).
-  route('GET /api/me', (ctx) => ({
-    local: ctx.local,
-    device: ctx.device ? { id: ctx.device.id, name: ctx.device.name } : null,
-    ...(ctx.local ? { canPair: pairingOrigins(ctx).length > 0 } : {}),
-  }));
+  route('GET /api/me', (ctx) => {
+    // The app asks on every start: renew the cookie so a paired browser never runs into the 400-day cap.
+    const cookie = parseCookies(ctx.req.headers.cookie);
+    if (ctx.device && ctx.token && (cookie.rubicon_session ?? cookie.ovs_session) === ctx.token) {
+      ctx.res.setHeader('Set-Cookie', sessionCookie(ctx, ctx.token, DEVICE_COOKIE_AGE));
+    }
+    return {
+      local: ctx.local,
+      device: ctx.device ? { id: ctx.device.id, name: ctx.device.name } : null,
+      ...(ctx.local ? { canPair: pairingOrigins(ctx).length > 0 } : {}),
+    };
+  });
 
   /** Only the computer running the server (or its tray app) can let new devices in. */
   function requireLocal(ctx: Ctx) {

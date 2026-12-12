@@ -19,8 +19,6 @@ export interface Device {
   lastSeen: number;
 }
 
-const DEVICE_TTL = 60 * 60 * 12; // A paired device is forgotten after 12 hours unused.
-
 export class Auth {
   private db: DatabaseSync;
   /** The shared profile that owns watch history. Stored as a row in `users` so progress keeps its foreign key. */
@@ -64,29 +62,17 @@ export class Auth {
       .prepare('SELECT rowid AS id, device, created_at, last_seen FROM sessions WHERE token = ?')
       .get(token) as { id: number; device: string | null; created_at: number; last_seen: number } | undefined;
     if (!row) return null;
+    // A paired device stays paired until it is removed in Settings → Devices, however long it goes unused.
     const t = now();
-    if (t - row.last_seen > DEVICE_TTL) {
-      this.forget(token);
-      return null;
-    }
     if (t - row.last_seen > 300) this.db.prepare('UPDATE sessions SET last_seen = ? WHERE token = ?').run(t, token);
     return { id: row.id, name: row.device ?? 'A device', pairedAt: row.created_at, lastSeen: Math.max(row.last_seen, t) };
   }
 
   devices(): Device[] {
-    const t = now();
     const rows = this.db
       .prepare('SELECT rowid AS id, device, created_at, last_seen FROM sessions ORDER BY last_seen DESC')
       .all() as { id: number; device: string | null; created_at: number; last_seen: number }[];
-    const out: Device[] = [];
-    for (const r of rows) {
-      if (t - r.last_seen > DEVICE_TTL) {
-        this.db.prepare('DELETE FROM sessions WHERE rowid = ?').run(r.id);
-        continue;
-      }
-      out.push({ id: r.id, name: r.device ?? 'A device', pairedAt: r.created_at, lastSeen: r.last_seen });
-    }
-    return out;
+    return rows.map((r) => ({ id: r.id, name: r.device ?? 'A device', pairedAt: r.created_at, lastSeen: r.last_seen }));
   }
 
   removeDevice(id: number): string | null {
