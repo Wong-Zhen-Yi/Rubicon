@@ -55,6 +55,9 @@ export interface ProbeStream {
   width?: number;
   height?: number;
   pix_fmt?: string;
+  color_transfer?: string;
+  color_primaries?: string;
+  color_space?: string;
   channels?: number;
   channel_layout?: string;
   bit_rate?: string;
@@ -267,6 +270,10 @@ export function upscaleFilter(box: UpscaleBox): string {
   return `libplacebo=w=${box.width}:h=${box.height}:force_original_aspect_ratio=decrease:force_divisible_by=2:upscaler=ewa_lanczossharp:format=yuv420p`;
 }
 
+/** Software HDR-to-SDR tone mapping (PQ/HLG -> BT.709 SDR) applied when re-encoding HDR video to 8-bit SDR. */
+export const HDR_TONEMAP_FILTER =
+  'zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv';
+
 export interface TranscodeRequest {
   input: string;
   /** hls writes a playlist and fMP4 segments into hlsDir; the others stream to stdout. */
@@ -289,6 +296,8 @@ export interface TranscodeRequest {
   aacAdtsToAsc?: boolean;
   /** When set, upscale the video on the GPU with libplacebo to fit inside this box. */
   upscaleTo?: UpscaleBox | null;
+  /** When set, tone-map HDR (PQ/HLG) to SDR BT.709 during software filtering. */
+  hdrTonemap?: boolean;
   /** What the encoder has to be able to do, when the video is encoded. */
   needs?: EncoderNeeds;
 }
@@ -316,7 +325,8 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
   if (encodeVideo) {
     let chain = req.burnSubtitle !== null ? `[${vIn}][0:${req.burnSubtitle}]overlay` : `[${vIn}]`;
     const resize = req.upscaleTo ? upscaleFilter(req.upscaleTo) : scale;
-    chain += (req.burnSubtitle !== null ? ',' : '') + [resize, 'format=yuv420p', ...encoder.uploadFilters].join(',');
+    const tonemap = req.hdrTonemap && !req.upscaleTo ? [HDR_TONEMAP_FILTER] : [];
+    chain += (req.burnSubtitle !== null ? ',' : '') + [resize, ...tonemap, 'format=yuv420p', ...encoder.uploadFilters].join(',');
     args.push('-filter_complex', chain + '[v]', '-map', '[v]');
   } else {
     args.push('-map', vIn);
@@ -331,6 +341,7 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
     args.push(...encoder.encodeArgs('vp8', req.videoKbps, req.maxHeight), '-g', '48');
   } else {
     args.push(...encoder.encodeArgs('h264', req.videoKbps, req.maxHeight));
+    if (req.hdrTonemap) args.push('-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709');
     if (req.format === 'hls') {
       // Align keyframes to HLS segment boundaries regardless of frame rate or VFR.
       args.push('-force_key_frames', `expr:gte(t,n_forced*${HLS_SEGMENT_SECONDS})`, ...encoder.hlsKeyframeArgs);

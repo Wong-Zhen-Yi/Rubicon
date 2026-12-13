@@ -96,7 +96,8 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     await expect({ status: 'string' }, 'GET /api/control/pair/:code', { code: 'NOPE' });
     const redeemed = await expect({ device: { id: 'number', name: 'string' } }, 'POST /api/pair/redeem', {}, { body: { code: p.code } });
     await expect({ status: 'string', device: 'string', pairedAt: 'number' }, 'GET /api/pair/:code', { code: p.code });
-    await call('POST /api/pair/redeem', {}, { body: { code: 'ZZZZ-ZZZZ' }, status: 400 });
+    const badInvite = await call('POST /api/pair/redeem', {}, { body: { code: 'ZZZZ-ZZZZ' }, status: 400 });
+    assert.equal(badInvite.json.code, 'INVITE_INVALID');
     await call('POST /api/pair/redeem', {}, { body: ['not an object'], status: 400 });
 
     const DEVICE = { id: 'number', name: 'string', pairedAt: 'number', lastSeen: 'number', current: 'boolean' };
@@ -104,7 +105,8 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     app.store.update({ trustLocal: false });
     try {
       await expect({ local: 'boolean', device: { id: 'number', name: 'string' } }, 'GET /api/me', {}, { cookie: redeemed.cookie });
-      await call('GET /api/me', {}, { status: 401 });
+      const unpaired = await call('GET /api/me', {}, { status: 401 });
+      assert.equal(unpaired.json.code, 'UNPAIRED');
     } finally {
       app.store.update({ trustLocal: true });
     }
@@ -115,23 +117,30 @@ test('every playback and pairing route answers in the shape clients rely on', { 
   });
 
   await t.test('playback', async () => {
-    const PLAY = { sessionId: 'string', mode: 'string', transport: 'string' };
-    const { json: direct } = await expect({ ...PLAY, ...SESSION }, 'POST /api/items/:id/play', { id: movie },
+    const PLAY_DIRECT = { sessionId: 'string', mode: 'string', work: 'string', reasons: [], transport: 'string' };
+    const PLAY = { sessionId: 'string', mode: 'string', work: 'string', reasons: ['string'], transport: 'string' };
+    const { json: direct } = await expect({ ...PLAY_DIRECT, ...SESSION }, 'POST /api/items/:id/play', { id: movie },
       { body: { vc: ['h264'], ac: ['aac'], containers: ['mp4'], burn: null, audio: null, somethingNewer: 1 } });
     assert.equal(direct.mode, 'direct');
+    assert.equal(direct.work, 'direct');
+    assert.deepEqual(direct.reasons, []);
     await expect(STATUS, 'GET /api/play/:sid/status', { sid: direct.sessionId });
 
     const { url, ...rest } = SESSION;
     const { json: hls } = await expect({ ...PLAY, url, playlistUrl: 'string', ...rest }, 'POST /api/items/:id/play', { id: episode },
       { body: { transport: 'hls-mse', format: 'hls', vc: ['h264'], ac: ['aac'], containers: ['mp4'] } });
     assert.equal(hls.mode, 'transcode');
+    assert.equal(hls.work, 'audioConvert');
+    assert.ok(hls.reasons.includes('container'));
+    assert.ok(hls.reasons.includes('audioCodec'));
     await expect(STATUS, 'GET /api/play/:sid/status', { sid: hls.sessionId });
     const { json: progressive } = await expect({ ...PLAY, ...SESSION }, 'POST /api/items/:id/play', { id: episode }, { body: {} });
     assert.equal(progressive.transport, 'progressive');
     for (const s of [direct, hls, progressive]) await expect(OK, 'DELETE /api/play/:sid', { sid: s.sessionId });
 
-    const PLAN = { mode: 'string', url: 'string', start: 'number', copyVideo: 'boolean', copyAudio: 'boolean' };
-    await expect(PLAN, 'GET /api/items/:id/plan?containers=mp4', { id: movie });
+    const PLAN_DIRECT = { mode: 'string', work: 'string', reasons: [], url: 'string', start: 'number', copyVideo: 'boolean', copyAudio: 'boolean' };
+    const PLAN = { mode: 'string', work: 'string', reasons: ['string'], url: 'string', start: 'number', copyVideo: 'boolean', copyAudio: 'boolean' };
+    await expect(PLAN_DIRECT, 'GET /api/items/:id/plan?containers=mp4', { id: movie });
     await expect(PLAN, 'GET /api/items/:id/plan', { id: episode });
     const { json: older } = await expect(PLAN, 'GET /api/items/:id/plan?format=hls', { id: episode });
     await expect(OK, 'DELETE /api/hls/:sid', { sid: older.url.split('/')[3] });
@@ -149,6 +158,26 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     assert.equal(await season(1), 1);
     assert.equal(await season(null), 0, 'null is the episodes without a season, not the whole show');
     await call('POST /api/series/:id/watched', { id: series }, { body: { watched: true, season: {} }, status: 400 });
+  });
+
+  await t.test('catalog, scans and settings', async () => {
+    for (const [key, params, opts] of [
+      ['GET /api/libraries', {}, {}],
+      ['GET /api/libraries/:id', { id: 1 }, {}],
+      ['GET /api/series/:id', { id: series }, {}],
+      ['GET /api/items/:id', { id: movie }, {}],
+      ['GET /api/home', {}, {}],
+      ['GET /api/search?q=Test', {}, {}],
+      ['GET /api/scan', {}, {}],
+      ['POST /api/scan', {}, { body: {} }],
+      ['POST /api/libraries/:id/scan', { id: 1 }, { body: {} }],
+      ['GET /api/upscale', {}, {}],
+      ['GET /api/settings', {}, {}],
+      ['PUT /api/settings', {}, { body: {} }],
+    ] as const) {
+      await call(key, params, opts);
+      if (key.startsWith('POST /api/') && key.includes('scan')) await app.scanner.idle();
+    }
   });
 
   assert.deepEqual(Object.keys(api).filter((key) => !seen.has(key)), [], 'every route in the contract is tried above');

@@ -21,6 +21,19 @@ const HLS_MSE_VIDEO = new Set(['h264', 'vp9', 'av1']);
 const HLS_MSE_AUDIO = new Set(['aac']);
 
 export type PlayTransport = 'direct' | 'hls-native' | 'hls-mse' | 'progressive';
+export type PlayWork = 'direct' | 'remux' | 'audioConvert' | 'videoConvert';
+export type PlayReason =
+  | 'container'
+  | 'videoCodec'
+  | 'audioCodec'
+  | 'maxHeight'
+  | 'burnSubtitles'
+  | 'upscale'
+  | 'hev1Tag'
+  | 'nonFirstAudio'
+  | 'forced'
+  | 'transportStreamSeek'
+  | 'audioSync';
 
 const BITRATE_BY_HEIGHT: [number, number][] = [
   [2160, 20000], [1440, 12000], [1080, 8000], [720, 4000], [480, 1800], [360, 1000], [0, 700],
@@ -58,7 +71,7 @@ export function decide(item: ItemRow, q: URLSearchParams, hlsMode: 'native' | 'm
   if (burnKey && !burn) throw new HttpError(400, 'Only embedded picture-based subtitles can be burned in.');
 
   const v = info.video;
-  if (!v) throw new HttpError(415, 'This file has no video stream.');
+  if (!v) throw new HttpError(415, 'This file has no video stream.', 'UNSUPPORTED_MEDIA');
   const h264UnsupportedPixFmt =
     v.codec === 'h264' &&
     ((!!v.pixFmt && !/^yuvj?420p$/.test(v.pixFmt)) || (!!v.profile && /\b(10|4:2:2|4:4:4|422|444)\b/i.test(v.profile)));
@@ -100,15 +113,38 @@ export function decide(item: ItemRow, q: URLSearchParams, hlsMode: 'native' | 'm
     && (format !== 'hls' || !audio || hlsAudioAllowed.has(audio.codec ?? ''));
   const target = upscaleTo ? boxH : Math.min(maxHeight, v.height ?? maxHeight);
   const videoKbps = BITRATE_BY_HEIGHT.find(([h]) => target >= h)![1];
+  const hdrTonemap = !copyVideo && !!v.hdr;
+  const work: PlayWork = direct ? 'direct' : copyVideo && copyAudio ? 'remux' : copyVideo ? 'audioConvert' : 'videoConvert';
+  const reasons: PlayReason[] = [];
+  if (!direct) {
+    if (force) reasons.push('forced');
+    if (burn) reasons.push('burnSubtitles');
+    if (upscaleTo) reasons.push('upscale');
+    if (hevcDirectUnsafe) reasons.push('hev1Tag');
+    else if (!directContainer) reasons.push('container');
+    if ((v.height ?? 0) > maxHeight) reasons.push('maxHeight');
+    if (!v.codec || !videoCodecs.has(v.codec) || h264UnsupportedPixFmt) reasons.push('videoCodec');
+    if (transportStreamSeek) reasons.push('transportStreamSeek');
+    if (!copyVideo && videoOk && !force && !burn && !upscaleTo && !transportStreamSeek && !reasons.includes('videoCodec')) {
+      reasons.push('videoCodec');
+    }
+    if (!audioOk) reasons.push('audioCodec');
+    if (!directAudio) reasons.push('nonFirstAudio');
+    if (audio && !copyAudio && audioOk && !force) {
+      if (!copyVideo && start > 0) reasons.push('audioSync');
+      else if (!reasons.includes('audioCodec')) reasons.push('audioCodec');
+    }
+  }
   const needs: EncoderNeeds = {
     codec: format === 'webm' ? 'vp8' : 'h264',
     ...outputSize(v, { maxHeight, upscaleTo }),
     tenBit: is10Bit(v.pixFmt),
+    hdrTonemap,
     burnSubtitles: !!burn,
     upscale: !!upscaleTo,
   };
   return {
-    needs, direct, format, start, copyVideo, copyAudio, maxHeight, videoKbps, upscaleTo,
+    needs, direct, work, reasons, format, start, copyVideo, copyAudio, maxHeight, videoKbps, upscaleTo, hdrTonemap,
     videoStream: v.index,
     audioStream: audio?.index ?? null,
     burnSubtitle: burn ? Number(burn.key.slice(1)) : null,
@@ -140,6 +176,7 @@ export function transcodeRequest(item: ItemRow, d: Decision, start: number, hlsD
     hevcTag: d.hevcTag,
     aacAdtsToAsc: d.aacAdtsToAsc,
     upscaleTo: d.upscaleTo,
+    hdrTonemap: d.hdrTonemap,
     needs: d.needs,
   };
 }

@@ -92,7 +92,11 @@ export class Pairing {
     const code = typeof input === 'string' ? normalize(input) : '';
     if (!this.active || this.active.code !== code) {
       this.failures.push(t);
-      throw new HttpError(400, 'That pairing code is invalid or was replaced. Check the pairing link on the server and try again.');
+      throw new HttpError(
+        400,
+        'That pairing code is invalid or was replaced. Check the pairing link on the server and try again.',
+        'INVITE_INVALID',
+      );
     }
   }
 

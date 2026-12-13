@@ -5,11 +5,22 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import type { Device, User } from './auth.ts';
 
+export type ErrorCode =
+  | 'UNPAIRED'
+  | 'HOST_ONLY'
+  | 'INVITE_INVALID'
+  | 'SOURCE_UNAVAILABLE'
+  | 'CAPACITY_BUSY'
+  | 'CACHE_FULL'
+  | 'UNSUPPORTED_MEDIA';
+
 export class HttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: ErrorCode;
+  constructor(status: number, message: string, code?: ErrorCode) {
     super(message);
     this.status = status;
+    if (code) this.code = code;
   }
 }
 

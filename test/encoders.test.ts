@@ -36,11 +36,11 @@ for (const id of HARDWARE) {
 
   test(`${id} is only given what it can do`, async () => {
     const pc = computerWith(id);
-    const everythingToday = { width: 3840, height: 2160, tenBit: true, burnSubtitles: true, upscale: true };
+    const everythingToday = { width: 3840, height: 2160, tenBit: true, hdrTonemap: true, burnSubtitles: true, upscale: true };
     assert.equal(await pc.pick(everythingToday, id), id);
     assert.equal(await pc.pick({ codec: 'vp8' }, id), 'none', 'WebM video');
     assert.equal(await pc.pick({ width: 7680, height: 4320 }, id), 'none', '8K');
-    assert.equal(await pc.pick({ hdrTonemap: true }, id), 'none', 'HDR, which nothing tone maps yet');
+    assert.equal(await pc.pick({ hdrTonemap: true }, id), id, 'HDR tone mapping runs on the processor before encoding');
     const { can } = encoderFor(id);
     assert.equal(await pc.pick({ width: can.maxWidth, height: can.maxHeight }, id), id, 'its largest picture');
     assert.equal(await pc.pick({ width: can.maxWidth + 2, height: 2 }, id), 'none', 'too wide');

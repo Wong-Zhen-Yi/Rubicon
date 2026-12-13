@@ -103,6 +103,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   let planning = false;
   let awaitingGesture = false;
   let retries = 0;
+  let actionFallbacks = 0;
   let expiredRetries = 0;
   let lastReport = 0;
   let wanted = Math.max(0, Number(query.get('t')) || 0);
@@ -287,7 +288,8 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     return p?.copyVideo ? stallMs : stallMs * 3;
   }
 
-  async function load(at) {
+  async function load(at, { isFallback = false } = {}) {
+    if (!isFallback) actionFallbacks = 0;
     const id = ++loadId;
     planning = true;
     awaitingGesture = false;
@@ -529,6 +531,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     if (plan) modeLabel.textContent = describeMode(plan, { active: false });
     retries = 0;
     expiredRetries = 0;
+    actionFallbacks = 0;
     clearStall();
     fill(playBtn, icon('pause'));
     playBtn.setAttribute('aria-label', 'Pause');
@@ -633,43 +636,51 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     }
     if (status === 404 && expiredRetries < 1) {
       expiredRetries++;
-      return load(at);
+      return load(at, { isFallback: true });
     }
 
-    if (activePlan?.mode === 'direct') {
-      opts.noDirect = true;
-      return load(at);
-    }
-    if (hint?.kind === 'unsupported' && opts.transport === 'hls-mse') {
-      opts.triedFallbackTransport = true;
-      if (caps.canNativeHls) {
-        opts.transport = 'hls-native';
-        opts.format = 'hls';
-      } else {
-        opts.transport = 'progressive';
-        opts.format = caps.webm && !caps.mp4.vc.includes('h264') ? 'webm' : 'mp4';
+    // Permit at most one automatic fallback per open, seek or track-change action.
+    if (actionFallbacks < 1) {
+      if (activePlan?.mode === 'direct') {
+        actionFallbacks++;
+        opts.noDirect = true;
+        return load(at, { isFallback: true });
       }
-      return load(at);
-    }
-    if ((activePlan?.copyVideo || activePlan?.copyAudio) && !opts.force) {
-      opts.force = true;
-      return load(at);
-    }
-    if (opts.transport === 'hls-mse' && !opts.triedFallbackTransport) {
-      opts.triedFallbackTransport = true;
-      if (caps.canNativeHls) {
-        opts.transport = 'hls-native';
-        opts.format = 'hls';
-      } else {
-        opts.transport = 'progressive';
-        opts.format = 'mp4';
+      if (hint?.kind === 'unsupported' && opts.transport === 'hls-mse') {
+        actionFallbacks++;
+        opts.triedFallbackTransport = true;
+        if (caps.canNativeHls) {
+          opts.transport = 'hls-native';
+          opts.format = 'hls';
+        } else {
+          opts.transport = 'progressive';
+          opts.format = caps.webm && !caps.mp4.vc.includes('h264') ? 'webm' : 'mp4';
+        }
+        return load(at, { isFallback: true });
       }
-      return load(at);
-    }
-    if (opts.format === 'mp4' && caps.webm) {
-      opts.transport = 'progressive';
-      opts.format = 'webm';
-      return load(at);
+      if ((activePlan?.copyVideo || activePlan?.copyAudio) && !opts.force) {
+        actionFallbacks++;
+        opts.force = true;
+        return load(at, { isFallback: true });
+      }
+      if (opts.transport === 'hls-mse' && !opts.triedFallbackTransport) {
+        actionFallbacks++;
+        opts.triedFallbackTransport = true;
+        if (caps.canNativeHls) {
+          opts.transport = 'hls-native';
+          opts.format = 'hls';
+        } else {
+          opts.transport = 'progressive';
+          opts.format = 'mp4';
+        }
+        return load(at, { isFallback: true });
+      }
+      if (opts.format === 'mp4' && caps.webm) {
+        actionFallbacks++;
+        opts.transport = 'progressive';
+        opts.format = 'webm';
+        return load(at, { isFallback: true });
+      }
     }
 
     if (serverMessage) {

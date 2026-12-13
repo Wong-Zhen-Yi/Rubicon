@@ -1,16 +1,20 @@
 // What the server and its clients agree on: the JSON each playback and pairing route takes and returns.
 // src/api.ts registers these routes through this table, so a route that drifts from it fails.
+import * as catalog from './catalog.ts';
 import * as pairing from './pairing.ts';
 import * as playback from './playback.ts';
-import { ContractError, object, string, type Infer, type Schema } from './schema.ts';
+import * as settings from './settings.ts';
+import { ContractError, object, optional, string, type Infer, type Schema } from './schema.ts';
 
 export { ContractError } from './schema.ts';
+export type * from './catalog.ts';
 export type * from './events.ts';
 export type * from './pairing.ts';
 export type * from './playback.ts';
+export type * from './settings.ts';
 
 /** What any route sends when it fails. The message can be shown to people. */
-export const errorResponse = object({ error: string });
+export const errorResponse = object({ error: string, code: optional(string) });
 
 export interface Contract {
   /** The JSON body, for routes that read one. */
@@ -41,6 +45,20 @@ export const api = {
   'POST /api/items/:id/progress': { request: playback.progressRequest, response: playback.progress },
   'POST /api/items/:id/watched': { request: playback.watchedRequest, response: playback.watched },
   'POST /api/series/:id/watched': { request: playback.seriesWatchedRequest, response: playback.seriesWatched },
+  // Catalog and scans
+  'GET /api/libraries': { response: catalog.libraries },
+  'GET /api/libraries/:id': { response: catalog.libraryBrowse },
+  'GET /api/series/:id': { response: catalog.seriesDetail },
+  'GET /api/items/:id': { response: catalog.itemDetail },
+  'GET /api/home': { response: catalog.home },
+  'GET /api/search': { response: catalog.searchResult },
+  'GET /api/scan': { response: catalog.scanStatus },
+  'POST /api/scan': { response: catalog.scanStatus },
+  'POST /api/libraries/:id/scan': { response: catalog.scanStatus },
+  // Settings
+  'GET /api/upscale': { response: settings.upscaleStatus },
+  'GET /api/settings': { response: settings.settingsResponse },
+  'PUT /api/settings': { response: settings.settingsUpdated },
 } satisfies Record<string, Contract>;
 
 export type RouteKey = keyof typeof api;

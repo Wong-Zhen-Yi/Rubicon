@@ -22,8 +22,12 @@ export const playRequest = body({
   forceTranscode: flag,
 });
 
+const PLAY_WORK = ['direct', 'remux', 'audioConvert', 'videoConvert'] as const;
+
 const session = {
   sessionId: string,
+  work: oneOf(...PLAY_WORK),
+  reasons: array(string),
   url: string,
   statusUrl: string,
   stopUrl: string,
@@ -61,6 +65,8 @@ export const playStatus = object({
 /** The older way to play, which names its files by item. */
 export const plan = object({
   mode: oneOf('direct', 'transcode'),
+  work: oneOf(...PLAY_WORK),
+  reasons: array(string),
   url: string,
   start: number,
   copyVideo: boolean,

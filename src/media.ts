@@ -110,6 +110,8 @@ export class MediaService {
       return {
         sessionId: id,
         mode: 'direct' as const,
+        work: d.work,
+        reasons: d.reasons,
         transport: 'direct' as const,
         url: `/api/play/${id}/direct`,
         statusUrl: `/api/play/${id}/status`,
@@ -136,6 +138,8 @@ export class MediaService {
     return {
       sessionId: id,
       mode: 'transcode' as const,
+      work: d.work,
+      reasons: d.reasons,
       transport,
       url,
       playlistUrl: isHls ? `/api/play/${id}/index.m3u8` : undefined,
@@ -153,18 +157,22 @@ export class MediaService {
   async plan(item: ItemRow, q: URLSearchParams, ownerToken: string | null = null) {
     this.probe.ensureReadableFile(item);
     const d = this.decide(item, q);
-    if (d.direct) return { mode: 'direct' as const, url: `/api/items/${item.id}/direct`, start: 0, copyVideo: true, copyAudio: true };
+    if (d.direct) {
+      return { mode: 'direct' as const, work: d.work, reasons: d.reasons, url: `/api/items/${item.id}/direct`, start: 0, copyVideo: true, copyAudio: true };
+    }
     // A copied video stream can only begin on a keyframe; report where it really starts.
     const start = d.copyVideo ? await this.ff.keyframeAtOrBefore(item.path, d.start, d.videoStream) : d.start;
     if (d.format === 'hls') {
       const id = this.sessions.newId();
       this.sessions.add(id, item, d, ownerToken, 'hls-native', transcodeRequest(item, d, start, this.sessions.hlsDir(id)));
-      return { mode: 'transcode' as const, url: `/api/hls/${id}/index.m3u8`, start, copyVideo: d.copyVideo, copyAudio: d.copyAudio };
+      return { mode: 'transcode' as const, work: d.work, reasons: d.reasons, url: `/api/hls/${id}/index.m3u8`, start, copyVideo: d.copyVideo, copyAudio: d.copyAudio };
     }
     const params = new URLSearchParams(q);
     params.set('start', String(start));
     return {
       mode: 'transcode' as const,
+      work: d.work,
+      reasons: d.reasons,
       url: `/api/items/${item.id}/transcode?${params}`,
       start,
       copyVideo: d.copyVideo,
