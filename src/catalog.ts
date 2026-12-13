@@ -46,6 +46,7 @@ export interface MediaInfo {
     width: number | null;
     height: number | null;
     pixFmt: string | null;
+    hdr: boolean;
   } | null;
   audio: AudioTrack[];
   subtitles: SubtitleTrack[];
@@ -143,6 +144,21 @@ export interface SidecarRefreshInput {
   posterPath: string | null;
 }
 
+export type RootScanState = 'online' | 'offline' | 'partial' | 'confirmationRequired';
+
+export interface RootScanRecord {
+  libraryId: number;
+  root: string;
+  state: RootScanState;
+  lastAttemptAt: number;
+  lastSuccessAt: number | null;
+  added: number;
+  updated: number;
+  removed: number;
+  retained: number;
+  reason: string | null;
+}
+
 /** What the scanner needs from the catalog. Tests can hand the scanner a fake. */
 export interface CatalogStore {
   getLibrary(id: number): LibraryInfo | null;
@@ -152,6 +168,8 @@ export interface CatalogStore {
   upsertScannedItem(input: ScannedItemInput, existingId?: number): void;
   refreshItemSidecars(id: number, input: SidecarRefreshInput): void;
   finalizeLibraryScan(libraryId: number, removeIds: number[]): void;
+  saveRootScans?(libraryId: number, roots: RootScanRecord[]): void;
+  listRootScans?(libraryId?: number): RootScanRecord[];
 }
 
 type ProgressCols = {
@@ -216,7 +234,25 @@ export function ensureCatalogTables(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS prefs (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL        -- JSON
+    );
+    CREATE TABLE IF NOT EXISTS root_scans (
+      library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+      root TEXT NOT NULL,
+      state TEXT NOT NULL,
+      last_attempt_at INTEGER NOT NULL,
+      last_success_at INTEGER,
+      added INTEGER NOT NULL DEFAULT 0,
+      updated INTEGER NOT NULL DEFAULT 0,
+      removed INTEGER NOT NULL DEFAULT 0,
+      retained INTEGER NOT NULL DEFAULT 0,
+      reason TEXT,
+      PRIMARY KEY (library_id, root)
     );`);
+  const progressCols = db.prepare('PRAGMA table_info(progress)').all() as { name: string }[];
+  if (!progressCols.some((c) => c.name === 'change_seq')) {
+    db.exec('ALTER TABLE progress ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0');
+    db.exec('CREATE INDEX IF NOT EXISTS progress_seq ON progress(user_id, change_seq)');
+  }
 }
 
 const IMAGE_COLS = 'id, path, mtime, duration, poster_path';
@@ -267,6 +303,12 @@ export function parseLibraryPaths(raw: string): string[] {
   return JSON.parse(raw) as string[];
 }
 
+const HDR_TRANSFERS = new Set(['smpte2084', 'arib-std-b67']);
+
+export function isHdrTransfer(transfer: string | null | undefined): boolean {
+  return !!transfer && HDR_TRANSFERS.has(transfer.toLowerCase());
+}
+
 export function mediaInfo(item: Pick<ItemRow, 'container' | 'duration' | 'size' | 'bitrate' | 'probe_json' | 'external_subs'>): MediaInfo {
   const probe = item.probe_json ? (JSON.parse(item.probe_json) as { streams: ProbeStream[] }) : { streams: [] };
   const video = primaryVideoStream(probe.streams);
@@ -315,6 +357,7 @@ export function mediaInfo(item: Pick<ItemRow, 'container' | 'duration' | 'size' 
           width: video.width ?? null,
           height: video.height ?? null,
           pixFmt: video.pix_fmt ?? null,
+          hdr: isHdrTransfer(video.color_transfer),
         }
       : null,
     audio,
@@ -389,6 +432,9 @@ function slimStream(s: ProbeStream) {
     width: s.width,
     height: s.height,
     pix_fmt: s.pix_fmt,
+    color_transfer: s.color_transfer,
+    color_primaries: s.color_primaries,
+    color_space: s.color_space,
     channels: s.channels,
     channel_layout: s.channel_layout,
     disposition: s.disposition ? { default: s.disposition.default, forced: s.disposition.forced, attached_pic: s.disposition.attached_pic } : undefined,
@@ -401,7 +447,7 @@ export class Catalog implements CatalogStore {
   /** Show English titles from the translations table in place of the originals (config translateTitles). */
   englishTitles = false;
   /** Called after watch state changes, whichever device changed it. */
-  onWatchChange: (changes: WatchState[]) => void = () => {};
+  onWatchChange: (changes: WatchState[], cursor: number) => void = () => {};
 
   constructor(db: DatabaseSync) {
     this.db = db;
@@ -626,19 +672,46 @@ export class Catalog implements CatalogStore {
   }
 
   // ---- Watch State ------------------------------------------------------------------------
+  /** Current monotonic watch-state cursor for SSE catch-up. */
+  watchCursor(userId: number): number {
+    const row = this.db
+      .prepare('SELECT COALESCE(MAX(change_seq), 0) AS seq FROM progress WHERE user_id = ?')
+      .get(userId) as { seq: number };
+    return row.seq;
+  }
+
   recordProgress(userId: number, itemId: number, rawPosition: number, durationHint = 0) {
     const item = this.findItem(itemId);
     if (!item) return null;
-    const position = Math.max(0, Number(rawPosition) || 0);
+    const raw = Number(rawPosition);
     const duration = item.duration || Number(durationHint) || 0;
+    const clamped = Number.isFinite(raw) ? Math.max(0, raw) : 0;
+    const position = duration > 0 ? Math.min(clamped, duration) : clamped;
     const finished = duration > 0 && position / duration >= 0.9;
-    const resume = finished ? 0 : position;
+    // Ignore accidental early clicks on long-form media (<15s on >=5m videos) so they don't clutter Continue Watching.
+    const tooEarly = !finished && duration >= 300 && position < 15;
+    const resume = finished || tooEarly ? 0 : position;
     const updatedAt = now();
+
+    // Avoid bumping the SSE cursor or emitting redundant events on identical duplicate writes.
+    const prev = this.db
+      .prepare('SELECT position, watched FROM progress WHERE user_id = ? AND item_id = ?')
+      .get(userId, item.id) as { position: number; watched: number } | undefined;
+    const watchedInt = finished ? 1 : 0;
+    if (prev && prev.position === resume && prev.watched === watchedInt) {
+      return { watched: finished, position: resume };
+    }
+
+    const seq = this.watchCursor(userId) + 1;
     this.db.prepare(
-      `INSERT INTO progress (user_id, item_id, position, watched, updated_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (user_id, item_id) DO UPDATE SET position = excluded.position, watched = excluded.watched, updated_at = excluded.updated_at`,
-    ).run(userId, item.id, resume, finished ? 1 : 0, updatedAt);
-    this.onWatchChange([{ itemId: item.id, position, resume, watched: finished ? 1 : 0, updatedAt }]);
+      `INSERT INTO progress (user_id, item_id, position, watched, updated_at, change_seq) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (user_id, item_id) DO UPDATE SET
+         position = excluded.position,
+         watched = excluded.watched,
+         updated_at = excluded.updated_at,
+         change_seq = excluded.change_seq`,
+    ).run(userId, item.id, resume, watchedInt, updatedAt, seq);
+    this.onWatchChange([{ itemId: item.id, position, resume, watched: watchedInt, updatedAt }], seq);
     return { watched: finished, position: resume };
   }
 
@@ -657,10 +730,10 @@ export class Catalog implements CatalogStore {
     return { watched, count: ids.length };
   }
 
-  /** Watch state changed at or after a time in seconds. */
+  /** Watch state changed strictly after a monotonic cursor. */
   watchStateSince(userId: number, since: number): WatchState[] {
     const rows = this.db
-      .prepare('SELECT item_id, position, watched, updated_at FROM progress WHERE user_id = ? AND updated_at >= ?')
+      .prepare('SELECT item_id, position, watched, updated_at FROM progress WHERE user_id = ? AND change_seq > ? ORDER BY change_seq ASC')
       .all(userId, since) as { item_id: number; position: number; watched: number; updated_at: number }[];
     return rows.map((r) => ({ itemId: r.item_id, position: r.position, resume: r.position, watched: r.watched ? 1 : 0, updatedAt: r.updated_at }));
   }
@@ -668,14 +741,20 @@ export class Catalog implements CatalogStore {
   private setWatchedIds(userId: number, ids: number[], watched: boolean) {
     if (!ids.length) return;
     const t = now();
+    let seq = 0;
     tx(this.db, () => {
+      seq = this.watchCursor(userId) + 1;
       const stmt = this.db.prepare(
-        `INSERT INTO progress (user_id, item_id, position, watched, updated_at) VALUES (?, ?, 0, ?, ?)
-         ON CONFLICT (user_id, item_id) DO UPDATE SET position = 0, watched = excluded.watched, updated_at = excluded.updated_at`,
+        `INSERT INTO progress (user_id, item_id, position, watched, updated_at, change_seq) VALUES (?, ?, 0, ?, ?, ?)
+         ON CONFLICT (user_id, item_id) DO UPDATE SET
+           position = 0,
+           watched = excluded.watched,
+           updated_at = excluded.updated_at,
+           change_seq = excluded.change_seq`,
       );
-      for (const id of ids) stmt.run(userId, id, watched ? 1 : 0, t);
+      for (const id of ids) stmt.run(userId, id, watched ? 1 : 0, t, seq);
     });
-    this.onWatchChange(ids.map((itemId) => ({ itemId, position: 0, resume: 0, watched: watched ? 1 : 0, updatedAt: t })));
+    this.onWatchChange(ids.map((itemId) => ({ itemId, position: 0, resume: 0, watched: watched ? 1 : 0, updatedAt: t })), seq);
   }
 
   // ---- Scanner Persistence ----------------------------------------------------------------
@@ -756,5 +835,65 @@ export class Catalog implements CatalogStore {
       this.db.exec('DELETE FROM series WHERE id NOT IN (SELECT DISTINCT series_id FROM items WHERE series_id IS NOT NULL)');
       this.db.prepare('UPDATE libraries SET last_scan_at = ? WHERE id = ?').run(now(), libraryId);
     });
+  }
+
+  saveRootScans(libraryId: number, roots: RootScanRecord[]) {
+    tx(this.db, () => {
+      const keep = new Set(roots.map((r) => r.root));
+      const prev = this.db
+        .prepare('SELECT root, last_success_at FROM root_scans WHERE library_id = ?')
+        .all(libraryId) as { root: string; last_success_at: number | null }[];
+      const prevSuccess = new Map(prev.map((r) => [r.root, r.last_success_at]));
+      const del = this.db.prepare('DELETE FROM root_scans WHERE library_id = ? AND root = ?');
+      for (const p of prev) if (!keep.has(p.root)) del.run(libraryId, p.root);
+      const upsert = this.db.prepare(
+        `INSERT INTO root_scans (library_id, root, state, last_attempt_at, last_success_at, added, updated, removed, retained, reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (library_id, root) DO UPDATE SET
+           state = excluded.state,
+           last_attempt_at = excluded.last_attempt_at,
+           last_success_at = excluded.last_success_at,
+           added = excluded.added,
+           updated = excluded.updated,
+           removed = excluded.removed,
+           retained = excluded.retained,
+           reason = excluded.reason`,
+      );
+      for (const r of roots) {
+        const lastSuccess = r.state === 'online' ? r.lastAttemptAt : (r.lastSuccessAt ?? prevSuccess.get(r.root) ?? null);
+        r.lastSuccessAt = lastSuccess;
+        upsert.run(libraryId, r.root, r.state, r.lastAttemptAt, lastSuccess, r.added, r.updated, r.removed, r.retained, r.reason);
+      }
+    });
+  }
+
+  listRootScans(libraryId?: number): RootScanRecord[] {
+    const sql = libraryId === undefined
+      ? 'SELECT library_id, root, state, last_attempt_at, last_success_at, added, updated, removed, retained, reason FROM root_scans ORDER BY library_id, root'
+      : 'SELECT library_id, root, state, last_attempt_at, last_success_at, added, updated, removed, retained, reason FROM root_scans WHERE library_id = ? ORDER BY root';
+    const rows = (libraryId === undefined ? this.db.prepare(sql).all() : this.db.prepare(sql).all(libraryId)) as {
+      library_id: number;
+      root: string;
+      state: RootScanState;
+      last_attempt_at: number;
+      last_success_at: number | null;
+      added: number;
+      updated: number;
+      removed: number;
+      retained: number;
+      reason: string | null;
+    }[];
+    return rows.map((r) => ({
+      libraryId: r.library_id,
+      root: r.root,
+      state: r.state,
+      lastAttemptAt: r.last_attempt_at,
+      lastSuccessAt: r.last_success_at,
+      added: r.added,
+      updated: r.updated,
+      removed: r.removed,
+      retained: r.retained,
+      reason: r.reason,
+    }));
   }
 }

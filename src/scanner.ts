@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { primaryVideoStream, type CatalogStore, type ExternalSubtitle, type LibraryInfo } from './catalog.ts';
+import { primaryVideoStream, type CatalogStore, type ExternalSubtitle, type LibraryInfo, type RootScanRecord, type RootScanState } from './catalog.ts';
 import { now, type LibraryType } from './db.ts';
 import type { FFmpeg, ProbeResult } from './ffmpeg.ts';
 import {
@@ -9,6 +9,11 @@ import {
 } from './parse.ts';
 
 const SKIP_DIRS = new Set(['@eadir', '$recycle.bin', 'system volume information', 'lost+found', '.trash', '#recycle', 'sample', 'samples']);
+/**
+ * A root directory with at least this many indexed items that suddenly appears completely empty
+ * (zero directory entries) is treated as a suspected unmounted drive rather than a bulk deletion.
+ */
+const EMPTY_MOUNT_MIN_ITEMS = 2;
 
 export interface ScanStatus {
   running: boolean;
@@ -19,6 +24,7 @@ export interface ScanStatus {
   added: number;
   removed: number;
   errors: string[];
+  roots: RootScanRecord[];
   startedAt: number | null;
   finishedAt: number | null;
 }
@@ -36,6 +42,7 @@ interface FoundFile {
 export class Scanner {
   status: ScanStatus = blankStatus();
   private queue: number[] = [];
+  private confirmEmpty = new Set<number>();
   private catalog: CatalogStore;
   private ff: FFmpeg;
   /** Called each time the queue empties, so new titles can be translated. */
@@ -47,8 +54,11 @@ export class Scanner {
   }
 
   /** Queue libraries for scanning; returns immediately. */
-  enqueue(libraryIds: number[]) {
-    for (const id of libraryIds) if (!this.queue.includes(id) && this.status.libraryId !== id) this.queue.push(id);
+  enqueue(libraryIds: number[], opts: { confirmEmpty?: boolean } = {}) {
+    for (const id of libraryIds) {
+      if (opts.confirmEmpty) this.confirmEmpty.add(id);
+      if (!this.queue.includes(id) && this.status.libraryId !== id) this.queue.push(id);
+    }
     // An empty queue (startup or Scan all with no libraries) must not invent a finished scan.
     if (!this.status.running && this.queue.length) void this.drain();
   }
@@ -84,24 +94,61 @@ export class Scanner {
 
   private async scanLibrary(lib: LibraryInfo) {
     const roots = lib.paths;
+    const allowEmptyPrune = this.confirmEmpty.delete(lib.id);
+    const existing = this.catalog.listLibraryFiles(lib.id);
     const found: FoundFile[] = [];
     const unreadableDirs: string[] = [];
     const seen = new Set<string>();
     const seriesPoster = lib.type === 'shows' ? undefined : null;
+
+    const rootMeta = new Map<string, {
+      state: RootScanState;
+      reason: string | null;
+      added: number;
+      updated: number;
+      removed: number;
+      retained: number;
+      errors: number;
+    }>();
+    const existingByRoot = new Map<string, number>();
+    for (const root of roots) existingByRoot.set(root, 0);
+    for (const file of existing.keys()) {
+      const owner = roots.find((r) => isInside(r, file));
+      if (owner) existingByRoot.set(owner, (existingByRoot.get(owner) ?? 0) + 1);
+    }
+
     for (const root of roots) {
+      const info = { state: 'online' as RootScanState, reason: null as string | null, added: 0, updated: 0, removed: 0, retained: 0, errors: 0 };
+      rootMeta.set(root, info);
       try {
         if (!fs.statSync(root).isDirectory()) throw new Error('not a folder');
       } catch (err) {
         // An unplugged drive or offline share must not wipe the library, so skip removal for it.
-        this.status.errors.push(`${root}: ${(err as Error).message}`);
+        const msg = (err as Error).message;
+        this.status.errors.push(`${root}: ${msg}`);
         unreadableDirs.push(root);
+        info.state = 'offline';
+        info.reason = msg;
         continue;
       }
-      await walk(root, root, found, this.status.errors, unreadableDirs, seen, seriesPoster);
+      const errBefore = this.status.errors.length;
+      const entryCount = await walk(root, root, found, this.status.errors, unreadableDirs, seen, seriesPoster);
+      const walkErrors = this.status.errors.length - errBefore;
+      info.errors += walkErrors;
+      if (entryCount === 0 && (existingByRoot.get(root) ?? 0) >= EMPTY_MOUNT_MIN_ITEMS && !allowEmptyPrune) {
+        // Protect against an unmounted drive or NAS share presenting as an empty mount directory.
+        const count = existingByRoot.get(root) ?? 0;
+        const msg = `Root folder is empty; retained ${count} items to protect against an unmounted drive.`;
+        this.status.errors.push(`${root}: ${msg}`);
+        unreadableDirs.push(root);
+        info.state = 'confirmationRequired';
+        info.reason = msg;
+      } else if (walkErrors > 0) {
+        info.state = 'partial';
+        info.reason = `${walkErrors} folder or file error(s) during scan.`;
+      }
     }
     this.status.found += found.length;
-
-    const existing = this.catalog.listLibraryFiles(lib.id);
 
     // Probe a few files at once; ffprobe is mostly I/O bound.
     const work = found.slice();
@@ -109,6 +156,7 @@ export class Scanner {
       for (let f = work.shift(); f; f = work.shift()) {
         seen.add(f.file);
         const prev = existing.get(f.file);
+        const info = rootMeta.get(f.root);
         try {
           if (prev && prev.size === f.size && prev.mtime === f.mtime) {
             // Unchanged media, but subtitle or poster files beside it may have changed.
@@ -116,10 +164,22 @@ export class Scanner {
           } else {
             const probe = await this.ff.probe(f.file);
             this.upsert(lib, f, probe, prev?.id);
-            if (!prev) this.status.added++;
+            if (!prev) {
+              this.status.added++;
+              if (info) info.added++;
+            } else if (info) {
+              info.updated++;
+            }
           }
         } catch (err) {
           this.status.errors.push(`${f.file}: ${(err as Error).message}`);
+          if (info) {
+            info.errors++;
+            if (info.state === 'online') {
+              info.state = 'partial';
+              info.reason = (err as Error).message;
+            }
+          }
         }
         this.status.processed++;
       }
@@ -137,11 +197,38 @@ export class Scanner {
     const removeIds: number[] = [];
     for (const [file, row] of existing) {
       if (!roots.length || seen.has(file)) continue;
-      if (unreadableDirs.some((dir) => isInside(dir, file))) continue;
+      const owner = roots.find((r) => isInside(r, file));
+      if (unreadableDirs.some((dir) => isInside(dir, file))) {
+        if (owner) rootMeta.get(owner)!.retained++;
+        continue;
+      }
       removeIds.push(row.id);
+      if (owner) rootMeta.get(owner)!.removed++;
     }
     this.catalog.finalizeLibraryScan(lib.id, removeIds);
     this.status.removed += removeIds.length;
+
+    const attemptAt = now();
+    const records: RootScanRecord[] = roots.map((root) => {
+      const info = rootMeta.get(root)!;
+      return {
+        libraryId: lib.id,
+        root,
+        state: info.state,
+        lastAttemptAt: attemptAt,
+        lastSuccessAt: info.state === 'online' ? attemptAt : null,
+        added: info.added,
+        updated: info.updated,
+        removed: info.removed,
+        retained: info.retained,
+        reason: info.reason,
+      };
+    });
+    this.catalog.saveRootScans?.(lib.id, records);
+    this.status.roots = [
+      ...this.status.roots.filter((r) => r.libraryId !== lib.id),
+      ...records,
+    ];
   }
 
   private upsert(lib: LibraryInfo, f: FoundFile, probe: ProbeResult, existingId: number | undefined) {
@@ -204,20 +291,20 @@ function itemSortTitle(meta: Described, f: FoundFile) {
 }
 
 function blankStatus(): ScanStatus {
-  return { running: false, libraryId: null, libraryName: null, found: 0, processed: 0, added: 0, removed: 0, errors: [], startedAt: null, finishedAt: null };
+  return { running: false, libraryId: null, libraryName: null, found: 0, processed: 0, added: 0, removed: 0, errors: [], roots: [], startedAt: null, finishedAt: null };
 }
 
 async function walk(
   root: string, dir: string, out: FoundFile[], errors: string[], unreadableDirs: string[], seen: Set<string>,
   seriesPoster: string | null | undefined,
-) {
+): Promise<number> {
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(dir, { withFileTypes: true });
   } catch (err) {
     errors.push(`${dir}: ${(err as Error).message}`);
     unreadableDirs.push(dir);
-    return;
+    return -1;
   }
   const names = entries.map((e) => e.name);
   const images = new Map<string, string>();
@@ -255,6 +342,7 @@ async function walk(
     }
   }
   if (subtitlesByVideo.size) assignSubtitles(dir, names, subtitlesByVideo);
+  return entries.length;
 }
 
 interface Described {

@@ -75,9 +75,13 @@ export class MediaProbe {
         return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
       });
       if (root && !fs.existsSync(root)) {
-        throw new HttpError(503, 'The drive or folder for this library is not connected right now. Reconnect or mount it, then try again.');
+        throw new HttpError(
+          503,
+          'The drive or folder for this library is not connected right now. Reconnect or mount it, then try again.',
+          'SOURCE_UNAVAILABLE',
+        );
       }
-      throw new HttpError(404, 'This video file is no longer on disk. Rescan the library if it was moved or removed.');
+      throw new HttpError(404, 'This video file is no longer on disk. Rescan the library if it was moved or removed.', 'SOURCE_UNAVAILABLE');
     }
   }
 }

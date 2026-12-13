@@ -154,7 +154,7 @@ export async function startServer(opts: StartOptions = {}) {
       const controlOk = control && !!controlToken && !!bearer && sameSecret(bearer, controlToken);
       // A headless server answers strangers without loading anything; only a trusted client loads the library.
       if (!library && !user && !controlOk && !PUBLIC_ROUTES.has(routeKey)) {
-        throw new HttpError(401, control ? 'Control token required.' : 'Pair this device to continue.');
+        throw new HttpError(401, control ? 'Control token required.' : 'Pair this device to continue.', control ? undefined : 'UNPAIRED');
       }
       // Cookie sessions need a custom header on writes; browsers will not add one cross-site without CORS.
       if (!bearer && method !== 'GET' && method !== 'HEAD' && !req.headers['x-requested-with']) {
@@ -186,7 +186,7 @@ export async function startServer(opts: StartOptions = {}) {
         if (sid && lib.media.authorizePlaySession(sid, auth) === 'ok') {
           user = auth.household;
         } else {
-          throw new HttpError(401, 'Pair this device to continue.');
+          throw new HttpError(401, 'Pair this device to continue.', 'UNPAIRED');
         }
       }
 
@@ -202,7 +202,8 @@ export async function startServer(opts: StartOptions = {}) {
       const status = err instanceof HttpError ? err.status : 500;
       if (status === 500) console.error(`[http] ${method} ${url.pathname}:`, err);
       const message = err instanceof HttpError ? err.message : 'The server hit an unexpected error. Check the server log for details.';
-      if (!res.headersSent) sendJson(res, status, { error: message });
+      const code = err instanceof HttpError ? err.code : undefined;
+      if (!res.headersSent) sendJson(res, status, code ? { error: message, code } : { error: message });
       else res.destroy();
     } finally {
       // Streaming responses can outlive their handlers. An aborted response can also close before its handler returns.

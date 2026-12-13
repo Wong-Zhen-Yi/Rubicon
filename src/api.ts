@@ -79,7 +79,7 @@ export function registerRoutes(r: Router, d: Deps) {
 
   const events = new WatchEvents((ctx) => ctx.local
     || auth.devices().some((dev) => dev.id === ctx.device?.id && dev.pairedAt === ctx.device.pairedAt));
-  catalog.onWatchChange = (changes) => events.publish(changes);
+  catalog.onWatchChange = (changes, cursor) => events.publish(changes, cursor);
 
   /** Ends everything an unpaired device still has open. */
   function revoke(token: string) {
@@ -104,7 +104,7 @@ export function registerRoutes(r: Router, d: Deps) {
 
   /** Only the computer running the server (or its tray app) can let new devices in. */
   function requireLocal(ctx: Ctx) {
-    if (!ctx.local) throw new HttpError(403, 'New devices can only be paired from the computer running Rubicon.');
+    if (!ctx.local) throw new HttpError(403, 'New devices can only be paired from the computer running Rubicon.', 'HOST_ONLY');
   }
 
   /** Returns the permanent pairing link and QR code, or replaces it when `{ reset: true }` is sent. */
@@ -228,21 +228,21 @@ export function registerRoutes(r: Router, d: Deps) {
   }
 
   // ---- Browsing ---------------------------------------------------------------------------
-  r.get('/api/libraries', () => catalog.listLibraries());
+  route('GET /api/libraries', () => catalog.listLibraries());
 
-  r.get('/api/libraries/:id', (ctx) => {
+  route('GET /api/libraries/:id', (ctx) => {
     const out = catalog.browseLibrary(ctx.user!.id, intParam(ctx, 'id'), ctx.query.get('sort'), ctx.query.get('order'));
     if (!out) throw new HttpError(404, 'Library not found.');
     return out;
   });
 
-  r.get('/api/series/:id', (ctx) => {
+  route('GET /api/series/:id', (ctx) => {
     const out = catalog.getSeriesDetail(ctx.user!.id, intParam(ctx, 'id'));
     if (!out) throw new HttpError(404, 'Series not found.');
     return out;
   });
 
-  r.get('/api/items/:id', (ctx) => {
+  route('GET /api/items/:id', (ctx) => {
     const out = catalog.getItemDetail(ctx.user!.id, intParam(ctx, 'id'));
     if (!out) throw new HttpError(404, 'That item is no longer in the library.');
     // Paired phones only need the file name; the server folder path stays on this computer.
@@ -253,9 +253,9 @@ export function registerRoutes(r: Router, d: Deps) {
     return out;
   });
 
-  r.get('/api/home', (ctx) => catalog.getHome(ctx.user!.id));
+  route('GET /api/home', (ctx) => catalog.getHome(ctx.user!.id));
 
-  r.get('/api/search', (ctx) => catalog.search(ctx.user!.id, ctx.query.get('q') ?? ''));
+  route('GET /api/search', (ctx) => catalog.search(ctx.user!.id, ctx.query.get('q') ?? ''));
 
   // ---- Watch state ------------------------------------------------------------------------
   route('POST /api/items/:id/progress', async (ctx, body) => {
@@ -283,7 +283,7 @@ export function registerRoutes(r: Router, d: Deps) {
   r.get('/api/events', (ctx) => {
     const last = ctx.req.headers['last-event-id'] ?? ctx.query.get('since');
     const since = typeof last === 'string' && /^\d{1,12}$/.test(last) ? Number(last) : null;
-    events.open(ctx, now(), since === null ? [] : catalog.watchStateSince(ctx.user!.id, since));
+    events.open(ctx, catalog.watchCursor(ctx.user!.id), since === null ? [] : catalog.watchStateSince(ctx.user!.id, since));
   });
 
   // ---- Media delivery ---------------------------------------------------------------------
@@ -337,17 +337,27 @@ export function registerRoutes(r: Router, d: Deps) {
     return { ok: true };
   });
 
-  r.post('/api/libraries/:id/scan', (ctx) => {
-    scanner.enqueue([intParam(ctx, 'id')]);
-    return scanner.status;
+  function scanStatusFor(ctx: Ctx) {
+    const s = scanner.status;
+    const roots = s.roots.length ? s.roots : catalog.listRootScans();
+    return {
+      ...s,
+      roots: ctx.local ? roots : roots.map((r) => ({ ...r, root: path.basename(r.root) || 'Folder' })),
+    };
+  }
+
+  route('POST /api/libraries/:id/scan', async (ctx) => {
+    const body = await ctx.body();
+    scanner.enqueue([intParam(ctx, 'id')], { confirmEmpty: Boolean(body?.confirmEmpty) });
+    return scanStatusFor(ctx);
   });
 
-  r.post('/api/scan', (ctx) => {
+  route('POST /api/scan', (ctx) => {
     scanner.enqueueAll();
-    return scanner.status;
+    return scanStatusFor(ctx);
   });
 
-  r.get('/api/scan', () => scanner.status);
+  route('GET /api/scan', (ctx) => scanStatusFor(ctx));
 
   const translator = () => {
     if (!d.translator) throw new HttpError(503, 'Restart Rubicon to finish updating, then translate titles.');
@@ -371,9 +381,9 @@ export function registerRoutes(r: Router, d: Deps) {
     return { ok: true };
   });
 
-  r.get('/api/upscale', async () => media.readyUpscaleStatus());
+  route('GET /api/upscale', async () => media.readyUpscaleStatus());
 
-  r.get('/api/settings', async (ctx) => {
+  route('GET /api/settings', async (ctx) => {
     const upscale = await media.readyUpscaleStatus();
     return {
       config: store.config,
@@ -393,7 +403,7 @@ export function registerRoutes(r: Router, d: Deps) {
     };
   });
 
-  r.put('/api/settings', async (ctx) => {
+  route('PUT /api/settings', async (ctx) => {
     const body = await ctx.body();
     const allowed: (keyof Config)[] = [
       'ffmpegPath', 'ffprobePath', 'hwAccel', 'vaapiDevice', 'maxTranscodes', 'maxHlsCacheBytes', 'scanIntervalMinutes',
@@ -404,7 +414,7 @@ export function registerRoutes(r: Router, d: Deps) {
     // A paired device that could pick the ffmpeg program could run anything on this computer, and its cookie
     // travels over plain HTTP unless there's an HTTPS proxy in front.
     if (!ctx.local && LOCAL_ONLY_SETTINGS.some((k) => k in patch && patch[k] !== store.config[k])) {
-      throw new HttpError(403, 'The ffmpeg location and translator can only be changed on the computer running Rubicon.');
+      throw new HttpError(403, 'The ffmpeg location and translator can only be changed on the computer running Rubicon.', 'HOST_ONLY');
     }
     if ('ollamaUrl' in patch && !isLocalOllama(String(patch.ollamaUrl))) {
       throw new HttpError(400, 'The Ollama address must be on this computer, such as http://127.0.0.1:11434.');

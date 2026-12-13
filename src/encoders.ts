@@ -14,7 +14,7 @@ export interface EncoderCapabilities {
   codecs: readonly OutputCodec[];
   /** Takes 10-bit video, converted to 8-bit on the way in. */
   tenBit: boolean;
-  /** Maps HDR to SDR. Nothing does yet: HDR video is converted as if it were SDR. */
+  /** Maps HDR (PQ/HLG) to SDR BT.709 on the processor before encoding. */
   hdrTonemap: boolean;
   /** The largest picture it encodes, in pixels. */
   maxWidth: number;
@@ -49,7 +49,7 @@ export interface EncoderAdapter {
   hlsKeyframeArgs: string[];
 }
 
-const FILTERED_ON_THE_PROCESSOR = { tenBit: true, hdrTonemap: false, burnSubtitles: true, upscale: true };
+const FILTERED_ON_THE_PROCESSOR = { tenBit: true, hdrTonemap: true, burnSubtitles: true, upscale: true };
 
 /** A graphics card's H.264 encoder. H.264 hardware stops at about 4096 pixels across. */
 function hardware(

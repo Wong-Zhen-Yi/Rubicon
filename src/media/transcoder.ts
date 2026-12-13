@@ -49,7 +49,7 @@ export class Transcoder {
       sess.errorStatus = 503;
       sess.error = message;
     }
-    throw new HttpError(503, message);
+    throw new HttpError(503, message, 'CAPACITY_BUSY');
   }
 
   /** Takes a slot unless one is already reserved. */

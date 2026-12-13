@@ -41,9 +41,9 @@ export class WatchEvents {
     if (missed.length) ctx.res.write(message('watch', at, watch.check({ items: missed }, 'watch')));
   }
 
-  publish(items: WatchState[]) {
+  publish(items: WatchState[], cursor?: number) {
     if (!items.length || !this.streams.size) return;
-    this.send(message('watch', items[0].updatedAt, watch.check({ items }, 'watch')));
+    this.send(message('watch', cursor ?? items[0].updatedAt, watch.check({ items }, 'watch')));
   }
 
   /** Ends the streams of a device that was just unpaired. */

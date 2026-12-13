@@ -46,9 +46,11 @@ export interface PlaySession {
 
 /** An HLS conversion nobody has asked for anything from in this long is stopped and its files deleted. */
 const HLS_IDLE_MS = 45 * 60_000;
+/** Unstarted sessions (planned but never fetched) are reclaimed much sooner. */
+const HLS_UNSTARTED_IDLE_MS = 3 * 60_000;
 /** Direct-play tokens use no disk or CPU, so keep them alive for a long pause. */
 const DIRECT_IDLE_MS = 4 * 60 * 60_000;
-const HLS_FIRST_SEGMENT_MS = 60_000;
+const HLS_FIRST_SEGMENT_MS = 25_000;
 const HLS_CACHE_FULL = 'The temporary HLS cache is full. Try a lower quality or stop another stream.';
 /** Keep ffmpeg paced ahead of playback so 3+ hour videos never thrash I/O or fill the temporary cache. */
 const HLS_THROTTLE_HIGH_SEGMENTS = 45;
@@ -100,7 +102,11 @@ export class PlaySessions {
     this.hlsReaper = setInterval(() => {
       const now = Date.now();
       for (const [id, sess] of this.sessions) {
-        const ttl = sess.mode === 'direct' ? DIRECT_IDLE_MS : HLS_IDLE_MS;
+        const ttl = sess.mode === 'direct'
+          ? DIRECT_IDLE_MS
+          : sess.lastRequestedSegment < 0 && !sess.child && !sess.starting
+            ? HLS_UNSTARTED_IDLE_MS
+            : HLS_IDLE_MS;
         if (now - sess.lastUsed > ttl) void this.stopSession(id);
       }
     }, 60_000);

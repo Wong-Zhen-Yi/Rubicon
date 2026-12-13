@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
 export type LibraryType = 'movies' | 'shows';
@@ -60,7 +61,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   created_at INTEGER NOT NULL,
-  last_seen INTEGER NOT NULL
+  last_seen INTEGER NOT NULL,
+  device TEXT
 );
 CREATE TABLE IF NOT EXISTS libraries (
   id INTEGER PRIMARY KEY,
@@ -116,6 +118,7 @@ CREATE TABLE IF NOT EXISTS progress (
   position REAL NOT NULL DEFAULT 0,
   watched INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL,
+  change_seq INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (user_id, item_id)
 );
 CREATE INDEX IF NOT EXISTS progress_recent ON progress(user_id, updated_at DESC);
@@ -125,15 +128,109 @@ CREATE TABLE IF NOT EXISTS pairing_codes (
   paired_at INTEGER,
   device TEXT
 );
+CREATE TABLE IF NOT EXISTS root_scans (
+  library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+  root TEXT NOT NULL,
+  state TEXT NOT NULL,
+  last_attempt_at INTEGER NOT NULL,
+  last_success_at INTEGER,
+  added INTEGER NOT NULL DEFAULT 0,
+  updated INTEGER NOT NULL DEFAULT 0,
+  removed INTEGER NOT NULL DEFAULT 0,
+  retained INTEGER NOT NULL DEFAULT 0,
+  reason TEXT,
+  PRIMARY KEY (library_id, root)
+);
 `;
 
-export function openDb(file: string): DatabaseSync {
+export const SCHEMA_VERSION = 2;
+
+export interface Migration {
+  version: number;
+  up(db: DatabaseSync): void;
+}
+
+const MIGRATIONS: Migration[] = [
+  {
+    version: 1,
+    up(db) {
+      // Sessions are paired devices; older databases lack the device name.
+      const sessionCols = db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[];
+      if (!sessionCols.some((c) => c.name === 'device')) {
+        db.exec('ALTER TABLE sessions ADD COLUMN device TEXT');
+      }
+    },
+  },
+  {
+    version: 2,
+    up(db) {
+      const progressCols = db.prepare('PRAGMA table_info(progress)').all() as { name: string }[];
+      if (!progressCols.some((c) => c.name === 'change_seq')) {
+        db.exec('ALTER TABLE progress ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0');
+        // Backfill monotonic sequence numbers for existing watch rows in chronological order.
+        const rows = db
+          .prepare('SELECT user_id, item_id FROM progress ORDER BY updated_at ASC, item_id ASC')
+          .all() as { user_id: number; item_id: number }[];
+        const upd = db.prepare('UPDATE progress SET change_seq = ? WHERE user_id = ? AND item_id = ?');
+        rows.forEach((r, i) => upd.run(i + 1, r.user_id, r.item_id));
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS progress_seq ON progress(user_id, change_seq)');
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS root_scans (
+          library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+          root TEXT NOT NULL,
+          state TEXT NOT NULL,
+          last_attempt_at INTEGER NOT NULL,
+          last_success_at INTEGER,
+          added INTEGER NOT NULL DEFAULT 0,
+          updated INTEGER NOT NULL DEFAULT 0,
+          removed INTEGER NOT NULL DEFAULT 0,
+          retained INTEGER NOT NULL DEFAULT 0,
+          reason TEXT,
+          PRIMARY KEY (library_id, root)
+        );
+      `);
+    },
+  },
+];
+
+export function openDb(file: string, migrations: readonly Migration[] = MIGRATIONS): DatabaseSync {
+  const existed = file !== ':memory:' && fs.existsSync(file) && fs.statSync(file).size > 0;
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+  const currentVersion = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+  const targetVersion = migrations.length ? migrations[migrations.length - 1].version : 0;
+
+  if (!existed) {
+    db.exec(SCHEMA);
+    db.exec('CREATE INDEX IF NOT EXISTS progress_seq ON progress(user_id, change_seq)');
+    // Fresh databases already have sessions.device and progress.change_seq, so ensure sessions has device too.
+    const sessionCols = db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[];
+    if (!sessionCols.some((c) => c.name === 'device')) db.exec('ALTER TABLE sessions ADD COLUMN device TEXT');
+    db.exec(`PRAGMA user_version = ${targetVersion}`);
+    return db;
+  }
+
   db.exec(SCHEMA);
-  // Sessions are paired devices; older databases lack the device name.
-  const sessionCols = db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[];
-  if (!sessionCols.some((c) => c.name === 'device')) db.exec('ALTER TABLE sessions ADD COLUMN device TEXT');
+  if (currentVersion < targetVersion) {
+    // Snapshot the existing database before applying schema migrations so a failure never loses state.
+    if (file !== ':memory:') {
+      try {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch {
+        // Best-effort checkpoint; copy still captures committed pages.
+      }
+      const backup = `${file}.bak-v${currentVersion}-${Date.now()}`;
+      fs.copyFileSync(file, backup);
+    }
+    for (const m of migrations) {
+      if (m.version <= currentVersion) continue;
+      tx(db, () => {
+        m.up(db);
+        db.exec(`PRAGMA user_version = ${m.version}`);
+      });
+    }
+  }
   return db;
 }
 
