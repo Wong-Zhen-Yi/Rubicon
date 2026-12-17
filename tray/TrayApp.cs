@@ -129,7 +129,7 @@ namespace Rubicon
             tray.Icon = iconStopped;
             tray.Text = "Rubicon";
             tray.ContextMenuStrip = BuildMenu();
-            tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ShowWindow(); };
+            tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) OpenFromLauncher(); };
             tray.Visible = true;
 
             server.Output += delegate(string line, bool isError) { Post(delegate { OnServerLine(line, isError); }); };
@@ -146,10 +146,10 @@ namespace Rubicon
         ContextMenuStrip BuildMenu()
         {
             var menu = new ContextMenuStrip();
-            miOpenApp = new ToolStripMenuItem("Open Rubicon", null, delegate { OpenApp(); });
+            miOpenApp = new ToolStripMenuItem("Open Rubicon", null, delegate { OpenFromLauncher(); });
             miOpenApp.Font = new Font(menu.Font, FontStyle.Bold);
             miPair = new ToolStripMenuItem("Pair a device…", null, delegate { OpenPairing(); });
-            var miShow = new ToolStripMenuItem("Show window", null, delegate { ShowWindow(); });
+            var miShow = new ToolStripMenuItem("Server controls", null, delegate { ShowWindow(); });
             miStartStop = new ToolStripMenuItem("Stop server", null, delegate { ToggleServer(); });
             miRestart = new ToolStripMenuItem("Restart server", null, delegate { RestartServer(); });
             miStartup = new ToolStripMenuItem("Start with Windows", null, delegate { SetStartup(!miStartup.Checked); });
@@ -187,8 +187,9 @@ namespace Rubicon
             if (node == null)
             {
                 Log(problem);
-                SetState(ServerState.Stopped, problem + " Install it from https://nodejs.org, then press Start server.", true);
-                Notify("Node.js not found", problem, ToolTipIcon.Error);
+                string detail = problem + " Install Node.js from https://nodejs.org, then open Rubicon again.";
+                SetState(ServerState.Stopped, detail, true);
+                ReportServerFailure("Node.js not found", detail);
                 return;
             }
             nodeVersion = version;
@@ -199,8 +200,10 @@ namespace Rubicon
             }
             catch (Exception ex)
             {
-                Log("Could not start Node.js: " + ex.Message);
-                SetState(ServerState.Stopped, "Could not start Node.js: " + ex.Message, true);
+                string detail = "Could not start Node.js: " + ex.Message;
+                Log(detail);
+                SetState(ServerState.Stopped, detail, true);
+                ReportServerFailure("Couldn't start Rubicon", detail);
                 return;
             }
             SetState(ServerState.Starting, "Node.js " + version, false);
@@ -279,12 +282,17 @@ namespace Rubicon
             restartPending = false;
             string why = lastError ?? ("Exit code " + code + ".");
             SetState(ServerState.Stopped, why, true);
-            Notify("Rubicon stopped", why, ToolTipIcon.Warning);
+            ReportServerFailure("Rubicon stopped", why);
+        }
+
+        void ReportServerFailure(string title, string detail)
+        {
             if (openAppWhenReady)
             {
                 openAppWhenReady = false;
-                ShowWindow();
+                MessageBox.Show(detail, title, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+            else Notify(title, detail, ToolTipIcon.Warning);
         }
 
         void SetState(ServerState next, string detail, bool isError)
@@ -322,12 +330,6 @@ namespace Rubicon
         {
             openAppWhenReady = true;
             if (state == ServerState.Stopped) StartServer();
-            if (state == ServerState.Stopped)
-            {
-                openAppWhenReady = false;
-                ShowWindow();
-                return;
-            }
             if (state == ServerState.Running) OpenApp();
         }
 

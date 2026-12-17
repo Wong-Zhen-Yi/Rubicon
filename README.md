@@ -25,7 +25,7 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 1. Install Node.js 24+ from nodejs.org.
 2. Get ffmpeg (for example the "release essentials" build from gyan.dev). Either add its `bin` folder to your PATH, or copy `ffmpeg.exe` and `ffprobe.exe` into this project's `bin` folder.
 3. Double-click `tray\build.cmd` once. It installs Electron and builds `Rubicon.exe` with the C# compiler built into Windows.
-4. Run `Rubicon.exe`. It starts the server and opens Rubicon in its Electron window. Allow Node.js through Windows Firewall when asked if you want other devices to connect. Use the tray icon to open server controls.
+4. Run `Rubicon.exe`. It starts the server and opens Rubicon in its Electron window. Allow Node.js through Windows Firewall when asked if you want other devices to connect. For server controls, right-click the tray icon and choose **Server controls**.
 
 To run the server in a console window instead, double-click `start.cmd`.
 
@@ -184,9 +184,9 @@ Don't add an XDG autostart entry that opens the window as well. To open the desk
 
 `Rubicon.exe` (built by `tray\build.cmd`) runs the server hidden and puts an icon in the notification area. The play triangle is gold while the server runs and grey when it's stopped.
 
-- **Click the icon** for the control window. It shows status, the addresses to open on other devices, Start/Stop/Restart, the data folder, and the live server log.
-- **Open Rubicon** opens the [desktop window](#desktop-window). **Exit** closes the window too.
-- **Right-click the icon** for Open Rubicon, Pair a device, Start/Stop/Restart, Start with Windows, and Exit.
+- **Click the icon** to open the [desktop window](#desktop-window). **Exit** closes the window too.
+- **Right-click the icon** for Open Rubicon, Pair a device, Server controls, Start/Stop/Restart, Start with Windows, and Exit.
+- **Server controls** shows status, the addresses to open on other devices, Start/Stop/Restart, the data folder, and the live server log.
 - **Pair a device** shows a copyable browser link, QR code and manual code. The tray app proves it's allowed with a secret it gives the server each time it starts it.
 - **Closing the window** leaves the server running in the tray. **Exit** stops the server cleanly; if it doesn't stop within 8 seconds, it's killed along with any ffmpeg it started.
 - **Start with Windows** adds an entry to Task Manager → Startup apps that starts the app in the tray at sign-in. You can switch it on or off in either place. From a script: `Rubicon.exe --enable-startup` or `--disable-startup`.
