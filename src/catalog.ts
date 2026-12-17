@@ -469,6 +469,19 @@ export class Catalog implements CatalogStore {
   }
 
   // ---- Libraries --------------------------------------------------------------------------
+  listMounts(): { id: number; path: string }[] {
+    return this.db.prepare('SELECT id, path FROM storage_mounts ORDER BY id').all() as { id: number; path: string }[];
+  }
+
+  addMount(folder: string, key: string): { id: number; path: string } {
+    this.db.prepare('INSERT INTO storage_mounts(path, path_key) VALUES (?, ?) ON CONFLICT(path_key) DO NOTHING').run(folder, key);
+    return this.db.prepare('SELECT id, path FROM storage_mounts WHERE path_key = ?').get(key) as { id: number; path: string };
+  }
+
+  removeMount(id: number) {
+    this.db.prepare('DELETE FROM storage_mounts WHERE id = ?').run(id);
+  }
+
   listLibraries(): LibraryListItem[] {
     const rows = this.db.prepare('SELECT * FROM libraries ORDER BY name COLLATE NOCASE').all() as unknown as LibraryRow[];
     const tally = (sql: string) => new Map((this.db.prepare(sql).all() as { id: number; n: number }[]).map((r) => [r.id, r.n]));

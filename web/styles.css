@@ -501,15 +501,29 @@ dialog::backdrop { background: rgba(8,10,16,.72); backdrop-filter: blur(3px); ov
 }
 dialog.confirm { width: min(440px, calc(100vw - 32px)); }
 .picker { display: grid; gap: 12px; }
+.storage-page { max-width: 860px; }
+.storage-form, .storage-nav { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.storage-form input { flex: 1 1 210px; min-width: 0; }
+.storage-form select { flex: 0 1 auto; width: auto; }
+.storage-status, .picker-empty { margin: 0; }
+.storage-status:empty, .picker-list:empty { display: none; }
+.picker-empty { padding: 10px 12px; }
 .picker-path { font-size: 13px; color: var(--dim); overflow-wrap: anywhere; }
-.picker-list { max-height: 50vh; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; }
-.picker-list button {
+.picker-list { max-height: 50dvh; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: 8px; }
+.storage-dialog .picker-list { max-height: 32dvh; }
+.picker-list button, .storage-file {
   display: flex; gap: 10px; align-items: center; width: 100%; text-align: left; padding: 9px 12px;
+}
+.picker-list button {
   border: 0; background: transparent; cursor: pointer;
 }
+.storage-entry-name { min-width: 0; overflow-wrap: anywhere; }
+.storage-entry-name > span { display: block; }
 @media (max-width: 760px), (pointer: coarse) {
   .picker-list button { min-height: 44px; touch-action: manipulation; }
+  .storage-form input, .storage-form select { min-height: 44px; font-size: 16px; }
 }
+.list-item > svg { width: 20px; height: 20px; color: var(--dim); }
 .picker-list button:hover, .picker-list button:focus-visible { background: var(--seat); }
 .picker-list svg { width: 18px; height: 18px; color: var(--dim); flex: none; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }

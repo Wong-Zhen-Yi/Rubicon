@@ -1,11 +1,13 @@
 import { api, confirmDialog, fill, h, icon, store, toast, uid } from './lib.js';
 import { emptyState, go, refreshLibraries, state } from './app.js';
 import { homeShortcutHelp, openPairDialog } from './pair.js';
+import { chooseStorage } from './storage.js';
 
 // Devices comes first, and is where Settings opens, so paired devices are easy to check.
 const TABS = [
   ['devices', 'Devices'],
   ['libraries', 'Libraries'],
+  ['drives', 'Drives'],
   ['server', 'Server'],
 ];
 
@@ -15,7 +17,7 @@ export async function settingsView({ params }) {
     go(`/settings/${TABS[0][0]}`);
     return {};
   }
-  const view = { libraries: librariesTab, devices: devicesTab, server: serverTab }[tab];
+  const view = { libraries: librariesTab, drives: drivesTab, devices: devicesTab, server: serverTab }[tab];
   const out = await view();
   const el = h('div',
     h('div.page-head', h('h1', 'Settings')),
@@ -215,10 +217,13 @@ function editLibrary(lib, onSaved) {
   );
   const paths = h('div.path-list');
   const addPath = (value = '') => {
-    const input = h('input', { type: 'text', value, placeholder: navigator.platform.startsWith('Win') ? 'D:\\Media\\Movies' : '/srv/media/movies', 'aria-label': 'Folder path' });
+    const input = h('input', { type: 'text', value, placeholder: 'Server folder path', 'aria-label': 'Folder path', autocapitalize: 'off', spellcheck: 'false' });
     const row = h('div.form-row',
       input,
-      h('button.btn', { type: 'button', onclick: async () => { const p = await pickFolder(input.value); if (p) input.value = p; } }, icon('folder'), 'Browse'),
+      h('button.btn', { type: 'button', async onclick() {
+        const folder = await chooseStorage({ title: 'Choose a folder', button: 'Use this folder', libraries: state.libraries, startPath: input.value });
+        if (folder) input.value = folder;
+      } }, icon('folder'), 'Browse'),
       h('button.btn.ghost', { type: 'button', 'aria-label': 'Remove folder', onclick: () => { row.remove(); if (!paths.children.length) addPath(); } }, 'Remove'),
     );
     paths.append(row);
@@ -295,55 +300,43 @@ function editLibrary(lib, onSaved) {
   name.focus();
 }
 
-/** Browse the server's folders. Resolves with the chosen path or null. */
-function pickFolder(startPath) {
-  return new Promise((resolve) => {
-    const titleId = uid('picker');
-    const dialog = h('dialog', { 'aria-labelledby': titleId, closedby: 'any' });
-    const where = h('div.picker-path');
-    const list = h('div.picker-list');
-    const error = h('p.error-text', { role: 'alert' });
-    let current = '';
-    let chosen = null;
-    const useBtn = h('button.btn.primary', { type: 'button', onclick: () => { chosen = current; dialog.close(); } }, 'Use this folder');
-
-    const open = async (p) => {
-      error.textContent = '';
-      try {
-        const data = await api(`/api/fs?path=${encodeURIComponent(p)}`);
-        current = data.path;
-        where.textContent = data.path || 'This computer';
-        useBtn.disabled = !data.path;
-        fill(list, 
-          data.parent !== null && data.parent !== undefined
-            ? h('button', { type: 'button', onclick: () => open(data.parent) }, icon('up'), 'Up one level')
-            : null,
-          ...data.dirs.map((d) => h('button', { type: 'button', onclick: () => open(d.path) }, icon('folder'), d.name)),
-          data.dirs.length ? null : h('div.muted.small', { style: { padding: '10px 12px' } }, 'No folders inside.'),
-        );
-        list.querySelector('button')?.focus();
-      } catch (err) {
-        error.textContent = err.message;
-        if (p) open('');
-      }
-    };
-    dialog.append(
-      h('div.picker',
-        h('h1', { id: titleId }, 'Choose a folder'),
-        where,
-        list,
-        error,
-        h('div.dialog-actions', h('button.btn.ghost', { type: 'button', onclick: () => dialog.close() }, 'Cancel'), useBtn),
-      ),
-    );
-    dialog.addEventListener('close', () => {
-      dialog.remove();
-      resolve(chosen);
+async function drivesTab() {
+  const rows = h('div');
+  const draw = async () => {
+    const mounts = await api('/api/fs/mounts');
+    fill(rows, mounts.length ? h('div.list', mounts.map((mount) => h('div.list-item',
+      icon('drive'), h('div.grow.paths', mount.path),
+      h('button.btn.small', { type: 'button', 'aria-label': `Unmount ${mount.path}`, async onclick() {
+        const ok = await confirmDialog({
+          title: 'Unmount drive?',
+          text: 'This removes the saved location from Rubicon. Libraries that use this path will keep using it.',
+          confirm: 'Unmount',
+        });
+        if (!ok) return;
+        try {
+          await api(`/api/fs/mounts/${mount.id}`, { method: 'DELETE' });
+          await draw();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      } }, 'Unmount'),
+    ))) : h('p.muted', 'No drives mounted in Rubicon.'));
+  };
+  const add = h('button.btn.primary', { type: 'button', async onclick() {
+    const mounted = await chooseStorage({
+      title: 'Mount a drive', button: 'Mount drive', libraries: state.libraries,
+      onChoose: (path) => api('/api/fs/mounts', { method: 'POST', body: { path } }),
     });
-    document.body.append(dialog);
-    dialog.showModal();
-    open(startPath || '');
-  });
+    if (!mounted) return;
+    try { await draw(); }
+    catch (err) { toast(err.message, 'error'); }
+  } }, icon('plus'), 'Mount drive');
+  await draw();
+  return { el: h('div.panel',
+    h('div.form-row', h('p.muted', 'Mount a drive or folder accessible to the server to use it in file search and library setup.'),
+      h('div.toolbar', { style: { flex: '0 0 auto' } }, add)),
+    rows,
+  ) };
 }
 
 // ---------- Devices ----------

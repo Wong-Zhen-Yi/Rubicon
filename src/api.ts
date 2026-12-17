@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import type { Auth } from './auth.ts';
@@ -14,6 +13,7 @@ import { isLoopbackHost, isPairingAddress, networkAddresses } from './network.ts
 import { formatCode, type Pairing, type PairingCode } from './pairing.ts';
 import { qrRows, qrSvg } from './qr.ts';
 import type { Scanner } from './scanner.ts';
+import { checkFolder, listFolder, searchFolder, storageKey, storagePath, systemLocations } from './storage.ts';
 import { isLocalOllama, type TitleTranslator } from './translate.ts';
 import { autoUpdatesEnabled, installedCommit } from './update.ts';
 
@@ -314,7 +314,7 @@ export function registerRoutes(r: Router, d: Deps) {
 
   // ---- Administration ---------------------------------------------------------------------
   r.post('/api/libraries', async (ctx) => {
-    const { name, type, paths } = validateLibrary(await ctx.body());
+    const { name, type, paths } = await validateLibrary(await ctx.body());
     const lib = catalog.createLibrary(name, type, paths);
     scanner.enqueue([lib.id]);
     return lib;
@@ -324,8 +324,9 @@ export function registerRoutes(r: Router, d: Deps) {
     const id = intParam(ctx, 'id');
     const lib = catalog.getLibrary(id);
     if (!lib) throw new HttpError(404, 'Library not found.');
-    const { name, paths } = validateLibrary({ ...(await ctx.body()), type: lib.type });
-    const out = catalog.updateLibrary(id, name, paths)!;
+    const { name, paths } = await validateLibrary({ ...(await ctx.body()), type: lib.type }, lib.paths);
+    const out = catalog.updateLibrary(id, name, paths);
+    if (!out) throw new HttpError(404, 'Library not found.');
     scanner.enqueue([id]);
     return out;
   });
@@ -424,55 +425,56 @@ export function registerRoutes(r: Router, d: Deps) {
     return { config: cfg };
   });
 
-  /** Folder picker for adding libraries. Lists drives on Windows when no path is given. */
-  r.get('/api/fs', (ctx) => {
-    const p = ctx.query.get('path') ?? '';
-    if (!p) {
-      if (process.platform === 'win32') {
-        const drives = [];
-        for (let c = 65; c <= 90; c++) {
-          const root = String.fromCharCode(c) + ':\\';
-          if (fs.existsSync(root)) drives.push({ name: root, path: root });
-        }
-        return { path: '', parent: null, dirs: drives };
-      }
-      return listDir('/');
-    }
-    return listDir(p);
+  let loadingLocations: ReturnType<typeof systemLocations> | undefined;
+  const roots = () => loadingLocations ??= systemLocations().finally(() => { loadingLocations = undefined; });
+
+  route('GET /api/fs', async (ctx) => {
+    const folder = ctx.query.get('path') || (process.platform === 'win32' ? '' : '/');
+    return folder ? listFolder(folder, ctx.query.get('files') === '1') : { path: '', parent: null, dirs: await roots() };
   });
 
-  function listDir(p: string) {
-    const abs = path.resolve(p);
-    let entries: fs.Dirent[];
+  route('GET /api/fs/locations', async () => ({ platform: process.platform, roots: await roots(), mounts: catalog.listMounts() }));
+  route('GET /api/fs/mounts', () => catalog.listMounts());
+  route('POST /api/fs/mounts', async (_ctx, body) => {
+    const folder = storagePath((await body()).path);
+    await checkFolder(folder);
+    return catalog.addMount(folder, storageKey(folder));
+  });
+  route('DELETE /api/fs/mounts/:id', (ctx) => {
+    catalog.removeMount(intParam(ctx, 'id'));
+    return { ok: true };
+  });
+
+  let searches = 0;
+  route('GET /api/fs/search', async (ctx) => {
+    if (searches >= 2) throw new HttpError(429, 'Other folder searches are running. Try again in a moment.');
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    ctx.res.once('close', cancel);
+    searches++;
     try {
-      entries = fs.readdirSync(abs, { withFileTypes: true });
-    } catch (err) {
-      throw new HttpError(400, `Cannot open ${abs}: ${(err as NodeJS.ErrnoException).code ?? (err as Error).message}`);
+      return await searchFolder(ctx.query.get('path') ?? '', ctx.query.get('q') ?? '', ctx.query.get('kind') ?? 'all', controller.signal);
+    } finally {
+      searches--;
+      ctx.res.off('close', cancel);
     }
-    const dirs = entries
-      .filter((e) => (e.isDirectory() || e.isSymbolicLink()) && !e.name.startsWith('.') && !e.name.startsWith('$'))
-      .map((e) => ({ name: e.name, path: path.join(abs, e.name) }))
-      .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
-    const parent = path.dirname(abs);
-    return { path: abs, parent: parent === abs ? (process.platform === 'win32' ? '' : null) : parent, dirs };
-  }
+  });
 }
 
-function validateLibrary(body: any): { name: string; type: 'movies' | 'shows'; paths: string[] } {
+async function validateLibrary(body: any, existing: string[] = []): Promise<{ name: string; type: 'movies' | 'shows'; paths: string[] }> {
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   if (!name) throw new HttpError(400, 'Give the library a name.');
   if (body.type !== 'movies' && body.type !== 'shows') throw new HttpError(400, 'Library type must be movies or shows.');
   if (!Array.isArray(body.paths) || body.paths.length === 0) throw new HttpError(400, 'Add at least one folder.');
-  const paths: string[] = [];
+  const paths = new Map<string, string>();
   for (const p of body.paths) {
-    if (typeof p !== 'string' || !path.isAbsolute(p.trim())) throw new HttpError(400, `Use a full folder path, for example ${process.platform === 'win32' ? 'D:\\Movies' : '/srv/media/movies'}.`);
-    const abs = path.resolve(p.trim());
-    try {
-      if (!fs.statSync(abs).isDirectory()) throw new Error();
-    } catch {
-      throw new HttpError(400, `The server cannot open the folder ${abs}.`);
-    }
-    if (!paths.includes(abs)) paths.push(abs);
+    // Keep the original spelling of saved paths, including drives that are temporarily offline.
+    const abs = existing.includes(p) ? p : storagePath(p);
+    const key = storageKey(abs);
+    if (paths.has(key)) continue;
+    const saved = existing.find((folder) => storageKey(folder) === key);
+    if (!saved) await checkFolder(abs);
+    paths.set(key, saved ?? abs);
   }
-  return { name, type: body.type, paths };
+  return { name, type: body.type, paths: [...paths.values()] };
 }

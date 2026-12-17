@@ -3,6 +3,7 @@ import { applyChange, keepFocus, liveCard, onStateChange, redrawCards, watchLive
 import { homeShortcutHelp, loadPairingQr, openPairDialog } from './pair.js';
 import { playerView } from './player.js';
 import { settingsView } from './settings.js';
+import { storageBrowser } from './storage.js';
 
 const app = document.getElementById('app');
 export const state = { me: null, libraries: [] };
@@ -1644,6 +1645,16 @@ function channels(n) {
 
 // ---------- Search ----------
 async function searchView({ query }) {
+  const files = query.get('mode') === 'files';
+  const heading = h('div.page-head', h('h1', 'Search'));
+  const tabs = h('nav.tabs', { 'aria-label': 'Search type' },
+    h('a', { href: '#/search', 'aria-current': files ? undefined : 'page' }, 'Titles'),
+    h('a', { href: '#/search?mode=files', 'aria-current': files ? 'page' : undefined }, 'Files & folders'),
+  );
+  if (files) {
+    const browser = storageBrowser({ libraries: state.libraries });
+    return { el: h('div.storage-page', heading, tabs, browser.el), cleanup: browser.cleanup };
+  }
   const q = query.get('q') ?? '';
   // Autofocus opens the keyboard on phones and covers the first results; let the viewer tap when ready.
   const input = h('input', {
@@ -1691,7 +1702,7 @@ async function searchView({ query }) {
     timer = setTimeout(run, 200);
   });
   const el = h('div',
-    h('div.page-head', h('h1', 'Search')),
+    heading, tabs,
     h('label.search-field', icon('search'), input),
     results,
   );

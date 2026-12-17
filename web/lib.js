@@ -7,10 +7,11 @@ export class ApiError extends Error {
   }
 }
 
-export async function api(path, { method = 'GET', body, keepalive } = {}) {
+export async function api(path, { method = 'GET', body, keepalive, signal } = {}) {
   const res = await fetch(path, {
     method,
     keepalive,
+    signal,
     credentials: 'same-origin',
     headers: { 'X-Requested-With': 'rubicon', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -76,6 +77,8 @@ const ICONS = {
   back: 'M15 18l-6-6 6-6',
   check: 'M5 12l5 5L20 7',
   folder: 'M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  file: 'M6 3h8l4 4v14H6zM14 3v5h4',
+  drive: 'M5 4h14l3 10v6H2v-6zM2 14h20M6 17h2',
   up: 'M12 19V5M5 12l7-7 7 7',
   prev: 'M11 7 4 12l7 5zM20 7l-7 5 7 5z',
   next: 'M13 7l7 5-7 5zM4 7l7 5-7 5z',

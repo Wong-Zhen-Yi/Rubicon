@@ -1,4 +1,4 @@
-import { array, boolean, nullable, number, object, oneOf, string, type Infer } from './schema.ts';
+import { array, body, boolean, nullable, number, object, oneOf, optional, string, type Infer } from './schema.ts';
 
 const hwAccel = oneOf('none', 'nvenc', 'qsv', 'vaapi', 'amf', 'videotoolbox');
 
@@ -43,6 +43,18 @@ export const settingsResponse = object({
 });
 
 export const settingsUpdated = object({ config });
+
+const location = object({ name: string, path: string });
+export const mount = object({ id: number, path: string });
+export const mountRequest = body({ path: string });
+export const mounts = array(mount);
+export const locations = object({ platform: string, roots: array(location), mounts });
+export const folder = object({ path: string, parent: nullable(string), dirs: array(location), files: optional(array(location)) });
+export const fileMatches = object({
+  matches: array(object({ name: string, path: string, parent: string, relative: string, kind: oneOf('file', 'folder') })),
+  limited: boolean,
+  skipped: boolean,
+});
 
 export type SettingsResponse = Infer<typeof settingsResponse>;
 export type UpscaleStatusResponse = Infer<typeof upscaleStatus>;

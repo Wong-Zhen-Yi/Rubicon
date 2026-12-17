@@ -121,7 +121,7 @@ export class Scanner {
       const info = { state: 'online' as RootScanState, reason: null as string | null, added: 0, updated: 0, removed: 0, retained: 0, errors: 0 };
       rootMeta.set(root, info);
       try {
-        if (!fs.statSync(root).isDirectory()) throw new Error('not a folder');
+        if (!(await fs.promises.stat(root)).isDirectory()) throw new Error('not a folder');
       } catch (err) {
         // An unplugged drive or offline share must not wipe the library, so skip removal for it.
         const msg = (err as Error).message;

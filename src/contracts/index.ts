@@ -59,6 +59,12 @@ export const api = {
   'GET /api/upscale': { response: settings.upscaleStatus },
   'GET /api/settings': { response: settings.settingsResponse },
   'PUT /api/settings': { response: settings.settingsUpdated },
+  'GET /api/fs': { response: settings.folder },
+  'GET /api/fs/locations': { response: settings.locations },
+  'GET /api/fs/search': { response: settings.fileMatches },
+  'GET /api/fs/mounts': { response: settings.mounts },
+  'POST /api/fs/mounts': { request: settings.mountRequest, response: settings.mount },
+  'DELETE /api/fs/mounts/:id': { response: pairing.ok },
 } satisfies Record<string, Contract>;
 
 export type RouteKey = keyof typeof api;

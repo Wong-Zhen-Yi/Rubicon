@@ -47,7 +47,15 @@ If systemd already manages your server, use `./start.sh open http://127.0.0.1:84
 
 To watch from another device, open Rubicon in its browser and pair it using the steps below.
 
-On the computer running the server there's nothing to set up: open the page and add a library from **Settings → Libraries**. The folder picker browses the server's disks (drive letters on Windows). Other devices need pairing first (below).
+On the computer running the server there's nothing to set up: open the page and add a library from **Settings → Libraries**. Other devices need pairing first (below).
+
+### Search files and mount drives
+
+Open **Search → Files & folders** on desktop or a paired phone. Choose a server location or enter a full folder path, then search that folder and its subfolders by name. File results open their containing folder. The same search is available under **Browse** when adding or editing a library.
+
+Use **Settings → Drives → Mount drive** to save a drive, share, or folder as a location in Rubicon. It appears in **Locations** for file search and library setup. To index videos on the drive for playback, add a folder from it under **Settings → Libraries**. **Unmount** removes the saved location. Existing libraries keep their configured paths.
+
+On Windows, choose a drive letter, enter a path such as `D:\Media`, or use a UNC share such as `\\NAS\Media`. Shares use the Windows account running Rubicon. When running Rubicon as a service, use a UNC path with an account that has access to the share. Mapped drive letters are tied to the Windows sign-in session. On Linux and macOS, mount the device or share on the server first, then enter its mounted path. See [Microsoft’s guidance on Windows services and mapped drives](https://learn.microsoft.com/en-us/windows/win32/services/services-and-redirected-drives).
 
 ## Automatic updates
 

@@ -11,6 +11,7 @@ import { registerRoutes, type Deps } from '../src/api.ts';
 import { api, checkResponse, ContractError, errorResponse, readRequest } from '../src/contracts/index.ts';
 import { Router, type Ctx } from '../src/http.ts';
 import { startServer } from '../src/main.ts';
+import { storageKey, storagePath } from '../src/storage.ts';
 
 const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
 
@@ -180,7 +181,55 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     }
   });
 
+  await t.test('a paired phone can mount and search server folders', async () => {
+    const { json: p } = await call('POST /api/control/pair', {}, { body: {} });
+    const { cookie } = await call('POST /api/pair/redeem', {}, { body: { code: p.code } });
+    const folder = path.join(tmp, 'Movies');
+    const param = encodeURIComponent(folder);
+    const search = `GET /api/fs/search?path=${param}&q=tEsT+mOvIe`;
+    const mountShape = { id: 'number', path: 'string' };
+    app.store.update({ trustLocal: false });
+    try {
+      await call(search, {}, { status: 401 });
+      await call('POST /api/fs/mounts', {}, { body: { path: folder }, status: 401 });
+      await call('POST /api/fs/mounts', {}, { cookie, body: { path: path.join(folder, 'missing') }, status: 400 });
+      const { json: mounted } = await expect(mountShape, 'POST /api/fs/mounts', {}, { cookie, body: { path: folder } });
+      const { json: duplicate } = await call('POST /api/fs/mounts', {}, { cookie, body: { path: folder + path.sep } });
+      assert.deepEqual(duplicate, mounted);
+      const { json: mounts } = await expect([mountShape], 'GET /api/fs/mounts', {}, { cookie });
+      assert.deepEqual(mounts, [mounted]);
+      const { json: locations } = await call('GET /api/fs/locations', {}, { cookie });
+      assert.deepEqual(locations.mounts, mounts);
+      await expect({ path: 'string', parent: 'string', dirs: [{ name: 'string', path: 'string' }], files: [] },
+        `GET /api/fs?path=${param}&files=1`, {}, { cookie });
+      const { json: found } = await expect({ matches: [{ name: 'string', path: 'string', parent: 'string', relative: 'string', kind: 'string' }], limited: 'boolean', skipped: 'boolean' },
+        search, {}, { cookie });
+      assert.deepEqual(found.matches.map((item: { kind: string; relative: string }) => [item.kind, item.relative]), [
+        ['folder', 'Test Movie (2001)'], ['file', path.join('Test Movie (2001)', 'Test Movie (2001).mp4')],
+      ]);
+      const { json: filtered } = await call(`${search}&kind=file`, {}, { cookie });
+      assert.deepEqual(filtered.matches, [found.matches[1]]);
+      await expect(OK, 'DELETE /api/fs/mounts/:id', { id: mounted.id }, { cookie });
+      await expect([], 'GET /api/fs/mounts', {}, { cookie });
+      assert.equal((await call('GET /api/libraries/1', {}, { cookie })).json.items.length, 1);
+    } finally {
+      app.store.update({ trustLocal: true });
+    }
+  });
+
   assert.deepEqual(Object.keys(api).filter((key) => !seen.has(key)), [], 'every route in the contract is tried above');
+});
+
+test('Windows storage paths accept drive roots and UNC shares', () => {
+  const win = (value: string) => storagePath(value, 'win32');
+  assert.equal(win('D:'), 'D:\\');
+  assert.equal(win('d:/Media/../Films/'), 'd:\\Films');
+  assert.equal(win(String.raw`\\NAS\Media`), '\\\\NAS\\Media\\');
+  assert.equal(win('//NAS/Media/TV'), String.raw`\\NAS\Media\TV`);
+  assert.equal(storageKey(win('D:/Media'), 'win32'), storageKey(win('d:/media/'), 'win32'));
+  for (const input of ['D:relative', '\\Media', '\\\\NAS', '\\\\.\\C:\\', '\\\\?\\C:\\', '\\\\NAS\\IPC$']) {
+    assert.throws(() => win(input), /Enter a drive path/);
+  }
 });
 
 test('a route whose answer drifts from its contract fails instead of sending it', async () => {
