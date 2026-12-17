@@ -181,6 +181,39 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     }
   });
 
+  await t.test('software update routes report availability and validate changes', async () => {
+    const statusShape = { available: 'boolean', automatic: 'boolean', commit: 'null', target: 'null', phase: 'string', checkedAt: 'null' };
+    const { json } = await expect(statusShape, 'GET /api/updates');
+    assert.equal(json.available, false);
+    await call('PUT /api/updates', {}, { body: { automatic: false }, status: 409 });
+    await call('POST /api/updates/check', {}, { status: 409 });
+
+    let checked = false;
+    const router = new Router();
+    registerRoutes(router, { store: app.store, catalog: {}, auth: {}, updater: () => ({
+      runningCommit: 'test-commit',
+      status: () => ({ phase: checked ? 'checking' : 'ready', checkedAt: null, target: null }),
+      preferenceChanged: () => {},
+      checkNow: () => { checked = true; },
+    }) } as unknown as Deps);
+    const ctx = { body: async () => ({ automatic: false }) } as Ctx;
+    try {
+      const put = router.match('PUT', '/api/updates');
+      assert.ok(put && put !== 'method');
+      assert.deepEqual(await put.handler(ctx), {
+        available: true, automatic: false, commit: 'test-commit', target: null, phase: 'ready', checkedAt: null,
+      });
+      seen.add('PUT /api/updates');
+      const post = router.match('POST', '/api/updates/check');
+      assert.ok(post && post !== 'method');
+      const result = await post.handler(ctx) as { phase: string };
+      assert.equal(result.phase, 'checking');
+      seen.add('POST /api/updates/check');
+    } finally {
+      app.store.update({ autoUpdate: true });
+    }
+  });
+
   await t.test('a paired phone can mount and search server folders', async () => {
     const { json: p } = await call('POST /api/control/pair', {}, { body: {} });
     const { cookie } = await call('POST /api/pair/redeem', {}, { body: { code: p.code } });

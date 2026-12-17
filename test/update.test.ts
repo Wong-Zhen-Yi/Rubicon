@@ -101,8 +101,13 @@ test('a running server fetches a published commit and waits for playback before 
   }
   assert.ok(address, 'the server did not report its address');
   const staticUrl = `${address}/update-test.txt`;
+  const updatesUrl = `${address}/api/updates`;
   assert.equal(await (await fetch(staticUrl)).text(), 'installed');
   const headers = { 'X-Requested-With': 'test', 'Content-Type': 'application/json' };
+  const status = () => fetch(updatesUrl).then((res) => res.json());
+  for (let attempt = 0; attempt < 100 && (await status()).phase !== 'current'; attempt++) await delay(50);
+  assert.equal((await status()).commit, installed);
+  assert.equal((await status()).phase, 'current');
   const play = await fetch(`${address}/api/items/${item.id}/play`, {
     method: 'POST', headers, body: JSON.stringify({ containers: ['mp4'] }),
   });
@@ -117,6 +122,8 @@ test('a running server fetches a published commit and waits for playback before 
     if (!fetched) await delay(100);
   }
   assert.ok(fetched, 'the running server did not check for a published commit');
+  for (let attempt = 0; attempt < 100 && (await status()).phase !== 'waiting'; attempt++) await delay(50);
+  assert.equal((await status()).target, latest);
   await delay(3_250); // Give the updater time to restart if it misses the open playback session.
   assert.equal(git(local, 'rev-parse', 'HEAD'), installed);
   assert.equal(await (await fetch(`${address}${session.url}`)).text(), 'synthetic media');
@@ -138,6 +145,25 @@ test('a running server fetches a published commit and waits for playback before 
   }
   assert.equal(version, 'updated');
   assert.equal(server.exitCode, null);
+
+  const changed = await fetch(updatesUrl, { method: 'PUT', headers, body: JSON.stringify({ automatic: false }) });
+  assert.equal(changed.status, 200);
+  assert.equal((await changed.json()).automatic, false);
+  const manual = commitFile(upstream, 'web/update-test.txt', 'manual update');
+  await delay(2_250); // More than two background check intervals.
+  assert.equal(git(local, 'rev-parse', 'origin/Main'), latest);
+  const requested = await fetch(`${updatesUrl}/check`, { method: 'POST', headers });
+  assert.equal(requested.status, 200);
+  assert.equal((await requested.json()).phase, 'checking');
+  let afterManual;
+  for (let attempt = 0; attempt < 120; attempt++) {
+    afterManual = await status().catch(() => null);
+    if (afterManual?.commit === manual) break;
+    await delay(100); // Status polling must not keep the server busy.
+  }
+  assert.equal(afterManual?.commit, manual);
+  assert.equal(afterManual.automatic, false);
+  assert.equal(await (await fetch(staticUrl)).text(), 'manual update');
 });
 
 test('the server honors the update opt-outs', (t) => {
@@ -291,9 +317,9 @@ test('accepts common official origin URL forms', async (t) => {
   }
 });
 
-test('updates when one of several origin URLs is official', async (t) => {
+test('fetches the official origin even when another URL comes first', async (t) => {
   const { local, latest, upstream } = checkout(t);
-  git(local, 'remote', 'set-url', 'origin', upstream);
+  git(local, 'remote', 'set-url', 'origin', path.join(upstream, 'missing-unofficial-remote'));
   git(local, 'remote', 'set-url', '--add', 'origin', origin);
   assert.equal(await updateCheckout(local), 'updated');
   assert.equal(git(local, 'rev-parse', 'HEAD'), latest);

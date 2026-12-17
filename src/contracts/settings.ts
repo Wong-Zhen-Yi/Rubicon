@@ -12,6 +12,7 @@ export const config = object({
   maxTranscodes: number,
   maxHlsCacheBytes: number,
   scanIntervalMinutes: number,
+  autoUpdate: boolean,
   trustLocal: boolean,
   translateTitles: boolean,
   ollamaUrl: string,
@@ -43,6 +44,16 @@ export const settingsResponse = object({
 });
 
 export const settingsUpdated = object({ config });
+
+export const updatePreference = body({ automatic: boolean });
+export const updateStatus = object({
+  available: boolean,
+  automatic: boolean,
+  commit: nullable(string),
+  target: nullable(string),
+  phase: oneOf('ready', 'checking', 'current', 'waiting', 'installing', 'restarting', 'blocked', 'failed'),
+  checkedAt: nullable(number),
+});
 
 const location = object({ name: string, path: string });
 export const mount = object({ id: number, path: string });

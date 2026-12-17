@@ -437,8 +437,114 @@ function ago(sec) {
 }
 
 // ---------- Server ----------
+function softwareUpdates(initial, installedCommit) {
+  const working = new Set(['checking', 'waiting', 'installing', 'restarting']);
+  let status = initial;
+  let timer;
+  let request;
+  let closed = false;
+  const version = h('p.muted.small');
+  const details = h('p.muted.small', { role: 'status' });
+  const checked = h('p.muted.small');
+  const error = h('p.error-text', { role: 'alert', hidden: true });
+  const refresh = h('button.btn', { type: 'button', hidden: true, onclick: () => location.reload() }, 'Reload Rubicon');
+  const automatic = h('input', { type: 'checkbox', onchange: () => change('PUT', '/api/updates', { automatic: automatic.checked }) });
+  const check = h('button.btn', { type: 'button', onclick: () => change('POST', '/api/updates/check') }, 'Check and install updates');
+
+  function draw() {
+    const updated = !!status.commit && status.commit !== initial.commit;
+    const commit = status.commit ?? installedCommit;
+    const target = status.target?.slice(0, 7);
+    const messages = {
+      ready: status.automatic ? 'Rubicon will check for updates automatically.' : 'Automatic updates are off.',
+      checking: 'Checking for updates…',
+      current: 'Rubicon is up to date.',
+      waiting: target ? `Update ${target} is waiting for the server to be idle.` : 'Waiting for the server to be idle.',
+      installing: 'Installing the update…',
+      restarting: 'Restarting Rubicon…',
+      blocked: 'Updates need a clean Git checkout tracking the official Main branch.',
+      failed: 'The update could not be checked or installed. Try again.',
+    };
+    version.hidden = !commit;
+    version.textContent = commit ? `Running version ${commit.slice(0, 7)}` : '';
+    details.textContent = updated ? `Rubicon updated to ${status.commit.slice(0, 7)}. Reload to use the latest interface.`
+      : status.available ? messages[status.phase] : 'Updates are unavailable for this server launch.';
+    checked.hidden = !status.checkedAt || updated;
+    checked.textContent = status.checkedAt ? `Last checked ${new Date(status.checkedAt).toLocaleString()}` : '';
+    automatic.checked = status.automatic;
+    automatic.disabled = !status.available;
+    check.disabled = !status.available || working.has(status.phase);
+    refresh.hidden = !updated;
+  }
+
+  function schedule() {
+    if (!closed && status.available && (status.automatic || working.has(status.phase))) {
+      timer = setTimeout(poll, 2000);
+    }
+  }
+
+  async function poll() {
+    request = new AbortController();
+    const signal = request.signal;
+    try {
+      const data = await api('/api/updates', { signal });
+      if (!signal.aborted) {
+        status = data;
+        draw();
+      }
+    } catch {
+      if (!signal.aborted && working.has(status.phase)) details.textContent = 'Waiting for Rubicon to reconnect…';
+    } finally {
+      if (!signal.aborted) schedule();
+    }
+  }
+
+  async function change(method, url, body) {
+    clearTimeout(timer);
+    request?.abort();
+    request = new AbortController();
+    const signal = request.signal;
+    automatic.disabled = check.disabled = true;
+    error.hidden = true;
+    try {
+      const data = await api(url, { method, body, signal });
+      if (!signal.aborted) status = data;
+    } catch (err) {
+      if (!signal.aborted) {
+        error.textContent = err.message;
+        error.hidden = false;
+      }
+    } finally {
+      if (!signal.aborted) {
+        draw();
+        schedule();
+      }
+    }
+  }
+
+  draw();
+  schedule();
+  return {
+    el: h('section.form',
+      h('h2', 'Software updates'),
+      version,
+      details, checked, error,
+      status.available ? [
+        h('label.check', automatic, 'Install updates automatically'),
+        h('div.toolbar', check, refresh),
+      ] : null,
+    ),
+    cleanup() {
+      closed = true;
+      clearTimeout(timer);
+      request?.abort();
+    },
+  };
+}
+
 async function serverTab() {
-  const s = await api('/api/settings');
+  const [s, update] = await Promise.all([api('/api/settings'), api('/api/updates')]);
+  const updates = softwareUpdates(update, s.commit);
   const c = s.config;
   const programs = s.canChangePrograms;
   const ffmpegPath = h('input', { type: 'text', value: c.ffmpegPath, placeholder: s.ffmpegResolved.ffmpeg, disabled: !programs });
@@ -471,14 +577,12 @@ async function serverTab() {
           ? h('span.ok', 'Available')
           : h('span.bad', `Not available: ${s.upscale?.reason ?? 'unavailable'}`)),
         h('dt', 'Streams converting now'), h('dd', `${s.activeTranscodes} of ${c.maxTranscodes}`),
-        h('dt', 'Version'), h('dd', s.commit
-          ? `${s.commit.slice(0, 7)}${s.autoUpdate ? ' · checking for updates' : ' · automatic updates off'}`
-          : 'Not installed from Git · automatic updates unavailable'),
         h('dt', 'Platform'), h('dd', `${s.platform}, Node ${s.node}`),
         h('dt', 'Data folder'), h('dd', s.dataDir),
         h('dt', 'Address'), h('dd', `${c.host}:${c.port} (change in ${s.configFile}, then restart)`),
       ),
     ),
+    updates.el,
     h('form.form', {
       async onsubmit(e) {
         e.preventDefault();
@@ -523,7 +627,7 @@ async function serverTab() {
       h('div', h('button.btn.primary', { type: 'submit' }, 'Save settings')),
     ),
   );
-  return { el };
+  return { el, cleanup: updates.cleanup };
 }
 
 const HW_LABELS = {

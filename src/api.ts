@@ -15,7 +15,7 @@ import { qrRows, qrSvg } from './qr.ts';
 import type { Scanner } from './scanner.ts';
 import { checkFolder, listFolder, searchFolder, storageKey, storagePath, systemLocations } from './storage.ts';
 import { isLocalOllama, type TitleTranslator } from './translate.ts';
-import { autoUpdatesEnabled, installedCommit } from './update.ts';
+import { installedCommit, type Updater } from './update.ts';
 
 export interface Deps {
   catalog: Catalog;
@@ -29,6 +29,7 @@ export interface Deps {
   media: MediaService;
   /** Missing only in a server started before titles could be translated, until it restarts. */
   translator?: TitleTranslator;
+  updater?: () => Updater | undefined;
   onConfigChange: (cfg: Config) => void;
 }
 
@@ -399,8 +400,8 @@ export function registerRoutes(r: Router, d: Deps) {
       hwAccelActive: (await d.ff.pickEncoder()).id,
       upscale: { available: upscale.available, reason: upscale.reason },
       canChangePrograms: ctx.local,
-      commit: (await installedCommit()) ?? null,
-      autoUpdate: autoUpdatesEnabled(),
+      commit: d.updater?.()?.runningCommit ?? (await installedCommit()) ?? null,
+      autoUpdate: !!d.updater?.() && store.config.autoUpdate,
     };
   });
 
@@ -423,6 +424,31 @@ export function registerRoutes(r: Router, d: Deps) {
     const cfg = store.update(patch);
     d.onConfigChange(cfg);
     return { config: cfg };
+  });
+
+  const updateStatus = (): ResponseOf<'GET /api/updates'> => {
+    const updater = d.updater?.();
+    return {
+      available: !!updater,
+      automatic: store.config.autoUpdate,
+      commit: updater?.runningCommit ?? null,
+      ...(updater?.status() ?? { target: null, phase: 'ready', checkedAt: null }),
+    };
+  };
+  route('GET /api/updates', updateStatus);
+  route('PUT /api/updates', async (_ctx, body) => {
+    const updater = d.updater?.();
+    if (!updater) throw new HttpError(409, 'Updates are unavailable for this server launch.');
+    const { automatic } = await body();
+    store.update({ autoUpdate: automatic });
+    updater.preferenceChanged();
+    return updateStatus();
+  });
+  route('POST /api/updates/check', () => {
+    const updater = d.updater?.();
+    if (!updater) throw new HttpError(409, 'Updates are unavailable for this server launch.');
+    updater.checkNow();
+    return updateStatus();
   });
 
   let loadingLocations: ReturnType<typeof systemLocations> | undefined;

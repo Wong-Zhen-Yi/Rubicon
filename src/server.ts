@@ -10,6 +10,7 @@ import { openDb } from './db.ts';
 import { HttpError, Router, createStaticHandler, parseCookies, readJson, sendJson, type Ctx } from './http.ts';
 import { isOwnAddress, networkAddresses } from './network.ts';
 import { Pairing } from './pairing.ts';
+import { watchForUpdates, type Updater } from './update.ts';
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
 const PUBLIC_ROUTES = new Set(['POST /api/pair/redeem']);
@@ -28,12 +29,14 @@ export interface StartOptions {
    * playback when a trusted client (a paired phone, this computer or the tray app) first calls the API.
    */
   lazy?: boolean;
+  /** A supervised server can restart in place once an update has been installed. */
+  updates?: { commit: string; restart: () => void };
 }
 
 type Library = Awaited<ReturnType<typeof loadLibrary>>;
 
 /** Everything a client needs beyond pairing: catalog, ffmpeg, scanner, playback and the API routes. */
-async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: Auth; pairing: Pairing; host: string }) {
+async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: Auth; pairing: Pairing; host: string; updater: () => Updater | undefined }) {
   const [{ registerRoutes }, { Catalog }, { FFmpeg }, { MediaService, isHlsMediaFile, isPlayMediaFile }, { Scanner }, { TitleTranslator }] = await Promise.all([
     import('./api.ts'), import('./catalog.ts'), import('./ffmpeg.ts'), import('./media.ts'), import('./scanner.ts'), import('./translate.ts'),
   ]);
@@ -53,7 +56,7 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
   };
   const router = new Router();
   registerRoutes(router, {
-    catalog, auth, pairing, store, ff, scanner, media, host, translator,
+    catalog, auth, pairing, store, ff, scanner, media, host, translator, updater: core.updater,
     onConfigChange: () => {
       ff.refreshPaths();
       void ff.pickEncoder();
@@ -96,10 +99,11 @@ export async function startServer(opts: StartOptions = {}) {
   let loading: Promise<Library> | null = null;
   let closed = false;
   let listening = false;
+  let updater: Updater | undefined;
   let startupNotes: string[] = [];
   /** Loads the library stack once, checks ffmpeg and starts scans. A failed load is retried by the next request. */
   const loadOnce = () => loading ??= (async () => {
-    const lib = await loadLibrary({ db, store, auth, pairing, host });
+    const lib = await loadLibrary({ db, store, auth, pairing, host, updater: () => updater });
     const notes = await ffmpegNotes(lib.ff, store);
     if (closed) {
       await lib.close();
@@ -120,8 +124,11 @@ export async function startServer(opts: StartOptions = {}) {
   let activeRequests = 0;
   let lastActivity = Date.now();
   const server = http.createServer(async (req, res) => {
-    activeRequests++;
-    let counted = true;
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const method = req.method ?? 'GET';
+    // Status polling during an update must leave the server free to restart.
+    let counted = url.pathname !== '/api/updates' || (method !== 'GET' && method !== 'HEAD');
+    if (counted) activeRequests++;
     const finished = () => {
       if (!counted) return;
       counted = false;
@@ -129,8 +136,6 @@ export async function startServer(opts: StartOptions = {}) {
       lastActivity = Date.now();
     };
     const complete = new Promise<void>((resolve) => res.once('close', resolve));
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    const method = req.method ?? 'GET';
     for (const [name, value] of SECURITY_HEADERS) res.setHeader(name, value);
     try {
       if (!url.pathname.startsWith('/api/')) {
@@ -231,6 +236,7 @@ export async function startServer(opts: StartOptions = {}) {
 
   const close = async () => {
     closed = true;
+    updater?.stop();
     server.closeAllConnections();
     const serverClosed = new Promise<void>((r) => server.close(() => r()));
     await loading?.catch(() => {}); // A load still in progress closes itself once it sees `closed`.
@@ -239,6 +245,9 @@ export async function startServer(opts: StartOptions = {}) {
   };
   const isIdle = () => activeRequests === 0 && Date.now() - lastActivity >= 2_000
     && (!library || (!library.scanner.status.running && !library.media.busy));
+  if (opts.updates) {
+    updater = watchForUpdates(opts.updates.commit, () => store.config.autoUpdate, isIdle, opts.updates.restart);
+  }
   return {
     server, port: actualPort, store, db, close, isIdle,
     /** Whether the library stack is loaded (always true unless started with `lazy`). */

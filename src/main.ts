@@ -2,7 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import type { StartOptions } from './server.ts';
-import { autoUpdatesEnabled, installedCommit, watchForUpdates } from './update.ts';
+import { autoUpdatesEnabled, installedCommit } from './update.ts';
 
 export type { StartOptions } from './server.ts';
 
@@ -86,6 +86,7 @@ async function serve({ background, port }: WorkerSettings) {
   // --headless: start at sign-in with only pairing ready; the library loads when a trusted client connects.
   const headless = process.argv.includes('--headless');
   const options: StartOptions = { port, liveWeb: process.argv.includes('--live-web'), lazy: headless };
+  if (commit) options.updates = { commit, restart: () => void shutdown(UPDATE_EXIT) };
   if (background) options.log = (line) => logs.push(line);
   const app = await startServer(options).catch(async (err) => {
     const portInUse = (err as NodeJS.ErrnoException).code === 'EADDRINUSE';
@@ -101,9 +102,7 @@ async function serve({ background, port }: WorkerSettings) {
   });
   let stopping = false;
   let closeRestart: (() => Promise<void>) | undefined;
-  let stopUpdates: (() => void) | undefined;
   const close = async () => {
-    stopUpdates?.();
     console.log('Shutting down…');
     await Promise.all([app.close(), closeRestart?.()]);
   };
@@ -144,7 +143,6 @@ async function serve({ background, port }: WorkerSettings) {
 
   if (commit) {
     (options.log ?? console.log)(`  Commit: ${commit.slice(0, 7)}`);
-    stopUpdates = watchForUpdates(commit, app.isIdle, () => void shutdown(UPDATE_EXIT));
   }
   await reportStartup({ desktopUrl, port: app.port });
 }

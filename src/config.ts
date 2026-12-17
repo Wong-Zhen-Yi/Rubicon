@@ -18,6 +18,8 @@ export interface Config {
   maxHlsCacheBytes: number;
   /** Minutes between automatic library scans. 0 disables them. */
   scanIntervalMinutes: number;
+  /** Fetch and install updates in the background on a supported checkout. */
+  autoUpdate: boolean;
   /**
    * Trust browsers on this computer (localhost or its own IP addresses) without pairing. Turn it off if a
    * reverse proxy on the same computer forwards requests from elsewhere.
@@ -49,6 +51,7 @@ const DEFAULTS: Config = {
   maxTranscodes: 4,
   maxHlsCacheBytes: 4 * 1024 ** 3,
   scanIntervalMinutes: 60,
+  autoUpdate: true,
   trustLocal: true,
   translateTitles: false,
   ollamaUrl: 'http://127.0.0.1:11434',
@@ -145,6 +148,7 @@ function sanitize(c: Config): Config {
   out.maxTranscodes = clampInt(out.maxTranscodes, 1, 64, DEFAULTS.maxTranscodes);
   out.maxHlsCacheBytes = clampInt(out.maxHlsCacheBytes, 1024, 64 * 1024 ** 3, DEFAULTS.maxHlsCacheBytes);
   out.trustLocal = typeof out.trustLocal === 'boolean' ? out.trustLocal : DEFAULTS.trustLocal;
+  out.autoUpdate = typeof out.autoUpdate === 'boolean' ? out.autoUpdate : DEFAULTS.autoUpdate;
   out.translateTitles = typeof out.translateTitles === 'boolean' ? out.translateTitles : DEFAULTS.translateTitles;
   out.upscale = typeof out.upscale === 'boolean' ? out.upscale : DEFAULTS.upscale;
   out.scanIntervalMinutes = clampInt(out.scanIntervalMinutes, 0, 7 * 24 * 60, DEFAULTS.scanIntervalMinutes);

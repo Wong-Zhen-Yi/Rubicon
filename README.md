@@ -61,11 +61,13 @@ On Windows, choose a drive letter, enter a path such as `D:\Media`, or use a UNC
 
 Rubicon starts with the installed version. It checks GitHub in the background after startup and every minute while running. When a new commit reaches the official `Main` branch, Rubicon waits for playback sessions, library scans, and current requests to finish. It then fast-forwards the checkout and restarts the server at the same address. Reload an open browser tab or Electron window to pick up the new web interface.
 
+Open **Settings → Server → Software updates** on desktop or a paired device to see the running version and the last check. **Install updates automatically** saves the server's preference. **Check and install updates** runs a check on demand and installs any eligible update when the server is idle, even if automatic checks are off.
+
 Install with `git clone https://github.com/Wong-Zhen-Yi/Rubicon.git` to get automatic updates. The checkout must be on `Main`, track the official `origin/Main`, and have no changes to tracked files. Existing `master` checkouts are not switched automatically; preserve any local changes or commits before switching to `Main`. Rubicon preserves local commits and edits. It keeps serving the installed version if GitHub is unreachable. If Rubicon runs as a service, its service user needs write access to the checkout.
 
-Pass `--no-update` at launch or set `RUBICON_AUTO_UPDATE=0` in the server's environment to turn automatic updates off. `npm run dev` also skips them. Set `RUBICON_UPDATE_INTERVAL_SECONDS` to a whole number from 1 to 86400 to change how often Rubicon checks GitHub.
+Pass `--no-update` at launch or set `RUBICON_AUTO_UPDATE=0` in the server's environment to disable the updater for that launch. `npm run dev` also skips it. Set `RUBICON_UPDATE_INTERVAL_SECONDS` to a whole number from 1 to 86400 to change how often Rubicon checks GitHub.
 
-An already running server from before this feature needs one restart after upgrading to enable background updates. If an update changes the Windows tray app, rebuild it with `tray\build.cmd`. If it changes the Electron dependency, repeat the two `npm` commands from the Linux quick start to refresh the desktop app on either platform.
+If an update changes the Windows tray app, rebuild it with `tray\build.cmd`. If it changes the Electron dependency, repeat the two `npm` commands from the Linux quick start to refresh the desktop app on either platform.
 
 ## Pairing devices
 
