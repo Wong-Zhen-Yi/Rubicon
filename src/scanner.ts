@@ -9,12 +9,6 @@ import {
 } from './parse.ts';
 
 const SKIP_DIRS = new Set(['@eadir', '$recycle.bin', 'system volume information', 'lost+found', '.trash', '#recycle', 'sample', 'samples']);
-/**
- * A root directory with at least this many indexed items that suddenly appears completely empty
- * (zero directory entries) is treated as a suspected unmounted drive rather than a bulk deletion.
- */
-const EMPTY_MOUNT_MIN_ITEMS = 2;
-
 export interface ScanStatus {
   running: boolean;
   libraryId: number | null;
@@ -45,16 +39,21 @@ export class Scanner {
   private confirmEmpty = new Set<number>();
   private catalog: CatalogStore;
   private ff: FFmpeg;
+  private organizeShows: () => boolean;
+  private checkingRoots = false;
+  private stopped = false;
   /** Called each time the queue empties, so new titles can be translated. */
   onIdle: (() => void) | null = null;
 
-  constructor(catalog: CatalogStore, ff: FFmpeg) {
+  constructor(catalog: CatalogStore, ff: FFmpeg, organizeShows = () => false) {
     this.catalog = catalog;
     this.ff = ff;
+    this.organizeShows = organizeShows;
   }
 
   /** Queue libraries for scanning; returns immediately. */
   enqueue(libraryIds: number[], opts: { confirmEmpty?: boolean } = {}) {
+    if (this.stopped) return;
     for (const id of libraryIds) {
       if (opts.confirmEmpty) this.confirmEmpty.add(id);
       if (!this.queue.includes(id) && this.status.libraryId !== id) this.queue.push(id);
@@ -65,6 +64,31 @@ export class Scanner {
 
   enqueueAll() {
     this.enqueue(this.catalog.listLibraryIds());
+  }
+
+  /** Check for connection changes separately from full scans. */
+  async checkConnections() {
+    if (this.checkingRoots || this.status.running || this.stopped) return;
+    this.checkingRoots = true;
+    try {
+      for (const record of this.catalog.listRootScans?.() ?? []) {
+        const { libraryId, root, state } = record;
+        if (!this.catalog.getLibrary(libraryId)?.paths.includes(root)) continue;
+        const mount = this.catalog.rootMounts?.(libraryId).get(root);
+        const online = await readRoot(root, mount).then(() => true, () => false);
+        if (online === (state === 'offline')) this.enqueue([libraryId]);
+        else if (online && state === 'confirmationRequired' && await hasEntries(root)) this.enqueue([libraryId]);
+        if (this.status.running || this.stopped) return;
+      }
+    } finally {
+      this.checkingRoots = false;
+    }
+  }
+
+  async stop() {
+    this.stopped = true;
+    this.queue.length = 0;
+    await this.idle();
   }
 
   /** Resolves when the queue is empty. Mostly for tests. */
@@ -82,8 +106,8 @@ export class Scanner {
       this.status.libraryName = lib.name;
       try {
         await this.scanLibrary(lib);
-      } catch (err) {
-        this.status.errors.push(`${lib.name}: ${(err as Error).message}`);
+      } catch {
+        this.status.errors.push('A library scan could not finish.');
       }
     }
     this.status.running = false;
@@ -100,6 +124,9 @@ export class Scanner {
     const unreadableDirs: string[] = [];
     const seen = new Set<string>();
     const seriesPoster = lib.type === 'shows' ? undefined : null;
+    const mounts = this.catalog.rootMounts?.(lib.id) ?? new Map<string, string>();
+    const previousRoots = new Map(this.catalog.listRootScans?.(lib.id).map((record) => [record.root, record.state]));
+    const rootStats = new Map<string, fs.Stats>();
 
     const rootMeta = new Map<string, {
       state: RootScanState;
@@ -120,26 +147,36 @@ export class Scanner {
     for (const root of roots) {
       const info = { state: 'online' as RootScanState, reason: null as string | null, added: 0, updated: 0, removed: 0, retained: 0, errors: 0 };
       rootMeta.set(root, info);
-      try {
-        if (!(await fs.promises.stat(root)).isDirectory()) throw new Error('not a folder');
-      } catch (err) {
-        // An unplugged drive or offline share must not wipe the library, so skip removal for it.
-        const msg = (err as Error).message;
-        this.status.errors.push(`${root}: ${msg}`);
+      const offline = () => {
+        this.status.errors.push('A library drive or folder is disconnected or unreadable.');
         unreadableDirs.push(root);
         info.state = 'offline';
-        info.reason = msg;
+        info.reason = 'Reconnect the drive or restore access to this folder.';
+      };
+      const before = found.length;
+      let entryCount: number;
+      const errBefore = this.status.errors.length;
+      try {
+        const { stat, mount } = await readRoot(root, mounts.get(root));
+        rootStats.set(root, stat);
+        if (mount) this.catalog.rememberRootMount?.(lib.id, root, mount);
+        entryCount = await walk(root, root, found, this.status.errors, unreadableDirs, seen, seriesPoster);
+        if (entryCount < 0 || !sameFolder(stat, (await readRoot(root, mount)).stat)) throw new Error('Root changed.');
+      } catch {
+        found.length = before;
+        rootStats.delete(root);
+        offline();
         continue;
       }
-      const errBefore = this.status.errors.length;
-      const entryCount = await walk(root, root, found, this.status.errors, unreadableDirs, seen, seriesPoster);
       const walkErrors = this.status.errors.length - errBefore;
       info.errors += walkErrors;
-      if (entryCount === 0 && (existingByRoot.get(root) ?? 0) >= EMPTY_MOUNT_MIN_ITEMS && !allowEmptyPrune) {
+      const indexed = existingByRoot.get(root) ?? 0;
+      const previouslyOffline = previousRoots.get(root) === 'offline' || previousRoots.get(root) === 'confirmationRequired';
+      if (entryCount === 0 && (indexed >= 2 || indexed === 1 && previouslyOffline) && !allowEmptyPrune) {
         // Protect against an unmounted drive or NAS share presenting as an empty mount directory.
         const count = existingByRoot.get(root) ?? 0;
         const msg = `Root folder is empty; retained ${count} items to protect against an unmounted drive.`;
-        this.status.errors.push(`${root}: ${msg}`);
+        this.status.errors.push(msg);
         unreadableDirs.push(root);
         info.state = 'confirmationRequired';
         info.reason = msg;
@@ -148,6 +185,8 @@ export class Scanner {
         info.reason = `${walkErrors} folder or file error(s) during scan.`;
       }
     }
+    if (!this.checkFolders(lib)) return;
+    if (lib.type === 'shows' && this.organizeShows()) this.organizeLooseEpisodes(lib, found, existing, rootStats);
     this.status.found += found.length;
 
     // Probe a few files at once; ffprobe is mostly I/O bound.
@@ -171,13 +210,13 @@ export class Scanner {
               info.updated++;
             }
           }
-        } catch (err) {
-          this.status.errors.push(`${f.file}: ${(err as Error).message}`);
+        } catch {
+          this.status.errors.push('A video could not be indexed.');
           if (info) {
             info.errors++;
             if (info.state === 'online') {
               info.state = 'partial';
-              info.reason = (err as Error).message;
+              info.reason = 'A video could not be indexed.';
             }
           }
         }
@@ -186,13 +225,17 @@ export class Scanner {
     };
     await Promise.all(Array.from({ length: 4 }, worker));
 
-    // A folder edit during the scan needs another pass before any entries are removed.
-    const current = this.catalog.getLibrary(lib.id);
-    if (!current) return;
-    if (current.paths.length !== roots.length || current.paths.some((root, i) => root !== roots[i])) {
-      this.queue.push(lib.id);
-      return;
+    // A drive can disappear while ffprobe is working. Check again before deleting any rows.
+    for (const [root, stat] of rootStats) {
+      const current = await fs.promises.stat(root).catch(() => null);
+      if (current && sameFolder(stat, current)) continue;
+      unreadableDirs.push(root);
+      const info = rootMeta.get(root)!;
+      info.state = 'offline';
+      info.reason = 'The drive or folder went away during the scan.';
     }
+    // A folder edit during the scan needs another pass before any entries are removed.
+    if (!this.checkFolders(lib)) return;
 
     const removeIds: number[] = [];
     for (const [file, row] of existing) {
@@ -229,6 +272,84 @@ export class Scanner {
       ...this.status.roots.filter((r) => r.libraryId !== lib.id),
       ...records,
     ];
+  }
+
+  private checkFolders(lib: LibraryInfo) {
+    const current = this.catalog.getLibrary(lib.id);
+    if (!current || this.stopped) return false;
+    if (current.paths.length === lib.paths.length && current.paths.every((root, i) => root === lib.paths[i])) return true;
+    this.queue.push(lib.id);
+    return false;
+  }
+
+  private organizeLooseEpisodes(
+    lib: LibraryInfo, found: FoundFile[], existing: ReturnType<CatalogStore['listLibraryFiles']>, roots: Map<string, fs.Stats>,
+  ) {
+    const relocate = this.catalog.relocateScannedItem?.bind(this.catalog);
+    if (!relocate) return;
+    const byFile = new Map(found.map((file) => [file.file, file]));
+    const showFolders = new Map<string, Set<string>>();
+    const subtitleUses = new Map<string, number>();
+    for (const file of found) {
+      for (const sub of file.subtitles) subtitleUses.set(sub.path, (subtitleUses.get(sub.path) ?? 0) + 1);
+      const show = describe('shows', file);
+      if (!show.seriesFolder) continue;
+      const key = JSON.stringify([file.root, show.series!.toLowerCase(), show.seriesYear]);
+      const folders = showFolders.get(key) ?? new Set<string>();
+      folders.add(show.seriesFolder);
+      showFolders.set(key, folders);
+    }
+    const otherRoots = this.catalog.listLibraryIds()
+      .filter((id) => id !== lib.id)
+      .flatMap((id) => this.catalog.getLibrary(id)?.paths ?? []);
+    for (const file of found) {
+      if (path.dirname(file.file) !== file.root || file.subtitles.some((sub) => subtitleUses.get(sub.path)! > 1)) continue;
+      const episode = parseEpisodeName(path.basename(file.file));
+      if (!episode.series || episode.episode === null) continue;
+      const key = JSON.stringify([file.root, episode.series.toLowerCase(), episode.year]);
+      const matches = showFolders.get(key);
+      if (matches && matches.size > 1) continue;
+      const name = safeShowFolder(episode.series, episode.year);
+      if (!name) continue;
+      const folder = matches?.values().next().value ?? path.join(file.root, name);
+      if (otherRoots.some((root) => root === file.root || root === folder || isInside(root, file.root) || isInside(folder, root))) continue;
+      const target = path.join(folder, path.basename(file.file));
+      try {
+        const rootStat = roots.get(file.root);
+        if (!rootStat || !sameFolder(rootStat, fs.statSync(file.root))) continue;
+        if (!fs.existsSync(folder)) fs.mkdirSync(folder);
+        if (!fs.lstatSync(folder).isDirectory()) continue;
+        const poster = findPoster(file, 'shows');
+        const images = listImages(fs.readdirSync(folder));
+        const files = [...file.subtitles.map((sub) => sub.path), ...(poster ? [poster] : []), file.file];
+        const previous = existing.get(file.file);
+        moveEpisode(files, folder, () => {
+          const destination = existing.get(target);
+          if (previous && destination) throw new Error('Both copies are already indexed.');
+          if (previous) {
+            relocate(previous.id, target);
+            existing.delete(file.file);
+            existing.set(target, previous);
+          }
+        });
+        byFile.delete(file.file);
+        if (poster) images.set(path.basename(poster).toLowerCase(), path.basename(poster));
+        const subtitles = new Map(byFile.get(target)?.subtitles.map((sub) => [sub.path, sub]));
+        for (const sub of file.subtitles) {
+          const moved = path.join(folder, path.basename(sub.path));
+          subtitles.set(moved, { ...sub, path: moved });
+        }
+        byFile.set(target, {
+          ...file, file: target, images,
+          seriesPoster: findImage(folder, ['poster', 'folder', 'cover', 'show'], images),
+          subtitles: [...subtitles.values()],
+        });
+      } catch {
+        this.status.errors.push('A loose episode could not be moved. Check for an existing file or a read-only folder.');
+      }
+    }
+    found.length = 0;
+    for (const file of byFile.values()) found.push(file);
   }
 
   private upsert(lib: LibraryInfo, f: FoundFile, probe: ProbeResult, existingId: number | undefined) {
@@ -301,17 +422,13 @@ async function walk(
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(dir, { withFileTypes: true });
-  } catch (err) {
-    errors.push(`${dir}: ${(err as Error).message}`);
+  } catch {
+    if (root !== dir) errors.push('A library subfolder could not be read.');
     unreadableDirs.push(dir);
     return -1;
   }
   const names = entries.map((e) => e.name);
-  const images = new Map<string, string>();
-  for (const name of names) {
-    const lower = name.toLowerCase();
-    if (IMAGE_EXTENSIONS.includes(path.extname(lower))) images.set(lower, name);
-  }
+  const images = listImages(names);
   // In a shows library, the first folder below the root supplies the poster for all its episodes.
   if (dir !== root && seriesPoster === undefined) seriesPoster = findImage(dir, ['poster', 'folder', 'cover', 'show'], images);
   const subtitlesByVideo = new Map<string, ExternalSubtitle[]>();
@@ -334,7 +451,7 @@ async function walk(
           root, file: full, size: st.size, mtime: Math.floor(st.mtimeMs), subtitles, images, seriesPoster: seriesPoster ?? null,
         });
       } catch (err) {
-        errors.push(`${full}: ${(err as Error).message}`);
+        errors.push('A video file could not be read during the scan.');
         // A temporary stat failure should not delete the item and its playback progress.
         const code = (err as NodeJS.ErrnoException).code;
         if (code !== 'ENOENT' && code !== 'ENOTDIR') seen.add(full);
@@ -431,7 +548,88 @@ function findImage(dir: string, bases: string[], images: Map<string, string>): s
   return null;
 }
 
+function listImages(names: string[]) {
+  const images = new Map<string, string>();
+  for (const name of names) {
+    const lower = name.toLowerCase();
+    if (IMAGE_EXTENSIONS.includes(path.extname(lower))) images.set(lower, name);
+  }
+  return images;
+}
+
 export function isInside(root: string, file: string) {
   const rel = path.relative(path.resolve(root), path.resolve(file));
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
+async function readRoot(root: string, expectedMount?: string) {
+  const stat = await fs.promises.stat(root);
+  if (!stat.isDirectory()) throw new Error('Library root is not a directory.');
+  let mount: string | undefined;
+  for (let dir = root, parent = path.dirname(dir); dir !== parent; dir = parent, parent = path.dirname(dir)) {
+    if ((await fs.promises.stat(parent)).dev !== stat.dev) {
+      mount = dir;
+      break;
+    }
+  }
+  if (expectedMount && mount !== expectedMount) throw new Error('Library drive is unmounted.');
+  return { stat, mount };
+}
+
+function sameFolder(before: fs.Stats, after: fs.Stats) {
+  return after.isDirectory() && before.dev === after.dev && before.ino === after.ino;
+}
+
+async function hasEntries(root: string) {
+  try {
+    const dir = await fs.promises.opendir(root);
+    try {
+      return !!(await dir.read());
+    } finally {
+      await dir.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+function safeShowFolder(title: string, year: number | null) {
+  const clean = title.replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ').replace(/^[.\s]+|[.\s]+$/g, '').slice(0, 70).trimEnd();
+  if (!clean) return null;
+  const folder = year ? `${clean} (${year})` : clean;
+  return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(folder) ? `_${folder}` : folder;
+}
+
+/**
+ * Link all destinations with exclusive creation before updating the index or removing originals.
+ * If interrupted after the index update, the next scan can finish removing the same-inode originals.
+ */
+function moveEpisode(files: string[], folder: string, commit: () => void) {
+  const created: string[] = [];
+  try {
+    for (const source of files) {
+      const original = fs.lstatSync(source);
+      if (!original.isFile()) throw new Error('Expected a regular file.');
+      const target = path.join(folder, path.basename(source));
+      try {
+        fs.linkSync(source, target);
+        created.push(target);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        const other = fs.lstatSync(target);
+        if (!other.isFile() || other.dev !== original.dev || !original.ino || other.ino !== original.ino) throw err;
+      }
+    }
+    commit();
+  } catch (err) {
+    for (const target of created.reverse()) {
+      try { fs.unlinkSync(target); } catch {}
+    }
+    throw err;
+  }
+  for (const source of files) {
+    try { fs.unlinkSync(source); } catch {
+      // Keep the working destination indexed and retry cleanup on a later scan.
+    }
+  }
 }

@@ -77,7 +77,8 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   const fallbackPath = it.kind === 'episode' && it.seriesId ? `/series/${it.seriesId}` : `/item/${it.id}`;
   const audioTracks = it.media.audio;
   const defaultAudio = audioTracks.find((a) => a.default) ?? audioTracks[0];
-  const subTracks = it.media.subtitles;
+  let subTracks = it.media.subtitles;
+  let captionState = it.autoCaptions;
   const hasAudio = audioTracks.length > 0;
   const caps = capabilities(hasAudio);
   const initial = defaultTransport(caps, hasAudio);
@@ -127,7 +128,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   const menuBtns = {
     options: h('button.icon-btn.p-options', { type: 'button', 'aria-label': 'Playback options', onclick: () => openMenu('options') }, icon('gear')),
     audio: audioTracks.length > 1 ? h('button.icon-btn', { type: 'button', 'aria-label': 'Audio track', onclick: () => openMenu('audio') }, icon('audio')) : null,
-    subs: subTracks.length ? h('button.icon-btn', { type: 'button', 'aria-label': 'Subtitles', onclick: () => openMenu('subs') }, icon('cc')) : null,
+    subs: subTracks.length || captionState ? h('button.icon-btn', { type: 'button', 'aria-label': 'Subtitles', onclick: () => openMenu('subs') }, icon('cc')) : null,
     quality: h('button.icon-btn', { type: 'button', 'aria-label': 'Quality', onclick: () => openMenu('quality') }, icon('quality')),
   };
   for (const b of Object.values(menuBtns)) {
@@ -917,6 +918,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
         choice(subKey === null, 'Off', null, () => selectSubtitle(null)),
         ...subTracks.map((s, i) =>
           choice(subKey === s.key, trackLabel(s, i), [s.forced ? 'Forced' : null, s.external ? 'From file' : null, s.kind === 'bitmap' ? 'Picture-based, converts the video' : null].filter(Boolean).join(', '), () => selectSubtitle(s.key))),
+        captionState ? h('p.muted.small', { role: 'status' }, captionState === 'pending' ? 'Automatic captions are queued or generating' : 'Automatic captions unavailable') : null,
       ];
     } else {
       heading = 'Quality';
@@ -1302,8 +1304,26 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   if (autoSub) selectSubtitle(autoSub.key);
   kickIdle();
 
+  let captionTimer;
+  const refreshCaptions = async () => {
+    const fresh = await api(`/api/items/${it.id}`).catch(() => null);
+    if (destroyed) return;
+    if (fresh) {
+      const pending = captionState;
+      captionState = fresh.autoCaptions;
+      subTracks = fresh.media.subtitles;
+      if (menuOpen === 'subs' && pending !== captionState) {
+        menuOpen = null;
+        openMenu('subs');
+      }
+    }
+    if (captionState === 'pending') captionTimer = setTimeout(refreshCaptions, 30000);
+  };
+  if (captionState === 'pending') captionTimer = setTimeout(refreshCaptions, 30000);
+
   const cleanup = () => {
     destroyed = true;
+    clearTimeout(captionTimer);
     clearSeekTimer();
     clearStall();
     controlsSize.disconnect();

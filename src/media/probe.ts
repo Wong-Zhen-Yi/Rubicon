@@ -61,6 +61,21 @@ export class MediaProbe {
 
   /** Fail fast with an actionable message when a media file or its library folder is unreachable on disk. */
   ensureReadableFile(item: Pick<ItemRow, 'path' | 'library_id'>) {
+    const unavailable = () => new HttpError(
+      503, 'The drive or folder for this library is not connected right now. Reconnect or mount it, then try again.', 'SOURCE_UNAVAILABLE',
+    );
+    const root = this.catalog.getLibrary(item.library_id)?.paths.find((p) => {
+      const relative = path.relative(p, item.path);
+      return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+    });
+    const mount = root && this.catalog.rootMounts(item.library_id).get(root);
+    if (mount) {
+      try {
+        if (fs.statSync(mount).dev === fs.statSync(path.dirname(mount)).dev) throw unavailable();
+      } catch {
+        throw unavailable();
+      }
+    }
     try {
       fs.accessSync(item.path, fs.constants.R_OK);
       return;
@@ -69,18 +84,8 @@ export class MediaProbe {
       if (code === 'EACCES' || code === 'EPERM') {
         throw new HttpError(403, 'Rubicon does not have permission to read this video file.');
       }
-      const lib = this.catalog.getLibrary(item.library_id);
-      const root = lib?.paths.find((p) => {
-        const rel = path.relative(path.resolve(p), path.resolve(item.path));
-        return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-      });
-      if (root && !fs.existsSync(root)) {
-        throw new HttpError(
-          503,
-          'The drive or folder for this library is not connected right now. Reconnect or mount it, then try again.',
-          'SOURCE_UNAVAILABLE',
-        );
-      }
+      if (root && (!fs.existsSync(root) || this.catalog.listRootScans(item.library_id)
+        .some((record) => record.root === root && (record.state === 'offline' || record.state === 'confirmationRequired')))) throw unavailable();
       throw new HttpError(404, 'This video file is no longer on disk. Rescan the library if it was moved or removed.', 'SOURCE_UNAVAILABLE');
     }
   }

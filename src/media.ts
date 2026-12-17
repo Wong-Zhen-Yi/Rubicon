@@ -5,8 +5,10 @@ import type { ConfigStore } from './config.ts';
 import type { PlayRequest } from './contracts/index.ts';
 import type { ItemRow } from './db.ts';
 import type { FFmpeg, TranscodeRequest } from './ffmpeg.ts';
-import { HttpError } from './http.ts';
+import { HttpError, sendFile } from './http.ts';
 import { Artwork } from './media/artwork.ts';
+import { CaptionSetup } from './media/caption-setup.ts';
+import { Captions } from './media/captions.ts';
 import { decide, DIRECT_TYPES, sessionMimeType, transcodeRequest, type PlayTransport } from './media/decision.ts';
 import { MediaProbe } from './media/probe.ts';
 import { PlaySessions, sendDirectFile } from './media/sessions.ts';
@@ -23,6 +25,8 @@ export class MediaService {
   private transcoder: Transcoder;
   private sessions: PlaySessions;
   private artwork: Artwork;
+  readonly captions: Captions;
+  readonly captionSetup: CaptionSetup;
 
   constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore) {
     this.catalog = catalog;
@@ -31,6 +35,8 @@ export class MediaService {
     this.transcoder = new Transcoder(ff, store);
     this.sessions = new PlaySessions(ff, store, this.transcoder);
     this.artwork = new Artwork(catalog, ff, store);
+    this.captions = new Captions(catalog, ff, store);
+    this.captionSetup = new CaptionSetup(store, () => this.captions.schedule());
     void this.refreshUpscale();
   }
 
@@ -39,7 +45,7 @@ export class MediaService {
   }
 
   get busy() {
-    return this.sessions.busy || this.transcoder.busy || this.artwork.busy;
+    return this.sessions.busy || this.transcoder.busy || this.artwork.busy || this.captionSetup.busy;
   }
 
   refreshUpscale() {
@@ -208,18 +214,23 @@ export class MediaService {
   }
 
   subtitle(req: IncomingMessage, res: ServerResponse, item: ItemRow, key: string) {
+    if (key === 'auto') {
+      const file = this.captions.readyFile(item);
+      if (!file) throw new HttpError(404, 'Automatic captions are not ready.');
+      return sendFile(req, res, file, { type: 'text/vtt; charset=utf-8', cache: 'private, no-cache' });
+    }
     return this.artwork.subtitle(req, res, item, key);
   }
 
-  itemImage(req: IncomingMessage, res: ServerResponse, item: ImageSource) {
-    return this.artwork.itemImage(req, res, item);
+  itemImage(req: IncomingMessage, res: ServerResponse, item: ImageSource, animated = false) {
+    return this.artwork.itemImage(req, res, item, animated);
   }
 
-  seriesImage(req: IncomingMessage, res: ServerResponse, seriesId: number) {
-    return this.artwork.seriesImage(req, res, seriesId);
+  seriesImage(req: IncomingMessage, res: ServerResponse, seriesId: number, animated = false) {
+    return this.artwork.seriesImage(req, res, seriesId, animated);
   }
 
   stopAll() {
-    return this.sessions.stopAll();
+    return Promise.all([this.sessions.stopAll(), this.captions.stop(), this.captionSetup.stop()]);
   }
 }

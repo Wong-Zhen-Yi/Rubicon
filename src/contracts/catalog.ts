@@ -114,6 +114,7 @@ const mediaInfo = object({
 });
 
 export const itemDetail = object({
+  autoCaptions: optional(oneOf('pending', 'unavailable')),
   id: number,
   kind: oneOf('movie', 'episode'),
   libraryId: number,

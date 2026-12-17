@@ -34,6 +34,10 @@ export interface Config {
   ollamaUrl: string;
   /** The Ollama model that translates titles. */
   translateModel: string;
+  /** Local whisper.cpp executable and a multilingual GGML model. Empty model disables generation. */
+  whisperPath: string;
+  captionModelPath: string;
+  organizeShows: boolean;
   /** Upscale videos below 1080p to 1080p on the server's GPU with libplacebo before streaming. */
   upscale: boolean;
 }
@@ -56,6 +60,9 @@ const DEFAULTS: Config = {
   translateTitles: false,
   ollamaUrl: 'http://127.0.0.1:11434',
   translateModel: 'qwen3:4b-instruct',
+  whisperPath: '',
+  captionModelPath: '',
+  organizeShows: false,
   upscale: false,
 };
 
@@ -150,9 +157,10 @@ function sanitize(c: Config): Config {
   out.trustLocal = typeof out.trustLocal === 'boolean' ? out.trustLocal : DEFAULTS.trustLocal;
   out.autoUpdate = typeof out.autoUpdate === 'boolean' ? out.autoUpdate : DEFAULTS.autoUpdate;
   out.translateTitles = typeof out.translateTitles === 'boolean' ? out.translateTitles : DEFAULTS.translateTitles;
+  out.organizeShows = typeof out.organizeShows === 'boolean' ? out.organizeShows : DEFAULTS.organizeShows;
   out.upscale = typeof out.upscale === 'boolean' ? out.upscale : DEFAULTS.upscale;
   out.scanIntervalMinutes = clampInt(out.scanIntervalMinutes, 0, 7 * 24 * 60, DEFAULTS.scanIntervalMinutes);
-  for (const k of ['host', 'ffmpegPath', 'ffprobePath', 'vaapiDevice'] as const) {
+  for (const k of ['host', 'ffmpegPath', 'ffprobePath', 'vaapiDevice', 'whisperPath', 'captionModelPath'] as const) {
     out[k] = typeof out[k] === 'string' ? out[k] : DEFAULTS[k];
   }
   for (const k of ['ollamaUrl', 'translateModel'] as const) {

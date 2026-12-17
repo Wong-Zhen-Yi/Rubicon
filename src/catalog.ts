@@ -170,6 +170,9 @@ export interface CatalogStore {
   finalizeLibraryScan(libraryId: number, removeIds: number[]): void;
   saveRootScans?(libraryId: number, roots: RootScanRecord[]): void;
   listRootScans?(libraryId?: number): RootScanRecord[];
+  rootMounts?(libraryId: number): Map<string, string>;
+  rememberRootMount?(libraryId: number, root: string, mount: string): void;
+  relocateScannedItem?(id: number, file: string): void;
 }
 
 type ProgressCols = {
@@ -246,6 +249,12 @@ export function ensureCatalogTables(db: DatabaseSync) {
       removed INTEGER NOT NULL DEFAULT 0,
       retained INTEGER NOT NULL DEFAULT 0,
       reason TEXT,
+      PRIMARY KEY (library_id, root)
+    );
+    CREATE TABLE IF NOT EXISTS root_mounts (
+      library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+      root TEXT NOT NULL,
+      mount TEXT NOT NULL,
       PRIMARY KEY (library_id, root)
     );`);
   const progressCols = db.prepare('PRAGMA table_info(progress)').all() as { name: string }[];
@@ -670,6 +679,11 @@ export class Catalog implements CatalogStore {
     return (this.db.prepare('SELECT * FROM items WHERE id = ?').get(id) as ItemRow | undefined) ?? null;
   }
 
+  captionMovies(afterId: number, limit: number): ItemRow[] {
+    return this.db.prepare("SELECT * FROM items WHERE kind = 'movie' AND id > ? ORDER BY id LIMIT ?")
+      .all(afterId, limit) as unknown as ItemRow[];
+  }
+
   findImageSource(id: number): ImageSource | null {
     return (this.db.prepare(`SELECT ${IMAGE_COLS} FROM items WHERE id = ?`).get(id) as ImageSource | undefined) ?? null;
   }
@@ -841,6 +855,19 @@ export class Catalog implements CatalogStore {
       );
   }
 
+  relocateScannedItem(id: number, file: string) {
+    this.db.prepare('UPDATE items SET path = ? WHERE id = ?').run(file, id);
+  }
+
+  rootMounts(libraryId: number) {
+    const rows = this.db.prepare('SELECT root, mount FROM root_mounts WHERE library_id = ?').all(libraryId) as { root: string; mount: string }[];
+    return new Map(rows.map(({ root, mount }) => [root, mount]));
+  }
+
+  rememberRootMount(libraryId: number, root: string, mount: string) {
+    this.db.prepare('INSERT OR REPLACE INTO root_mounts(library_id, root, mount) VALUES (?, ?, ?)').run(libraryId, root, mount);
+  }
+
   finalizeLibraryScan(libraryId: number, removeIds: number[]) {
     tx(this.db, () => {
       const del = this.db.prepare('DELETE FROM items WHERE id = ?');
@@ -858,7 +885,12 @@ export class Catalog implements CatalogStore {
         .all(libraryId) as { root: string; last_success_at: number | null }[];
       const prevSuccess = new Map(prev.map((r) => [r.root, r.last_success_at]));
       const del = this.db.prepare('DELETE FROM root_scans WHERE library_id = ? AND root = ?');
-      for (const p of prev) if (!keep.has(p.root)) del.run(libraryId, p.root);
+      const forgetMount = this.db.prepare('DELETE FROM root_mounts WHERE library_id = ? AND root = ?');
+      for (const p of prev) {
+        if (keep.has(p.root)) continue;
+        del.run(libraryId, p.root);
+        forgetMount.run(libraryId, p.root);
+      }
       const upsert = this.db.prepare(
         `INSERT INTO root_scans (library_id, root, state, last_attempt_at, last_success_at, added, updated, removed, retained, reason)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

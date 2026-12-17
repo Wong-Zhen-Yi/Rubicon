@@ -176,6 +176,71 @@ test('a rescan keeps items on an unplugged drive and drops files deleted from re
   assert.deepEqual(catalog.browseLibrary(user, lib.id)!.items!.map((item) => item.title), ['Test Movie']);
 });
 
+test('a remembered mount going offline keeps a single item and is rescanned when it reconnects', async (t) => {
+  const { dir, user, catalog, scanner, scan } = setup('mount-reconnect');
+  const drive = path.join(dir, 'Mount');
+  const film = touch(drive, 'Movies', 'Test Movie.mkv');
+  const root = path.dirname(film);
+  const lib = catalog.createLibrary('Movies', 'movies', [root]);
+  const stat = fs.promises.stat;
+  let connected = true;
+  t.mock.method(fs.promises, 'stat', async (file: string) => {
+    const result = await stat(file);
+    if (connected && (file === root || file === drive)) result.dev++;
+    return result;
+  });
+  await scan(lib.id);
+  assert.equal(catalog.rootMounts(lib.id).get(root), drive);
+  const { id } = catalog.listLibraryFiles(lib.id).get(film)!;
+  catalog.recordProgress(user, id, 30);
+
+  // The old mount point still contains a folder, so existsSync alone can't tell the drive is gone.
+  fs.renameSync(drive, drive + '.detached');
+  touch(root, 'Placeholder.txt');
+  connected = false;
+  await scanner.checkConnections();
+  await scanner.idle();
+  assert.equal(catalog.listRootScans(lib.id)[0].state, 'offline');
+  assert.equal(catalog.getItemDetail(user, id)?.position, 30);
+
+  fs.rmSync(drive, { recursive: true });
+  fs.renameSync(drive + '.detached', drive);
+  connected = true;
+  await scanner.checkConnections();
+  await scanner.idle();
+  assert.equal(catalog.listRootScans(lib.id)[0].state, 'online');
+  assert.equal(catalog.listLibraryFiles(lib.id).get(film)?.id, id);
+  assert.equal(catalog.getItemDetail(user, id)?.position, 30);
+});
+
+test('organizing loose episodes moves sidecars and preserves item IDs without overwriting a destination', async () => {
+  const { dir, user, catalog, scan } = setup('show-organization');
+  const root = path.join(dir, 'Shows');
+  const file = touch(root, 'Test.Show.S01E02.mkv');
+  const subtitle = touch(root, 'Test.Show.S01E02.en.srt');
+  const season = touch(root, 'Test Show', 'Season 1', 'Test.Show.S01E01.mkv');
+  const conflict = touch(root, 'Test.Show.S01E03.mkv');
+  const destination = touch(root, 'Test Show', 'Test.Show.S01E03.mkv');
+  fs.writeFileSync(destination, 'existing');
+  const lib = catalog.createLibrary('Shows', 'shows', [root]);
+  await scan(lib.id);
+  const { id } = catalog.listLibraryFiles(lib.id).get(file)!;
+  catalog.recordProgress(user, id, 30);
+
+  const organizer = new Scanner(catalog, fakeFfmpeg, () => true);
+  organizer.enqueue([lib.id]);
+  await organizer.idle();
+  const organized = path.join(root, 'Test Show', path.basename(file));
+  assert.ok(fs.existsSync(organized));
+  assert.ok(fs.existsSync(path.join(root, 'Test Show', path.basename(subtitle))));
+  assert.ok(!fs.existsSync(file) && !fs.existsSync(subtitle));
+  assert.equal(catalog.listLibraryFiles(lib.id).get(organized)?.id, id);
+  assert.equal(catalog.getItemDetail(user, id)?.position, 30);
+  assert.equal(catalog.getItemDetail(user, id)?.media.subtitles.length, 1);
+  assert.ok(fs.existsSync(season) && fs.existsSync(conflict));
+  assert.equal(fs.readFileSync(destination, 'utf8'), 'existing');
+});
+
 test('editing folders during a scan retries with the latest folders before removing entries', async (t) => {
   const { dir, user, catalog, scanner, scan } = setup('edit-folders');
   const first = path.join(dir, 'First');

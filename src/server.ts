@@ -43,12 +43,17 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
   const { db, store, auth, pairing, host } = core;
   const ff = new FFmpeg(() => store.config);
   const catalog = new Catalog(db);
-  const scanner = new Scanner(catalog, ff);
+  const scanner = new Scanner(catalog, ff, () => store.config.organizeShows);
   const media = new MediaService(catalog, ff, store);
   const translator = new TitleTranslator(db, () => store.config);
   catalog.englishTitles = store.config.translateTitles;
-  scanner.onIdle = () => translator.schedule();
+  scanner.onIdle = () => {
+    translator.schedule();
+    media.captions.schedule();
+  };
   let scanTimer: NodeJS.Timeout | undefined;
+  let connectionTimer: NodeJS.Timeout | undefined;
+  let organizingShows = store.config.organizeShows;
   const scheduleScans = () => {
     clearInterval(scanTimer);
     const minutes = store.config.scanIntervalMinutes;
@@ -57,24 +62,31 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
   const router = new Router();
   registerRoutes(router, {
     catalog, auth, pairing, store, ff, scanner, media, host, translator, updater: core.updater,
-    onConfigChange: () => {
+    onConfigChange: (config) => {
       ff.refreshPaths();
       void ff.pickEncoder();
       void media.refreshUpscale();
       scheduleScans();
       catalog.englishTitles = store.config.translateTitles;
       translator.schedule();
+      media.captions.schedule();
+      if (config.organizeShows && !organizingShows) scanner.enqueueAll();
+      organizingShows = config.organizeShows;
     },
   });
   const start = () => {
     void ff.pickEncoder(); // Test the graphics encoder now, so the first conversion doesn't wait for it.
     scheduleScans();
     scanner.enqueueAll();
+    connectionTimer = setInterval(() => {
+      void scanner.checkConnections().catch(() => {});
+    }, 15_000).unref();
   };
   const close = async () => {
     clearInterval(scanTimer);
+    clearInterval(connectionTimer);
     translator.stop();
-    await media.stopAll();
+    await Promise.all([scanner.stop(), media.stopAll()]);
   };
   return { ff, scanner, media, router, start, close, isHlsMediaFile, isPlayMediaFile };
 }

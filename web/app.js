@@ -718,7 +718,8 @@ export function emptyState(title, text, ...actions) {
 const IMAGE_RETRY_MS = [2000, 6000, 15000];
 const LIBRARY_ARTWORK_CONCURRENCY = 2;
 
-function art(src, label, { wide = false, progress = 0, watched = false, badge = null, playable = false, eager = false, deferImage } = {}) {
+function art(src, label, { wide = false, progress = 0, watched = false, badge = null, playable = false, eager = false, animated = false, deferImage } = {}) {
+  if (animated && !reducedMotion.matches) src += '?animated=1';
   const img = h('img', { alt: '', loading: eager || deferImage ? 'eager' : 'lazy', decoding: 'async' });
   img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
   // The server makes a thumbnail the first time it is asked for one, which can take a while on a slow disk
@@ -762,7 +763,7 @@ export function movieCard(m, deferImage, opts) {
 function drawMovieCard(m, deferImage, { showRuntime = false } = {}) {
   const meta = [m.year, showRuntime ? runtime(m.duration) : null].filter(Boolean).join(' · ');
   return h('a.card', { href: `#/item/${m.id}` },
-    art(m.image, m.title, { progress: m.duration ? m.position / m.duration : 0, watched: m.watched, deferImage }),
+    art(m.image, m.title, { progress: m.duration ? m.position / m.duration : 0, watched: m.watched, animated: true, deferImage }),
     h('div.card-title', m.title),
     h('div.card-meta', meta || '\u00a0'),
   );
@@ -771,42 +772,9 @@ function drawMovieCard(m, deferImage, { showRuntime = false } = {}) {
 export function seriesCard(s, deferImage) {
   const left = s.episodes - s.watched;
   return h('a.card', { href: `#/series/${s.id}` },
-    art(s.image, s.title, { watched: left === 0 && s.episodes > 0, badge: left > 0 && s.watched > 0 ? left : null, deferImage }),
+    art(s.image, s.title, { animated: true, watched: left === 0 && s.episodes > 0, badge: left > 0 && s.watched > 0 ? left : null, deferImage }),
     h('div.card-title', s.title),
     h('div.card-meta', [s.year, `${s.episodes} episode${s.episodes === 1 ? '' : 's'}`].filter(Boolean).join(', ')),
-  );
-}
-
-/** One line of the compact library list: small artwork, the whole title (it wraps, never cut short) and facts. */
-function movieRow(m, deferImage) {
-  return liveCard(m, drawMovieRow, deferImage);
-}
-
-function drawMovieRow(m, deferImage) {
-  const progress = m.duration && !m.watched ? m.position / m.duration : 0;
-  return h('a.title-row', { href: `#/item/${m.id}` },
-    art(m.image, '', { progress, deferImage }),
-    h('div.title-row-text',
-      h('div.title-row-name', m.title),
-      m.originalTitle ? h('div.title-row-original', { lang: '' }, m.originalTitle) : null,
-      h('div.title-row-meta', [m.year, runtime(m.duration), resolutionLabel(m.height)].filter(Boolean).join(' · ') || '\u00a0'),
-    ),
-    m.watched ? h('span.title-row-state', { title: 'Watched' }, icon('check')) : null,
-  );
-}
-
-function seriesRow(s, deferImage) {
-  const left = s.episodes - s.watched;
-  const facts = [s.year, `${s.episodes} episode${s.episodes === 1 ? '' : 's'}`, s.seasons > 1 ? `${s.seasons} seasons` : null];
-  if (left > 0 && s.watched > 0) facts.push(`${left} left`);
-  return h('a.title-row', { href: `#/series/${s.id}` },
-    art(s.image, '', { deferImage }),
-    h('div.title-row-text',
-      h('div.title-row-name', s.title),
-      s.originalTitle ? h('div.title-row-original', { lang: '' }, s.originalTitle) : null,
-      h('div.title-row-meta', facts.filter(Boolean).join(' · ')),
-    ),
-    left === 0 && s.episodes > 0 ? h('span.title-row-state', { title: 'Watched' }, icon('check')) : null,
   );
 }
 
@@ -821,7 +789,7 @@ function drawFrameCard(it, deferImage, { play = true } = {}) {
   const meta = isEp ? [episodeCode(it), it.title].filter(Boolean).join('  ') : [it.year, runtime(it.duration)].filter(Boolean).join(', ');
   const left = it.duration && it.position ? `${clock(it.duration - it.position)} left` : null;
   return h('a.card', { href: play ? watchHref(it) : `#/item/${it.id}` },
-    art(it.image, title, { wide: true, progress: it.duration ? it.position / it.duration : 0, watched: it.watched, playable: play, deferImage }),
+    art(it.image, title, { wide: true, progress: it.duration ? it.position / it.duration : 0, watched: it.watched, playable: play, animated: true, deferImage }),
     h('div.card-title', title),
     h('div.card-meta', [meta, left].filter(Boolean).join(', ')),
   );
@@ -1022,28 +990,39 @@ const LIBRARY_SORTS = {
   ],
 };
 
-const newSeed = () => Math.floor(Math.random() * 2 ** 32);
-
-/**
- * Shuffle by scoring each title from the seed (mulberry32). The same seed keeps the same order for
- * titles that stay in the library; adding or removing one does not reshuffle the rest. The seed goes
- * in the address, so coming back from a title keeps the shuffle you were browsing.
- */
-function shuffled(entries, seed) {
-  const base = seed >>> 0;
-  const score = (id) => {
-    let s = (base ^ Math.imul(id | 0, 0x9e3779b1)) >>> 0;
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), s | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0);
-  };
-  return entries.toSorted((a, b) => score(a.x.id) - score(b.x.id) || a.rank - b.rank);
+// Keep a shuffle while navigating to a title and back within the same tab.
+const shuffleOrders = new Map();
+const randomWord = new Uint32Array(1);
+function randomIndex(length) {
+  const limit = 2 ** 32 - (2 ** 32 % length);
+  do {
+    crypto.getRandomValues(randomWord);
+  } while (randomWord[0] >= limit);
+  return randomWord[0] % length;
 }
+
+function shuffleEntries(entries, key) {
+  const previous = shuffleOrders.get(key);
+  const result = entries.slice();
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = randomIndex(i + 1);
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  if (previous) {
+    // New titles go at the end. Existing titles keep their relative order.
+    result.sort((a, b) => (previous.get(a.x.id) ?? Infinity) - (previous.get(b.x.id) ?? Infinity));
+  }
+  shuffleOrders.delete(key);
+  shuffleOrders.set(key, new Map(result.map(({ x }, i) => [x.id, i])));
+  if (shuffleOrders.size > 20) shuffleOrders.delete(shuffleOrders.keys().next().value);
+  return result;
+}
+
+const newShuffle = () => [...crypto.getRandomValues(new Uint32Array(4))].map((n) => n.toString(16).padStart(8, '0')).join('');
 
 /** Entries carry `rank`, their place in title order, which also breaks ties. */
 function sortEntries(entries, spec, dir, seed) {
-  if (spec.shuffle) return shuffled(entries, seed);
+  if (spec.shuffle) return shuffleEntries(entries, seed);
   const sign = dir === 'asc' ? 1 : -1;
   return entries.toSorted((a, b) => {
     if (!spec.value) return sign * (a.rank - b.rank);
@@ -1078,12 +1057,12 @@ async function libraryView({ params, query }) {
   const sortKey = `sort.${lib.id}`;
   const saved = prefs.get(sortKey, null);
   const wanted = ['sort', 'order', 'seed'].some((k) => query.has(k))
-    ? { sort: query.get('sort'), order: query.get('order'), seed: query.get('seed') }
+    ? { sort: query.get('sort'), order: query.get('order') }
     : saved && typeof saved === 'object' ? saved : {};
   let spec = sorts.find((s) => s.key === wanted.sort) ?? sorts[0];
   let dir = ['asc', 'desc'].includes(wanted.order) ? wanted.order : spec.dir;
-  const savedSeed = wanted.seed == null || wanted.seed === '' ? NaN : Number(wanted.seed);
-  let seed = Number.isInteger(savedSeed) && savedSeed >= 0 && savedSeed < 2 ** 32 ? savedSeed : newSeed();
+  const requestedShuffle = query.get('seed');
+  let seed = shuffleOrders.has(`${lib.id}:${requestedShuffle}`) ? requestedShuffle : newShuffle();
 
   // Start requests and retries as cards approach the viewport. Keep exhausted retries available for the next redraw.
   const pendingImages = new WeakMap();
@@ -1133,20 +1112,14 @@ async function libraryView({ params, query }) {
     artworkObserver.observe(img);
   };
 
-  // A compact list (the default) or a poster grid, whichever was chosen last.
-  let layout = prefs.get('libraryView', 'list') === 'grid' ? 'grid' : 'list';
-  // Each card or row is built once, when first needed. Sorting and filtering move them, so artwork already shown stays loaded.
-  const builders = {
-    grid: isMovies ? (m, defer) => movieCard(m, defer, { showRuntime: true }) : seriesCard,
-    list: isMovies ? movieRow : seriesRow,
-  };
-  const nodeFor = (e) => (e.nodes[layout] ??= builders[layout](e.x, deferImage));
+  const buildCard = isMovies ? (m) => movieCard(m, deferImage, { showRuntime: true }) : (show) => seriesCard(show, deferImage);
+  const nodeFor = (entry) => (entry.node ??= buildCard(entry.x));
   const entries = (data.items ?? data.series).map((x, rank) => ({
-    x, rank, nodes: {}, title: [x.title, x.originalTitle].filter(Boolean).join('\n').toLowerCase(),
+    x, rank, title: [x.title, x.originalTitle].filter(Boolean).join('\n').toLowerCase(),
   }));
-  let sorted = sortEntries(entries, spec, dir, seed);
+  let sorted = sortEntries(entries, spec, dir, `${lib.id}:${seed}`);
 
-  const grid = h('div', { class: layout === 'list' ? 'title-list' : 'grid' });
+  const grid = h('div.grid');
   const count = h('div.sub');
   const noun = (n) => (isMovies ? (n === 1 ? 'movie' : 'movies') : n === 1 ? 'show' : 'shows');
   /** Cap how many titles land in the DOM at once so a big folder does not become an endless scroll wall. */
@@ -1219,7 +1192,7 @@ async function libraryView({ params, query }) {
     title: 'New random order',
     'aria-label': 'New random order',
     onclick() {
-      seed = newSeed();
+      seed = newShuffle();
       resort({ fromTop: true });
     },
   }, icon('shuffle'), 'Shuffle');
@@ -1231,7 +1204,7 @@ async function libraryView({ params, query }) {
     fill(order, dirs.map((d, i) => h('option', { value: d, selected: d === dir }, spec.orders[i])));
   };
   const resort = ({ fromTop = false } = {}) => {
-    sorted = sortEntries(entries, spec, dir, seed);
+    sorted = sortEntries(entries, spec, dir, `${lib.id}:${seed}`);
     visible = PAGE;
     const n = draw();
     // Keep the choice in the address, so going back to this page restores it. replaceState doesn't reload the page.
@@ -1240,7 +1213,7 @@ async function libraryView({ params, query }) {
     if (spec.shuffle) qs.set('seed', String(seed));
     else if (dir !== spec.dir) qs.set('order', dir);
     updateEntry(fromTop ? { scrollY: 0 } : {}, `#/library/${lib.id}${qs.toString() ? `?${qs}` : ''}`);
-    prefs.set(sortKey, { sort: spec.key, order: spec.shuffle ? undefined : dir, seed: spec.shuffle ? seed : undefined });
+    prefs.set(sortKey, { sort: spec.key, order: spec.shuffle ? undefined : dir });
     if (fromTop) {
       if (entryIdx >= 0) scrollByIdx.set(entryIdx, 0);
       window.scrollTo(0, 0);
@@ -1252,7 +1225,7 @@ async function libraryView({ params, query }) {
   sortBy.addEventListener('change', () => {
     spec = sorts.find((s) => s.key === sortBy.value) ?? sorts[0];
     dir = spec.dir;
-    if (spec.shuffle) seed = newSeed();
+    if (spec.shuffle) seed = newShuffle();
     fillOrder();
     resort({ fromTop: !!spec.shuffle });
   });
@@ -1262,34 +1235,14 @@ async function libraryView({ params, query }) {
   });
   fillOrder();
   draw();
-  // Prefs or ?sort=random without a seed still pick one; put it in the address so refresh keeps this order.
+  // Identify this shuffle so returning from a title keeps the browsing order.
   if (spec.shuffle && query.get('seed') !== String(seed)) {
     updateEntry({}, `#/library/${lib.id}?sort=${encodeURIComponent(spec.key)}&seed=${seed}`);
-    prefs.set(sortKey, { sort: spec.key, seed });
   }
-
-  const layoutButtons = [['list', 'List'], ['grid', 'Posters']].map(([key, label]) => h('button.icon-btn', {
-    type: 'button',
-    'aria-label': label,
-    title: label,
-    'aria-pressed': String(key === layout),
-    onclick() {
-      if (layout === key) return;
-      layout = key;
-      for (const b of layoutButtons) b.setAttribute('aria-pressed', String(b === this));
-      grid.className = layout === 'list' ? 'title-list' : 'grid';
-      draw();
-      prefs.set('libraryView', layout);
-    },
-  }, icon(key)));
 
   const el = h('div',
     h('div.page-head',
-      // Layout toggle sits with the title so the sort row stays one line on phones.
-      h('div.library-head',
-        h('div', h('h1', lib.name), count),
-        h('div.layout-toggle', { role: 'group', 'aria-label': 'Layout' }, layoutButtons),
-      ),
+      h('div', h('h1', lib.name), count),
       h('div.toolbar',
         h('label.search-field.compact', icon('search'), filter), sortBy, order, reshuffle,
       ),
@@ -1307,7 +1260,7 @@ async function libraryView({ params, query }) {
       const x = byId.get(e.x.id);
       if (!x || (x.watched === e.x.watched && x.episodes === e.x.episodes)) continue;
       Object.assign(e.x, x);
-      e.nodes = {};
+      e.node = null;
     }
     draw();
   });
@@ -1318,8 +1271,7 @@ async function libraryView({ params, query }) {
       const change = byId.get(e.x.id);
       if (!change) continue;
       applyChange(e.x, change);
-      // Cards on the page have been redrawn. One kept from the other layout, or filtered out, is built again.
-      for (const key of Object.keys(e.nodes)) if (!e.nodes[key].isConnected) delete e.nodes[key];
+      if (!e.node?.isConnected) e.node = null;
     }
   };
   return { el, onWatch, cleanup() {

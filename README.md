@@ -116,7 +116,17 @@ Shows/
 - Artwork: `poster.jpg`/`folder.jpg`/`cover.jpg` in the movie or show folder, or an image with the same name as the video. Without one, a frame from the video is used.
 - Folders named `sample`, hidden folders, and NAS system folders (`@eaDir`, `$RECYCLE.BIN`) are skipped.
 
-Libraries rescan every 60 minutes by default and when you press **Scan**. If a library folder can't be reached (an unplugged drive or offline share), its items are kept rather than removed.
+Library grids use short GIF previews. Rubicon uses poster art or a still when a preview is unavailable or the browser requests reduced motion.
+
+Libraries rescan every 60 minutes by default and when you press **Scan**. Rubicon keeps the catalog and watch progress when a drive or share goes offline, then rescans when it reconnects at the same path. Use a consistent mount path or drive letter for removable storage.
+
+Enable **Move loose episodes and their subtitle files into show subfolders during scans** in **Settings → Server** to organize clearly named episodes directly under a shows library root. Rubicon uses a matching show folder or creates one, moves matching subtitle files and episode artwork, and skips filename collisions. This requires a writable filesystem with hard-link support. Episodes already inside show folders stay where they are.
+
+### Automatic English movie captions
+
+On the computer running Rubicon, go to **Settings → Server → Automatic movie captions** and click **Install automatic captions**. Rubicon downloads the multilingual base model (142 MiB), sets it up with whisper.cpp, and starts caption generation. It reuses a compatible `whisper-cli` if one is already installed. Bundled CPU builds support x64 and ARM64 on glibc-based Linux and Windows. The Windows build requires the Microsoft Visual C++ Redistributable. Other systems can use a compatible `whisper-cli` on PATH or set its path in **Advanced caption settings**. [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/)
+
+Rubicon captions each movie’s default audio track in the background and translates non-English dialogue into English. Select **Automatic English captions** in the player. Audio and captions stay on the server. [whisper.cpp release](https://github.com/ggml-org/whisper.cpp/releases/tag/b5907) · [Multilingual base model](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin)
 
 ### English titles
 

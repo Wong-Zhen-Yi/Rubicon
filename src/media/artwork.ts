@@ -51,6 +51,7 @@ export class Artwork {
   private jobs = new JobPool(3);
   /** Poster shrinking runs in the background, one at a time, so it never holds up playback jobs. */
   private posterJobs = new JobPool(1);
+  private previewJobs = new JobPool(2);
   private posterFailures = new Set<string>();
 
   constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore) {
@@ -60,7 +61,7 @@ export class Artwork {
   }
 
   get busy() {
-    return this.jobs.busy || this.posterJobs.busy;
+    return this.jobs.busy || this.posterJobs.busy || this.previewJobs.busy;
   }
 
   async subtitle(req: IncomingMessage, res: ServerResponse, item: ItemRow, key: string) {
@@ -83,8 +84,10 @@ export class Artwork {
     sendFile(req, res, out, { type: 'text/vtt; charset=utf-8', cache: 'private, max-age=86400' });
   }
 
-  async itemImage(req: IncomingMessage, res: ServerResponse, item: ImageSource) {
-    if (item.poster_path && this.poster(req, res, item.poster_path)) return;
+  async itemImage(req: IncomingMessage, res: ServerResponse, item: ImageSource, animated = false) {
+    if (animated && await this.preview(req, res, item)) return;
+    const cache = animated ? 'private, max-age=60' : 'private, max-age=86400';
+    if (item.poster_path && this.poster(req, res, item.poster_path, cache)) return;
     const out = this.store.path('cache', 'thumbs', `item-${item.id}-${item.mtime}.jpg`);
     if (!fs.existsSync(out)) {
       if (!fs.existsSync(item.path)) throw new HttpError(404, 'No image for this item.');
@@ -96,16 +99,31 @@ export class Artwork {
         throw new HttpError(404, 'No image for this item.');
       }
     }
-    sendFile(req, res, out, { cache: 'private, max-age=86400' });
+    sendFile(req, res, out, { cache });
   }
 
-  async seriesImage(req: IncomingMessage, res: ServerResponse, seriesId: number) {
+  async seriesImage(req: IncomingMessage, res: ServerResponse, seriesId: number, animated = false) {
     const s = this.catalog.findSeriesImageSource(seriesId);
     if (!s) throw new HttpError(404, 'Series not found.');
-    if (s.posterPath && this.poster(req, res, s.posterPath)) return;
+    if (animated && s.firstEpisode && await this.preview(req, res, s.firstEpisode)) return;
+    if (s.posterPath && this.poster(req, res, s.posterPath, animated ? 'private, max-age=60' : 'private, max-age=86400')) return;
     const first = s.firstEpisode;
     if (!first) throw new HttpError(404, 'No image for this series.');
     return this.itemImage(req, res, first);
+  }
+
+  private async preview(req: IncomingMessage, res: ServerResponse, item: ImageSource) {
+    const out = this.store.path('cache', 'thumbs', `preview-${item.id}-${item.mtime}.gif`);
+    if (!fs.existsSync(out)) {
+      if (!fs.existsSync(item.path)) return false;
+      try {
+        await this.previewJobs.run(out, () => this.ff.animatedThumbnail(item.path, item.duration, out));
+      } catch {
+        return false;
+      }
+    }
+    sendFile(req, res, out, { type: 'image/gif', cache: 'private, max-age=86400' });
+    return true;
   }
 
   /**
@@ -113,7 +131,7 @@ export class Artwork {
    * which makes a page of cards slow on phones and remote connections. The first request gets the original
    * while the small copy is made in the background. Returns false when the file is gone.
    */
-  private poster(req: IncomingMessage, res: ServerResponse, file: string): boolean {
+  private poster(req: IncomingMessage, res: ServerResponse, file: string, cache: string): boolean {
     let st: fs.Stats;
     try {
       st = fs.statSync(file);
@@ -121,22 +139,21 @@ export class Artwork {
     } catch {
       return false;
     }
-    const cache = { cache: 'private, max-age=86400' };
     if (st.size <= POSTER_KEEP_BYTES) {
-      sendFile(req, res, file, cache);
+      sendFile(req, res, file, { cache });
       return true;
     }
     // Named by a hash so cache file names don't reveal the library's folder names.
     const key = createHash('sha1').update(file).digest('hex').slice(0, 16);
     const out = this.store.path('cache', 'posters', `${key}-${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}.jpg`);
     if (fs.existsSync(out)) {
-      sendFile(req, res, out, cache);
+      sendFile(req, res, out, { cache });
       return true;
     }
     if (!this.posterFailures.has(out)) {
       this.posterJobs.run(out, () => this.ff.resizeImage(file, out, POSTER_WIDTH)).catch(() => this.posterFailures.add(out));
     }
-    sendFile(req, res, file, cache);
+    sendFile(req, res, file, { cache });
     return true;
   }
 }

@@ -59,6 +59,8 @@ export const api = {
   'GET /api/upscale': { response: settings.upscaleStatus },
   'GET /api/settings': { response: settings.settingsResponse },
   'PUT /api/settings': { response: settings.settingsUpdated },
+  'GET /api/captions/setup': { response: settings.captionSetupStatus },
+  'POST /api/captions/setup': { response: settings.captionSetupStatus },
   'GET /api/updates': { response: settings.updateStatus },
   'PUT /api/updates': { request: settings.updatePreference, response: settings.updateStatus },
   'POST /api/updates/check': { response: settings.updateStatus },

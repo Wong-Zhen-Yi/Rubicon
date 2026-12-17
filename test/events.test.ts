@@ -299,9 +299,9 @@ test('a page follows what another device watches, without reloading', { skip: (!
     await watchOn(episodes[1], 60);
     await page.until(`${bar(episodes[1])} === '60%' && document.querySelector('.actions a').getAttribute('href').endsWith('t=60')`);
     await page.run('location.hash = "#/library/2"');
-    await page.until(`document.querySelector('h1')?.textContent === 'Shows' && document.querySelector('.title-row')`);
+    await page.until(`document.querySelector('h1')?.textContent === 'Shows' && document.querySelector('.grid .card')`);
     await call('POST', `/api/series/${seriesId}/watched`, { watched: true });
-    await page.until(`document.querySelector('.title-row-state')`);
+    await page.until(`document.querySelector('.grid .card .seen')`);
   });
 
   await t.test('a page away from the screen catches up when it returns', async (t) => {

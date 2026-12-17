@@ -50,7 +50,7 @@ function sessionCookie(ctx: Ctx, token: string, maxAge: number) {
 }
 
 /** Settings naming programs the server runs. Only the computer running it may change them (see PUT /api/settings). */
-const LOCAL_ONLY_SETTINGS: (keyof Config)[] = ['ffmpegPath', 'ffprobePath', 'ollamaUrl', 'translateModel'];
+const LOCAL_ONLY_SETTINGS: (keyof Config)[] = ['ffmpegPath', 'ffprobePath', 'ollamaUrl', 'translateModel', 'whisperPath', 'captionModelPath', 'organizeShows'];
 
 /** View choices the web app remembers for the household: `sort.<library id>` and `libraryView`. */
 const PREF_KEY = /^(sort\.\d{1,9}|libraryView)$/;
@@ -104,8 +104,8 @@ export function registerRoutes(r: Router, d: Deps) {
   });
 
   /** Only the computer running the server (or its tray app) can let new devices in. */
-  function requireLocal(ctx: Ctx) {
-    if (!ctx.local) throw new HttpError(403, 'New devices can only be paired from the computer running Rubicon.', 'HOST_ONLY');
+  function requireLocal(ctx: Ctx, message = 'New devices can only be paired from the computer running Rubicon.') {
+    if (!ctx.local) throw new HttpError(403, message, 'HOST_ONLY');
   }
 
   /** Returns the permanent pairing link and QR code, or replaces it when `{ reset: true }` is sent. */
@@ -244,14 +244,16 @@ export function registerRoutes(r: Router, d: Deps) {
   });
 
   route('GET /api/items/:id', (ctx) => {
-    const out = catalog.getItemDetail(ctx.user!.id, intParam(ctx, 'id'));
+    const id = intParam(ctx, 'id');
+    const out = catalog.getItemDetail(ctx.user!.id, id);
     if (!out) throw new HttpError(404, 'That item is no longer in the library.');
+    const autoCaptions = out.kind === 'movie' ? media.captions.addTrack(media.item(id), out.media) : undefined;
     // Paired phones only need the file name; the server folder path stays on this computer.
     if (!ctx.local) {
       const { path: _path, ...rest } = out;
-      return rest;
+      return { ...rest, autoCaptions };
     }
-    return out;
+    return { ...out, autoCaptions };
   });
 
   route('GET /api/home', (ctx) => catalog.getHome(ctx.user!.id));
@@ -307,11 +309,11 @@ export function registerRoutes(r: Router, d: Deps) {
   });
   r.get('/api/items/:id/subtitles/:key', (ctx) => {
     const key = ctx.params.key.replace(/\.vtt$/, '');
-    if (!/^[sx]\d+$/.test(key)) throw new HttpError(400, 'Invalid subtitle key.');
+    if (key !== 'auto' && !/^[sx]\d+$/.test(key)) throw new HttpError(400, 'Invalid subtitle key.');
     return media.subtitle(ctx.req, ctx.res, media.item(intParam(ctx, 'id')), key);
   });
-  r.get('/api/items/:id/image', (ctx) => media.itemImage(ctx.req, ctx.res, media.imageSource(intParam(ctx, 'id'))));
-  r.get('/api/series/:id/image', (ctx) => media.seriesImage(ctx.req, ctx.res, intParam(ctx, 'id')));
+  r.get('/api/items/:id/image', (ctx) => media.itemImage(ctx.req, ctx.res, media.imageSource(intParam(ctx, 'id')), ctx.query.get('animated') === '1'));
+  r.get('/api/series/:id/image', (ctx) => media.seriesImage(ctx.req, ctx.res, intParam(ctx, 'id'), ctx.query.get('animated') === '1'));
 
   // ---- Administration ---------------------------------------------------------------------
   r.post('/api/libraries', async (ctx) => {
@@ -341,7 +343,7 @@ export function registerRoutes(r: Router, d: Deps) {
 
   function scanStatusFor(ctx: Ctx) {
     const s = scanner.status;
-    const roots = s.roots.length ? s.roots : catalog.listRootScans();
+    const roots = catalog.listRootScans();
     return {
       ...s,
       roots: ctx.local ? roots : roots.map((r) => ({ ...r, root: path.basename(r.root) || 'Folder' })),
@@ -385,6 +387,16 @@ export function registerRoutes(r: Router, d: Deps) {
 
   route('GET /api/upscale', async () => media.readyUpscaleStatus());
 
+  route('GET /api/captions/setup', (ctx) => {
+    requireLocal(ctx, 'Caption setup is only available on the computer running Rubicon.');
+    return media.captionSetup.status();
+  });
+
+  route('POST /api/captions/setup', (ctx) => {
+    requireLocal(ctx, 'Automatic captions can only be installed on the computer running Rubicon.');
+    return media.captionSetup.start();
+  });
+
   route('GET /api/settings', async (ctx) => {
     const upscale = await media.readyUpscaleStatus();
     return {
@@ -409,14 +421,14 @@ export function registerRoutes(r: Router, d: Deps) {
     const body = await ctx.body();
     const allowed: (keyof Config)[] = [
       'ffmpegPath', 'ffprobePath', 'hwAccel', 'vaapiDevice', 'maxTranscodes', 'maxHlsCacheBytes', 'scanIntervalMinutes',
-      'translateTitles', 'ollamaUrl', 'translateModel', 'upscale',
+      'translateTitles', 'ollamaUrl', 'translateModel', 'upscale', 'whisperPath', 'captionModelPath', 'organizeShows',
     ];
     const patch: Partial<Config> = {};
     for (const k of allowed) if (k in body) (patch as any)[k] = body[k];
     // A paired device that could pick the ffmpeg program could run anything on this computer, and its cookie
     // travels over plain HTTP unless there's an HTTPS proxy in front.
     if (!ctx.local && LOCAL_ONLY_SETTINGS.some((k) => k in patch && patch[k] !== store.config[k])) {
-      throw new HttpError(403, 'The ffmpeg location and translator can only be changed on the computer running Rubicon.', 'HOST_ONLY');
+      throw new HttpError(403, 'Program paths, model settings and file organization can only be changed on the computer running Rubicon.', 'HOST_ONLY');
     }
     if ('ollamaUrl' in patch && !isLocalOllama(String(patch.ollamaUrl))) {
       throw new HttpError(400, 'The Ollama address must be on this computer, such as http://127.0.0.1:11434.');

@@ -139,6 +139,7 @@ async function librariesTab() {
   };
 
   let wasRunning = false;
+  let scanClosed = false;
   const poll = async () => {
     clearTimeout(timer);
     let s;
@@ -147,6 +148,7 @@ async function librariesTab() {
     } catch {
       return;
     }
+    if (scanClosed) return;
     fill(status, scanStatus(s));
     if (s.running) {
       wasRunning = true;
@@ -154,13 +156,16 @@ async function librariesTab() {
     } else if (wasRunning) {
       wasRunning = false;
       draw();
+      timer = setTimeout(poll, 10000);
+    } else {
+      timer = setTimeout(poll, 10000);
     }
   };
 
   await draw();
   poll();
   pollTranslate();
-  return { el: panel, cleanup: () => { clearTimeout(timer); clearTimeout(translateTimer); } };
+  return { el: panel, cleanup: () => { scanClosed = true; clearTimeout(timer); clearTimeout(translateTimer); } };
 }
 
 /** Progress of translating titles. Stays out of the way until a run has happened or was asked for. */
@@ -189,6 +194,8 @@ function scanStatus(s) {
       ? h('div', `Scanning ${s.libraryName ?? ''}: ${s.processed} of ${s.found} files checked`)
       : h('div', `Last scan finished ${new Date(s.finishedAt * 1000).toLocaleTimeString()}: ${s.added} added, ${s.removed} removed`),
     s.running ? h('progress', { max: Math.max(1, s.found), value: s.processed }) : null,
+    ...s.roots.filter((root) => root.state === 'offline' || root.state === 'confirmationRequired')
+      .map((root) => h('div.err', `${root.root} · ${root.reason}`)),
     errors.length ? h('div.err', `${s.errors.length} problem${s.errors.length === 1 ? '' : 's'}. Latest:`, h('br'), errors.join('\n')) : null,
   );
 }
@@ -542,11 +549,93 @@ function softwareUpdates(initial, installedCommit) {
   };
 }
 
+function captionSetup(initial, config, local) {
+  let status = initial;
+  let timer;
+  const request = new AbortController();
+  const { signal } = request;
+  const whisper = h('input', { type: 'text', value: config.whisperPath, placeholder: 'whisper-cli' });
+  const model = h('input', { type: 'text', value: config.captionModelPath, placeholder: 'Path to ggml-base.bin' });
+  const detail = h('p.muted.small', { role: 'status' });
+  const install = h('button.btn.primary', { type: 'button', onclick: start }, 'Install automatic captions');
+  let savedWhisper = config.whisperPath;
+  let savedModel = config.captionModelPath;
+
+  function draw(next) {
+    status = next;
+    const installing = status?.phase === 'installing';
+    install.disabled = whisper.disabled = model.disabled = installing;
+    install.hidden = status?.phase === 'ready';
+    install.textContent = installing ? 'Installing…' : status?.phase === 'failed' ? 'Retry installation' : 'Install automatic captions';
+    if (status?.phase === 'ready') {
+      whisper.value = savedWhisper = status.whisperPath;
+      model.value = savedModel = status.captionModelPath;
+    }
+    detail.textContent = status?.message ?? (status?.phase === 'ready' ? 'Automatic captions are enabled.' : '');
+    if (installing) timer = setTimeout(poll, 1000);
+  }
+
+  async function poll() {
+    try {
+      const next = await api('/api/captions/setup', { signal });
+      if (!signal.aborted) draw(next);
+    } catch {
+      if (signal.aborted) return;
+      detail.textContent = 'Waiting for Rubicon to reconnect…';
+      timer = setTimeout(poll, 2000);
+    }
+  }
+
+  async function start() {
+    install.disabled = whisper.disabled = model.disabled = true;
+    detail.textContent = '';
+    try {
+      const next = await api('/api/captions/setup', { method: 'POST', signal });
+      if (!signal.aborted) draw(next);
+    } catch (err) {
+      if (signal.aborted) return;
+      install.disabled = whisper.disabled = model.disabled = false;
+      detail.textContent = err.message;
+    }
+  }
+
+  if (local) draw(initial);
+  return {
+    el: h('section.form',
+      h('h2', 'Automatic movie captions'),
+      h('p.muted', 'Rubicon generates English captions for movie dialogue on this computer.'),
+      local ? [
+        h('div', install),
+        detail,
+        h('details',
+          h('summary', 'Advanced caption settings'),
+          h('p.muted.small', 'Use a custom whisper.cpp installation, or clear the model path and save to stop starting new caption jobs.'),
+          h('div.form-row', h('label.field', 'Whisper executable', whisper), h('label.field', 'Model file', model)),
+        ),
+      ] : h('p.muted.small', 'Use Server settings on the computer running Rubicon to install automatic captions.'),
+    ),
+    settings() {
+      if (!local || model.disabled) return {};
+      const whisperPath = whisper.value.trim();
+      const captionModelPath = model.value.trim();
+      return {
+        ...(whisperPath === savedWhisper ? {} : { whisperPath }),
+        ...(captionModelPath === savedModel ? {} : { captionModelPath }),
+      };
+    },
+    cleanup() {
+      clearTimeout(timer);
+      request.abort();
+    },
+  };
+}
+
 async function serverTab() {
   const [s, update] = await Promise.all([api('/api/settings'), api('/api/updates')]);
   const updates = softwareUpdates(update, s.commit);
   const c = s.config;
   const programs = s.canChangePrograms;
+  const captions = captionSetup(programs ? await api('/api/captions/setup').catch(() => null) : null, c, programs);
   const ffmpegPath = h('input', { type: 'text', value: c.ffmpegPath, placeholder: s.ffmpegResolved.ffmpeg, disabled: !programs });
   const ffprobePath = h('input', { type: 'text', value: c.ffprobePath, placeholder: s.ffmpegResolved.ffprobe, disabled: !programs });
   const hw = h('select', s.hwAccelOptions.map((o) => h('option', { value: o, selected: o === c.hwAccel }, HW_LABELS[o] ?? o)));
@@ -558,6 +647,7 @@ async function serverTab() {
   const english = h('input', { type: 'checkbox', checked: c.translateTitles });
   const ollamaUrl = h('input', { type: 'url', value: c.ollamaUrl, disabled: !programs });
   const translateModel = h('input', { type: 'text', value: c.translateModel, disabled: !programs });
+  const organizeShows = h('input', { type: 'checkbox', checked: c.organizeShows, disabled: !programs });
   const error = h('p.error-text', { role: 'alert' });
   const vaapiRow = h('label.field', 'VAAPI device', vaapi);
   const syncVaapi = () => (vaapiRow.hidden = hw.value !== 'vaapi');
@@ -598,7 +688,10 @@ async function serverTab() {
               scanIntervalMinutes: Number(interval.value),
               upscale: upscale.checked,
               translateTitles: english.checked,
-              ...(programs ? { ollamaUrl: ollamaUrl.value.trim(), translateModel: translateModel.value.trim() } : {}),
+              ...(programs ? {
+                ollamaUrl: ollamaUrl.value.trim(), translateModel: translateModel.value.trim(),
+                ...captions.settings(), organizeShows: organizeShows.checked,
+              } : {}),
             },
           });
           toast('Server settings saved');
@@ -623,11 +716,14 @@ async function serverTab() {
       h('p.muted', { style: { margin: 0 } }, 'Titles in other scripts, such as Japanese, Chinese, Korean or Cyrillic, are translated once by a model in Ollama on this computer and saved, so nothing leaves it. Install Ollama from ollama.com, then run: ollama pull ' + c.translateModel),
       h('label.check', english, 'Show titles in English'),
       h('div.form-row', h('label.field', 'Ollama address', ollamaUrl), h('label.field', 'Translation model', translateModel)),
+      captions.el,
+      h('h2', 'Show folders'),
+      h('label.check', organizeShows, 'Move loose episodes and their subtitle files into show subfolders during scans'),
       error,
       h('div', h('button.btn.primary', { type: 'submit' }, 'Save settings')),
     ),
   );
-  return { el, cleanup: updates.cleanup };
+  return { el, cleanup() { updates.cleanup(); captions.cleanup(); } };
 }
 
 const HW_LABELS = {

@@ -17,6 +17,9 @@ export const config = object({
   translateTitles: boolean,
   ollamaUrl: string,
   translateModel: string,
+  whisperPath: string,
+  captionModelPath: string,
+  organizeShows: boolean,
   upscale: boolean,
 });
 
@@ -44,6 +47,14 @@ export const settingsResponse = object({
 });
 
 export const settingsUpdated = object({ config });
+
+export const captionSetupStatus = object({
+  phase: oneOf('idle', 'installing', 'ready', 'failed'),
+  message: nullable(string),
+  whisperPath: string,
+  captionModelPath: string,
+});
+export type CaptionSetupStatus = Infer<typeof captionSetupStatus>;
 
 export const updatePreference = body({ automatic: boolean });
 export const updateStatus = object({

@@ -448,6 +448,19 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     assert.equal(res.headers.get('content-type'), 'image/jpeg');
   });
 
+  await t.test('movie tiles are served as looping GIF previews', async () => {
+    const res = await call(`/api/items/${movieId}/image?animated=1`, { cookie: deviceCookie });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'image/gif');
+    const gif = Buffer.from(await res.arrayBuffer());
+    assert.equal(gif.subarray(0, 6).toString(), 'GIF89a');
+    assert.ok(gif.includes('NETSCAPE2.0'), 'the GIF declares a loop');
+    const image = path.join(tmp, 'preview.gif');
+    fs.writeFileSync(image, gif);
+    const frames = spawnSync('ffprobe', ['-v', 'error', '-count_frames', '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', image]);
+    assert.ok(Number(frames.stdout.toString().trim()) > 1, 'the preview contains multiple frames');
+  });
+
   await t.test('large posters are shrunk to card size after the first request', async () => {
     const movies = await (await call('/api/libraries/1', { cookie: deviceCookie })).json();
     const id = movies.items.find((m: any) => m.title === 'Another Film').id;
@@ -617,6 +630,11 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
       const res = await call('/api/settings', { method: 'PUT', cookie: deviceCookie, body: { [key]: evil } });
       assert.equal(res.status, 403, key);
     }
+    for (const method of ['GET', 'POST']) {
+      const res = await call('/api/captions/setup', { method, cookie: deviceCookie });
+      assert.equal(res.status, 403);
+      assert.equal((await res.json()).code, 'HOST_ONLY');
+    }
     assert.equal(app.store.config.ffmpegPath, '');
     // Sending the current values back unchanged, along with settings a device may change, is fine.
     const ok = await call('/api/settings', { method: 'PUT', cookie: deviceCookie, body: { ffmpegPath: '', maxTranscodes: 3 } });
@@ -625,6 +643,52 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     app.store.update({ trustLocal: true });
     assert.equal((await (await call('/api/settings')).json()).canChangePrograms, true);
     app.store.update({ maxTranscodes: 4 });
+  });
+
+  await t.test('caption setup rejects a corrupt download and allows a retry', {
+    skip: !['linux', 'win32'].includes(process.platform) || !['x64', 'arm64'].includes(process.arch),
+  }, async (t) => {
+    const original = app.store.config;
+    const originalFetch = globalThis.fetch;
+    const download = Promise.withResolvers<void>();
+    let requests = 0;
+    t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (String(url).startsWith('https://github.com/ggml-org/whisper.cpp/releases/download/')) {
+        requests++;
+        await download.promise;
+        return new Response('corrupt archive');
+      }
+      return originalFetch(url, init);
+    });
+    const status = () => call('/api/captions/setup').then((res) => res.json());
+    const start = () => call('/api/captions/setup', { method: 'POST' }).then((res) => res.json());
+    const waitForFailure = async () => {
+      for (let i = 0; i < 100; i++) {
+        const setup = await status();
+        if (setup.phase === 'failed') return setup;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.fail('Caption setup did not report a failure.');
+    };
+    try {
+      const whisperPath = path.join(tmp, 'missing-whisper');
+      app.store.update({ whisperPath });
+      assert.equal((await status()).phase, 'idle');
+      assert.equal((await start()).phase, 'installing');
+      assert.equal((await start()).phase, 'installing');
+      download.resolve();
+      assert.match((await waitForFailure()).message, /could not be verified/);
+      assert.equal(requests, 1, 'concurrent clicks share the same installation');
+      assert.equal(app.store.config.whisperPath, whisperPath);
+      assert.equal(app.store.config.captionModelPath, '');
+      assert.equal((await start()).phase, 'installing');
+      await waitForFailure();
+      assert.equal(requests, 2);
+      assert.deepEqual(fs.readdirSync(app.store.path('captions')), []);
+    } finally {
+      download.resolve();
+      app.store.update(original);
+    }
   });
 
   await t.test('upscale setting round-trips through the API and paired devices can flip it', async () => {

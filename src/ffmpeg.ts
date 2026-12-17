@@ -22,13 +22,16 @@ export interface RunResult {
   stderr: string;
 }
 
-export function run(bin: string, args: string[], opts: { timeoutMs?: number } = {}): Promise<RunResult> {
+export function run(bin: string, args: string[], opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<RunResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const out: Buffer[] = [];
     let err = '';
     let timer: NodeJS.Timeout | undefined;
     if (opts.timeoutMs) timer = setTimeout(() => child.kill('SIGKILL'), opts.timeoutMs);
+    const abort = () => child.kill('SIGKILL');
+    if (opts.signal?.aborted) abort();
+    else opts.signal?.addEventListener('abort', abort, { once: true });
     child.stdout.on('data', (d: Buffer) => out.push(d));
     child.stderr.on('data', (d: Buffer) => {
       err += d.toString();
@@ -40,6 +43,7 @@ export function run(bin: string, args: string[], opts: { timeoutMs?: number } = 
     });
     child.on('close', (code) => {
       clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', abort);
       resolve({ code, stdout: Buffer.concat(out), stderr: err });
     });
   });
@@ -221,6 +225,25 @@ export class FFmpeg {
       throw new Error(`thumbnail failed: ${r.stderr.trim().split('\n').pop()}`);
     }
     fs.renameSync(tmp, out);
+  }
+
+  /** Make a small looping preview from the first real video stream. */
+  async animatedThumbnail(file: string, duration: number | null, out: string) {
+    const tmp = out + '.tmp.gif';
+    const start = duration ? Math.max(0, Math.min(duration * 0.2, duration - 3, 600)) : 0;
+    const filter = 'fps=6,scale=w=192:h=256:force_original_aspect_ratio=decrease:flags=bilinear';
+    try {
+      const result = await run(this.ffmpeg, [
+        '-hide_banner', '-loglevel', 'error', '-y', '-filter_complex_threads', '1',
+        '-ss', String(start), '-t', '3', '-protocol_whitelist', 'file,pipe', '-i', file,
+        '-filter_complex', `[0:V:0]${filter},split[frames][colors];[colors]palettegen=max_colors=64[palette];[frames][palette]paletteuse=dither=bayer[out]`,
+        '-map', '[out]', '-loop', '0', tmp,
+      ], { timeoutMs: 30000 });
+      if (result.code !== 0 || fs.statSync(tmp).size === 0) throw new Error('Preview generation failed.');
+      fs.renameSync(tmp, out);
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
   }
 
   /** Save a JPEG copy of an image, scaled down to at most `width` pixels wide. */
