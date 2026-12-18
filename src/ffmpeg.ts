@@ -236,16 +236,21 @@ export class FFmpeg {
     fs.renameSync(tmp, out);
   }
 
-  /** Make a small looping preview from the first real video stream. */
+  /** Make a looping preview from the first real video stream. */
   async animatedThumbnail(file: string, duration: number | null, out: string) {
     const tmp = out + '.tmp.gif';
     const start = duration ? Math.max(0, Math.min(duration * 0.2, duration - 3, 600)) : 0;
-    const filter = 'fps=6,scale=w=192:h=256:force_original_aspect_ratio=decrease:flags=bilinear';
+    // Scale before splitting so the palette pass only buffers card-sized frames.
+    const filter = [
+      "[0:V:0]fps=12,scale=w='min(iw,512)':h='min(ih,384)':force_original_aspect_ratio=decrease:flags=lanczos,split[frames][colors]",
+      '[colors]palettegen=max_colors=256[palette]',
+      '[frames][palette]paletteuse=dither=sierra2_4a:diff_mode=rectangle[out]',
+    ].join(';');
     try {
       const result = await run(this.ffmpeg, [
         '-hide_banner', '-loglevel', 'error', '-y', '-filter_complex_threads', '1',
         '-ss', String(start), '-t', '3', '-protocol_whitelist', 'file,pipe', '-i', file,
-        '-filter_complex', `[0:V:0]${filter},split[frames][colors];[colors]palettegen=max_colors=64[palette];[frames][palette]paletteuse=dither=bayer[out]`,
+        '-filter_complex', filter,
         '-map', '[out]', '-loop', '0', tmp,
       ], { timeoutMs: 30000 });
       if (result.code !== 0 || fs.statSync(tmp).size === 0) throw new Error('Preview generation failed.');

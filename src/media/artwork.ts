@@ -133,7 +133,7 @@ export class Artwork {
   }
 
   private async preview(req: IncomingMessage, res: ServerResponse, item: ImageSource) {
-    const out = this.store.path('cache', 'thumbs', `preview-${item.id}-${item.mtime}.gif`);
+    const out = this.store.path('cache', 'thumbs', `preview-v2-${item.id}-${item.mtime}.gif`);
     if (!fs.existsSync(out)) {
       if (this.paused || !fs.existsSync(item.path)) return false;
       try {

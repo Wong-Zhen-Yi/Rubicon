@@ -35,6 +35,7 @@ function withHost(method: string, p: string, host: string, headers: Record<strin
 function ffmpeg(args: string[]) {
   const r = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', ...args]);
   if (r.status !== 0) throw new Error(r.stderr.toString());
+  return r.stdout;
 }
 
 async function call(p: string, opts: { method?: string; body?: unknown; cookie?: string; headers?: Record<string, string> } = {}) {
@@ -57,7 +58,7 @@ before(async () => {
   const showDir = path.join(media, 'Shows', 'Sample Show', 'Season 1');
   fs.mkdirSync(movieDir, { recursive: true });
   fs.mkdirSync(showDir, { recursive: true });
-  ffmpeg(['-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=24', '-f', 'lavfi', '-i', 'sine', '-t', '6',
+  ffmpeg(['-f', 'lavfi', '-i', 'testsrc=size=640x360:rate=24', '-f', 'lavfi', '-i', 'sine', '-t', '6',
     '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', path.join(movieDir, 'sample.movie.2020.mp4')]);
   const olderDir = path.join(media, 'Movies', 'Another Film (1999)');
   fs.mkdirSync(olderDir, { recursive: true });
@@ -476,7 +477,7 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
   });
 
   await t.test('movie tiles are served as looping GIF previews', async () => {
-    const res = await call(`/api/items/${movieId}/image?animated=1`, { cookie: deviceCookie });
+    const res = await call(`/api/items/${movieId}/image?animated=1&v=2`, { cookie: deviceCookie });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-type'), 'image/gif');
     const gif = Buffer.from(await res.arrayBuffer());
@@ -484,8 +485,17 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     assert.ok(gif.includes('NETSCAPE2.0'), 'the GIF declares a loop');
     const image = path.join(tmp, 'preview.gif');
     fs.writeFileSync(image, gif);
-    const frames = spawnSync('ffprobe', ['-v', 'error', '-count_frames', '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', image]);
-    assert.ok(Number(frames.stdout.toString().trim()) > 1, 'the preview contains multiple frames');
+    const probe = spawnSync('ffprobe', ['-v', 'error', '-count_frames', '-show_entries', 'stream=width,height,nb_read_frames,duration', '-of', 'json', image]);
+    assert.equal(probe.status, 0, probe.stderr.toString());
+    const [stream] = JSON.parse(probe.stdout.toString()).streams;
+    assert.deepEqual([stream.width, stream.height], [512, 288]);
+    assert.equal(Number(stream.nb_read_frames), 36);
+    assert.ok(Math.abs(Number(stream.duration) - 3) < 0.05, 'the loop still lasts three seconds');
+
+    const frame = ffmpeg(['-i', image, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']);
+    const colors = new Set<number>();
+    for (let i = 0; i < frame.length; i += 3) colors.add(frame.readUIntBE(i, 3));
+    assert.ok(colors.size > 128, 'the test pattern uses a rich palette');
   });
 
   await t.test('large posters are shrunk to card size after the first request', async () => {

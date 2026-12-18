@@ -727,7 +727,7 @@ const IMAGE_RETRY_MS = [2000, 6000, 15000];
 const LIBRARY_ARTWORK_CONCURRENCY = 2;
 
 function art(src, label, { wide = false, progress = 0, watched = false, badge = null, playable = false, eager = false, animated = false, deferImage } = {}) {
-  if (animated && store.get('previews', true) && !store.get('reduceMotion', false) && !reducedMotion.matches) src += '?animated=1';
+  if (animated && store.get('previews', true) && !store.get('reduceMotion', false) && !reducedMotion.matches) src += '?animated=1&v=2';
   const img = h('img', { alt: '', loading: eager || deferImage ? 'eager' : 'lazy', decoding: 'async' });
   img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
   // The server makes a thumbnail the first time it is asked for one, which can take a while on a slow disk

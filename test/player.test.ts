@@ -177,9 +177,19 @@ test('playback options, prev/next video, and 10s seeking fit on a 320px screen',
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     if (document.activeElement !== options) throw new Error('Focus did not return to Playback options');
     options.click();
+    const openOptions = view.el.querySelector('[role="menu"][aria-label="Playback options"]');
+    const focusedItem = document.activeElement;
     frameElement.width = 800;
-    await until(() => innerWidth === 800 && !view.el.querySelector('[role="menu"]'));
-    if (document.activeElement !== button('Quality')) throw new Error('Focus did not follow the desktop controls');
+    await until(() => innerWidth === 800 && button('Quality').getClientRects().length);
+    // Playback options is available on both layouts, so resizing should preserve the open menu.
+    if (!options.getClientRects().length || options.getAttribute('aria-expanded') !== 'true') throw new Error('Desktop playback options must stay expanded');
+    if (!openOptions?.contains(focusedItem) || document.activeElement !== focusedItem) throw new Error('Resizing lost menu focus');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    if (view.el.querySelector('[role="menu"]') || document.activeElement !== options) throw new Error('Escape did not return focus to desktop playback options');
+    button('Quality').click();
+    if (!view.el.querySelector('[role="menu"][aria-label="Quality"]')) throw new Error('Desktop quality menu did not open');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    if (document.activeElement !== button('Quality')) throw new Error('Focus did not return to desktop Quality');
     const desktopAuto = view.el.querySelector('.p-autoplay');
     if (!desktopAuto || !desktopAuto.getClientRects().length) throw new Error('Desktop autoplay button must be visible');
     if (desktopAuto.getAttribute('aria-pressed') !== 'false') throw new Error('Desktop autoplay button out of sync');
