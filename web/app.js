@@ -5,12 +5,18 @@ import { playerView } from './player.js';
 import { settingsView } from './settings.js';
 import { storageBrowser } from './storage.js';
 
+import { activityView, applyAppearance } from './preferences.js';
+import { interactiveCard, libraryTools, saveButton, savedTitles } from './browse.js';
+
+applyAppearance();
 const app = document.getElementById('app');
 export const state = { me: null, libraries: [] };
 
 // ---------- Routing ----------
 const routes = [
   [/^\/$/, homeView],
+  [/^\/watchlist$/, watchlistView],
+  [/^\/activity$/, activityView],
   [/^\/library\/(\d+)$/, libraryView],
   [/^\/series\/(\d+)$/, seriesView],
   [/^\/item\/(\d+)$/, itemView],
@@ -215,7 +221,7 @@ const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
  * title page's artwork (both carry view-transition-name: hero-art).
  */
 function swapView(update) {
-  if (!document.startViewTransition || reducedMotion.matches || document.hidden) {
+  if (!document.startViewTransition || reducedMotion.matches || store.get('reduceMotion', false) || document.hidden) {
     update();
     return Promise.resolve();
   }
@@ -466,6 +472,8 @@ function renderRail() {
   const libraries = state.libraries.map((l) =>
     h('a', { href: `#/library/${l.id}`, 'data-path': `/library/${l.id}` }, icon(l.type === 'movies' ? 'film' : 'tv'), l.name, h('span.count', String(l.count))),
   );
+  const activity = h('a', { href: '#/activity', 'data-path': '/activity' }, icon('activity'), 'Activity');
+  const saved = h('a', { href: '#/watchlist', 'data-path': '/watchlist' }, icon('list'), 'Watchlist');
   const settings = h('a', { href: '#/settings', 'data-path': '/settings' }, icon('gear'), 'Settings');
   // Only the computer running the server can let new devices in.
   const pair = state.me?.local
@@ -475,14 +483,14 @@ function renderRail() {
   if (compactNavigation.matches) {
     fill(rail, primary,
       railDisclosure('Libraries', 'film', libraries.length ? libraries : [h('a', { href: '#/settings/libraries' }, 'Manage libraries')]),
-      railDisclosure('More', 'gear', [settings, pair]),
+      railDisclosure('More', 'gear', [saved, activity, settings, pair]),
     );
   } else {
     fill(rail,
       h('a.brand', { href: '#/' }, h('img', { src: '/icon.svg', alt: '' }), 'Rubicon'),
-      primary,
+      primary, saved,
       libraries.length ? h('div.rail-group', 'Libraries') : null,
-      libraries, h('div.spacer'), pair, settings,
+      libraries, h('div.spacer'), activity, pair, settings,
     );
   }
   markRail(currentRoute().path);
@@ -719,7 +727,7 @@ const IMAGE_RETRY_MS = [2000, 6000, 15000];
 const LIBRARY_ARTWORK_CONCURRENCY = 2;
 
 function art(src, label, { wide = false, progress = 0, watched = false, badge = null, playable = false, eager = false, animated = false, deferImage } = {}) {
-  if (animated && !reducedMotion.matches) src += '?animated=1';
+  if (animated && store.get('previews', true) && !store.get('reduceMotion', false) && !reducedMotion.matches) src += '?animated=1';
   const img = h('img', { alt: '', loading: eager || deferImage ? 'eager' : 'lazy', decoding: 'async' });
   img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
   // The server makes a thumbnail the first time it is asked for one, which can take a while on a slow disk
@@ -757,7 +765,7 @@ function art(src, label, { wide = false, progress = 0, watched = false, badge = 
 }
 
 export function movieCard(m, deferImage, opts) {
-  return liveCard(m, (it, defer) => drawMovieCard(it, defer, opts), deferImage);
+  return liveCard(m, (it, defer) => interactiveCard(it, drawMovieCard(it, defer, opts), watchHref), deferImage);
 }
 
 function drawMovieCard(m, deferImage, { showRuntime = false } = {}) {
@@ -771,16 +779,16 @@ function drawMovieCard(m, deferImage, { showRuntime = false } = {}) {
 
 export function seriesCard(s, deferImage) {
   const left = s.episodes - s.watched;
-  return h('a.card', { href: `#/series/${s.id}` },
+  return interactiveCard(s, h('a.card', { href: `#/series/${s.id}` },
     art(s.image, s.title, { animated: true, watched: left === 0 && s.episodes > 0, badge: left > 0 && s.watched > 0 ? left : null, deferImage }),
     h('div.card-title', s.title),
     h('div.card-meta', [s.year, `${s.episodes} episode${s.episodes === 1 ? '' : 's'}`].filter(Boolean).join(', ')),
-  );
+  ), watchHref);
 }
 
 /** 16:9 card that plays straight away: used for continue watching, next up and episodes. */
 export function frameCard(it, opts) {
-  return liveCard(it, (x, defer) => drawFrameCard(x, defer, opts));
+  return liveCard(it, (x, defer) => interactiveCard(x, drawFrameCard(x, defer, opts), watchHref));
 }
 
 function drawFrameCard(it, deferImage, { play = true } = {}) {
@@ -865,13 +873,14 @@ function gridSection(title, cards, frames = false) {
 
 /** The large panel at the top of Home: whatever the viewer is most likely to want next. */
 function spotlight(it, eyebrow) {
+  if (!it.kind) return drawSpotlight(it, null, eyebrow);
   return liveCard(it, (x, defer) => drawSpotlight(x, defer, eyebrow));
 }
 
 function drawSpotlight(it, deferImage, eyebrow) {
   const isEp = it.kind === 'episode';
   const title = isEp ? it.seriesTitle ?? it.title : it.title;
-  const sub = isEp ? [episodeCode(it), it.title].filter(Boolean).join('  ') : [it.year, runtime(it.duration)].filter(Boolean).join(', ');
+  const sub = !it.kind ? `${it.episodes} episodes` : isEp ? [episodeCode(it), it.title].filter(Boolean).join('  ') : [it.year, runtime(it.duration)].filter(Boolean).join(', ');
   const progress = it.duration && it.position ? Math.min(1, it.position / it.duration) : 0;
   const resume = progress > 0 && !it.watched;
   return h('section.spotlight', { 'aria-label': eyebrow },
@@ -886,15 +895,36 @@ function drawSpotlight(it, deferImage, eyebrow) {
             h('span', `${clock(it.duration - it.position)} left`))
         : null,
       h('div.actions',
-        h('a.btn.primary.large', { href: watchHref(it) }, icon('play'), resume ? 'Resume' : 'Play'),
-        h('a.btn.large.glass', { href: isEp && it.seriesId ? `#/series/${it.seriesId}` : `#/item/${it.id}` }, icon('info'), isEp ? 'Show details' : 'Details'),
+        it.kind ? h('a.btn.primary.large', { href: watchHref(it) }, icon('play'), resume ? 'Resume' : 'Play') : null,
+        h('a.btn.large.glass', { href: !it.kind ? `#/series/${it.id}` : isEp && it.seriesId ? `#/series/${it.seriesId}` : `#/item/${it.id}` }, icon('info'), isEp ? 'Show details' : 'Details'),
       ),
     ),
-    h('a.spotlight-art', { href: watchHref(it), tabIndex: -1, 'aria-hidden': 'true' }, art(it.image, title, { wide: true, playable: true, eager: true, deferImage })),
+    h('a.spotlight-art', { href: it.kind ? watchHref(it) : `#/series/${it.id}`, tabIndex: -1, 'aria-hidden': 'true' }, art(it.image, title, { wide: true, playable: true, eager: true, deferImage })),
   );
 }
 
 // ---------- Home ----------
+async function watchlistView() {
+  const el = h('div');
+  let titles = await savedTitles();
+  const draw = () => fill(el, h('div.page-head', h('h1', 'Watchlist')),
+    titles.length ? h('div.grid', titles.map(x => x.kind ? movieCard(x) : seriesCard(x)))
+      : emptyState('Save something for later', 'Open the ••• menu on a title to add it to this device’s watchlist.', h('a.btn', { href: '#/' }, 'Browse Home')));
+  draw();
+  const refresh = async () => {
+    try {
+      titles = await savedTitles();
+      if (el.isConnected) draw();
+    } catch (error) { toast(error.message); }
+  };
+  const changes = onStateChange(titles.filter(x => x.kind), refresh);
+  window.addEventListener('watchlistchange', refresh);
+  return { el, onWatch: changes.handle, cleanup() {
+    changes.cancel();
+    window.removeEventListener('watchlistchange', refresh);
+  } };
+}
+
 async function homeView() {
   const el = h('div');
   const data = await api('/api/home');
@@ -941,18 +971,74 @@ function drawHome(el, data) {
   }
 
   const featured = data.continueWatching[0] ? [data.continueWatching[0], 'Continue watching'] : data.nextUp[0] ? [data.nextUp[0], 'Next up'] : null;
-  el.append(homeTitle(featured));
+  const choices = data.recent.flatMap(r => r.items || r.series);
+  el.append(homeTitle(featured || choices.length));
   if (featured) el.append(spotlight(...featured));
+  else if (choices.length) {
+    let index = 0;
+    let hero = spotlight(choices[index], 'Featured');
+    el.append(hero);
+    if (choices.length > 1 && !reducedMotion.matches && !store.get('reduceMotion', false)) {
+      let paused = false;
+      const pause = h('button.btn.rotate', { type: 'button', onclick() {
+        paused = !paused;
+        pause.textContent = paused ? 'Resume rotation' : 'Pause rotation';
+      } }, 'Pause rotation');
+      el.append(pause);
+      const timer = setInterval(() => {
+        if (paused || document.hidden || hero.matches(':focus-within, :hover') || !hero.isConnected) return;
+        index = (index + 1) % choices.length;
+        const next = spotlight(choices[index], 'Featured');
+        hero.replaceWith(next);
+        hero = next;
+      }, 12000);
+      cleanups.push(() => clearInterval(timer));
+    }
+  }
+  if (choices.length) el.append(h('div.home-tools',
+    h('a.btn', { href: '#/watchlist' }, icon('list'), 'Watchlist'),
+    h('button.btn', { type: 'button', onclick: async () => {
+      try {
+        const pick = await api('/api/surprise');
+        if (pick && el.isConnected) location.hash = watchHref(pick);
+      } catch (error) { toast(error.message); }
+    } }, icon('shuffle'), 'Surprise me')));
+  const shelves = new Map();
 
   // The featured item is already on screen in the spotlight, so leave it out of its shelf.
   const rest = (list) => list.filter((x) => x !== featured?.[0]);
-  if (rest(data.continueWatching).length) el.append(shelf('Continue watching', null, rest(data.continueWatching).map((x) => frameCard(x)), true, cleanups));
-  if (rest(data.nextUp).length) el.append(shelf('Next up', null, rest(data.nextUp).map((x) => frameCard(x)), true, cleanups));
+  if (rest(data.continueWatching).length) shelves.set('continue', shelf('Continue watching', null, rest(data.continueWatching).map((x) => frameCard(x)), true, cleanups));
+  if (rest(data.nextUp).length) shelves.set('next', shelf('Next up', null, rest(data.nextUp).map((x) => frameCard(x)), true, cleanups));
   for (const r of data.recent) {
     const cards = r.items ? r.items.map((item) => movieCard(item)) : r.series.map((series) => seriesCard(series));
     if (!cards.length) continue;
-    el.append(shelf(`Recently added to ${r.library.name}`, `#/library/${r.library.id}?sort=added`, cards, false, cleanups, r.library.name));
+    shelves.set(String(r.library.id), shelf(`Recently added to ${r.library.name}`, `#/library/${r.library.id}?sort=added`, cards, false, cleanups, r.library.name));
   }
+  const order = [...new Set([...store.get('shelves', []), ...shelves.keys()])].filter(k => shelves.has(k));
+  const arrange = () => {
+    for (const [i, key] of order.entries()) {
+      const section = shelves.get(key);
+      el.append(section);
+      const move = section.querySelector('.move-shelf');
+      if (move) move.hidden = i === 0;
+    }
+  };
+  for (const [key, section] of shelves) {
+    const title = section.querySelector('h2').textContent;
+    section.querySelector('.shelf-tools').prepend(h('button.shelf-btn.move-shelf', {
+      type: 'button', title: 'Move up', 'aria-label': 'Move up ' + title, onclick() {
+        const i = order.indexOf(key);
+        if (i < 1) return;
+        order.splice(i, 1);
+        order.splice(i - 1, 0, key);
+        store.set('shelves', order);
+        arrange();
+        section.scrollIntoView({ block: 'nearest' });
+        announce(title + ' moved up');
+      },
+    }, '↑'));
+  }
+  arrange();
   if (!featured && !el.querySelector('.shelf')) {
     el.append(emptyState('Your libraries are empty', 'Scanning may still be running. Check Settings → Libraries for progress.', h('a.btn', { href: '#/settings/libraries' }, 'Open libraries')));
   }
@@ -1126,12 +1212,18 @@ async function libraryView({ params, query }) {
   const PAGE = 20;
   let visible = PAGE;
   const filter = h('input', { type: 'search', placeholder: `Filter ${lib.name}`, 'aria-label': `Filter ${lib.name}`, enterKeyHint: 'search' });
+  const facets = libraryTools(lib, entries, grid, () => {
+    visible = PAGE;
+    const n = draw();
+    announce(`${n} ${noun(n)}`);
+  });
   const noMatches = emptyState(
     'No matches',
     'Clear the filter to see the whole library.',
     h('button.btn', {
       type: 'button',
       onclick() {
+        facets.clear();
         filter.value = '';
         filter.dispatchEvent(new Event('input'));
         filter.focus();
@@ -1150,7 +1242,7 @@ async function libraryView({ params, query }) {
   });
   const draw = () => {
     const q = filter.value.trim().toLowerCase();
-    const matched = q ? sorted.filter((e) => e.title.includes(q)) : sorted;
+    const matched = sorted.filter(e => facets.matches(e) && e.title.includes(q));
     const shown = matched.slice(0, visible);
     reorder(grid, shown.map(nodeFor));
     noMatches.hidden = !entries.length || matched.length > 0;
@@ -1179,7 +1271,7 @@ async function libraryView({ params, query }) {
     clearTimeout(filterAnnounce);
     filterAnnounce = setTimeout(() => {
       const q = filter.value.trim().toLowerCase();
-      const n = q ? sorted.filter((e) => e.title.includes(q)).length : sorted.length;
+      const n = sorted.filter(e => facets.matches(e) && e.title.includes(q)).length;
       announce(q ? (n ? `${n} ${noun(n)}` : 'No matches') : `${n} ${noun(n)}`);
     }, 200);
   });
@@ -1248,7 +1340,7 @@ async function libraryView({ params, query }) {
       ),
     ),
     entries.length
-      ? [grid, more, noMatches]
+      ? [facets.tools, h('div.library-results', h('div.library-content', grid, more, noMatches), facets.index)]
       : emptyState('This library is empty', lib.lastScanAt ? 'No videos were found in its folders.' : 'The first scan has not finished yet.', h('a.btn', { href: '#/settings/libraries' }, 'Check library folders')),
   );
   // Shows count their episodes, which only the server knows.
@@ -1258,7 +1350,7 @@ async function libraryView({ params, query }) {
     const byId = new Map(fresh.series.map((x) => [x.id, x]));
     for (const e of entries) {
       const x = byId.get(e.x.id);
-      if (!x || (x.watched === e.x.watched && x.episodes === e.x.episodes)) continue;
+      if (!x || (x.watched === e.x.watched && x.episodes === e.x.episodes && x.lastWatchedAt === e.x.lastWatchedAt)) continue;
       Object.assign(e.x, x);
       e.node = null;
     }
@@ -1267,12 +1359,16 @@ async function libraryView({ params, query }) {
   const onWatch = (items) => {
     if (!isMovies) return changes.handle(items);
     const byId = new Map(items.map((c) => [c.itemId, c]));
+    let membershipChanged = false;
     for (const e of entries) {
       const change = byId.get(e.x.id);
       if (!change) continue;
+      // Visible cards have already received this change through redrawCards.
       applyChange(e.x, change);
       if (!e.node?.isConnected) e.node = null;
+      if (facets.filteringStatus() && facets.matches(e) !== !!e.node?.isConnected) membershipChanged = true;
     }
+    if (membershipChanged) draw();
   };
   return { el, onWatch, cleanup() {
     active = false;
@@ -1336,6 +1432,7 @@ async function seriesView({ params, query }) {
         ? h('a.btn.primary', { href: `#/watch/${n.id}${n.position ? `?t=${Math.floor(n.position)}` : ''}` }, icon('play'),
             `${n.position ? 'Resume' : 'Play'} ${episodeCode(n)}`.trim())
         : null,
+      saveButton(s),
       n && upscale?.available && n.height && n.height < 1080 ? upscaleToggle(upscale) : null,
       h('button.btn', {
         type: 'button',
@@ -1524,7 +1621,7 @@ async function itemView({ params }) {
       resume ? h('a.btn.primary', { href: `#/watch/${it.id}?t=${Math.floor(it.position)}` }, icon('play'), `Resume from ${clock(it.position)}`) : null,
       h(resume ? 'a.btn' : 'a.btn.primary', { href: `#/watch/${it.id}` }, icon('play'), resume ? 'Play from start' : 'Play'),
       canUpscale ? upscaleToggle(upscale) : null,
-      watchBtn,
+      saveButton(it), watchBtn,
     );
     fill(facts,
       it.year ? h('span', String(it.year)) : null,

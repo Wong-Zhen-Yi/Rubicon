@@ -1,3 +1,4 @@
+import { cleanupStack } from './cleanup.ts';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
@@ -126,11 +127,12 @@ test('the web and tray pairing codes default to Tailscale when available', async
 
 test('paired devices stay paired however long they go unused', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rubicon-device-ttl-'));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rm(dir, { recursive: true, force: true }));
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
 
   const db = openDb(path.join(dir, 'library.db'));
-  t.after(() => db.close());
+  cleanup.defer(() => db.close());
   const auth = new Auth(db);
   const { token } = auth.pairDevice('Safari on iPhone');
   assert.equal(auth.deviceForToken(token)?.name, 'Safari on iPhone');

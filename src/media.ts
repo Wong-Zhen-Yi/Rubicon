@@ -44,6 +44,15 @@ export class MediaService {
     return this.transcoder.transcodes;
   }
 
+  activity(auth: Auth) {
+    return { sessions: this.sessions.activity(auth), previews: this.artwork.previews, captions: this.captions.activity };
+  }
+
+  pauseBackground(paused: boolean) {
+    this.artwork.paused = this.captions.paused = paused;
+    if (!paused) this.captions.schedule();
+  }
+
   get busy() {
     return this.sessions.busy || this.transcoder.busy || this.artwork.busy || this.captionSetup.busy;
   }
@@ -66,6 +75,14 @@ export class MediaService {
     const row = this.catalog.findImageSource(id);
     if (!row) throw new HttpError(404, 'That item is no longer in the library.');
     return row;
+  }
+
+  frame(req: IncomingMessage, res: ServerResponse, id: number, slot: number) {
+    return this.artwork.frame(req, res, this.imageSource(id), slot);
+  }
+
+  chapters(id: number) {
+    return this.ff.chapters(this.item(id).path);
   }
 
   direct(req: IncomingMessage, res: ServerResponse, item: ItemRow) {

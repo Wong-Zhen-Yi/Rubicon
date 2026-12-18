@@ -101,6 +101,7 @@ const ICONS = {
   refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7',
   shuffle: 'M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5',
   translate: 'M3 5h11M8.5 3v2M5 5c1 4 3.5 6.5 7 8M12 5c-1 4-3.5 6.5-7 8M12 21l4.5-10 4.5 10M13.5 18h6',
+  activity: 'M2 12h5l3-8 4 16 3-8h5',
   list: 'M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01',
   grid: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
   qr: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 14h2M14 18v2h2M18 18h2v2',
@@ -158,6 +159,7 @@ export function clock(sec) {
   return h ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
 }
 
+/** @param {number | null | undefined} sec */
 export function runtime(sec) {
   if (!Number.isFinite(sec) || sec <= 0) return null;
   if (sec < 60) return `${Math.max(1, Math.floor(sec))} sec`;

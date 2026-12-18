@@ -6,7 +6,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { Catalog } from '../src/catalog.ts';
 import { openDb } from '../src/db.ts';
-import type { FFmpeg, ProbeResult } from '../src/ffmpeg.ts';
+import type { ProbeResult } from '../src/ffmpeg.ts';
 import { Scanner } from '../src/scanner.ts';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-catalog-'));
@@ -23,7 +23,7 @@ const PROBE: ProbeResult = {
     { index: 1, codec_type: 'audio', codec_name: 'aac', channels: 2, tags: { language: 'eng' } },
   ],
 } as ProbeResult;
-const fakeFfmpeg = { probe: async () => PROBE } as unknown as FFmpeg;
+const fakeFfmpeg = { probe: async () => PROBE };
 
 function touch(...parts: string[]) {
   const file = path.join(...parts);

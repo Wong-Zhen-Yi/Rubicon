@@ -139,7 +139,8 @@ export async function startServer(opts: StartOptions = {}) {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const method = req.method ?? 'GET';
     // Status polling during an update must leave the server free to restart.
-    let counted = url.pathname !== '/api/updates' || (method !== 'GET' && method !== 'HEAD');
+    const polling = url.pathname === '/api/updates' || url.pathname === '/api/activity';
+    let counted = !polling || (method !== 'GET' && method !== 'HEAD');
     if (counted) activeRequests++;
     const finished = () => {
       if (!counted) return;

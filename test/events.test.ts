@@ -1,4 +1,5 @@
 // Watch state pushed to open pages: GET /api/events, and what the web app does with it.
+import { cleanupStack } from './cleanup.ts';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -18,7 +19,8 @@ const chrome = [process.env.RUBICON_TEST_CHROME, 'google-chrome', 'chromium']
 /** A server with one movie and a two-episode show. */
 async function library(t: TestContext) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-events-'));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const movie = path.join(tmp, 'Movies', 'Test Movie (2001)', 'Test Movie (2001).mp4');
   const show = path.join(tmp, 'Shows', 'Test Show', 'Season 1');
   fs.mkdirSync(path.dirname(movie), { recursive: true });
@@ -28,7 +30,7 @@ async function library(t: TestContext) {
   assert.equal(r.status, 0, r.stderr.toString());
   for (const n of [1, 2]) fs.copyFileSync(movie, path.join(show, `Test Show S01E0${n}.mp4`));
   const app = await startServer({ dataDir: path.join(tmp, 'data'), port: 0, host: '127.0.0.1', quiet: true, controlToken: 'tray' });
-  t.after(() => app.close());
+  cleanup.defer(() => app.close());
   const base = `http://127.0.0.1:${app.port}`;
   const call = async (method: string, p: string, body?: unknown, headers: Record<string, string> = {}) => {
     const res = await fetch(base + p, {
@@ -49,7 +51,7 @@ async function library(t: TestContext) {
     const { code } = (await call('POST', '/api/control/pair', {}, { Authorization: 'Bearer tray' })).json;
     return (await call('POST', '/api/pair/redeem', { code })).cookie;
   };
-  return { app, base, call, pair, tmp, movieId, seriesId, episodes };
+  return { cleanup, app, base, call, pair, tmp, movieId, seriesId, episodes };
 }
 
 /** Opens the stream and reads it one event at a time. */
@@ -189,12 +191,12 @@ test('a stream ends when its device is unpaired', async () => {
 });
 
 test('a page follows what another device watches, without reloading', { skip: (!chrome || !hasFfmpeg) && 'needs Chrome and ffmpeg', timeout: 60_000 }, async (t) => {
-  const { base, call, tmp, movieId, seriesId, episodes } = await library(t);
+  const { cleanup, base, call, tmp, movieId, seriesId, episodes } = await library(t);
   const browser = spawn(chrome!, [
     '--headless', '--no-sandbox', '--no-first-run', '--disable-background-networking', '--window-size=1200,900',
     '--remote-debugging-port=0', `--user-data-dir=${path.join(tmp, 'chrome')}`, 'about:blank',
   ], { stdio: ['ignore', 'ignore', 'pipe'] });
-  t.after(async () => {
+  cleanup.defer(async () => {
     const closed = once(browser, 'close');
     browser.kill();
     await closed;

@@ -91,7 +91,10 @@ export class TitleTranslator {
   }
 
   /** Translate whatever is new, when the setting is on. Safe to call often: a running pass picks up new titles after. */
+  paused = false;
+
   schedule() {
+    if (this.paused) return;
     if (this.stopped || !this.settings().translateTitles) return;
     if (this.status.running) {
       this.again = true;
@@ -111,7 +114,7 @@ export class TitleTranslator {
     const save = this.db.prepare('INSERT OR REPLACE INTO translations (source, english, sort_key, translated_at) VALUES (?, ?, ?, ?)');
     try {
       for (const title of titles) {
-        if (this.stopped || !this.settings().translateTitles) break;
+        if (this.paused || this.stopped || !this.settings().translateTitles) break;
         const english = await this.translate(title);
         if (english) save.run(title, english, sortTitle(english), now());
         this.status.done++;

@@ -1,5 +1,6 @@
 // Tests for spec-driven improvements: DB migrations, empty-mount guard, monotonic watch cursor,
 // playback work/reasons, HDR tone mapping, and machine-readable error codes.
+import { cleanupStack } from './cleanup.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,11 +10,11 @@ import { test } from 'node:test';
 import { Auth } from '../src/auth.ts';
 import { Catalog, mediaInfo } from '../src/catalog.ts';
 import { openDb, SCHEMA_VERSION, type ItemRow } from '../src/db.ts';
-import { buildTranscodeArgs, HDR_TONEMAP_FILTER, type FFmpeg, type ProbeResult } from '../src/ffmpeg.ts';
+import { buildTranscodeArgs, HDR_TONEMAP_FILTER, type ProbeResult } from '../src/ffmpeg.ts';
 import { decide, transcodeRequest } from '../src/media/decision.ts';
 import { Scanner } from '../src/scanner.ts';
 
-function fakeProbe(duration = 600, extraVideo: Record<string, unknown> = {}): FFmpeg {
+function fakeProbe(duration = 600, extraVideo: Record<string, unknown> = {}) {
   const result: ProbeResult = {
     format: { duration: String(duration), bit_rate: '5000000', format_name: 'matroska,webm' },
     streams: [
@@ -21,7 +22,7 @@ function fakeProbe(duration = 600, extraVideo: Record<string, unknown> = {}): FF
       { index: 1, codec_type: 'audio', codec_name: 'aac', channels: 2 },
     ],
   };
-  return { probe: async () => result } as unknown as FFmpeg;
+  return { probe: async () => result };
 }
 
 function touch(...parts: string[]) {
@@ -33,7 +34,8 @@ function touch(...parts: string[]) {
 
 test('openDb snapshots legacy databases before migrating and backfills change_seq', (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-mig-'));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const file = path.join(tmp, 'library.db');
 
   // Create a legacy v0 database without sessions.device, progress.change_seq, or root_scans.
@@ -55,7 +57,7 @@ test('openDb snapshots legacy databases before migrating and backfills change_se
   legacy.close();
 
   const db = openDb(file);
-  t.after(() => db.close());
+  cleanup.defer(() => db.close());
 
   const backups = fs.readdirSync(tmp).filter((f) => f.startsWith('library.db.bak-v0-'));
   assert.equal(backups.length, 1, 'creates a pre-migration backup snapshot');
@@ -67,7 +69,8 @@ test('openDb snapshots legacy databases before migrating and backfills change_se
 
 test('a failing migration rolls back without bumping user_version', (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-mig-fail-'));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const file = path.join(tmp, 'library.db');
   const initial = openDb(file);
   initial.close();
@@ -80,7 +83,7 @@ test('a failing migration rolls back without bumping user_version', (t) => {
   }, /boom/);
 
   const reopened = new DatabaseSync(file);
-  t.after(() => reopened.close());
+  cleanup.defer(() => reopened.close());
   assert.equal((reopened.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION);
   assert.equal(reopened.prepare("SELECT name FROM sqlite_master WHERE name = 'should_not_exist'").get(), undefined);
 });

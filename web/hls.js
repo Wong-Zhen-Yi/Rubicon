@@ -30,12 +30,16 @@ export function supportsMseHls(hasAudio = true) {
   });
 }
 
-/** Parse an HLS media playlist into its init segment URI, media sequence, ordered segments, and end flag. */
+/** Parse an HLS media playlist into its init segment URI, media sequence, ordered segments, and end flag.
+ * @param {string} text
+ * @param {string} baseUrl
+ */
 export function parseM3u8(text, baseUrl) {
   const base = typeof location !== 'undefined' ? new URL(baseUrl, location.href) : new URL(baseUrl, 'http://localhost/');
   const resolve = (uri) => new URL(uri, base).href;
   let initUrl = null;
   let mediaSequence = 0;
+  /** @type {{ uri: string, duration: number, seq: number }[]} */
   const segments = [];
   let pendingDur = 4;
   let ended = false;

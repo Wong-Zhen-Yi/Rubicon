@@ -139,6 +139,33 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     assert.equal(item.media.audio[0].codec, 'ac3');
   });
 
+  await t.test('saved cards preserve order, omit missing titles and expose only summary metadata', async () => {
+    const paired = { cookie: deviceCookie };
+    const series = (await (await call('/api/libraries/2', paired)).json()).series[0];
+    const saved = await (await call(`/api/saved?keys=s${series.id},i999999,i${movieId}`, paired)).json();
+    assert.deepEqual(saved.map((x: any) => x.title), ['Sample Show', 'Sample Movie']);
+    assert.equal(saved[1].hasSubs, true);
+    assert.equal(saved[1].hdr, false);
+    assert.ok(Array.isArray(saved[1].languages));
+    for (const title of saved) {
+      assert.equal(title.path, undefined);
+      assert.equal(title.probe_json, undefined);
+    }
+    assert.equal((await call('/api/saved?keys=bad', paired)).status, 400);
+    assert.ok((await (await call('/api/surprise', paired)).json()).id);
+  });
+
+  await t.test('timeline previews use bounded slots and chapterless videos return an empty list', async () => {
+    const paired = { cookie: deviceCookie };
+    const url = `/api/items/${movieId}`;
+    const frame = await call(url + '/frames/60', paired);
+    assert.equal(frame.status, 200);
+    assert.equal(frame.headers.get('content-type'), 'image/jpeg');
+    assert.ok((await frame.arrayBuffer()).byteLength > 0);
+    for (const slot of ['-1', '1.5', '120']) assert.equal((await call(url + '/frames/' + slot, paired)).status, 400);
+    assert.deepEqual(await (await call(url + '/chapters', paired)).json(), []);
+  });
+
   await t.test('libraries sort by every option, in either order', async () => {
     const titles = async (q: string) => (await (await call(`/api/libraries/1?${q}`, { cookie: deviceCookie })).json()).items.map((m: any) => m.title);
     assert.deepEqual(await titles('sort=year'), ['Sample Movie', 'Another Film']);
@@ -619,6 +646,26 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
       assert.match(res.headers.get('content-security-policy')!, /frame-ancestors 'none'/, p);
       assert.match(res.headers.get('content-security-policy')!, /script-src 'self'/, p);
     }
+  });
+
+  await t.test('only the host can pause work and queued scans resume safely', async () => {
+    const manage = (action: string) => call('/api/activity', { method: 'POST', body: { action }, cookie: deviceCookie });
+    try {
+      app.store.update({ trustLocal: false });
+      assert.equal((await manage('pause')).status, 403);
+      app.store.update({ trustLocal: true });
+      assert.equal((await manage('pause')).status, 200);
+      app.scanner.enqueue([1]);
+      const status = await (await call('/api/activity')).json();
+      assert.equal(status.paused, true);
+      assert.equal(status.scan.processed, 0);
+      assert.equal((await manage('retry')).status, 409);
+    } finally {
+      app.store.update({ trustLocal: true });
+      assert.equal((await manage('resume')).status, 200);
+    }
+    await app.scanner.idle();
+    assert.ok(app.scanner.status.processed > 0);
   });
 
   await t.test('only this computer can choose which programs the server runs', async () => {

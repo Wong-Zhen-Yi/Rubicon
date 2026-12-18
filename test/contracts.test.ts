@@ -1,5 +1,6 @@
 // The JSON on the wire, for the playback and pairing routes. The shapes are written out by hand rather than taken
 // from src/contracts, so changing a route and its contract together still fails here.
+import { cleanupStack } from './cleanup.ts';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -33,7 +34,8 @@ const STATUS = {
 
 test('every playback and pairing route answers in the shape clients rely on', { skip: !hasFfmpeg && 'ffmpeg not installed' }, async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-contracts-'));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const make = (file: string, ...args: string[]) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const r = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=size=160x120:rate=24',
@@ -44,7 +46,7 @@ test('every playback and pairing route answers in the shape clients rely on', { 
   make(path.join(tmp, 'Shows', 'Test Show', 'Season 1', 'Test Show S01E01.mkv'), '-c:a', 'ac3');
 
   const app = await startServer({ dataDir: path.join(tmp, 'data'), port: 0, host: '127.0.0.1', quiet: true, controlToken: 'tray' });
-  t.after(() => app.close());
+  cleanup.defer(() => app.close());
   const base = `http://127.0.0.1:${app.port}`;
   const seen = new Set<string>();
 

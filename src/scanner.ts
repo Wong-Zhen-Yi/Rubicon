@@ -38,14 +38,26 @@ export class Scanner {
   private queue: number[] = [];
   private confirmEmpty = new Set<number>();
   private catalog: CatalogStore;
-  private ff: FFmpeg;
+  private ff: Pick<FFmpeg, 'probe'>;
   private organizeShows: () => boolean;
   private checkingRoots = false;
   private stopped = false;
+  private gate?: Promise<void>;
+  private resume?: () => void;
+
+  get paused() { return !!this.gate; }
+
+  setPaused(paused: boolean) {
+    if (paused && !this.gate) this.gate = new Promise(resolve => { this.resume = resolve; });
+    if (!paused) {
+      this.resume?.();
+      this.gate = this.resume = undefined;
+    }
+  }
   /** Called each time the queue empties, so new titles can be translated. */
   onIdle: (() => void) | null = null;
 
-  constructor(catalog: CatalogStore, ff: FFmpeg, organizeShows = () => false) {
+  constructor(catalog: CatalogStore, ff: Pick<FFmpeg, 'probe'>, organizeShows = () => false) {
     this.catalog = catalog;
     this.ff = ff;
     this.organizeShows = organizeShows;
@@ -87,6 +99,7 @@ export class Scanner {
 
   async stop() {
     this.stopped = true;
+    this.setPaused(false);
     this.queue.length = 0;
     await this.idle();
   }
@@ -99,6 +112,8 @@ export class Scanner {
   private async drain() {
     this.status = { ...blankStatus(), running: true, startedAt: now() };
     while (this.queue.length) {
+      while (this.gate) await this.gate;
+      if (this.stopped) break;
       const id = this.queue.shift()!;
       const lib = this.catalog.getLibrary(id);
       if (!lib) continue;
@@ -185,6 +200,7 @@ export class Scanner {
         info.reason = `${walkErrors} folder or file error(s) during scan.`;
       }
     }
+    while (this.gate) await this.gate;
     if (!this.checkFolders(lib)) return;
     if (lib.type === 'shows' && this.organizeShows()) this.organizeLooseEpisodes(lib, found, existing, rootStats);
     this.status.found += found.length;
@@ -193,6 +209,11 @@ export class Scanner {
     const work = found.slice();
     const worker = async () => {
       for (let f = work.shift(); f; f = work.shift()) {
+        if (this.gate) {
+          while (this.gate) await this.gate;
+          if (!this.checkFolders(lib)) return;
+        }
+        if (this.stopped) return;
         seen.add(f.file);
         const prev = existing.get(f.file);
         const info = rootMeta.get(f.root);
@@ -224,6 +245,7 @@ export class Scanner {
       }
     };
     await Promise.all(Array.from({ length: 4 }, worker));
+    if (this.stopped) return;
 
     // A drive can disappear while ffprobe is working. Check again before deleting any rows.
     for (const [root, stat] of rootStats) {
@@ -278,7 +300,7 @@ export class Scanner {
     const current = this.catalog.getLibrary(lib.id);
     if (!current || this.stopped) return false;
     if (current.paths.length === lib.paths.length && current.paths.every((root, i) => root === lib.paths[i])) return true;
-    this.queue.push(lib.id);
+    if (!this.queue.includes(lib.id)) this.queue.push(lib.id);
     return false;
   }
 

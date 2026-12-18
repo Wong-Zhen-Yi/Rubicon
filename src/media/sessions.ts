@@ -113,6 +113,12 @@ export class PlaySessions {
     this.hlsReaper.unref();
   }
 
+  activity(auth: Auth) {
+    return [...this.sessions.values()].map(({ mode, transport, height, ownerToken }) => ({
+      mode, transport, height, device: ownerToken ? auth.deviceName(ownerToken) : 'Server computer',
+    }));
+  }
+
   get busy() {
     const now = Date.now();
     // HLS/transcode sessions always count. Direct-play uses no ffmpeg, but a recently used token means a

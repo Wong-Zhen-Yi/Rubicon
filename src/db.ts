@@ -202,6 +202,16 @@ const MIGRATIONS: Migration[] = [
 export function openDb(file: string, migrations: readonly Migration[] = MIGRATIONS): DatabaseSync {
   const existed = file !== ':memory:' && fs.existsSync(file) && fs.statSync(file).size > 0;
   const db = new DatabaseSync(file);
+  try {
+    initializeDb(db, file, existed, migrations);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function initializeDb(db: DatabaseSync, file: string, existed: boolean, migrations: readonly Migration[]) {
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
   const currentVersion = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
   const targetVersion = migrations.length ? migrations[migrations.length - 1].version : 0;
@@ -213,7 +223,7 @@ export function openDb(file: string, migrations: readonly Migration[] = MIGRATIO
     const sessionCols = db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[];
     if (!sessionCols.some((c) => c.name === 'device')) db.exec('ALTER TABLE sessions ADD COLUMN device TEXT');
     db.exec(`PRAGMA user_version = ${targetVersion}`);
-    return db;
+    return;
   }
 
   db.exec(SCHEMA);
@@ -236,7 +246,6 @@ export function openDb(file: string, migrations: readonly Migration[] = MIGRATIO
       });
     }
   }
-  return db;
 }
 
 export function now() {

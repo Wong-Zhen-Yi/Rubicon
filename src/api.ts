@@ -312,6 +312,8 @@ export function registerRoutes(r: Router, d: Deps) {
     if (key !== 'auto' && !/^[sx]\d+$/.test(key)) throw new HttpError(400, 'Invalid subtitle key.');
     return media.subtitle(ctx.req, ctx.res, media.item(intParam(ctx, 'id')), key);
   });
+  r.get('/api/items/:id/frames/:slot', ctx => media.frame(ctx.req, ctx.res, intParam(ctx, 'id'), Number(ctx.params.slot)));
+  r.get('/api/items/:id/chapters', ctx => media.chapters(intParam(ctx, 'id')));
   r.get('/api/items/:id/image', (ctx) => media.itemImage(ctx.req, ctx.res, media.imageSource(intParam(ctx, 'id')), ctx.query.get('animated') === '1'));
   r.get('/api/series/:id/image', (ctx) => media.seriesImage(ctx.req, ctx.res, intParam(ctx, 'id'), ctx.query.get('animated') === '1'));
 
@@ -374,6 +376,43 @@ export function registerRoutes(r: Router, d: Deps) {
   });
 
   // ---- View choices, shared by every device so they survive a closed window or cleared browser data ----
+  r.get('/api/activity', ctx => {
+    const { running, found, processed, errors } = scanner.status;
+    const translation = d.translator?.status;
+    return {
+      ...media.activity(auth), paused: scanner.paused, canManage: ctx.local,
+      scan: { running, found, processed, errors: errors.length },
+      translation: translation && { running: translation.running, done: translation.done, total: translation.total, failed: !!translation.error },
+    };
+  });
+  r.post('/api/activity', async ctx => {
+    requireLocal(ctx, 'Manage background work on the server computer.');
+    const { action } = await ctx.body();
+    if (action === 'retry') {
+      if (scanner.paused) throw new HttpError(409, 'Resume background work first.');
+      scanner.enqueueAll();
+      media.captions.schedule();
+      d.translator?.schedule();
+    } else {
+      if (action !== 'pause' && action !== 'resume') throw new HttpError(400, 'Unknown activity action.');
+      const paused = action === 'pause';
+      scanner.setPaused(paused);
+      media.pauseBackground(paused);
+      if (d.translator) {
+        d.translator.paused = paused;
+        if (!paused) d.translator.schedule();
+      }
+    }
+    return { ok: true };
+  });
+
+  r.get('/api/surprise', ctx => catalog.surprise(ctx.user!.id));
+  r.get('/api/saved', (ctx) => {
+    const keys = (ctx.query.get('keys') ?? '').split(',');
+    if (keys.length > 100 || keys.some(key => !/^[si]\d{1,12}$/.test(key))) throw new HttpError(400, 'Invalid selection.');
+    return catalog.savedTitles(ctx.user!.id, keys);
+  });
+
   r.get('/api/prefs', () => catalog.prefs());
   r.put('/api/prefs/:key', async (ctx) => {
     const key = ctx.params.key;

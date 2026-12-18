@@ -17,6 +17,8 @@ class JobPool {
     this.size = size;
   }
 
+  get count() { return this.inflight.size; }
+
   get busy() {
     return this.inflight.size > 0;
   }
@@ -52,6 +54,8 @@ export class Artwork {
   /** Poster shrinking runs in the background, one at a time, so it never holds up playback jobs. */
   private posterJobs = new JobPool(1);
   private previewJobs = new JobPool(2);
+  paused = false;
+  get previews() { return this.previewJobs.count; }
   private posterFailures = new Set<string>();
 
   constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore) {
@@ -82,6 +86,22 @@ export class Artwork {
       }
     }
     sendFile(req, res, out, { type: 'text/vtt; charset=utf-8', cache: 'private, max-age=86400' });
+  }
+
+  async frame(req: IncomingMessage, res: ServerResponse, item: ImageSource, slot: number) {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= 120 || !item.duration) throw new HttpError(400, 'Invalid frame.');
+    const out = this.store.path('cache', 'thumbs', `seek-${item.id}-${item.mtime}-${slot}.jpg`);
+    const time = item.duration * slot / 120;
+    if (!fs.existsSync(out)) {
+      try {
+        await this.jobs.run(out, async () => {
+          if (!res.destroyed) await this.ff.thumbnail(item.path, time, out, 192);
+        });
+      } catch {
+        throw new HttpError(404, 'Preview unavailable.');
+      }
+    }
+    if (!res.destroyed) sendFile(req, res, out, { cache: 'private, max-age=86400' });
   }
 
   async itemImage(req: IncomingMessage, res: ServerResponse, item: ImageSource, animated = false) {
@@ -115,9 +135,12 @@ export class Artwork {
   private async preview(req: IncomingMessage, res: ServerResponse, item: ImageSource) {
     const out = this.store.path('cache', 'thumbs', `preview-${item.id}-${item.mtime}.gif`);
     if (!fs.existsSync(out)) {
-      if (!fs.existsSync(item.path)) return false;
+      if (this.paused || !fs.existsSync(item.path)) return false;
       try {
-        await this.previewJobs.run(out, () => this.ff.animatedThumbnail(item.path, item.duration, out));
+        await this.previewJobs.run(out, async () => {
+          if (!this.paused) await this.ff.animatedThumbnail(item.path, item.duration, out);
+        });
+        if (!fs.existsSync(out)) return false;
       } catch {
         return false;
       }

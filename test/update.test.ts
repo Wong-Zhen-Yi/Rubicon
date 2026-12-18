@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { Catalog } from '../src/catalog.ts';
 import { openDb } from '../src/db.ts';
-import type { FFmpeg, ProbeResult } from '../src/ffmpeg.ts';
+import type { ProbeResult } from '../src/ffmpeg.ts';
 import { Scanner } from '../src/scanner.ts';
 import { updateCheckout } from '../src/update.ts';
 
@@ -66,7 +66,7 @@ test('a running server fetches a published commit and waits for playback before 
     format: { duration: '100', format_name: 'mp4' },
     streams: [{ index: 0, codec_type: 'video', codec_name: 'h264', width: 320, height: 240 }],
   };
-  const scanner = new Scanner(catalog, { probe: async () => probe } as FFmpeg);
+  const scanner = new Scanner(catalog, { probe: async () => probe });
   scanner.enqueue([library.id]);
   await scanner.idle();
   const item = [...catalog.listLibraryFiles(library.id).values()][0];
@@ -105,6 +105,23 @@ test('a running server fetches a published commit and waits for playback before 
   assert.equal(await (await fetch(staticUrl)).text(), 'installed');
   const headers = { 'X-Requested-With': 'test', 'Content-Type': 'application/json' };
   const status = () => fetch(updatesUrl).then((res) => res.json());
+  // A manual update includes a fetch, the idle window, a fast-forward and a worker restart.
+  // During the restart the port briefly refuses connections. Keep the last observed phase for diagnostics.
+  async function waitForCommit(expected: string) {
+    const deadline = Date.now() + 30_000;
+    let phase = 'starting';
+    while (Date.now() < deadline) {
+      assert.equal(server.exitCode, null, `Server exited during ${phase}`);
+      const current = await status().catch((err) => {
+        if (err instanceof TypeError) return null;
+        throw err;
+      });
+      if (current?.commit === expected) return current;
+      if (current) phase = current.phase;
+      await delay(100);
+    }
+    assert.fail(`Server did not switch to ${expected} (last phase: ${phase})`);
+  }
   for (let attempt = 0; attempt < 100 && (await status()).phase !== 'current'; attempt++) await delay(50);
   assert.equal((await status()).commit, installed);
   assert.equal((await status()).phase, 'current');
@@ -138,30 +155,24 @@ test('a running server fetches a published commit and waits for playback before 
     if (!updated) await delay(100);
   }
   assert.ok(updated, 'the running server did not fast-forward');
-  let version = '';
-  for (let attempt = 0; attempt < 100 && version !== 'updated'; attempt++) {
-    version = await fetch(staticUrl).then((res) => res.text(), () => '');
-    if (version !== 'updated') await delay(50);
-  }
-  assert.equal(version, 'updated');
+  // HEAD can change before the final idle check. Static requests would reset the idle timer.
+  await waitForCommit(latest);
+  assert.equal(await (await fetch(staticUrl)).text(), 'updated');
   assert.equal(server.exitCode, null);
 
   const changed = await fetch(updatesUrl, { method: 'PUT', headers, body: JSON.stringify({ automatic: false }) });
   assert.equal(changed.status, 200);
   assert.equal((await changed.json()).automatic, false);
+  // Disabling future checks doesn't cancel a fetch already started by the new worker.
+  for (let attempt = 0; attempt < 100 && (await status()).phase === 'checking'; attempt++) await delay(50);
+  assert.notEqual((await status()).phase, 'checking');
   const manual = commitFile(upstream, 'web/update-test.txt', 'manual update');
   await delay(2_250); // More than two background check intervals.
   assert.equal(git(local, 'rev-parse', 'origin/Main'), latest);
   const requested = await fetch(`${updatesUrl}/check`, { method: 'POST', headers });
   assert.equal(requested.status, 200);
   assert.equal((await requested.json()).phase, 'checking');
-  let afterManual;
-  for (let attempt = 0; attempt < 120; attempt++) {
-    afterManual = await status().catch(() => null);
-    if (afterManual?.commit === manual) break;
-    await delay(100); // Status polling must not keep the server busy.
-  }
-  assert.equal(afterManual?.commit, manual);
+  const afterManual = await waitForCommit(manual);
   assert.equal(afterManual.automatic, false);
   assert.equal(await (await fetch(staticUrl)).text(), 'manual update');
 });

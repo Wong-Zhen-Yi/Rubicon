@@ -135,7 +135,7 @@ function compress(body: Buffer, enc: Encoding, brotliQuality: number): Buffer {
 const COMPRESS_MIN_BYTES = 1024;
 
 export function sendJson(res: ServerResponse, status: number, data: unknown) {
-  let body = Buffer.from(JSON.stringify(data));
+  let body: Buffer = Buffer.from(JSON.stringify(data));
   const headers: Record<string, string | number> = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',

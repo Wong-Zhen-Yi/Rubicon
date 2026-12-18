@@ -46,7 +46,16 @@ export class Captions {
     return this.problem || this.failed.has(this.cacheFile(item)) ? 'unavailable' as const : 'pending' as const;
   }
 
+  paused = false;
+  private completed = 0;
+  private checked = 0;
+  private total = 0;
+  get activity() {
+    return { running: !!this.running, checked: this.checked, total: this.total, completed: this.completed, failed: this.failed.size, problem: this.problem };
+  }
+
   schedule() {
+    if (this.paused) return;
     if (this.controller.signal.aborted) return;
     this.queued = true;
     if (this.running) return;
@@ -72,29 +81,33 @@ export class Captions {
     const { captionModelPath, whisperPath } = this.store.config;
     const signal = this.controller.signal;
     if (!captionModelPath) return;
+    this.completed = this.checked = 0;
     this.failed.clear();
     this.problem = false;
     try {
       if (!fs.statSync(captionModelPath).isFile()) throw new Error('Expected a model file.');
       const bin = whisperPath || 'whisper-cli';
+      this.total = this.catalog.movieCount();
       let afterId = 0;
       for (;;) {
         const movies = this.catalog.captionMovies(afterId, 50);
         if (!movies.length) return;
         for (const movie of movies) {
-          if (signal.aborted || this.store.config.captionModelPath !== captionModelPath || this.store.config.whisperPath !== whisperPath) return;
+          if (this.paused || signal.aborted || this.store.config.captionModelPath !== captionModelPath || this.store.config.whisperPath !== whisperPath) return;
           afterId = movie.id;
-          if (this.readyFile(movie)) continue;
+          if (this.readyFile(movie)) { this.checked++; continue; }
           const audio = mediaInfo(movie).audio;
           const track = audio.find((a) => a.default) ?? audio[0];
-          if (!track || !fs.existsSync(movie.path)) continue;
+          if (!track || !fs.existsSync(movie.path)) { this.checked++; continue; }
           try {
             await this.generateMovie(movie, track.index, captionModelPath, bin, signal);
+            this.completed++;
           } catch (err) {
             if (signal.aborted) return;
             if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw err;
             this.failed.add(this.cacheFile(movie));
           }
+          this.checked++;
         }
       }
     } catch {

@@ -78,6 +78,9 @@ export interface ItemSummary {
   episode: number | null;
   duration: number | null;
   height: number | null;
+  languages: string[];
+  hdr: boolean;
+  hasSubs: boolean;
   size: number;
   addedAt: number;
   image: string;
@@ -180,7 +183,7 @@ type ProgressCols = {
   /** English versions from the translations table, when there are any. */
   title_en?: string | null; series_title_en?: string | null;
 };
-type SummaryRow = Pick<ItemRow, 'id' | 'kind' | 'library_id' | 'series_id' | 'title' | 'year' | 'season' | 'episode' | 'duration' | 'height' | 'size' | 'added_at'> & ProgressCols;
+type SummaryRow = Pick<ItemRow, 'id' | 'kind' | 'library_id' | 'series_id' | 'title' | 'year' | 'season' | 'episode' | 'duration' | 'height' | 'size' | 'added_at' | 'probe_json' | 'external_subs'> & ProgressCols;
 type ItemWithProgress = ItemRow & ProgressCols;
 type SeriesListRow = Pick<SeriesRow, 'id' | 'library_id' | 'title' | 'year'> & {
   title_en?: string | null;
@@ -203,7 +206,7 @@ const ITEM_SELECT = `
   FROM items i ${PROGRESS_JOIN}`;
 
 const SUMMARY_SELECT = `
-  SELECT i.id, i.kind, i.library_id, i.series_id, i.title, i.year, i.season, i.episode, i.duration, i.height, i.size, i.added_at,
+  SELECT i.id, i.kind, i.library_id, i.series_id, i.title, i.year, i.season, i.episode, i.duration, i.height, i.size, i.added_at, i.probe_json, i.external_subs,
          p.position AS p_position, p.watched AS p_watched, p.updated_at AS p_updated, s.title AS series_title,
          ti.english AS title_en, ts.english AS series_title_en
   FROM items i ${PROGRESS_JOIN}`;
@@ -390,6 +393,8 @@ function libraryOut(l: LibraryRow): LibraryInfo {
 }
 
 function itemSummary(r: SummaryRow, english = false): ItemSummary {
+  const streams: ProbeStream[] = r.probe_json ? JSON.parse(r.probe_json).streams ?? [] : [];
+  const languages = streams.flatMap(s => s.codec_type === 'audio' && s.tags?.language ? [s.tags.language] : []);
   const title = (english && r.title_en) || r.title;
   return {
     id: r.id,
@@ -404,6 +409,9 @@ function itemSummary(r: SummaryRow, english = false): ItemSummary {
     episode: r.episode,
     duration: r.duration,
     height: r.height,
+    languages: [...new Set(languages)],
+    hdr: isHdrTransfer(primaryVideoStream(streams)?.color_transfer),
+    hasSubs: streams.some(s => s.codec_type === 'subtitle') || parseExternalSubs(r.external_subs).length > 0,
     size: r.size,
     addedAt: r.added_at,
     image: `/api/items/${r.id}/image`,
@@ -606,6 +614,29 @@ export class Catalog implements CatalogStore {
     };
   }
 
+  surprise(userId: number) {
+    const row = this.db.prepare(`${SUMMARY_SELECT} WHERE i.id = (SELECT id FROM items ORDER BY random() LIMIT 1)`)
+      .get(userId) as SummaryRow | undefined;
+    return row ? this.item(row) : null;
+  }
+
+  savedTitles(userId: number, keys: string[]) {
+    const item = this.db.prepare(`${SUMMARY_SELECT} WHERE i.id = ?`);
+    const series = this.db.prepare(`${SERIES_SELECT} WHERE s.id = ? GROUP BY s.id`);
+    const titles: (SeriesSummary | ItemSummary)[] = [];
+    for (const key of keys) {
+      const id = Number(key.slice(1));
+      if (key.startsWith('s')) {
+        const row = series.get(userId, id) as SeriesListRow | undefined;
+        if (row) titles.push(this.series(row));
+      } else {
+        const row = item.get(userId, id) as SummaryRow | undefined;
+        if (row) titles.push(this.item(row));
+      }
+    }
+    return titles;
+  }
+
   getHome(userId: number) {
     const continueRows = this.db
       .prepare(`${SUMMARY_SELECT} WHERE p.watched = 0 AND p.position > 0 ORDER BY p.updated_at DESC LIMIT 20`)
@@ -677,6 +708,10 @@ export class Catalog implements CatalogStore {
   // ---- Media & Artwork Lookups ------------------------------------------------------------
   findItem(id: number): ItemRow | null {
     return (this.db.prepare('SELECT * FROM items WHERE id = ?').get(id) as ItemRow | undefined) ?? null;
+  }
+
+  movieCount() {
+    return Number(this.db.prepare("SELECT COUNT(*) AS n FROM items WHERE kind = 'movie'").get()!.n);
   }
 
   captionMovies(afterId: number, limit: number): ItemRow[] {

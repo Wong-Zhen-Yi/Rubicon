@@ -1,4 +1,5 @@
 import { announce, api, ApiError, fill, clock, episodeCode, h, icon, languageName, store, toast } from './lib.js';
+import { chapterList, seekPreview, statsPanel, subtitleStyle } from './playback-tools.js';
 import { canGoBack, go } from './app.js';
 import { attachHlsMse, supportsMseHls } from './hls.js';
 
@@ -118,7 +119,9 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   const video = h('video', { playsInline: true, preload: 'auto' });
   video.volume = store.get('volume', 1);
   video.muted = store.get('muted', false);
+  video.defaultPlaybackRate = video.playbackRate = store.get('speed', 1);
   const subs = h('div.subs', { 'aria-live': 'off' });
+  const textStyle = subtitleStyle(subs, () => drawSubs(position()));
   const spinner = h('div.spinner', { role: 'status', 'aria-label': 'Loading' });
   const setSpinnerLabel = (label) => spinner.setAttribute('aria-label', label);
   const flashEl = h('div.p-flash', { 'aria-hidden': 'true' });
@@ -149,6 +152,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   const buf = h('div.buf');
   const knob = h('div.knob');
   const hoverTime = h('div.hover-time', { hidden: true });
+  const preview = seekPreview(hoverTime, it.id, duration);
   const seek = h('div.seek', {
     role: 'slider',
     tabIndex: 0,
@@ -243,6 +247,16 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     role: mini ? 'region' : undefined,
     'aria-label': mini ? `Mini player: ${it.title}` : undefined,
   }, stage, top, bottom, menuHost, upNextHost, miniProgress, miniBar);
+  const unlock = h('button.btn.unlock', { type: 'button', hidden: true, onclick: () => lock(false) }, 'Unlock controls');
+  root.append(unlock);
+  function lock(on) {
+    closeMenu();
+    top.inert = bottom.inert = on;
+    root.classList.toggle('locked', on);
+    unlock.hidden = !on;
+    if (on) unlock.focus();
+    else showControls();
+  }
   const controlsSize = new ResizeObserver(() => {
     root.style.setProperty('--controls-height', `${bottom.offsetHeight}px`);
     if (menuOpen === 'options' && menuTrigger() === menuBtns.quality) closeMenu();
@@ -784,9 +798,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     if (!dragging && e.pointerType !== 'mouse') return;
     const ratio = ratioAt(e);
     const pctStr = (ratio * 100).toFixed(2) + '%';
-    hoverTime.hidden = false;
-    hoverTime.style.left = pctStr;
-    hoverTime.textContent = clock(ratio * duration);
+    preview.show(ratio);
     if (dragging) {
       lastPct = pctStr;
       fillBar.style.width = knob.style.left = pctStr;
@@ -800,9 +812,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     const pctStr = (ratio * 100).toFixed(2) + '%';
     lastPct = pctStr;
     fillBar.style.width = knob.style.left = pctStr;
-    hoverTime.hidden = false;
-    hoverTime.style.left = pctStr;
-    hoverTime.textContent = clock(ratio * duration);
+    preview.show(ratio);
   });
   seek.addEventListener('pointerup', (e) => {
     if (!seek.classList.contains('dragging')) return;
@@ -856,6 +866,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
 
   let lastCueText = '';
   function drawSubs(t) {
+    t -= textStyle.offset();
     if (!subCues.length) {
       if (lastCueText) fill(subs, );
       lastCueText = '';
@@ -879,7 +890,25 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
         h('span', label, sub ? h('small', sub) : null));
     let items = [];
     let heading = '';
-    if (kind === 'options') {
+    const back = () => h('button', { type: 'button', role: 'menuitem', onclick: () => openMenu('options') }, 'Back to playback options');
+    if (kind === 'speed') {
+      heading = 'Playback speed';
+      items = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map(speed => choice(video.playbackRate === speed, speed + '×', null, () => {
+        video.defaultPlaybackRate = video.playbackRate = speed;
+        store.set('speed', speed);
+      }));
+    } else if (kind === 'chapters') {
+      heading = 'Chapters';
+      const list = h('div');
+      items = [back(), list];
+      chapterList(list, it.id, at => { closeMenu(); seekTo(at); });
+    } else if (kind === 'style') {
+      heading = 'Subtitle appearance';
+      items = [back(), textStyle.panel()];
+    } else if (kind === 'stats') {
+      heading = 'Playback statistics';
+      items = [back(), statsPanel(video, plan, it.media, inspectServerStatus(plan, loadId))];
+    } else if (kind === 'options') {
       heading = 'Playback options';
       const entry = (label, onclick) => h('button', { type: 'button', role: 'menuitem', onclick }, label);
       const autoTick = h('span.tick', autoplay ? icon('check') : '');
@@ -900,6 +929,11 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
         menuBtns.audio ? entry('Audio track', () => openMenu('audio')) : null,
         menuBtns.subs ? entry('Subtitles', () => openMenu('subs')) : null,
         entry('Quality', () => openMenu('quality')),
+        entry('Playback speed · ' + video.playbackRate + '×', () => openMenu('speed')),
+        entry('Chapters', () => openMenu('chapters')),
+        entry('Subtitle appearance', () => openMenu('style')),
+        entry('Playback statistics', () => openMenu('stats')),
+        entry('Lock controls', () => lock(true)),
         entry(video.muted ? 'Unmute' : 'Mute', () => { video.muted = !video.muted; closeMenu(); }),
       ];
     } else if (kind === 'audio') {
@@ -938,6 +972,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   }
   function menuTrigger() {
     if (!menuOpen) return null;
+    if (menuBtns[menuOpen]?.getClientRects().length) return menuBtns[menuOpen];
     if (menuBtns.options.getClientRects().length) return menuBtns.options;
     return menuOpen === 'options' ? menuBtns.quality : menuBtns[menuOpen];
   }
@@ -947,6 +982,8 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   }
   /** Up/Down/Home/End move between choices; Tab leaves the menu and closes it. */
   function menuKeys(e) {
+    if (menuOpen === 'style' && e.key === 'Tab') return;
+    if (e.target instanceof HTMLInputElement) return;
     const items = [...menuHost.querySelectorAll('.menu button')];
     const i = items.indexOf(document.activeElement);
     const to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: items.length - 1 }[e.key];
@@ -1092,7 +1129,32 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
       closeMenu(false);
     }
   }, true);
-  video.addEventListener('click', () => {
+  let tapTimer, tapSide, touched = false;
+  video.addEventListener('pointerdown', e => {
+    touched = e.pointerType === 'touch';
+    if (touched && revealTap && !mini && unlock.hidden) {
+      const rect = video.getBoundingClientRect();
+      tapSide = (e.clientX - rect.left) / rect.width < 0.5 ? -1 : 1;
+      clearTimeout(tapTimer);
+      tapTimer = setTimeout(() => { tapTimer = null; }, 300);
+    }
+  });
+  video.addEventListener('click', e => {
+    if (!unlock.hidden) return;
+    if (touched && !mini && !menuOpen && plan) {
+      const rect = video.getBoundingClientRect();
+      const side = (e.clientX - rect.left) / rect.width < 0.5 ? -1 : 1;
+      if (tapTimer && side === tapSide) {
+        clearTimeout(tapTimer);
+        tapTimer = null;
+        skipBy(side * 10);
+        return;
+      }
+      clearTimeout(tapTimer);
+      tapSide = side;
+      tapTimer = setTimeout(() => { tapTimer = null; if (unlock.hidden && !menuOpen) togglePlay(); }, 280);
+      return;
+    }
     if (mini) return requestExpand();
     if (menuOpen) return closeMenu();
     if (!plan) return;
@@ -1101,7 +1163,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     togglePlay();
   });
   video.addEventListener('dblclick', () => {
-    if (!mini) toggleFullscreen();
+    if (!mini && !touched && unlock.hidden) toggleFullscreen();
   });
 
   // Full screen. The whole player goes full screen where the browser allows it, so the controls and
@@ -1219,6 +1281,11 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   window.addEventListener('pagehide', onPageHide);
 
   const onKey = (e) => {
+    if (!unlock.hidden) {
+      if (e.key === 'Escape') lock(false);
+      return;
+    }
+    if (e.key !== 'Escape' && e.target instanceof HTMLInputElement && menuHost.contains(e.target)) return;
     if (document.querySelector('dialog.pair:modal')) return;
     const editable = (e.target instanceof HTMLInputElement && e.target.type !== 'range')
       || e.target instanceof HTMLTextAreaElement
@@ -1323,6 +1390,8 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
 
   const cleanup = () => {
     destroyed = true;
+    clearTimeout(tapTimer);
+    preview.stop();
     clearTimeout(captionTimer);
     clearSeekTimer();
     clearStall();

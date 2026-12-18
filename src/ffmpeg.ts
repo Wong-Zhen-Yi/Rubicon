@@ -169,6 +169,15 @@ export class FFmpeg {
     return { ffmpeg, ffprobe };
   }
 
+  async chapters(file: string) {
+    const result = await run(this.ffprobe, ['-v', 'error', '-print_format', 'json', '-show_entries',
+      'chapter=start_time:chapter_tags=title', file], { timeoutMs: 15000 });
+    if (result.code !== 0) return [];
+    const chapters: { start_time: string; tags?: { title?: string } }[] = JSON.parse(result.stdout.toString()).chapters ?? [];
+    return chapters.map(c => ({ start: Number(c.start_time), title: c.tags?.title || null }))
+      .filter(c => Number.isFinite(c.start) && c.start >= 0);
+  }
+
   async probe(file: string): Promise<ProbeResult> {
     const r = await run(
       this.ffprobe,
@@ -510,7 +519,8 @@ export function extractInitCodecs(buf: Buffer): { video: string | null; audio: s
     }
   }
 
-  const codecs = [video, audio].filter((c): c is string => !!c);
+  const tracks: (string | null)[] = [video, audio];
+  const codecs = tracks.filter(codec => codec !== null);
   return {
     video,
     audio,

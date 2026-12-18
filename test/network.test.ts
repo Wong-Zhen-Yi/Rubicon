@@ -15,7 +15,7 @@ test('Linux network addresses prefer local adapters in route metric order', { sk
     eth1: [address('203.0.113.9')],
   }));
   const read = fs.readFileSync;
-  t.mock.method(fs, 'readFileSync', (file, options) => file === '/proc/net/route'
+  t.mock.method(fs, 'readFileSync', (...[file, options]: Parameters<typeof read>) => file === '/proc/net/route'
     ? 'Iface Destination Gateway Flags RefCnt Use Metric Mask\n'
       + 'eth0 00000000 02004D0A 0003 0 0 25000 00000000\n'
       + 'wlan0 00000000 FE01A8C0 0003 0 0 100 00000000\n'

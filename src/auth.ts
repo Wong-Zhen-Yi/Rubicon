@@ -68,6 +68,12 @@ export class Auth {
     return { id: row.id, name: row.device ?? 'A device', pairedAt: row.created_at, lastSeen: Math.max(row.last_seen, t) };
   }
 
+  /** Displaying an open session must not update a device's last-seen time. */
+  deviceName(token: string) {
+    const row = this.db.prepare('SELECT device FROM sessions WHERE token = ?').get(token);
+    return typeof row?.device === 'string' ? row.device : 'Paired device';
+  }
+
   devices(): Device[] {
     const rows = this.db
       .prepare('SELECT rowid AS id, device, created_at, last_seen FROM sessions ORDER BY last_seen DESC')

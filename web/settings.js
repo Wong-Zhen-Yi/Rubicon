@@ -1,14 +1,19 @@
 import { api, confirmDialog, fill, h, icon, store, toast, uid } from './lib.js';
 import { emptyState, go, refreshLibraries, state } from './app.js';
 import { homeShortcutHelp, openPairDialog } from './pair.js';
+import { appearanceTab } from './preferences.js';
 import { chooseStorage } from './storage.js';
 
 // Devices comes first, and is where Settings opens, so paired devices are easy to check.
 const TABS = [
   ['devices', 'Devices'],
   ['libraries', 'Libraries'],
-  ['drives', 'Drives'],
-  ['server', 'Server'],
+  ['drives', 'Storage & drives'],
+  ['playback', 'Playback & quality'],
+  ['captions', 'Subtitles & captions'],
+  ['language', 'Language & translation'],
+  ['appearance', 'Appearance'],
+  ['server', 'Server & updates'],
 ];
 
 export async function settingsView({ params }) {
@@ -17,7 +22,7 @@ export async function settingsView({ params }) {
     go(`/settings/${TABS[0][0]}`);
     return {};
   }
-  const view = { libraries: librariesTab, drives: drivesTab, devices: devicesTab, server: serverTab }[tab];
+  const view = { libraries: librariesTab, drives: drivesTab, devices: devicesTab, appearance: appearanceTab }[tab] ?? (() => serverTab(tab));
   const out = await view();
   const el = h('div',
     h('div.page-head', h('h1', 'Settings')),
@@ -612,7 +617,7 @@ function captionSetup(initial, config, local) {
           h('p.muted.small', 'Use a custom whisper.cpp installation, or clear the model path and save to stop starting new caption jobs.'),
           h('div.form-row', h('label.field', 'Whisper executable', whisper), h('label.field', 'Model file', model)),
         ),
-      ] : h('p.muted.small', 'Use Server settings on the computer running Rubicon to install automatic captions.'),
+      ] : h('p.muted.small', 'Install automatic captions from this page on the computer running Rubicon.'),
     ),
     settings() {
       if (!local || model.disabled) return {};
@@ -630,12 +635,12 @@ function captionSetup(initial, config, local) {
   };
 }
 
-async function serverTab() {
+async function serverTab(tab) {
   const [s, update] = await Promise.all([api('/api/settings'), api('/api/updates')]);
-  const updates = softwareUpdates(update, s.commit);
+  const updates = tab === 'server' ? softwareUpdates(update, s.commit) : null;
   const c = s.config;
   const programs = s.canChangePrograms;
-  const captions = captionSetup(programs ? await api('/api/captions/setup').catch(() => null) : null, c, programs);
+  const captions = tab !== 'captions' ? null : captionSetup(programs ? await api('/api/captions/setup').catch(() => null) : null, c, programs);
   const ffmpegPath = h('input', { type: 'text', value: c.ffmpegPath, placeholder: s.ffmpegResolved.ffmpeg, disabled: !programs });
   const ffprobePath = h('input', { type: 'text', value: c.ffprobePath, placeholder: s.ffmpegResolved.ffprobe, disabled: !programs });
   const hw = h('select', s.hwAccelOptions.map((o) => h('option', { value: o, selected: o === c.hwAccel }, HW_LABELS[o] ?? o)));
@@ -649,13 +654,14 @@ async function serverTab() {
   const translateModel = h('input', { type: 'text', value: c.translateModel, disabled: !programs });
   const organizeShows = h('input', { type: 'checkbox', checked: c.organizeShows, disabled: !programs });
   const error = h('p.error-text', { role: 'alert' });
+  const dirty = h('span.muted.small', { role: 'status' });
   const vaapiRow = h('label.field', 'VAAPI device', vaapi);
   const syncVaapi = () => (vaapiRow.hidden = hw.value !== 'vaapi');
   hw.addEventListener('change', syncVaapi);
   syncVaapi();
 
   const el = h('div.panel',
-    h('section', { style: { display: 'grid', gap: '12px' } },
+    tab === 'server' && h('section', { style: { display: 'grid', gap: '12px' } },
       h('h2', 'Status'),
       h('dl.kv',
         h('dt', 'ffmpeg'), h('dd', s.versions.ffmpeg ? h('span.ok', s.versions.ffmpeg) : h('span.bad', `Not found at “${s.ffmpegResolved.ffmpeg}”`)),
@@ -672,58 +678,60 @@ async function serverTab() {
         h('dt', 'Address'), h('dd', `${c.host}:${c.port} (change in ${s.configFile}, then restart)`),
       ),
     ),
-    updates.el,
+    updates?.el,
     h('form.form', {
+      oninput() { dirty.textContent = 'Unsaved changes'; },
+      oninvalid(e) { error.textContent = e.target.validationMessage; },
       async onsubmit(e) {
         e.preventDefault();
         error.textContent = '';
         try {
           await api('/api/settings', {
             method: 'PUT',
-            body: {
-              ...(programs ? { ffmpegPath: ffmpegPath.value.trim(), ffprobePath: ffprobePath.value.trim() } : {}),
-              hwAccel: hw.value,
-              vaapiDevice: vaapi.value.trim(),
-              maxTranscodes: Number(maxT.value),
-              scanIntervalMinutes: Number(interval.value),
-              upscale: upscale.checked,
+            body: tab === 'playback' ? {
+              hwAccel: hw.value, vaapiDevice: vaapi.value.trim(),
+              maxTranscodes: Number(maxT.value), upscale: upscale.checked,
+            } : tab === 'language' ? {
               translateTitles: english.checked,
-              ...(programs ? {
-                ollamaUrl: ollamaUrl.value.trim(), translateModel: translateModel.value.trim(),
-                ...captions.settings(), organizeShows: organizeShows.checked,
-              } : {}),
+              ...(programs ? { ollamaUrl: ollamaUrl.value.trim(), translateModel: translateModel.value.trim() } : {}),
+            } : tab === 'captions' ? captions.settings() : {
+              scanIntervalMinutes: Number(interval.value),
+              ...(programs ? { ffmpegPath: ffmpegPath.value.trim(), ffprobePath: ffprobePath.value.trim(), organizeShows: organizeShows.checked } : {}),
             },
           });
           toast('Server settings saved');
-          go('/settings/server');
+          dirty.textContent = 'Saved';
           window.dispatchEvent(new HashChangeEvent('hashchange'));
         } catch (err) { error.textContent = err.message; }
       },
     },
-      h('h2', 'Conversion'),
+      tab === 'playback' ? [h('h2', 'Conversion'),
       h('p.muted', { style: { margin: 0 } }, 'Videos the browser cannot play as they are get converted on the fly. A graphics card makes this much lighter on the processor. NVIDIA is used by default; when the chosen graphics card is not available, Rubicon converts with the processor instead.'),
       h('div.form-row', h('label.field', 'Convert with', hw), vaapiRow),
-      h('div.form-row', h('label.field', 'Most streams converting at once', maxT), h('label.field', 'Rescan libraries every (minutes, 0 = never)', interval)),
+      h('div.form-row', h('label.field', 'Most streams converting at once', maxT)),
       h('label.check', upscale, upscaleAvail
         ? 'Upscale videos below 1080p'
         : `Upscale videos below 1080p (${s.upscale?.reason ?? 'unavailable'})`),
-      h('h2', { style: { marginTop: '10px' } }, 'ffmpeg location'),
+      ] : tab === 'server' ? [
+      h('label.field', 'Rescan libraries every (minutes, 0 = never)', interval),
+      h('details.advanced', h('summary', 'Advanced FFmpeg settings'),
       h('p.muted', { style: { margin: 0 } }, programs
         ? 'Leave empty to use the copy in the app’s bin folder or the one on PATH.'
         : 'These can only be changed on the computer running Rubicon.'),
-      h('div.form-row', h('label.field', 'ffmpeg', ffmpegPath), h('label.field', 'ffprobe', ffprobePath)),
-      h('h2', { style: { marginTop: '10px' } }, 'English titles'),
+      h('div.form-row', h('label.field', 'ffmpeg', ffmpegPath), h('label.field', 'ffprobe', ffprobePath))),
+      h('h2', 'Show folders'),
+      h('label.check', organizeShows, 'Move loose episodes and their subtitle files into show subfolders during scans'),
+      ] : tab === 'language' ? [
+      h('h2', 'English titles'),
       h('p.muted', { style: { margin: 0 } }, 'Titles in other scripts, such as Japanese, Chinese, Korean or Cyrillic, are translated once by a model in Ollama on this computer and saved, so nothing leaves it. Install Ollama from ollama.com, then run: ollama pull ' + c.translateModel),
       h('label.check', english, 'Show titles in English'),
       h('div.form-row', h('label.field', 'Ollama address', ollamaUrl), h('label.field', 'Translation model', translateModel)),
-      captions.el,
-      h('h2', 'Show folders'),
-      h('label.check', organizeShows, 'Move loose episodes and their subtitle files into show subfolders during scans'),
+      ] : captions.el,
       error,
-      h('div', h('button.btn.primary', { type: 'submit' }, 'Save settings')),
+      tab !== 'captions' || programs ? h('div.actions', h('button.btn.primary', { type: 'submit' }, 'Save settings'), dirty) : null,
     ),
   );
-  return { el, cleanup() { updates.cleanup(); captions.cleanup(); } };
+  return { el, cleanup() { updates?.cleanup(); captions?.cleanup(); } };
 }
 
 const HW_LABELS = {

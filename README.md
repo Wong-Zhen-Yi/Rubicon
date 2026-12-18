@@ -49,11 +49,19 @@ To watch from another device, open Rubicon in its browser and pair it using the 
 
 On the computer running the server there's nothing to set up: open the page and add a library from **Settings → Libraries**. Other devices need pairing first (below).
 
+### Browsing and playback
+
+Use the **•••** menu on a card to play a title, change its watched status or add it to **Watchlist**. The watchlist, library filters, grid layout, shelf order and appearance are saved in this browser. On phones, open **More** for Watchlist, Activity and Settings. Choose **Settings → Appearance** to change the theme, accent, poster size and previews.
+
+Hover over the timeline or drag it for a scene preview. Rubicon generates up to 120 preview frames per video version on demand. Double-tap the left or right side of a video to skip ten seconds. The player’s gear menu includes speed, chapters, statistics, control locking and text subtitle styling. Subtitle timing resets for each video.
+
+Open **Activity** to see playback sessions, scans, automatic captions, translation and preview work. On the server computer, pause background work between jobs or resume it. Pausing lasts until you resume or restart the server.
+
 ### Search files and mount drives
 
 Open **Search → Files & folders** on desktop or a paired phone. Choose a server location or enter a full folder path, then search that folder and its subfolders by name. File results open their containing folder. The same search is available under **Browse** when adding or editing a library.
 
-Use **Settings → Drives → Mount drive** to save a drive, share, or folder as a location in Rubicon. It appears in **Locations** for file search and library setup. To index videos on the drive for playback, add a folder from it under **Settings → Libraries**. **Unmount** removes the saved location. Existing libraries keep their configured paths.
+Use **Settings → Storage & drives → Mount drive** to save a drive, share, or folder as a location in Rubicon. It appears in **Locations** for file search and library setup. To index videos on the drive for playback, add a folder from it under **Settings → Libraries**. **Unmount** removes the saved location. Existing libraries keep their configured paths.
 
 On Windows, choose a drive letter, enter a path such as `D:\Media`, or use a UNC share such as `\\NAS\Media`. Shares use the Windows account running Rubicon. When running Rubicon as a service, use a UNC path with an account that has access to the share. Mapped drive letters are tied to the Windows sign-in session. On Linux and macOS, mount the device or share on the server first, then enter its mounted path. See [Microsoft’s guidance on Windows services and mapped drives](https://learn.microsoft.com/en-us/windows/win32/services/services-and-redirected-drives).
 
@@ -61,7 +69,7 @@ On Windows, choose a drive letter, enter a path such as `D:\Media`, or use a UNC
 
 Rubicon starts with the installed version. It checks GitHub in the background after startup and every minute while running. When a new commit reaches the official `Main` branch, Rubicon waits for playback sessions, library scans, and current requests to finish. It then fast-forwards the checkout and restarts the server at the same address. Reload an open browser tab or Electron window to pick up the new web interface.
 
-Open **Settings → Server → Software updates** on desktop or a paired device to see the running version and the last check. **Install updates automatically** saves the server's preference. **Check and install updates** runs a check on demand and installs any eligible update when the server is idle, even if automatic checks are off.
+Open **Settings → Server & updates → Software updates** on desktop or a paired device to see the running version and the last check. **Install updates automatically** saves the server's preference. **Check and install updates** runs a check on demand and installs any eligible update when the server is idle, even if automatic checks are off.
 
 Install with `git clone https://github.com/Wong-Zhen-Yi/Rubicon.git` to get automatic updates. The checkout must be on `Main`, track the official `origin/Main`, and have no changes to tracked files. Existing `master` checkouts are not switched automatically; preserve any local changes or commits before switching to `Main`. Rubicon preserves local commits and edits. It keeps serving the installed version if GitHub is unreachable. If Rubicon runs as a service, its service user needs write access to the checkout.
 
@@ -120,17 +128,17 @@ Library grids use short GIF previews. Rubicon uses poster art or a still when a 
 
 Libraries rescan every 60 minutes by default and when you press **Scan**. Rubicon keeps the catalog and watch progress when a drive or share goes offline, then rescans when it reconnects at the same path. Use a consistent mount path or drive letter for removable storage.
 
-Enable **Move loose episodes and their subtitle files into show subfolders during scans** in **Settings → Server** to organize clearly named episodes directly under a shows library root. Rubicon uses a matching show folder or creates one, moves matching subtitle files and episode artwork, and skips filename collisions. This requires a writable filesystem with hard-link support. Episodes already inside show folders stay where they are.
+Enable **Move loose episodes and their subtitle files into show subfolders during scans** in **Settings → Server & updates** to organize clearly named episodes directly under a shows library root. Rubicon uses a matching show folder or creates one, moves matching subtitle files and episode artwork, and skips filename collisions. This requires a writable filesystem with hard-link support. Episodes already inside show folders stay where they are.
 
 ### Automatic English movie captions
 
-On the computer running Rubicon, go to **Settings → Server → Automatic movie captions** and click **Install automatic captions**. Rubicon downloads the multilingual base model (142 MiB), sets it up with whisper.cpp, and starts caption generation. It reuses a compatible `whisper-cli` if one is already installed. Bundled CPU builds support x64 and ARM64 on glibc-based Linux and Windows. The Windows build requires the Microsoft Visual C++ Redistributable. Other systems can use a compatible `whisper-cli` on PATH or set its path in **Advanced caption settings**. [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/)
+On the computer running Rubicon, go to **Settings → Subtitles & captions → Automatic movie captions** and click **Install automatic captions**. Rubicon downloads the multilingual base model (142 MiB), sets it up with whisper.cpp, and starts caption generation. It reuses a compatible `whisper-cli` if one is already installed. Bundled CPU builds support x64 and ARM64 on glibc-based Linux and Windows. The Windows build requires the Microsoft Visual C++ Redistributable. Other systems can use a compatible `whisper-cli` on PATH or set its path in **Advanced caption settings**. [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/)
 
 Rubicon captions each movie’s default audio track in the background and translates non-English dialogue into English. Select **Automatic English captions** in the player. Audio and captions stay on the server. [whisper.cpp release](https://github.com/ggml-org/whisper.cpp/releases/tag/b5907) · [Multilingual base model](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin)
 
 ### English titles
 
-Titles written in other scripts (Japanese, Chinese, Korean, Cyrillic, Greek, Arabic, Thai and so on) can be shown in English. Each title is translated once by a model running in [Ollama](https://ollama.com) on the server computer and saved in `library.db`, so titles never leave it and nothing is translated twice. Install Ollama, run `ollama pull qwen3:4b-instruct`, then press **Translate** next to **Scan all** in **Settings → Libraries**. After that, new titles are translated after each scan. The original title still shows under the English one, and search finds either. Titles in Latin letters (French, Spanish...) are left as they are. Turn English titles off in **Settings → Server**.
+Titles written in other scripts (Japanese, Chinese, Korean, Cyrillic, Greek, Arabic, Thai and so on) can be shown in English. Each title is translated once by a model running in [Ollama](https://ollama.com) on the server computer and saved in `library.db`, so titles never leave it and nothing is translated twice. Install Ollama, run `ollama pull qwen3:4b-instruct`, then press **Translate** next to **Scan all** in **Settings → Libraries**. After that, new titles are translated after each scan. The original title still shows under the English one, and search finds either. Titles in Latin letters (French, Spanish...) are left as they are. Turn English titles off in **Settings → Language & translation**.
 
 ## Configuration
 
@@ -141,7 +149,7 @@ Settings live in `config.json` in the data folder:
 | Windows | `%APPDATA%\Rubicon` |
 | Linux | `~/.local/share/rubicon` (or `$XDG_DATA_HOME`) |
 
-If you used the app when it was called Open Video Stream, Rubicon moves the old `OpenVideoStream` (or `open-video-stream`) folder to the new name the first time it runs. The data folder also holds the database (`library.db`) and cached thumbnails and subtitles. Most settings can be changed in **Settings → Server**; the address and port need a restart.
+If you used the app when it was called Open Video Stream, Rubicon moves the old `OpenVideoStream` (or `open-video-stream`) folder to the new name the first time it runs. The data folder also holds the database (`library.db`) and cached thumbnails and subtitles. The address and port require a restart.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -157,7 +165,7 @@ If you used the app when it was called Open Video Stream, Rubicon moves the old 
 | `translateTitles` | `false` | Show titles in other scripts in English (see below). **Translate** in Settings → Libraries turns it on. |
 | `ollamaUrl` | `http://127.0.0.1:11434` | Ollama on this computer. Only localhost addresses are accepted. |
 | `translateModel` | `qwen3:4b-instruct` | The Ollama model that translates titles. |
-| `upscale` | `false` | Upscale videos below 1080p to 1080p on the server's GPU with libplacebo before streaming. Requires ffmpeg with `libplacebo` and a Vulkan GPU. Starts off; toggle it on a video's details page or in **Settings → Server**. |
+| `upscale` | `false` | Upscale videos below 1080p to 1080p on the server's GPU with libplacebo before streaming. Requires ffmpeg with `libplacebo` and a Vulkan GPU. Starts off; toggle it on a video's details page or in **Settings → Playback & quality**. |
 
 Environment variables override the file: `RUBICON_DATA_DIR`, `RUBICON_HOST`, `RUBICON_PORT`, `RUBICON_FFMPEG`, `RUBICON_FFPROBE`.
 
