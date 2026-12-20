@@ -11,15 +11,12 @@ Features in Rubicon that work on desktop (or the local server computer) and are 
 3. **Pairing new devices** (`web/app.js`, `web/settings.js`, `web/pair.js`)
    - Opening the **Pair a device** dialog (QR code, 8-character code, and permanent pairing link) is restricted to the local computer running the server (`state.me.local`).
 
-4. **Privacy splash screen toggle** (`web/app.js`, `web/settings.js`)
-   - **Settings → Devices → Show the privacy screen when Rubicon opens** is desktop-only. Touch devices show the splash screen once after pairing and show **Add to Home Screen** instructions instead.
+4. **Changing server executable paths & local model endpoints** (`web/settings.js`, `src/api.ts`)
+   - Editing custom `ffmpeg`, `ffprobe`, `whisper-cli`, and GGML model file paths, as well as the local model endpoint URL (`Ollama` or OpenAI-compatible `/v1`) and translation model name, is restricted to the local server computer for security.
+   - Any device (including mobile) can activate or turn off automatic closed captions in one click, toggle English titles, trigger title translation, toggle show folder organization, and toggle the privacy screen on open.
 
-5. **Changing `ffmpeg` / `ffprobe` paths** (`web/settings.js`, `src/api.ts`)
-   - Editing the `ffmpeg` and `ffprobe` executable paths under **Settings → Server** is restricted to the local server computer.
-   - The same goes for the **Ollama address** and **Translation model** under **Settings → Server → English titles**. Any device can press **Translate** or switch English titles on and off.
+5. **Desktop player controls and keyboard shortcuts** (`web/player.js`, `web/styles.css`)
+   - Inline volume slider, playback mode label (`Direct play` / `Converting…` while preparing, then `Converted…` / `Repackaged`), hover seek-time preview, double-click fullscreen, shelf Previous/Next arrow buttons (hidden on `@media (hover: none)`), and keyboard shortcuts (`Space`/`k`, `j`/`l`/arrows, `f`, `m`, `c`, `n`/`p`, `i`, `Escape`).
 
-6. **Desktop player controls and keyboard shortcuts** (`web/player.js`, `web/styles.css`)
-   - Inline volume slider, playback mode label (`Direct play` / `Converting…` while preparing, then `Converted…` / `Repackaged`), hover seek-time preview, double-click fullscreen, shelf Previous/Next arrow buttons (hidden on `@media (hover: none)`), and keyboard shortcuts (`Space`/`k`, `j`/`l`/arrows, `f`, `m`, `n`/`p`, `i`, `Escape`).
-
-7. **Desktop app window and system tray** (`desktop/main.js`, `tray/`)
+6. **Desktop app window and system tray** (`desktop/main.js`, `tray/`)
    - Native Electron window launcher and Windows system tray integration.

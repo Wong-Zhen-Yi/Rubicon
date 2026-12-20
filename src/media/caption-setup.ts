@@ -57,18 +57,27 @@ export class CaptionSetup {
   }
 
   status(): CaptionSetupStatus {
-    const { whisperPath, captionModelPath } = this.store.config;
-    const installed = captionModelPath === this.modelPath && fs.existsSync(this.modelPath)
+    const { autoCaptions, whisperPath, captionModelPath } = this.store.config;
+    const hasCustomModel = Boolean(captionModelPath && captionModelPath !== this.modelPath && fs.existsSync(captionModelPath));
+    const installed = ((captionModelPath === this.modelPath && fs.existsSync(this.modelPath)) || hasCustomModel)
       && (!path.isAbsolute(whisperPath) || fs.existsSync(whisperPath));
     return {
       phase: this.work ? 'installing' : this.failed ? 'failed' : installed ? 'ready' : 'idle',
+      enabled: Boolean(autoCaptions && captionModelPath),
       message: this.message,
       whisperPath, captionModelPath,
     };
   }
 
   start() {
-    if (!this.work && !this.controller.signal.aborted && this.status().phase !== 'ready') {
+    if (!this.work && !this.controller.signal.aborted) {
+      if (this.status().phase === 'ready') {
+        if (!this.store.config.autoCaptions) {
+          this.store.update({ autoCaptions: true });
+          this.onInstalled();
+        }
+        return this.status();
+      }
       this.failed = false;
       this.message = 'Checking for whisper.cpp…';
       this.work = this.install(this.controller.signal).catch((err) => {
@@ -106,7 +115,7 @@ export class CaptionSetup {
       if (current.whisperPath !== original.whisperPath || current.captionModelPath !== original.captionModelPath) {
         throw new SetupError('Caption settings changed during installation. Try again to use the downloaded files.');
       }
-      this.store.update({ whisperPath, captionModelPath: this.modelPath });
+      this.store.update({ whisperPath, captionModelPath: this.modelPath, autoCaptions: true });
       this.onInstalled();
       this.message = null;
     } finally {

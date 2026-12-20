@@ -17,6 +17,7 @@ export const config = object({
   translateTitles: boolean,
   ollamaUrl: string,
   translateModel: string,
+  autoCaptions: boolean,
   whisperPath: string,
   captionModelPath: string,
   organizeShows: boolean,
@@ -50,6 +51,7 @@ export const settingsUpdated = object({ config });
 
 export const captionSetupStatus = object({
   phase: oneOf('idle', 'installing', 'ready', 'failed'),
+  enabled: boolean,
   message: nullable(string),
   whisperPath: string,
   captionModelPath: string,
@@ -77,6 +79,9 @@ export const fileMatches = object({
   limited: boolean,
   skipped: boolean,
 });
+
+export const localModels = object({ models: array(string) });
+export type LocalModelsResponse = Infer<typeof localModels>;
 
 export type SettingsResponse = Infer<typeof settingsResponse>;
 export type UpscaleStatusResponse = Infer<typeof upscaleStatus>;

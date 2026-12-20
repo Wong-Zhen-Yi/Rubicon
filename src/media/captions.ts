@@ -42,7 +42,7 @@ export class Captions {
       media.subtitles.push(GENERATED);
       return;
     }
-    if (!this.store.config.captionModelPath) return;
+    if (!this.store.config.autoCaptions || !this.store.config.captionModelPath) return;
     return this.problem || this.failed.has(this.cacheFile(item)) ? 'unavailable' as const : 'pending' as const;
   }
 
@@ -78,9 +78,9 @@ export class Captions {
   }
 
   private async generate() {
-    const { captionModelPath, whisperPath } = this.store.config;
+    const { autoCaptions, captionModelPath, whisperPath } = this.store.config;
     const signal = this.controller.signal;
-    if (!captionModelPath) return;
+    if (!autoCaptions || !captionModelPath) return;
     this.completed = this.checked = 0;
     this.failed.clear();
     this.problem = false;
@@ -93,7 +93,7 @@ export class Captions {
         const movies = this.catalog.captionMovies(afterId, 50);
         if (!movies.length) return;
         for (const movie of movies) {
-          if (this.paused || signal.aborted || this.store.config.captionModelPath !== captionModelPath || this.store.config.whisperPath !== whisperPath) return;
+          if (this.paused || signal.aborted || !this.store.config.autoCaptions || this.store.config.captionModelPath !== captionModelPath || this.store.config.whisperPath !== whisperPath) return;
           afterId = movie.id;
           if (this.readyFile(movie)) { this.checked++; continue; }
           const audio = mediaInfo(movie).audio;

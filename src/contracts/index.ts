@@ -61,6 +61,7 @@ export const api = {
   'PUT /api/settings': { response: settings.settingsUpdated },
   'GET /api/captions/setup': { response: settings.captionSetupStatus },
   'POST /api/captions/setup': { response: settings.captionSetupStatus },
+  'GET /api/translate/models': { response: settings.localModels },
   'GET /api/updates': { response: settings.updateStatus },
   'PUT /api/updates': { request: settings.updatePreference, response: settings.updateStatus },
   'POST /api/updates/check': { response: settings.updateStatus },

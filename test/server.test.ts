@@ -683,21 +683,25 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     const s = await (await call('/api/settings', { cookie: deviceCookie })).json();
     assert.equal(s.canChangePrograms, false);
     const evil = process.platform === 'win32' ? '\\\\203.0.113.9\\share\\evil.exe' : '/tmp/evil';
-    for (const key of ['ffmpegPath', 'ffprobePath']) {
+    for (const key of ['ffmpegPath', 'ffprobePath', 'whisperPath', 'captionModelPath', 'ollamaUrl', 'translateModel']) {
       const res = await call('/api/settings', { method: 'PUT', cookie: deviceCookie, body: { [key]: evil } });
       assert.equal(res.status, 403, key);
-    }
-    for (const method of ['GET', 'POST']) {
-      const res = await call('/api/captions/setup', { method, cookie: deviceCookie });
-      assert.equal(res.status, 403);
       assert.equal((await res.json()).code, 'HOST_ONLY');
     }
+    // Paired devices can inspect caption setup status without seeing local filesystem paths,
+    // and can toggle safe settings like autoCaptions and organizeShows.
+    const capRes = await call('/api/captions/setup', { cookie: deviceCookie });
+    assert.equal(capRes.status, 200);
+    const cap = await capRes.json();
+    assert.equal(cap.whisperPath, '');
+    assert.equal(cap.captionModelPath, '');
     assert.equal(app.store.config.ffmpegPath, '');
     // Sending the current values back unchanged, along with settings a device may change, is fine.
-    const ok = await call('/api/settings', { method: 'PUT', cookie: deviceCookie, body: { ffmpegPath: '', maxTranscodes: 3 } });
+    const ok = await call('/api/settings', { method: 'PUT', cookie: deviceCookie, body: { ffmpegPath: '', maxTranscodes: 3, autoCaptions: false, organizeShows: true } });
     assert.equal(ok.status, 200);
     assert.equal(app.store.config.maxTranscodes, 3);
-    app.store.update({ trustLocal: true });
+    assert.equal(app.store.config.organizeShows, true);
+    app.store.update({ trustLocal: true, organizeShows: false });
     assert.equal((await (await call('/api/settings')).json()).canChangePrograms, true);
     app.store.update({ maxTranscodes: 4 });
   });

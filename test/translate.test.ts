@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { Catalog } from '../src/catalog.ts';
 import { now, openDb } from '../src/db.ts';
 import { startServer } from '../src/main.ts';
-import { cleanReply, isLocalOllama, needsTranslation, TitleTranslator, type TranslateSettings } from '../src/translate.ts';
+import { cleanReply, isLocalOllama, listLocalModels, needsTranslation, TitleTranslator, type TranslateSettings } from '../src/translate.ts';
 
 function scratchDb(t: { after: (fn: () => void) => void }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-translate-'));
@@ -165,4 +165,30 @@ test('a catalog opened on a database set up by older code adds the tables it nee
   assert.deepEqual(catalog.browseLibrary(1, lib)!.items, []);
   assert.deepEqual(catalog.getHome(1).continueWatching, []);
   assert.deepEqual(catalog.prefs(), {});
+});
+
+test('local OpenAI-compatible /v1 endpoints and model discovery work', async (t) => {
+  const { db } = scratchDb(t);
+  const endpoints: string[] = [];
+  const fakeOpenAi = (async (url: string | URL | Request, init?: RequestInit) => {
+    endpoints.push(String(url));
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.stream, false);
+    const title = body.messages.at(-1).content;
+    return new Response(JSON.stringify({ choices: [{ message: { content: `EN:${title}` } }] }), { status: 200 });
+  }) as typeof fetch;
+  const tr = new TitleTranslator(db, () => ({ translateTitles: true, ollamaUrl: 'http://127.0.0.1:11434/v1', translateModel: 'qwen3:4b' }), fakeOpenAi);
+  tr.schedule();
+  await settle(tr);
+  assert.equal(tr.status.error, null);
+  assert.equal(endpoints[0], 'http://127.0.0.1:11434/v1/chat/completions');
+
+  const models = await listLocalModels('http://127.0.0.1:11434/v1', (async (url: string | URL | Request) => {
+    if (String(url).endsWith('/v1/models')) {
+      return new Response(JSON.stringify({ data: [{ id: 'qwen3:4b' }, { id: 'llama3.2:latest' }] }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch);
+  assert.deepEqual(models, ['qwen3:4b', 'llama3.2:latest']);
+  assert.deepEqual(await listLocalModels('http://example.com/v1'), []);
 });

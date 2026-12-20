@@ -394,27 +394,34 @@ async function devicesTab() {
   };
 
   // Kept in this browser, not on the server: each device chooses for itself.
-  const thisDevice = () => h('section', { style: { display: 'grid', gap: '8px' } },
-    h('h2', 'On this device'),
-    h('label.check',
-      h('input', {
-        type: 'checkbox',
-        checked: store.get('autoplay', true),
-        onchange: (e) => store.set('autoplay', e.target.checked),
-      }),
-      'Autoplay next video'),
-    h('p.muted.small', { style: { margin: 0 } }, 'Automatically play the next episode or video when the current one finishes.'),
-    matchMedia('(hover: none) and (pointer: coarse)').matches ? homeShortcutHelp() : [
+  const thisDevice = () => {
+    const touch = matchMedia('(hover: none) and (pointer: coarse)').matches;
+    const savedSplash = store.get('splash', null);
+    const splashOn = savedSplash !== null ? Boolean(savedSplash) : !(touch && store.get('mobileSplashSeen', false));
+    return h('section', { style: { display: 'grid', gap: '8px' } },
+      h('h2', 'On this device'),
       h('label.check',
         h('input', {
           type: 'checkbox',
-          checked: store.get('splash', true),
-          onchange: (e) => store.set('splash', e.target.checked),
+          checked: store.get('autoplay', true),
+          onchange: (e) => store.set('autoplay', e.target.checked),
+        }),
+        'Autoplay next video'),
+      h('p.muted.small', { style: { margin: 0 } }, 'Automatically play the next episode or video when the current one finishes.'),
+      h('label.check',
+        h('input', {
+          type: 'checkbox',
+          checked: splashOn,
+          onchange: (e) => {
+            store.set('splash', e.target.checked);
+            if (touch) store.set('mobileSplashSeen', !e.target.checked);
+          },
         }),
         'Show the privacy screen when Rubicon opens'),
       h('p.muted.small', { style: { margin: 0 } }, 'Nothing from your library appears until you choose to go in, even in a tab the browser reopens on its own.'),
-    ],
-  );
+      touch ? homeShortcutHelp() : null,
+    );
+  };
 
   const remove = async (d) => {
     const ok = await confirmDialog(d.current
@@ -554,29 +561,68 @@ function softwareUpdates(initial, installedCommit) {
   };
 }
 
+function subtitleAppearanceSection() {
+  const settings = { size: 100, background: 72, lift: 0, ...store.get('textStyle', {}) };
+  const saved = h('span.muted.small', { role: 'status' });
+  const slider = (label, key, min, max, step, unit) => {
+    const out = h('output', settings[key] + unit);
+    const input = h('input', {
+      type: 'range', min, max, step, value: settings[key], 'aria-label': label,
+      oninput() {
+        settings[key] = input.valueAsNumber;
+        out.textContent = settings[key] + unit;
+        store.set('textStyle', settings);
+        saved.textContent = 'Saved on this device';
+      },
+    });
+    return h('label.field', h('span', label, ' ', out), input);
+  };
+  return h('section.form',
+    h('h2', 'Subtitle appearance on this device'),
+    h('div.form-row',
+      slider('Size', 'size', 75, 175, 5, '%'),
+      slider('Background opacity', 'background', 0, 100, 1, '%'),
+      slider('Raise by', 'lift', 0, 40, 1, '%'),
+    ),
+    saved,
+  );
+}
+
 function captionSetup(initial, config, local) {
-  let status = initial;
+  let status = initial ?? { phase: 'idle', enabled: Boolean(config.autoCaptions && config.captionModelPath), message: null, whisperPath: config.whisperPath, captionModelPath: config.captionModelPath };
   let timer;
   const request = new AbortController();
   const { signal } = request;
-  const whisper = h('input', { type: 'text', value: config.whisperPath, placeholder: 'whisper-cli' });
-  const model = h('input', { type: 'text', value: config.captionModelPath, placeholder: 'Path to ggml-base.bin' });
+  const whisper = h('input', { type: 'text', value: config.whisperPath, placeholder: 'whisper-cli', disabled: !local });
+  const model = h('input', { type: 'text', value: config.captionModelPath, placeholder: 'Path to ggml-base.bin', disabled: !local });
   const detail = h('p.muted.small', { role: 'status' });
-  const install = h('button.btn.primary', { type: 'button', onclick: start }, 'Install automatic captions');
+  const toggleBtn = h('button.btn.primary', { type: 'button', onclick: toggle }, 'Enable automatic captions');
   let savedWhisper = config.whisperPath;
   let savedModel = config.captionModelPath;
 
   function draw(next) {
     status = next;
     const installing = status?.phase === 'installing';
-    install.disabled = whisper.disabled = model.disabled = installing;
-    install.hidden = status?.phase === 'ready';
-    install.textContent = installing ? 'Installing…' : status?.phase === 'failed' ? 'Retry installation' : 'Install automatic captions';
-    if (status?.phase === 'ready') {
+    const enabled = Boolean(status?.enabled);
+    toggleBtn.disabled = installing;
+    if (local) whisper.disabled = model.disabled = installing;
+    toggleBtn.className = enabled ? 'btn' : 'btn primary';
+    toggleBtn.textContent = installing
+      ? 'Installing…'
+      : enabled
+        ? 'Turn off automatic captions'
+        : status?.phase === 'failed'
+          ? 'Retry automatic captions'
+          : 'Enable automatic captions';
+    if (local && status?.phase === 'ready') {
       whisper.value = savedWhisper = status.whisperPath;
       model.value = savedModel = status.captionModelPath;
     }
-    detail.textContent = status?.message ?? (status?.phase === 'ready' ? 'Automatic captions are enabled.' : '');
+    detail.textContent = status?.message ?? (enabled
+      ? 'Automatic captions are enabled. Movies without English captions are generated in the background.'
+      : status?.phase === 'ready'
+        ? 'Automatic captions are installed and currently off.'
+        : 'One click installs whisper.cpp and the multilingual model on the server and starts generating captions.');
     if (installing) timer = setTimeout(poll, 1000);
   }
 
@@ -591,33 +637,40 @@ function captionSetup(initial, config, local) {
     }
   }
 
-  async function start() {
-    install.disabled = whisper.disabled = model.disabled = true;
+  async function toggle() {
+    toggleBtn.disabled = true;
+    if (local) whisper.disabled = model.disabled = true;
     detail.textContent = '';
     try {
-      const next = await api('/api/captions/setup', { method: 'POST', signal });
-      if (!signal.aborted) draw(next);
+      if (status?.enabled) {
+        await api('/api/settings', { method: 'PUT', body: { autoCaptions: false }, signal });
+        const next = await api('/api/captions/setup', { signal });
+        if (!signal.aborted) draw(next);
+      } else {
+        const next = await api('/api/captions/setup', { method: 'POST', signal });
+        if (!signal.aborted) draw(next);
+      }
     } catch (err) {
       if (signal.aborted) return;
-      install.disabled = whisper.disabled = model.disabled = false;
+      toggleBtn.disabled = false;
+      if (local) whisper.disabled = model.disabled = false;
       detail.textContent = err.message;
     }
   }
 
-  if (local) draw(initial);
+  draw(status);
   return {
     el: h('section.form',
       h('h2', 'Automatic movie captions'),
-      h('p.muted', 'Rubicon generates English captions for movie dialogue on this computer.'),
-      local ? [
-        h('div', install),
-        detail,
-        h('details',
-          h('summary', 'Advanced caption settings'),
-          h('p.muted.small', 'Use a custom whisper.cpp installation, or clear the model path and save to stop starting new caption jobs.'),
-          h('div.form-row', h('label.field', 'Whisper executable', whisper), h('label.field', 'Model file', model)),
-        ),
-      ] : h('p.muted.small', 'Install automatic captions from this page on the computer running Rubicon.'),
+      h('p.muted', 'Rubicon generates English captions for movie dialogue on the server computer.'),
+      h('div', toggleBtn),
+      detail,
+      subtitleAppearanceSection(),
+      local ? h('details.advanced',
+        h('summary', 'Advanced caption settings'),
+        h('p.muted.small', 'Use a custom whisper.cpp executable or GGML model path on this computer.'),
+        h('div.form-row', h('label.field', 'Whisper executable', whisper), h('label.field', 'Model file', model)),
+      ) : h('p.muted.small', 'Custom whisper.cpp executable and model file paths can only be changed on the computer running Rubicon.'),
     ),
     settings() {
       if (!local || model.disabled) return {};
@@ -640,7 +693,7 @@ async function serverTab(tab) {
   const updates = tab === 'server' ? softwareUpdates(update, s.commit) : null;
   const c = s.config;
   const programs = s.canChangePrograms;
-  const captions = tab !== 'captions' ? null : captionSetup(programs ? await api('/api/captions/setup').catch(() => null) : null, c, programs);
+  const captions = tab !== 'captions' ? null : captionSetup(await api('/api/captions/setup').catch(() => null), c, programs);
   const ffmpegPath = h('input', { type: 'text', value: c.ffmpegPath, placeholder: s.ffmpegResolved.ffmpeg, disabled: !programs });
   const ffprobePath = h('input', { type: 'text', value: c.ffprobePath, placeholder: s.ffmpegResolved.ffprobe, disabled: !programs });
   const hw = h('select', s.hwAccelOptions.map((o) => h('option', { value: o, selected: o === c.hwAccel }, HW_LABELS[o] ?? o)));
@@ -650,9 +703,27 @@ async function serverTab(tab) {
   const upscaleAvail = !!s.upscale?.available;
   const upscale = h('input', { type: 'checkbox', checked: c.upscale, disabled: !upscaleAvail });
   const english = h('input', { type: 'checkbox', checked: c.translateTitles });
-  const ollamaUrl = h('input', { type: 'url', value: c.ollamaUrl, disabled: !programs });
-  const translateModel = h('input', { type: 'text', value: c.translateModel, disabled: !programs });
-  const organizeShows = h('input', { type: 'checkbox', checked: c.organizeShows, disabled: !programs });
+  const ollamaUrl = h('input', { type: 'url', value: c.ollamaUrl, placeholder: 'http://127.0.0.1:11434/v1', disabled: !programs });
+  const modelListId = uid('local-models');
+  const modelList = h('datalist', { id: modelListId });
+  const translateModel = h('input', { type: 'text', value: c.translateModel, list: modelListId, disabled: !programs });
+  const modelStatus = h('p.muted.small', { role: 'status', style: { margin: 0 } });
+  const detectModels = async (announceEmpty = false) => {
+    try {
+      const q = programs && ollamaUrl.value.trim() ? `?url=${encodeURIComponent(ollamaUrl.value.trim())}` : '';
+      const { models } = await api(`/api/translate/models${q}`);
+      fill(modelList, models.map((m) => h('option', { value: m })));
+      if (models.length) {
+        modelStatus.textContent = `Detected ${models.length} local model${models.length === 1 ? '' : 's'}: ${models.slice(0, 5).join(', ')}${models.length > 5 ? '…' : ''}`;
+      } else if (announceEmpty) {
+        modelStatus.textContent = 'No local models detected. Make sure Ollama or your local OpenAI-compatible server is running.';
+      }
+    } catch (err) {
+      if (announceEmpty) modelStatus.textContent = err.message;
+    }
+  };
+  if (tab === 'language') void detectModels(false);
+  const organizeShows = h('input', { type: 'checkbox', checked: c.organizeShows });
   const error = h('p.error-text', { role: 'alert' });
   const dirty = h('span.muted.small', { role: 'status' });
   const vaapiRow = h('label.field', 'VAAPI device', vaapi);
@@ -696,7 +767,8 @@ async function serverTab(tab) {
               ...(programs ? { ollamaUrl: ollamaUrl.value.trim(), translateModel: translateModel.value.trim() } : {}),
             } : tab === 'captions' ? captions.settings() : {
               scanIntervalMinutes: Number(interval.value),
-              ...(programs ? { ffmpegPath: ffmpegPath.value.trim(), ffprobePath: ffprobePath.value.trim(), organizeShows: organizeShows.checked } : {}),
+              organizeShows: organizeShows.checked,
+              ...(programs ? { ffmpegPath: ffmpegPath.value.trim(), ffprobePath: ffprobePath.value.trim() } : {}),
             },
           });
           toast('Server settings saved');
@@ -723,9 +795,15 @@ async function serverTab(tab) {
       h('label.check', organizeShows, 'Move loose episodes and their subtitle files into show subfolders during scans'),
       ] : tab === 'language' ? [
       h('h2', 'English titles'),
-      h('p.muted', { style: { margin: 0 } }, 'Titles in other scripts, such as Japanese, Chinese, Korean or Cyrillic, are translated once by a model in Ollama on this computer and saved, so nothing leaves it. Install Ollama from ollama.com, then run: ollama pull ' + c.translateModel),
+      h('p.muted', { style: { margin: 0 } }, 'Titles in other scripts, such as Japanese, Chinese, Korean or Cyrillic, are translated once by a local model on this computer (Ollama or an OpenAI-compatible /v1 server) and saved, so nothing leaves it. Run: ollama pull ' + c.translateModel),
       h('label.check', english, 'Show titles in English'),
-      h('div.form-row', h('label.field', 'Ollama address', ollamaUrl), h('label.field', 'Translation model', translateModel)),
+      h('div.form-row',
+        h('label.field', 'Local endpoint (Ollama or /v1)', ollamaUrl),
+        h('label.field', 'Translation model', translateModel, modelList),
+        programs ? h('button.btn', { type: 'button', style: { flex: '0 0 auto' }, onclick: () => detectModels(true) }, 'Detect models') : null,
+      ),
+      modelStatus,
+      !programs ? h('p.muted.small', { style: { margin: 0 } }, 'Local endpoint and model settings can only be changed on the computer running Rubicon.') : null,
       ] : captions.el,
       error,
       tab !== 'captions' || programs ? h('div.actions', h('button.btn.primary', { type: 'submit' }, 'Save settings'), dirty) : null,

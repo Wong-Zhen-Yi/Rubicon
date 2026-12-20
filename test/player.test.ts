@@ -1052,3 +1052,39 @@ test('going back from video restores the folder scroll position on mobile', { sk
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('one-click CC button activates automatic captions on desktop and mobile', { skip: !chrome }, async () => {
+  for (const width of [900, 320]) {
+    await runPlayer(`
+      let setupPosts = 0;
+      let autoReady = false;
+      respond(async (url, options = {}) => {
+        if (url === '/api/captions/setup' && options.method === 'POST') {
+          setupPosts++;
+          autoReady = true;
+          return json({ phase: 'ready', enabled: true, message: null, whisperPath: '', captionModelPath: '' });
+        }
+        if (url === '/api/items/1/subtitles/auto.vtt') {
+          return new Response('WEBVTT\\n\\n00:00:00.000 --> 00:00:10.000\\nHello world\\n', { status: 200 });
+        }
+        return json(playlist('cc-' + ${width}));
+      }, { kind: 'movie' });
+      const origFetch = window.fetch;
+      window.fetch = async (url, options) => {
+        if (url === '/api/items/1') {
+          return json({
+            id: 1, kind: 'movie', title: 'Test Movie', duration: 120,
+            media: { audio: [{ index: 1, default: true }], subtitles: autoReady ? [{ key: 'auto', kind: 'text', codec: 'webvtt', language: 'eng', title: 'Automatic English captions', forced: false, default: false, external: false }] : [] },
+          });
+        }
+        return origFetch(url, options);
+      };
+      const view = await mount();
+      const visibleCc = [...view.el.querySelectorAll('.p-cc, .p-top-cc')].find((b) => b.getClientRects().length > 0);
+      if (!visibleCc) throw new Error('Expected a visible one-click CC button at width ' + ${width});
+      visibleCc.click();
+      await until(() => setupPosts === 1 && visibleCc.getAttribute('aria-pressed') === 'true');
+      view.cleanup();
+    `, width);
+  }
+});

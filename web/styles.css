@@ -143,6 +143,9 @@ label.field { display: grid; gap: 6px; font-size: 13.5px; color: var(--dim); }
 label.check { display: flex; gap: 8px; align-items: center; }
 @media (max-width: 760px), (pointer: coarse) {
   label.check { min-height: 44px; }
+  input[type=text], input[type=password], input[type=search], input[type=number], input[type=url] {
+    min-height: 44px; font-size: 16px;
+  }
 }
 .form { display: grid; gap: 16px; }
 .form-row { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
@@ -447,6 +450,11 @@ a:hover .play-hint, a:focus-visible .play-hint { opacity: 1; scale: 1; }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 20px; margin: 0; }
 .kv dt { color: var(--dim); }
 .kv dd { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .panel .kv { grid-template-columns: 1fr; gap: 2px 0; }
+  .panel .kv dt { margin-top: 10px; font-size: 13px; }
+  .panel .kv dt:first-child { margin-top: 0; }
+}
 .ok { color: var(--ok); }
 .bad { color: var(--alarm); }
 .path-list { display: grid; gap: 8px; }
@@ -606,6 +614,8 @@ input.code-input[aria-invalid='true']:focus-visible { outline: 2px solid var(--l
 .p-top { top: 0; padding-top: max(18px, env(safe-area-inset-top)); display: flex; align-items: center; gap: 14px; background: linear-gradient(rgba(0,0,0,.7), transparent); }
 .p-top .icon-btn { flex: none; width: 44px; height: 44px; touch-action: manipulation; }
 .p-top .p-options { display: none; margin-left: auto; }
+.p-top .p-top-cc { display: none; }
+.p-top .p-top-cc.active, .p-controls .p-cc.active { color: var(--lamp); }
 .p-top .t { flex: 1; min-width: 0; }
 .p-top .t div { overflow-wrap: anywhere; }
 .p-top .t .series { font-size: 13px; color: var(--dim); }
@@ -623,7 +633,9 @@ input.code-input[aria-invalid='true']:focus-visible { outline: 2px solid var(--l
 /* Keep the main playback actions together in portrait and touch landscape. */
 @media (max-width: 560px), (max-width: 900px) and (pointer: coarse) {
   .p-mode, .p-vol, .p-controls .p-desktop { display: none; }
-  .p-top .p-options { display: inline-grid; }
+  .p-top .p-options, .p-top .p-top-cc { display: inline-grid; }
+  .p-top .p-top-cc + .p-options { margin-left: 0; }
+  .p-top .p-top-cc { margin-left: auto; }
   .p-controls { gap: 0 2px; }
   .p-controls .icon-btn { width: 44px; height: 44px; }
   .p-controls .time { order: -1; flex-basis: 100%; margin: 0 0 2px; font-size: 13px; }

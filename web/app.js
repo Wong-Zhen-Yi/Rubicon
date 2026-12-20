@@ -669,8 +669,11 @@ async function boot() {
       throw err;
     });
     if (!me) return showPairScreen();
-    const splashSeen = touchDevice.matches && store.get('mobileSplashSeen', false);
-    if (!splashSeen && store.get('splash', true)) return showSplash(me);
+    const savedSplash = store.get('splash', null);
+    const shouldSplash = savedSplash !== null
+      ? Boolean(savedSplash)
+      : !(touchDevice.matches && store.get('mobileSplashSeen', false));
+    if (shouldSplash) return showSplash(me);
     await start(me);
   } catch (err) {
     const detail = err instanceof TypeError || /failed to fetch/i.test(err.message || '')

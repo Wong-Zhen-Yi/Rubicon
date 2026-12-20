@@ -14,7 +14,7 @@ import { formatCode, type Pairing, type PairingCode } from './pairing.ts';
 import { qrRows, qrSvg } from './qr.ts';
 import type { Scanner } from './scanner.ts';
 import { checkFolder, listFolder, searchFolder, storageKey, storagePath, systemLocations } from './storage.ts';
-import { isLocalOllama, type TitleTranslator } from './translate.ts';
+import { isLocalOllama, listLocalModels, type TitleTranslator } from './translate.ts';
 import { installedCommit, type Updater } from './update.ts';
 
 export interface Deps {
@@ -49,8 +49,8 @@ function sessionCookie(ctx: Ctx, token: string, maxAge: number) {
   return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
 }
 
-/** Settings naming programs the server runs. Only the computer running it may change them (see PUT /api/settings). */
-const LOCAL_ONLY_SETTINGS: (keyof Config)[] = ['ffmpegPath', 'ffprobePath', 'ollamaUrl', 'translateModel', 'whisperPath', 'captionModelPath', 'organizeShows'];
+/** Settings naming programs or local endpoints the server runs. Only the computer running it may change them (see PUT /api/settings). */
+const LOCAL_ONLY_SETTINGS: (keyof Config)[] = ['ffmpegPath', 'ffprobePath', 'ollamaUrl', 'translateModel', 'whisperPath', 'captionModelPath'];
 
 /** View choices the web app remembers for the household: `sort.<library id>` and `libraryView`. */
 const PREF_KEY = /^(sort\.\d{1,9}|libraryView)$/;
@@ -374,6 +374,12 @@ export function registerRoutes(r: Router, d: Deps) {
     translator().schedule();
     return translator().currentStatus();
   });
+  route('GET /api/translate/models', async (ctx) => {
+    const requested = ctx.query.get('url');
+    const url = ctx.local && requested ? requested : store.config.ollamaUrl;
+    if (!isLocalOllama(url)) throw new HttpError(400, 'The local model address must be on this computer, such as http://127.0.0.1:11434/v1.');
+    return { models: await listLocalModels(url) };
+  });
 
   // ---- View choices, shared by every device so they survive a closed window or cleared browser data ----
   r.get('/api/activity', ctx => {
@@ -426,14 +432,16 @@ export function registerRoutes(r: Router, d: Deps) {
 
   route('GET /api/upscale', async () => media.readyUpscaleStatus());
 
-  route('GET /api/captions/setup', (ctx) => {
-    requireLocal(ctx, 'Caption setup is only available on the computer running Rubicon.');
-    return media.captionSetup.status();
-  });
+  function captionSetupFor(ctx: Ctx) {
+    const status = media.captionSetup.status();
+    return ctx.local ? status : { ...status, whisperPath: '', captionModelPath: '' };
+  }
+
+  route('GET /api/captions/setup', (ctx) => captionSetupFor(ctx));
 
   route('POST /api/captions/setup', (ctx) => {
-    requireLocal(ctx, 'Automatic captions can only be installed on the computer running Rubicon.');
-    return media.captionSetup.start();
+    media.captionSetup.start();
+    return captionSetupFor(ctx);
   });
 
   route('GET /api/settings', async (ctx) => {
@@ -460,14 +468,14 @@ export function registerRoutes(r: Router, d: Deps) {
     const body = await ctx.body();
     const allowed: (keyof Config)[] = [
       'ffmpegPath', 'ffprobePath', 'hwAccel', 'vaapiDevice', 'maxTranscodes', 'maxHlsCacheBytes', 'scanIntervalMinutes',
-      'translateTitles', 'ollamaUrl', 'translateModel', 'upscale', 'whisperPath', 'captionModelPath', 'organizeShows',
+      'translateTitles', 'ollamaUrl', 'translateModel', 'upscale', 'autoCaptions', 'whisperPath', 'captionModelPath', 'organizeShows',
     ];
     const patch: Partial<Config> = {};
     for (const k of allowed) if (k in body) (patch as any)[k] = body[k];
     // A paired device that could pick the ffmpeg program could run anything on this computer, and its cookie
     // travels over plain HTTP unless there's an HTTPS proxy in front.
     if (!ctx.local && LOCAL_ONLY_SETTINGS.some((k) => k in patch && patch[k] !== store.config[k])) {
-      throw new HttpError(403, 'Program paths, model settings and file organization can only be changed on the computer running Rubicon.', 'HOST_ONLY');
+      throw new HttpError(403, 'Program paths and local model settings can only be changed on the computer running Rubicon.', 'HOST_ONLY');
     }
     if ('ollamaUrl' in patch && !isLocalOllama(String(patch.ollamaUrl))) {
       throw new HttpError(400, 'The Ollama address must be on this computer, such as http://127.0.0.1:11434.');

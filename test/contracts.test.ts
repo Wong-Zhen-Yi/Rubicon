@@ -217,16 +217,17 @@ test('every playback and pairing route answers in the shape clients rely on', { 
   });
 
   await t.test('caption setup returns its status and starts installation', async () => {
-    await expect({ phase: 'string', message: 'null', whisperPath: 'string', captionModelPath: 'string' }, 'GET /api/captions/setup');
-    const installing = { phase: 'installing', message: 'Checking for whisper.cpp…', whisperPath: '', captionModelPath: '' };
+    await expect({ phase: 'string', enabled: 'boolean', message: 'null', whisperPath: 'string', captionModelPath: 'string' }, 'GET /api/captions/setup');
+    const installing = { phase: 'installing', enabled: false, message: 'Checking for whisper.cpp…', whisperPath: '', captionModelPath: '' };
     const router = new Router();
     registerRoutes(router, {
-      store: app.store, catalog: {}, auth: {}, media: { captionSetup: { start: () => installing } },
+      store: app.store, catalog: {}, auth: {}, media: { captionSetup: { start: () => installing, status: () => installing } },
     } as unknown as Deps);
     const post = router.match('POST', '/api/captions/setup');
     assert.ok(post && post !== 'method');
     assert.deepEqual(await post.handler({ local: true } as Ctx), installing);
     seen.add('POST /api/captions/setup');
+    await expect({ models: [] }, 'GET /api/translate/models');
   });
 
   await t.test('a paired phone can mount and search server folders', async () => {

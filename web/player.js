@@ -80,6 +80,11 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   const defaultAudio = audioTracks.find((a) => a.default) ?? audioTracks[0];
   let subTracks = it.media.subtitles;
   let captionState = it.autoCaptions;
+  const canAutoCaption = it.kind === 'movie';
+  let lastSubKey = null;
+  let wantAutoCaption = false;
+  let enablingAutoCaptions = false;
+  let captionSetupTimer = 0;
   const hasAudio = audioTracks.length > 0;
   const caps = capabilities(hasAudio);
   const initial = defaultTransport(caps, hasAudio);
@@ -128,10 +133,17 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   const center = h('div.p-center', spinner, flashEl);
   const errorBox = h('div.player-error', { hidden: true, role: 'alert', 'aria-live': 'assertive' });
 
+  const hasSubMenu = () => Boolean(subTracks.length || captionState || canAutoCaption);
+  const ccBtn = hasSubMenu()
+    ? h('button.icon-btn.p-cc', { type: 'button', 'aria-label': 'Closed captions', onclick: toggleCaptions }, icon('cc'))
+    : null;
+  const topCcBtn = hasSubMenu()
+    ? h('button.icon-btn.p-top-cc', { type: 'button', 'aria-label': 'Closed captions', onclick: toggleCaptions }, icon('cc'))
+    : null;
   const menuBtns = {
     options: h('button.icon-btn.p-options', { type: 'button', 'aria-label': 'Playback options', onclick: () => openMenu('options') }, icon('gear')),
     audio: audioTracks.length > 1 ? h('button.icon-btn', { type: 'button', 'aria-label': 'Audio track', onclick: () => openMenu('audio') }, icon('audio')) : null,
-    subs: subTracks.length || captionState ? h('button.icon-btn', { type: 'button', 'aria-label': 'Subtitles', onclick: () => openMenu('subs') }, icon('cc')) : null,
+    subs: null,
     quality: h('button.icon-btn', { type: 'button', 'aria-label': 'Quality', onclick: () => openMenu('quality') }, icon('quality')),
   };
   for (const b of Object.values(menuBtns)) {
@@ -139,12 +151,33 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     b?.setAttribute('aria-expanded', 'false');
   }
 
+  function syncCcBtns() {
+    const active = Boolean(subKey);
+    const working = Boolean(enablingAutoCaptions || (wantAutoCaption && captionState === 'pending'));
+    const label = active
+      ? 'Turn off closed captions'
+      : working
+        ? 'Generating automatic closed captions'
+        : subTracks.length
+          ? 'Turn on closed captions'
+          : 'Enable automatic closed captions';
+    for (const b of [ccBtn, topCcBtn]) {
+      if (!b) continue;
+      b.classList.toggle('active', active || working);
+      b.setAttribute('aria-pressed', String(active || working));
+      b.setAttribute('aria-label', label);
+      b.title = `${label} (c)`;
+    }
+  }
+  syncCcBtns();
+
   const title = it.kind === 'episode'
     ? h('div.t', h('div.series', [it.seriesTitle, episodeCode(it)].filter(Boolean).join('  ')), h('div.name', it.title))
     : h('div.t', h('div.name', it.title));
   const top = h('div.p-top',
     h('button.icon-btn', { type: 'button', 'aria-label': 'Back', title: 'Back (Esc)', onclick: leave }, icon('back')),
     title,
+    topCcBtn,
     menuBtns.options,
   );
 
@@ -204,7 +237,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   syncAutoplayBtn();
   const miniBtn = h('button.icon-btn.p-mini-btn', { type: 'button', 'aria-label': 'Mini player', title: 'Mini player (i)', onclick: requestMinimize }, icon('mini'));
   const fsBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Full screen', title: 'Full screen (f)', onclick: toggleFullscreen }, icon('full'));
-  for (const b of [muteBtn, autoplayBtn, menuBtns.audio, menuBtns.subs, menuBtns.quality, miniBtn]) b?.classList.add('p-desktop');
+  for (const b of [muteBtn, autoplayBtn, menuBtns.audio, ccBtn, menuBtns.quality, miniBtn]) b?.classList.add('p-desktop');
 
   const bottom = h('div.p-bottom',
     seek,
@@ -219,7 +252,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
       h('span.spacer'),
       modeLabel,
       autoplayBtn,
-      menuBtns.audio, menuBtns.subs, menuBtns.quality,
+      menuBtns.audio, ccBtn, menuBtns.quality,
       miniBtn,
       fsBtn,
     ),
@@ -837,13 +870,116 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   });
 
   // ---------- Subtitles ----------
+  function pickCaptionTrack() {
+    if (lastSubKey) {
+      const remembered = subTracks.find((s) => s.key === lastSubKey);
+      if (remembered) return remembered;
+    }
+    const preferred = store.get('subLang', null);
+    if (preferred) {
+      const match = subTracks.find((s) => s.kind === 'text' && (s.language ?? 'und') === preferred && !s.forced);
+      if (match) return match;
+    }
+    return subTracks.find((s) => s.key === 'auto')
+      ?? subTracks.find((s) => s.kind === 'text' && /^en/i.test(s.language ?? '') && !s.forced)
+      ?? subTracks.find((s) => s.kind === 'text' && !s.forced)
+      ?? subTracks[0]
+      ?? null;
+  }
+
+  async function enableAutoCaptions() {
+    if (!canAutoCaption || enablingAutoCaptions) return;
+    enablingAutoCaptions = true;
+    wantAutoCaption = true;
+    syncCcBtns();
+    try {
+      const setup = await api('/api/captions/setup', { method: 'POST' });
+      if (destroyed) return;
+      if (setup.phase === 'installing') {
+        toast(setup.message || 'Installing automatic captions…');
+        pollCaptionSetup();
+      } else if (setup.phase === 'failed') {
+        enablingAutoCaptions = false;
+        wantAutoCaption = false;
+        syncCcBtns();
+        toast(setup.message || 'Could not enable automatic captions.', 'error');
+      } else {
+        enablingAutoCaptions = false;
+        captionState = 'pending';
+        syncCcBtns();
+        toast('Automatic captions enabled. Generating captions…');
+        clearTimeout(captionTimer);
+        void refreshCaptions();
+      }
+    } catch (err) {
+      if (destroyed) return;
+      enablingAutoCaptions = false;
+      wantAutoCaption = false;
+      syncCcBtns();
+      toast(err.message || 'Could not enable automatic captions.', 'error');
+    }
+  }
+
+  function pollCaptionSetup() {
+    clearTimeout(captionSetupTimer);
+    captionSetupTimer = setTimeout(async () => {
+      if (destroyed) return;
+      try {
+        const setup = await api('/api/captions/setup');
+        if (destroyed) return;
+        if (setup.phase === 'installing') {
+          pollCaptionSetup();
+        } else if (setup.phase === 'ready' && setup.enabled) {
+          enablingAutoCaptions = false;
+          captionState = 'pending';
+          syncCcBtns();
+          toast('Automatic captions installed. Generating captions…');
+          clearTimeout(captionTimer);
+          void refreshCaptions();
+        } else {
+          enablingAutoCaptions = false;
+          wantAutoCaption = false;
+          syncCcBtns();
+          toast(setup.message || 'Automatic captions could not be installed.', 'error');
+        }
+      } catch {
+        if (!destroyed) pollCaptionSetup();
+      }
+    }, 1500);
+  }
+
+  function toggleCaptions() {
+    if (subKey !== null) {
+      lastSubKey = subKey;
+      wantAutoCaption = false;
+      void selectSubtitle(null);
+      return;
+    }
+    const track = pickCaptionTrack();
+    if (track) {
+      void selectSubtitle(track.key);
+      return;
+    }
+    if (canAutoCaption) {
+      if (enablingAutoCaptions || captionState === 'pending') {
+        wantAutoCaption = true;
+        syncCcBtns();
+        toast('Automatic captions are generating…');
+      } else {
+        void enableAutoCaptions();
+      }
+    }
+  }
+
   async function selectSubtitle(key) {
     const track = subTracks.find((s) => s.key === key) ?? null;
+    if (track) lastSubKey = track.key;
     store.set('subLang', track ? track.language ?? 'und' : null);
     const wasBurning = opts.burn;
     subKey = key;
     subCues = [];
     fill(subs, );
+    syncCcBtns();
     if (track?.kind === 'bitmap') {
       opts.burn = key;
       load(position());
@@ -927,7 +1063,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
       items = [
         autoItem,
         menuBtns.audio ? entry('Audio track', () => openMenu('audio')) : null,
-        menuBtns.subs ? entry('Subtitles', () => openMenu('subs')) : null,
+        hasSubMenu() ? entry('Subtitles', () => openMenu('subs')) : null,
         entry('Quality', () => openMenu('quality')),
         entry('Playback speed · ' + video.playbackRate + '×', () => openMenu('speed')),
         entry('Chapters', () => openMenu('chapters')),
@@ -948,11 +1084,21 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
         }));
     } else if (kind === 'subs') {
       heading = 'Subtitles';
+      const hasAutoTrack = subTracks.some((s) => s.key === 'auto');
       items = [
-        choice(subKey === null, 'Off', null, () => selectSubtitle(null)),
+        choice(subKey === null, 'Off', null, () => { wantAutoCaption = false; void selectSubtitle(null); }),
         ...subTracks.map((s, i) =>
           choice(subKey === s.key, trackLabel(s, i), [s.forced ? 'Forced' : null, s.external ? 'From file' : null, s.kind === 'bitmap' ? 'Picture-based, converts the video' : null].filter(Boolean).join(', '), () => selectSubtitle(s.key))),
-        captionState ? h('p.muted.small', { role: 'status' }, captionState === 'pending' ? 'Automatic captions are queued or generating' : 'Automatic captions unavailable') : null,
+        canAutoCaption && !hasAutoTrack && !captionState && !enablingAutoCaptions
+          ? h('button', { type: 'button', role: 'menuitem', onclick: () => { closeMenu(); void enableAutoCaptions(); } },
+              h('span.tick', icon('cc')),
+              h('span', 'Enable automatic captions', h('small', 'One click to install and generate English captions')))
+          : null,
+        enablingAutoCaptions
+          ? h('p.muted.small', { role: 'status' }, 'Installing automatic captions…')
+          : captionState
+            ? h('p.muted.small', { role: 'status' }, captionState === 'pending' ? 'Automatic captions are queued or generating' : 'Automatic captions unavailable')
+            : null,
       ];
     } else {
       heading = 'Quality';
@@ -1320,6 +1466,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
       video.volume = Math.max(0, video.volume - 0.1);
     } else if (k === 'f') toggleFullscreen();
     else if (k === 'm') video.muted = !video.muted;
+    else if (k === 'c' && hasSubMenu()) toggleCaptions();
     else if (k === 'i' && !MOBILE_MINI_BLOCK.matches) {
       e.preventDefault();
       requestMinimize();
@@ -1379,6 +1526,12 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
       const pending = captionState;
       captionState = fresh.autoCaptions;
       subTracks = fresh.media.subtitles;
+      const autoReady = subTracks.find((s) => s.key === 'auto');
+      if (autoReady && wantAutoCaption && subKey === null) {
+        wantAutoCaption = false;
+        void selectSubtitle('auto');
+      }
+      syncCcBtns();
       if (menuOpen === 'subs' && pending !== captionState) {
         menuOpen = null;
         openMenu('subs');
@@ -1393,6 +1546,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     clearTimeout(tapTimer);
     preview.stop();
     clearTimeout(captionTimer);
+    clearTimeout(captionSetupTimer);
     clearSeekTimer();
     clearStall();
     controlsSize.disconnect();

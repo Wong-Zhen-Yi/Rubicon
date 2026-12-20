@@ -34,6 +34,8 @@ export interface Config {
   ollamaUrl: string;
   /** The Ollama model that translates titles. */
   translateModel: string;
+  /** Generate automatic English captions for movies with whisper.cpp. */
+  autoCaptions: boolean;
   /** Local whisper.cpp executable and a multilingual GGML model. Empty model disables generation. */
   whisperPath: string;
   captionModelPath: string;
@@ -60,6 +62,7 @@ const DEFAULTS: Config = {
   translateTitles: false,
   ollamaUrl: 'http://127.0.0.1:11434',
   translateModel: 'qwen3:4b-instruct',
+  autoCaptions: false,
   whisperPath: '',
   captionModelPath: '',
   organizeShows: false,
@@ -119,6 +122,9 @@ export class ConfigStore {
         throw new Error(`Could not read ${this.file}: ${(err as Error).message}`);
       }
     }
+    if (fromFile.autoCaptions === undefined && typeof fromFile.captionModelPath === 'string' && fromFile.captionModelPath.trim()) {
+      fromFile = { ...fromFile, autoCaptions: true };
+    }
     const cfg = sanitize({ ...DEFAULTS, ...fromFile });
     if (!fs.existsSync(this.file)) this.write(cfg);
     // Environment variables win over the file but are never written back.
@@ -131,7 +137,11 @@ export class ConfigStore {
   }
 
   update(patch: Partial<Config>): Config {
-    const next = sanitize({ ...this.config, ...patch });
+    const merged: Partial<Config> = { ...patch };
+    if ('captionModelPath' in patch && !('autoCaptions' in patch)) {
+      merged.autoCaptions = Boolean(typeof patch.captionModelPath === 'string' && patch.captionModelPath.trim());
+    }
+    const next = sanitize({ ...this.config, ...merged });
     this.write(next);
     this.config = next;
     return next;
@@ -157,6 +167,7 @@ function sanitize(c: Config): Config {
   out.trustLocal = typeof out.trustLocal === 'boolean' ? out.trustLocal : DEFAULTS.trustLocal;
   out.autoUpdate = typeof out.autoUpdate === 'boolean' ? out.autoUpdate : DEFAULTS.autoUpdate;
   out.translateTitles = typeof out.translateTitles === 'boolean' ? out.translateTitles : DEFAULTS.translateTitles;
+  out.autoCaptions = typeof out.autoCaptions === 'boolean' ? out.autoCaptions : DEFAULTS.autoCaptions;
   out.organizeShows = typeof out.organizeShows === 'boolean' ? out.organizeShows : DEFAULTS.organizeShows;
   out.upscale = typeof out.upscale === 'boolean' ? out.upscale : DEFAULTS.upscale;
   out.scanIntervalMinutes = clampInt(out.scanIntervalMinutes, 0, 7 * 24 * 60, DEFAULTS.scanIntervalMinutes);

@@ -47,6 +47,42 @@ export function isLocalOllama(url: string): boolean {
   }
 }
 
+/** Discover models available on a local OpenAI-compatible (/v1/models) or Ollama (/api/tags) server. */
+export async function listLocalModels(baseUrl: string, fetchImpl: typeof fetch = fetch): Promise<string[]> {
+  if (!isLocalOllama(baseUrl)) return [];
+  const trimmed = baseUrl.replace(/\/+$/, '');
+  const root = trimmed.replace(/\/v1$/i, '');
+  const urls = [`${root}/v1/models`, `${root}/api/tags`];
+  for (const url of urls) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      const res = await fetchImpl(url, { signal: controller.signal });
+      if (!res.ok) continue;
+      const body = await res.json() as { data?: { id?: string }[]; models?: { name?: string; model?: string }[] };
+      const names = [
+        ...(Array.isArray(body.data) ? body.data.map((m) => m?.id) : []),
+        ...(Array.isArray(body.models) ? body.models.map((m) => m?.name ?? m?.model) : []),
+      ].filter((m): m is string => typeof m === 'string' && m.trim().length > 0);
+      if (names.length) return [...new Set(names)];
+    } catch {
+      // Try next endpoint or fall back to empty list.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return [];
+}
+
+/** True when the configured local endpoint targets an OpenAI-compatible /v1 base URL (Hermes Agent style). */
+function isOpenAiCompatUrl(url: string): boolean {
+  try {
+    return /\/v1\/?$/i.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
+
 const PROMPT = 'Translate the video title the user sends into natural English. Translate the meaning into English words; '
   + 'do not romanize it. Keep numbers, episode and season markers, and names of people. Do not guess the names of other works. '
   + 'Reply with only the English title on one line, with no quotes or notes.';
@@ -137,31 +173,46 @@ export class TitleTranslator {
     if (!isLocalOllama(ollamaUrl)) throw new Error('The Ollama address must be on this computer (localhost or 127.0.0.1).');
     this.abort = new AbortController();
     const timer = setTimeout(() => this.abort?.abort(), 120_000);
-    let res: Response;
-    try {
-      res = await this.fetchImpl(new URL('/api/chat', ollamaUrl), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: this.abort.signal,
-        body: JSON.stringify({
+    const openAi = isOpenAiCompatUrl(ollamaUrl);
+    const endpoint = openAi
+      ? new URL(`${ollamaUrl.replace(/\/+$/, '')}/chat/completions`)
+      : new URL('/api/chat', ollamaUrl);
+    const payload = openAi
+      ? {
+          model: translateModel,
+          stream: false,
+          temperature: 0,
+          messages: [{ role: 'system', content: PROMPT }, { role: 'user', content: title }],
+        }
+      : {
           model: translateModel,
           stream: false,
           think: false,
           keep_alive: '15s', // Free the model's memory soon after the last title.
           options: { temperature: 0 },
           messages: [{ role: 'system', content: PROMPT }, { role: 'user', content: title }],
-        }),
+        };
+    let res: Response;
+    try {
+      res = await this.fetchImpl(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: this.abort.signal,
+        body: JSON.stringify(payload),
       });
     } catch {
-      throw new Error(`Ollama isn’t answering at ${ollamaUrl}. Install it from ollama.com and make sure it’s running.`);
+      throw new Error(openAi
+        ? `Local model server isn’t answering at ${ollamaUrl}. Make sure your local OpenAI-compatible server is running.`
+        : `Ollama isn’t answering at ${ollamaUrl}. Install it from ollama.com and make sure it’s running.`);
     } finally {
       clearTimeout(timer);
     }
     if (res.status === 404) {
-      throw new Error(`Ollama doesn’t have the model “${translateModel}”. Run: ollama pull ${translateModel}`);
+      throw new Error(`Local model server doesn’t have the model “${translateModel}”. Run: ollama pull ${translateModel}`);
     }
-    if (!res.ok) throw new Error(`Ollama returned an error (${res.status}).`);
-    const body = await res.json() as { message?: { content?: string } };
-    return cleanReply(body.message?.content ?? '');
+    if (!res.ok) throw new Error(`Local model server returned an error (${res.status}).`);
+    const body = await res.json() as { message?: { content?: string }; choices?: { message?: { content?: string } }[] };
+    const content = body.choices?.[0]?.message?.content ?? body.message?.content ?? '';
+    return cleanReply(content);
   }
 }
