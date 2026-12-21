@@ -13,6 +13,8 @@ import { api, checkResponse, ContractError, errorResponse, readRequest } from '.
 import { Router, type Ctx } from '../src/http.ts';
 import { startServer } from '../src/main.ts';
 import { storageKey, storagePath } from '../src/storage.ts';
+import { asciiStl, glbTriangle } from './model-fixtures.ts';
+import { jpegBytes, withExif } from './photo-fixtures.ts';
 
 const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
 
@@ -230,6 +232,97 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     await expect({ models: [] }, 'GET /api/translate/models');
   });
 
+  await t.test('photos libraries, albums and photos', async () => {
+    const pictures = path.join(tmp, 'Pictures');
+    fs.mkdirSync(path.join(pictures, 'Trip'), { recursive: true });
+    const jpeg = jpegBytes(tmp, 64, 48);
+    fs.writeFileSync(path.join(pictures, 'Trip', 'a.jpg'), withExif(jpeg, { date: '2020:01:01 10:00:00', make: 'Fake', model: 'Cam' }));
+    fs.writeFileSync(path.join(pictures, 'Trip', 'b.jpg'), withExif(jpeg, { date: '2021:01:01 10:00:00' }));
+    const lib = { id: 'number', name: 'string', type: 'string', lastScanAt: 'null', paths: ['string'], wholeComputer: 'boolean' };
+    const { json: created } = await expect(lib, 'POST /api/libraries', {}, { body: { name: 'Pictures', type: 'photos', paths: [pictures] } });
+    seen.delete('POST /api/libraries');
+    await app.scanner.idle();
+    const scanned = { ...lib, lastScanAt: 'number' };
+    const album = { id: 'number', libraryId: 'number', name: 'string', crumbs: [], count: 'number', cover: 'string', firstShotAt: 'number', lastShotAt: 'number' };
+    const { json: browse } = await expect({
+      library: scanned, allPhotos: { count: 'number', cover: 'string', firstShotAt: 'number', lastShotAt: 'number' }, albums: [album],
+    }, 'GET /api/libraries/:id', { id: created.id });
+    const photo = {
+      id: 'number', albumId: 'number', name: 'string', width: 'number', height: 'number', takenAt: 'number', shotAt: 'number',
+      size: 'number', format: 'string', thumb: 'string', full: 'string',
+    };
+    const page = { total: 'number', offset: 'number', photos: [photo] };
+    const { json: albumPage } = await expect({ album: { ...album, cover: 'null' }, ...page }, 'GET /api/albums/:id?limit=1', { id: browse.albums[0].id });
+    await expect({ library: scanned, ...page }, 'GET /api/libraries/:id/photos?offset=0&limit=5', { id: created.id });
+    await call('GET /api/libraries/:id/photos', { id: 1 }, { status: 404 });
+    await call('GET /api/albums/:id?limit=501', { id: browse.albums[0].id }, { status: 400 });
+    const detail = {
+      ...photo, libraryId: 'number', albumName: 'string', camera: 'string', path: 'string',
+      previous: 'null', next: 'number', index: 'number', total: 'number',
+    };
+    await expect(detail, 'GET /api/photos/:id', { id: albumPage.photos[0].id });
+    await call('GET /api/photos/:id', { id: 999 }, { status: 404 });
+    const { json: home } = await call('GET /api/home');
+    assert.equal(JSON.stringify(shapeOf(home.recent.find((r: any) => r.library.id === created.id))), JSON.stringify({ library: scanned, photos: [photo] }));
+
+    // A paired phone sees the photo, but not where it lives on the server.
+    const { json: p } = await call('POST /api/control/pair', {}, { body: {} });
+    const { cookie } = await call('POST /api/pair/redeem', {}, { body: { code: p.code } });
+    app.store.update({ trustLocal: false });
+    try {
+      const { path: _path, ...remote } = detail;
+      // All Photos runs newest first, so the oldest photo comes last.
+      await expect({ ...remote, previous: 'number', next: 'null' }, 'GET /api/photos/:id?in=all', { id: albumPage.photos[0].id }, { cookie });
+    } finally {
+      app.store.update({ trustLocal: true });
+    }
+  });
+
+  await t.test('3D model libraries, albums and models', async () => {
+    const root = path.join(tmp, 'Models');
+    fs.mkdirSync(path.join(root, 'Ships'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'Ships', 'boat.glb'), glbTriangle());
+    fs.writeFileSync(path.join(root, 'Ships', 'raft.stl'), asciiStl());
+    const lib = { id: 'number', name: 'string', type: 'string', lastScanAt: 'null', paths: ['string'], wholeComputer: 'boolean' };
+    const { json: created } = await expect(lib, 'POST /api/libraries', {}, { body: { name: 'Models', type: 'models', paths: [root] } });
+    seen.delete('POST /api/libraries');
+    assert.equal(created.type, 'models');
+    await app.scanner.idle();
+    const scanned = { ...lib, lastScanAt: 'number' };
+    const album = { id: 'number', libraryId: 'number', name: 'string', crumbs: [], count: 'number', cover: 'string', firstShotAt: 'number', lastShotAt: 'number' };
+    const { json: browse } = await expect({ library: scanned, allModels: { count: 'number', cover: 'string' }, albums: [album] }, 'GET /api/libraries/:id', { id: created.id });
+    const model = { id: 'number', albumId: 'number', name: 'string', format: 'string', size: 'number', changedAt: 'number', thumb: 'string', view: 'string' };
+    const page = { total: 'number', offset: 'number', models: [model] };
+    const { json: albumPage } = await expect({ album: { ...album, cover: 'null' }, ...page }, 'GET /api/albums/:id', { id: browse.albums[0].id });
+    await expect({ library: scanned, ...page }, 'GET /api/libraries/:id/models?offset=0&limit=5', { id: created.id });
+    await call('GET /api/libraries/:id/models', { id: 1 }, { status: 404 });
+    await call('GET /api/libraries/:id/models?offset=-1', { id: created.id }, { status: 400 });
+    const detail = {
+      ...model, libraryId: 'number', albumName: 'string', path: 'string', previous: 'null', next: 'number', index: 'number', total: 'number',
+      canView: 'boolean', hasThumb: 'boolean',
+    };
+    const { json: boat } = await expect(detail, 'GET /api/models/:id', { id: albumPage.models[0].id });
+    assert.deepEqual([boat.name, boat.canView, boat.hasThumb], ['boat.glb', true, false]);
+    await call('GET /api/models/:id', { id: 999 }, { status: 404 });
+    const { json: home } = await call('GET /api/home');
+    assert.equal(JSON.stringify(shapeOf(home.recent.find((r: any) => r.library.id === created.id))), JSON.stringify({ library: scanned, models: [model] }));
+    const { json: libs } = await call('GET /api/libraries');
+    assert.equal(libs.find((l: any) => l.id === created.id).count, 2);
+
+    await call('POST /api/libraries', {}, { body: { name: 'X', type: 'music', paths: [root] }, status: 400 });
+
+    const { json: p } = await call('POST /api/control/pair', {}, { body: {} });
+    const { cookie } = await call('POST /api/pair/redeem', {}, { body: { code: p.code } });
+    app.store.update({ trustLocal: false });
+    try {
+      const { path: _path, ...remote } = detail;
+      // All Models runs newest first, then by name backwards: raft.stl, then boat.glb.
+      await expect({ ...remote, previous: 'number', next: 'null' }, 'GET /api/models/:id?in=all', { id: boat.id }, { cookie });
+    } finally {
+      app.store.update({ trustLocal: true });
+    }
+  });
+
   await t.test('a paired phone can mount and search server folders', async () => {
     const { json: p } = await call('POST /api/control/pair', {}, { body: {} });
     const { cookie } = await call('POST /api/pair/redeem', {}, { body: { code: p.code } });
@@ -264,6 +357,25 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     } finally {
       app.store.update({ trustLocal: true });
     }
+  });
+
+  await t.test('folders locked with a PIN', async () => {
+    const folder = { id: 'number', name: 'string', path: 'string', addedAt: 'number' };
+    const status = { unlocked: [], expiresIn: 'null', retryAfter: 'number', pausedForEveryone: 'boolean', canReset: 'boolean' };
+    await expect(status, 'GET /api/lock');
+    const { json: locked } = await expect(folder, 'POST /api/lock/folders', {}, { body: { item: movie, pin: '314159' } });
+    await call('GET /api/items/:id', { id: movie }, { status: 404 });
+    await call('POST /api/lock/unlock', {}, { body: { pin: '000000' }, status: 403 });
+    const { cookie } = await expect({ opened: 'number' }, 'POST /api/lock/unlock', {}, { body: { pin: '314159' } });
+    await expect({ ...status, unlocked: [folder], expiresIn: 'number' }, 'GET /api/lock', {}, { cookie });
+    await call('GET /api/items/:id', { id: movie }, { cookie });
+    await expect(OK, 'PUT /api/lock/folders/:id', { id: locked.id }, { cookie, body: { pin: '271828' } });
+    await expect(OK, 'POST /api/lock/lock', {}, { cookie, body: { id: locked.id } });
+    await call('DELETE /api/lock/folders/:id', { id: locked.id }, { cookie, status: 404 });
+    const { cookie: again } = await call('POST /api/lock/unlock', {}, { cookie, body: { pin: '271828' } });
+    await expect(OK, 'DELETE /api/lock/folders/:id', { id: locked.id }, { cookie: again });
+    await call('GET /api/items/:id', { id: movie });
+    await expect({ removed: 'boolean' }, 'POST /api/lock/reset', {}, { body: { path: path.join(tmp, 'Movies') } });
   });
 
   assert.deepEqual(Object.keys(api).filter((key) => !seen.has(key)), [], 'every route in the contract is tried above');

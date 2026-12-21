@@ -26,7 +26,7 @@ or reuse the user's server or data directory.
 | --- | --- |
 | `status` | Check local trust |
 | `library list`, `library show ID` | List and browse libraries |
-| `library add NAME KIND FOLDER...` | Register synthetic folders as `movies` or `shows` |
+| `library add NAME KIND FOLDER...` | Register synthetic folders as `movies`, `shows`, `photos` or `models` |
 | `library update ID NAME FOLDER...`, `library remove ID` | Change or remove library entries |
 | `scan start [LIBRARY_ID]`, `scan status` | Queue a scan or read its status |
 | `home`, `search QUERY` | Read home sections or look up titles |
@@ -34,6 +34,7 @@ or reuse the user's server or data directory.
 | `item plan ID`, `item export ID OUTPUT` | Plan playback or save original media |
 | `item progress ID SECONDS` | Set playback position |
 | `item watched ID STATE`, `series watched ID STATE` | Set watched state with `yes` or `no` |
+| `lock status`, `lock unlock --pin PIN`, `lock lock [FOLDER_ID]` | Show folders locked with a PIN for the rest of the REPL session, or hide them again |
 | `repl` | Run interactively, also the default without a subcommand |
 
 ```sh

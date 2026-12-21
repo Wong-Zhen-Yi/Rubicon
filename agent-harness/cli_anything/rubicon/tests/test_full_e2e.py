@@ -109,7 +109,8 @@ class TestCLISubprocess:
         refused = run("library", "list", check=False, fixture_dir=movie.parent)
         assert refused.returncode == 1
         assert "--fixture-dir" in json.loads(refused.stderr)["error"]
-        assert call("status") == {"local": True, "device": None}
+        me = call("status")
+        assert (me["local"], me["device"]) == (True, None)
         assert call("--dry-run", "library", "add", "Fixture", "movies", movie.parent)["dryRun"]
         assert call("library", "list") == []
         library = call("library", "add", "Fixture", "movies", movie.parent)["id"]
@@ -155,6 +156,34 @@ class TestCLISubprocess:
                 assert b"<title>Rubicon</title>" in page.read()
         finally:
             connection.close()
+        # A folder locked with a PIN is hidden until the REPL session unlocks it, and the file stays as it was.
+        before = movie.read_bytes()
+        connection = HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            connection.request("POST", "/api/lock/folders", body=json.dumps({"item": item, "pin": "405913"}),
+                               headers={"Content-Type": "application/json", "X-Requested-With": "test"})
+            with connection.getresponse() as locked:
+                assert locked.status == 200
+                locked.read()
+        finally:
+            connection.close()
+        assert run("item", "show", item, check=False).returncode == 1
+        lines = [f"item show {item}", "lock unlock --pin 000000", "lock unlock --pin 405913",
+                 f"item show {item}", "lock status", "lock lock", f"item show {item}"]
+        repl = subprocess.run(
+            [*self.CLI_BASE, "--port", str(port), "--fixture-dir", str(tmp_path / "data"), "--json", "repl"],
+            input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=30,
+        )
+        out = [json.loads(line) for line in repl.stdout.splitlines()]
+        errors = [json.loads(line)["error"] for line in repl.stderr.splitlines()]
+        assert out[0] == {"opened": 1}
+        assert out[1]["title"] == "Harness Film"
+        assert [f["name"] for f in out[2]["unlocked"]] == [movie.name]
+        assert out[3] == {"ok": True}
+        assert errors == ["Rubicon returned HTTP 404.", "Rubicon returned HTTP 403.", "Rubicon returned HTTP 404."]
+        assert "405913" not in repl.stdout + repl.stderr
+        assert movie.read_bytes() == before
+
         assert call("library", "remove", library) == {"ok": True}
         assert call("library", "list") == []
 

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Config } from './config.ts';
@@ -22,9 +23,23 @@ export interface RunResult {
   stderr: string;
 }
 
-export function run(bin: string, args: string[], opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<RunResult> {
+export interface RunOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /** Background work: the lowest process priority, so it gives way to playback and everything else. */
+  lowPriority?: boolean;
+}
+
+export function run(bin: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    if (opts.lowPriority && child.pid) {
+      try {
+        os.setPriority(child.pid, os.constants.priority.PRIORITY_LOW);
+      } catch {
+        // Not allowed on this system: run at normal priority.
+      }
+    }
     const out: Buffer[] = [];
     let err = '';
     let timer: NodeJS.Timeout | undefined;
@@ -178,11 +193,11 @@ export class FFmpeg {
       .filter(c => Number.isFinite(c.start) && c.start >= 0);
   }
 
-  async probe(file: string): Promise<ProbeResult> {
+  async probe(file: string, opts: { lowPriority?: boolean } = {}): Promise<ProbeResult> {
     const r = await run(
       this.ffprobe,
       ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file],
-      { timeoutMs: 60000 },
+      { timeoutMs: 60000, lowPriority: opts.lowPriority },
     );
     if (r.code !== 0) throw new Error(`ffprobe failed (${r.code}): ${r.stderr.trim().split('\n').pop()}`);
     return JSON.parse(r.stdout.toString()) as ProbeResult;

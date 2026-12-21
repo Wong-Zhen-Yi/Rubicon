@@ -1,0 +1,137 @@
+// Locking a folder with a PIN in headless Chrome, against a scratch server holding made-up 3D models only.
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { startServer } from '../src/main.ts';
+import { chrome, openChrome, PRELUDE, SOFTWARE_WEBGL } from './chrome.ts';
+import { asciiStl, glbTriangle } from './model-fixtures.ts';
+
+const hash = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+
+test('a folder locks from its page, unlocks with the PIN pad and closes when locked again', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-browser-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const models = path.join(root, 'Models');
+  fs.mkdirSync(path.join(models, 'Ships'), { recursive: true });
+  fs.mkdirSync(path.join(models, 'Okapi Parts'), { recursive: true });
+  fs.writeFileSync(path.join(models, 'Ships', 'boat.glb'), glbTriangle());
+  const okapiFile = path.join(models, 'Okapi Parts', 'okapi.stl');
+  fs.writeFileSync(okapiFile, asciiStl());
+  const before = { hash: hash(okapiFile), stat: fs.statSync(okapiFile) };
+
+  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true });
+  t.after(() => app.close());
+  const base = `http://127.0.0.1:${app.port}`;
+  const add = await fetch(base + '/api/libraries', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'test' },
+    body: JSON.stringify({ name: 'Models', type: 'models', paths: [models] }),
+  });
+  const lib = await add.json();
+  await app.scanner.idle();
+  const folders = (await (await fetch(`${base}/api/libraries/${lib.id}`)).json()).albums;
+  const okapiAlbum = folders.find((a: any) => a.name === 'Okapi Parts').id;
+  const okapi = (await (await fetch(`${base}/api/albums/${okapiAlbum}`)).json()).models[0].id;
+
+  /** Types a PIN into the open PIN pad one digit at a time, as a keyboard would. */
+  const TYPE = `
+    const typePin = async (pin) => {
+      const boxes = await wait(() => { const b = document.querySelectorAll('dialog[open] .pin-box'); return b.length === 6 && b; }, 'the PIN pad');
+      for (const [i, d] of [...pin].entries()) {
+        boxes[i].focus();
+        boxes[i].value = d;
+        boxes[i].dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    };
+    const pastePin = async (pin) => {
+      const boxes = await wait(() => { const b = document.querySelectorAll('dialog[open] .pin-box'); return b.length === 6 && b; }, 'the PIN pad');
+      const data = new DataTransfer();
+      data.setData('text/plain', pin);
+      boxes[0].dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+    };
+    const folderNames = () => [...document.querySelectorAll('.album-card .card-title')].map((x) => x.textContent).filter((n) => n !== 'All Models');
+    const lockEntry = () => document.querySelector('.rail a[data-lock]');
+  `;
+
+  // The desktop locks the folder from its page.
+  const desktop = await openChrome(`${base}/#/album/${okapiAlbum}`, '1280,800', path.join(root, 'profile-desktop'), SOFTWARE_WEBGL);
+  try {
+    const out = await desktop.run(`${PRELUDE}${TYPE}
+      location.hash = '#/album/${okapiAlbum}';
+      const lock = await wait(() => [...document.querySelectorAll('.page-head button')].find((b) => b.textContent.includes('Lock this folder')), 'the lock button');
+      lock.click();
+      await typePin('48291');
+      document.querySelector('dialog[open] form').requestSubmit();
+      const short = await wait(() => document.querySelector('dialog[open] .error-text:not([hidden])')?.textContent, 'the short PIN message');
+      await typePin('482913');
+      await wait(() => document.querySelector('dialog[open] h1')?.textContent.includes('again'), 'the second PIN pad');
+      await typePin('000000');
+      const mismatch = await wait(() => document.querySelector('dialog[open] .error-text:not([hidden])')?.textContent, 'the mismatch message');
+      await typePin('482913');
+      await wait(() => location.hash === '#/' && !document.querySelector('dialog[open]'), 'Home, after the folder hid');
+      location.hash = '#/library/${lib.id}';
+      await wait(() => folderNames().length === 1, 'one folder left');
+      const hidden = folderNames();
+      const entry = lockEntry().textContent;
+
+      // Unlock: a wrong PIN, then the right one pasted.
+      lockEntry().click();
+      await typePin('111111');
+      const wrong = await wait(() => document.querySelector('dialog[open] .error-text:not([hidden])')?.textContent, 'the wrong PIN message');
+      await pastePin('48-29-13');
+      await wait(() => folderNames().length === 2, 'the folder shown again');
+      const shown = folderNames();
+      await wait(() => lockEntry().textContent.includes('Lock now'), 'Lock now in the rail');
+
+      // A model open from the folder closes when it locks again.
+      location.hash = '#/model/${okapi}';
+      await wait(() => document.querySelector('.model-viewer')?.dataset.loaded, 'the model viewer');
+      lockEntry().click();
+      await wait(() => !document.querySelector('.model-viewer') && location.hash === '#/', 'the viewer closed');
+      await wait(() => lockEntry().textContent.includes('Unlock'), 'Unlock in the rail');
+      return { short, mismatch, hidden, entry, wrong, shown };
+    `);
+    assert.equal(out.short, 'Enter all 6 digits.');
+    assert.match(out.mismatch, /don’t match/);
+    assert.deepEqual(out.hidden, ['Ships']);
+    assert.equal(out.entry, 'Unlock');
+    assert.match(out.wrong, /doesn’t open any folder/);
+    assert.deepEqual(out.shown.sort(), ['Okapi Parts', 'Ships']);
+  } finally {
+    await desktop.close();
+  }
+
+  // A phone-sized window unlocks from the More menu, and sees the folder in Settings → Locked folders.
+  const phone = await openChrome(`${base}/#/library/${lib.id}`, '390,844', path.join(root, 'profile-phone'));
+  try {
+    const out = await phone.run(`${PRELUDE}${TYPE}
+      location.hash = '#/library/${lib.id}';
+      await wait(() => folderNames().length === 1, 'one folder');
+      document.querySelector('.rail details:last-of-type summary').click();
+      await wait(() => lockEntry()?.offsetParent, 'the Unlock entry in More');
+      lockEntry().click();
+      await typePin('482913');
+      await wait(() => folderNames().length === 2, 'both folders');
+      location.hash = '#/settings/locks';
+      const row = await wait(() => document.querySelector('.panel .list-item'), 'the unlocked folder in Settings');
+      const name = row.querySelector('.grow > div').textContent;
+      const fits = [...document.querySelectorAll('.panel .list-item button')].every((b) => inView(b) || b.getBoundingClientRect().right <= innerWidth + 1);
+      [...row.querySelectorAll('button')].find((b) => b.textContent === 'Lock').click();
+      await wait(() => !document.querySelector('.panel .list-item'), 'locked again');
+      location.hash = '#/library/${lib.id}';
+      await wait(() => folderNames().length === 1, 'hidden again');
+      return { name, fits, wide: document.documentElement.scrollWidth <= innerWidth };
+    `);
+    assert.equal(out.name, 'Okapi Parts');
+    assert.ok(out.fits, 'the Settings buttons fit a phone');
+    assert.ok(out.wide, 'nothing scrolls sideways');
+  } finally {
+    await phone.close();
+  }
+
+  const after = fs.statSync(okapiFile);
+  assert.equal(hash(okapiFile), before.hash, 'the file on disk is unchanged');
+  assert.deepEqual([after.mode, after.mtimeMs, after.size], [before.stat.mode, before.stat.mtimeMs, before.stat.size]);
+});

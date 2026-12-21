@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
-export type LibraryType = 'movies' | 'shows';
+export type LibraryType = 'movies' | 'shows' | 'photos' | 'models';
 
 export interface LibraryRow {
   id: number;
@@ -10,6 +10,61 @@ export interface LibraryRow {
   paths: string; // JSON array
   created_at: number;
   last_scan_at: number | null;
+  /** Photos and 3D model libraries only: search every drive instead of `paths`. */
+  whole_computer: number;
+}
+
+export interface AlbumRow {
+  id: number;
+  library_id: number;
+  /** The library root (or computer root) the album's folder is under. */
+  root: string;
+  path: string;
+  name: string;
+  sort_name: string;
+  added_at: number;
+}
+
+export interface PhotoRow {
+  id: number;
+  library_id: number;
+  album_id: number;
+  path: string;
+  size: number;
+  mtime: number;
+  name: string;
+  sort_name: string;
+  format: string;
+  /** Size as shown, after any rotation. */
+  width: number | null;
+  height: number | null;
+  /** EXIF orientation 1-8, applied by the server when it makes thumbnails. */
+  orientation: number;
+  taken_at: number | null;
+  /** When it was taken, or else when the file last changed: what photos are sorted by. */
+  shot_at: number;
+  camera: string | null;
+  /** Camera RAW files: where the JPEG preview the camera embedded sits in the file. */
+  preview_offset: number | null;
+  preview_length: number | null;
+  added_at: number;
+}
+
+/** A 3D model file. Its folder is an album, as with photos. */
+export interface ModelRow {
+  id: number;
+  library_id: number;
+  album_id: number;
+  path: string;
+  size: number;
+  mtime: number;
+  name: string;
+  sort_name: string;
+  /** The file extension, lower case: glb, obj, blend… */
+  format: string;
+  /** When the file last changed, in seconds: what All Models is sorted by. */
+  changed_at: number;
+  added_at: number;
 }
 
 export interface SeriesRow {
@@ -67,10 +122,11 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS libraries (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
-  type TEXT NOT NULL CHECK (type IN ('movies','shows')),
+  type TEXT NOT NULL CHECK (type IN ('movies','shows','photos','models')),
   paths TEXT NOT NULL,
   created_at INTEGER NOT NULL,
-  last_scan_at INTEGER
+  last_scan_at INTEGER,
+  whole_computer INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS storage_mounts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -127,6 +183,57 @@ CREATE TABLE IF NOT EXISTS progress (
   PRIMARY KEY (user_id, item_id)
 );
 CREATE INDEX IF NOT EXISTS progress_recent ON progress(user_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS albums (
+  id INTEGER PRIMARY KEY,
+  library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+  root TEXT NOT NULL,
+  path TEXT NOT NULL,
+  name TEXT NOT NULL,
+  sort_name TEXT NOT NULL,
+  added_at INTEGER NOT NULL,
+  UNIQUE (library_id, path)
+);
+CREATE TABLE IF NOT EXISTS photos (
+  id INTEGER PRIMARY KEY,
+  library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+  album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  mtime INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  sort_name TEXT NOT NULL,
+  format TEXT NOT NULL,
+  width INTEGER,
+  height INTEGER,
+  orientation INTEGER NOT NULL DEFAULT 1,
+  taken_at INTEGER,
+  shot_at INTEGER NOT NULL,
+  camera TEXT,
+  preview_offset INTEGER,
+  preview_length INTEGER,
+  added_at INTEGER NOT NULL,
+  UNIQUE (library_id, path)
+);
+CREATE INDEX IF NOT EXISTS photos_album ON photos(album_id, shot_at, sort_name, id);
+CREATE INDEX IF NOT EXISTS photos_library ON photos(library_id, shot_at, sort_name, id);
+CREATE INDEX IF NOT EXISTS photos_added ON photos(library_id, added_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS models (
+  id INTEGER PRIMARY KEY,
+  library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+  album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  mtime INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  sort_name TEXT NOT NULL,
+  format TEXT NOT NULL,
+  changed_at INTEGER NOT NULL,
+  added_at INTEGER NOT NULL,
+  UNIQUE (library_id, path)
+);
+CREATE INDEX IF NOT EXISTS models_album ON models(album_id, sort_name, id);
+CREATE INDEX IF NOT EXISTS models_library ON models(library_id, changed_at, sort_name, id);
+CREATE INDEX IF NOT EXISTS models_added ON models(library_id, added_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS pairing_codes (
   code TEXT PRIMARY KEY,
   created_at INTEGER NOT NULL,
@@ -148,10 +255,15 @@ CREATE TABLE IF NOT EXISTS root_scans (
 );
 `;
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 4;
 
 export interface Migration {
   version: number;
+  /**
+   * Run with foreign keys off, for a migration that rebuilds a table others point to. Dropping `libraries` with
+   * them on would delete every item, series and progress row through ON DELETE CASCADE.
+   */
+  foreignKeysOff?: boolean;
   up(db: DatabaseSync): void;
 }
 
@@ -194,6 +306,51 @@ const MIGRATIONS: Migration[] = [
           reason TEXT,
           PRIMARY KEY (library_id, root)
         );
+      `);
+    },
+  },
+  {
+    version: 3,
+    foreignKeysOff: true,
+    up(db) {
+      // Photos libraries: SQLite can't change a CHECK constraint, so the libraries table is rebuilt.
+      // albums and photos were created by SCHEMA, which runs before migrations.
+      db.exec(`
+        CREATE TABLE libraries_v3 (
+          id INTEGER PRIMARY KEY,
+          name TEXT NOT NULL,
+          type TEXT NOT NULL CHECK (type IN ('movies','shows','photos')),
+          paths TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          last_scan_at INTEGER,
+          whole_computer INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO libraries_v3 (id, name, type, paths, created_at, last_scan_at)
+          SELECT id, name, type, paths, created_at, last_scan_at FROM libraries;
+        DROP TABLE libraries;
+        ALTER TABLE libraries_v3 RENAME TO libraries;
+      `);
+    },
+  },
+  {
+    version: 4,
+    foreignKeysOff: true,
+    up(db) {
+      // 3D model libraries: the libraries table is rebuilt again for its CHECK. The models table comes from SCHEMA.
+      db.exec(`
+        CREATE TABLE libraries_v4 (
+          id INTEGER PRIMARY KEY,
+          name TEXT NOT NULL,
+          type TEXT NOT NULL CHECK (type IN ('movies','shows','photos','models')),
+          paths TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          last_scan_at INTEGER,
+          whole_computer INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO libraries_v4 (id, name, type, paths, created_at, last_scan_at, whole_computer)
+          SELECT id, name, type, paths, created_at, last_scan_at, whole_computer FROM libraries;
+        DROP TABLE libraries;
+        ALTER TABLE libraries_v4 RENAME TO libraries;
       `);
     },
   },
@@ -240,12 +397,28 @@ function initializeDb(db: DatabaseSync, file: string, existed: boolean, migratio
     }
     for (const m of migrations) {
       if (m.version <= currentVersion) continue;
-      tx(db, () => {
-        m.up(db);
-        db.exec(`PRAGMA user_version = ${m.version}`);
-      });
+      // The pragma does nothing inside a transaction, so it is set around it.
+      if (m.foreignKeysOff) db.exec('PRAGMA foreign_keys = OFF');
+      try {
+        // Only links this migration breaks count: an old database may already hold a few.
+        const before = m.foreignKeysOff ? brokenLinks(db) : null;
+        tx(db, () => {
+          m.up(db);
+          if (before && [...brokenLinks(db)].some((link) => !before.has(link))) {
+            throw new Error(`Database migration ${m.version} would break links between tables.`);
+          }
+          db.exec(`PRAGMA user_version = ${m.version}`);
+        });
+      } finally {
+        if (m.foreignKeysOff) db.exec('PRAGMA foreign_keys = ON');
+      }
     }
   }
+}
+
+function brokenLinks(db: DatabaseSync) {
+  const rows = db.prepare('PRAGMA foreign_key_check').all() as { table: string; rowid: number | null; parent: string }[];
+  return new Set(rows.map((r) => `${r.table}:${r.rowid}:${r.parent}`));
 }
 
 export function now() {

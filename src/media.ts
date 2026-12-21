@@ -3,13 +3,15 @@ import type { Auth } from './auth.ts';
 import type { Catalog, ImageSource } from './catalog.ts';
 import type { ConfigStore } from './config.ts';
 import type { PlayRequest } from './contracts/index.ts';
-import type { ItemRow } from './db.ts';
+import type { ItemRow, ModelRow } from './db.ts';
 import type { FFmpeg, TranscodeRequest } from './ffmpeg.ts';
 import { HttpError, sendFile } from './http.ts';
 import { Artwork } from './media/artwork.ts';
 import { CaptionSetup } from './media/caption-setup.ts';
 import { Captions } from './media/captions.ts';
 import { decide, DIRECT_TYPES, sessionMimeType, transcodeRequest, type PlayTransport } from './media/decision.ts';
+import { ModelArt } from './media/models.ts';
+import { PhotoArt } from './media/photos.ts';
 import { MediaProbe } from './media/probe.ts';
 import { PlaySessions, sendDirectFile } from './media/sessions.ts';
 import { Transcoder } from './media/transcoder.ts';
@@ -25,6 +27,8 @@ export class MediaService {
   private transcoder: Transcoder;
   private sessions: PlaySessions;
   private artwork: Artwork;
+  readonly photos: PhotoArt;
+  readonly models: ModelArt;
   readonly captions: Captions;
   readonly captionSetup: CaptionSetup;
 
@@ -35,6 +39,8 @@ export class MediaService {
     this.transcoder = new Transcoder(ff, store);
     this.sessions = new PlaySessions(ff, store, this.transcoder);
     this.artwork = new Artwork(catalog, ff, store);
+    this.photos = new PhotoArt(ff, store);
+    this.models = new ModelArt(ff, store);
     this.captions = new Captions(catalog, ff, store);
     this.captionSetup = new CaptionSetup(store, () => this.captions.schedule());
     void this.refreshUpscale();
@@ -45,7 +51,9 @@ export class MediaService {
   }
 
   activity(auth: Auth) {
-    return { sessions: this.sessions.activity(auth), previews: this.artwork.previews, captions: this.captions.activity };
+    return {
+      sessions: this.sessions.activity(auth), previews: this.artwork.previews, photos: this.photos.count, models: this.models.count, captions: this.captions.activity,
+    };
   }
 
   pauseBackground(paused: boolean) {
@@ -54,7 +62,7 @@ export class MediaService {
   }
 
   get busy() {
-    return this.sessions.busy || this.transcoder.busy || this.artwork.busy || this.captionSetup.busy;
+    return this.sessions.busy || this.transcoder.busy || this.artwork.busy || this.photos.busy || this.models.busy || this.captionSetup.busy;
   }
 
   refreshUpscale() {
@@ -74,6 +82,26 @@ export class MediaService {
   imageSource(id: number): ImageSource {
     const row = this.catalog.findImageSource(id);
     if (!row) throw new HttpError(404, 'That item is no longer in the library.');
+    return row;
+  }
+
+  private photo(id: number) {
+    const row = this.catalog.findPhoto(id);
+    if (!row) throw new HttpError(404, 'That photo is no longer in the library.');
+    return row;
+  }
+
+  photoThumb(req: IncomingMessage, res: ServerResponse, id: number, size: 's' | 'm', versioned = true) {
+    return this.photos.thumb(req, res, this.photo(id), size, versioned);
+  }
+
+  photoFull(req: IncomingMessage, res: ServerResponse, id: number, download = false) {
+    return this.photos.full(req, res, this.photo(id), download);
+  }
+
+  model(id: number): ModelRow {
+    const row = this.catalog.findModel(id);
+    if (!row) throw new HttpError(404, 'That model is no longer in the library.');
     return row;
   }
 

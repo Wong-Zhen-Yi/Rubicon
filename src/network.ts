@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 
 export interface NetAddress {
@@ -85,6 +86,27 @@ export function isOwnAddress(ip: string): boolean {
     for (const a of list ?? []) if (a.address.toLowerCase() === addr) return true;
   }
   return false;
+}
+
+/** This computer's own Tailscale IPv4 addresses. */
+export function tailscaleAddresses(): Set<string> {
+  const out = new Set<string>();
+  for (const [name, list] of Object.entries(os.networkInterfaces())) {
+    if (!/tailscale/i.test(name)) continue;
+    for (const a of list ?? []) if (a.family === 'IPv4' && isCgnat(a.address)) out.add(a.address);
+  }
+  return out;
+}
+
+/**
+ * Whether an IPv4 address can only be a Tailscale peer. Tailscale's firewall drops 100.64.0.0/10 sources that do
+ * not arrive on its interface, except 100.115.92.0/23 (ChromeOS), which is excluded here. IPv6 has no such rule.
+ */
+export function isTailnetPeer(ip: string): boolean {
+  const addr = ip.replace(/^::ffff:/i, '');
+  if (!net.isIPv4(addr) || !isCgnat(addr)) return false;
+  const [, b, c] = octets(addr);
+  return !(b === 115 && (c === 92 || c === 93));
 }
 
 export function isLoopbackHost(host: string) {

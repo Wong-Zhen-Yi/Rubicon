@@ -3,12 +3,47 @@ import path from 'node:path';
 import { primaryVideoStream, type CatalogStore, type ExternalSubtitle, type LibraryInfo, type RootScanRecord, type RootScanState } from './catalog.ts';
 import { now, type LibraryType } from './db.ts';
 import type { FFmpeg, ProbeResult } from './ffmpeg.ts';
+import { looksLikeModel, MODEL_EXTENSIONS, modelFormat } from './model-meta.ts';
+import { displaySize, PHOTO_EXTENSIONS, photoFormat, readPhotoMeta } from './photo-meta.ts';
 import {
   IMAGE_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS,
   parseEpisodeName, parseMovieName, parseSeasonFolder, parseTitleAndYear, sortTitle, stripExt, subtitleLanguage, cleanTitle,
 } from './parse.ts';
 
 const SKIP_DIRS = new Set(['@eadir', '$recycle.bin', 'system volume information', 'lost+found', '.trash', '#recycle', 'sample', 'samples']);
+/** Photos and 3D model libraries keep sample folders: only NAS thumbnail and recycle folders are skipped. */
+const PHOTO_SKIP_DIRS = new Set(['@eadir', '$recycle.bin', 'system volume information', 'lost+found', '.trash', '#recycle']);
+/** A whole-computer search skips pictures smaller than this on their short side: icons, sprites, emoji. */
+export const MIN_COMPUTER_PHOTO_SIDE = 256;
+/** Automatic scans of a whole-computer library are at least this far apart. A manual scan runs any time. */
+export const COMPUTER_RESCAN_SECONDS = 24 * 60 * 60;
+
+/** Options for photos and 3D model libraries. Tests pass their own roots so a test never walks the real disk. */
+export interface PhotoScanOptions {
+  /** The places a whole-computer library searches. */
+  computerRoots?: () => Promise<string[]>;
+  /** Made once per scan: whether a whole-computer search enters folder `name` inside `dir`. */
+  computerFolders?: () => (dir: string, name: string) => boolean;
+  /** Milliseconds of work before a rest, and the rest, for photo and model scans. */
+  pace?: { workMs: number; restMs: number };
+}
+
+/** Keeps a photo or model scan light: after each short burst of work it rests, so it never takes over the processor or disk. */
+class Pacer {
+  private start = performance.now();
+  private workMs: number;
+  private restMs: number;
+  constructor(pace: { workMs: number; restMs: number }) {
+    this.workMs = pace.workMs;
+    this.restMs = pace.restMs;
+  }
+
+  async step() {
+    if (performance.now() - this.start < this.workMs) return;
+    await new Promise((r) => setTimeout(r, this.restMs));
+    this.start = performance.now();
+  }
+}
 export interface ScanStatus {
   running: boolean;
   libraryId: number | null;
@@ -44,6 +79,7 @@ export class Scanner {
   private stopped = false;
   private gate?: Promise<void>;
   private resume?: () => void;
+  private photoOptions: PhotoScanOptions;
 
   get paused() { return !!this.gate; }
 
@@ -57,10 +93,11 @@ export class Scanner {
   /** Called each time the queue empties, so new titles can be translated. */
   onIdle: (() => void) | null = null;
 
-  constructor(catalog: CatalogStore, ff: Pick<FFmpeg, 'probe'>, organizeShows = () => false) {
+  constructor(catalog: CatalogStore, ff: Pick<FFmpeg, 'probe'>, organizeShows = () => false, photoOptions: PhotoScanOptions = {}) {
     this.catalog = catalog;
     this.ff = ff;
     this.organizeShows = organizeShows;
+    this.photoOptions = photoOptions;
   }
 
   /** Queue libraries for scanning; returns immediately. */
@@ -74,8 +111,17 @@ export class Scanner {
     if (!this.status.running && this.queue.length) void this.drain();
   }
 
-  enqueueAll() {
-    this.enqueue(this.catalog.listLibraryIds());
+  /**
+   * `automatic`: a scan nobody asked for (at startup or on the timer). Those leave out whole-computer libraries
+   * scanned in the last day, because walking every drive each hour would not be light.
+   */
+  enqueueAll(opts: { automatic?: boolean } = {}) {
+    const ids = this.catalog.listLibraryIds().filter((id) => {
+      if (!opts.automatic) return true;
+      const lib = this.catalog.getLibrary(id);
+      return !lib?.wholeComputer || !lib.lastScanAt || now() - lib.lastScanAt >= COMPUTER_RESCAN_SECONDS;
+    });
+    this.enqueue(ids);
   }
 
   /** Check for connection changes separately from full scans. */
@@ -132,9 +178,25 @@ export class Scanner {
   }
 
   private async scanLibrary(lib: LibraryInfo) {
-    const roots = lib.paths;
+    const photos = lib.type === 'photos';
+    const models = lib.type === 'models';
+    // Photos and models: folders are albums, and the scan is paced and one file at a time.
+    const gallery = photos || models;
+    const whole = gallery && lib.wholeComputer;
+    if (photos && !this.catalog.listPhotoFiles) return;
+    if (models && !this.catalog.listModelFiles) return;
+    let roots = lib.paths;
+    if (whole) {
+      if (!this.photoOptions.computerRoots) return;
+      roots = await this.photoOptions.computerRoots().catch(() => []);
+    }
     const allowEmptyPrune = this.confirmEmpty.delete(lib.id);
-    const existing = this.catalog.listLibraryFiles(lib.id);
+    const existing: Map<string, { id: number; size: number; mtime: number }> = photos
+      ? this.catalog.listPhotoFiles!(lib.id)
+      : models ? this.catalog.listModelFiles!(lib.id) : this.catalog.listLibraryFiles(lib.id);
+    const pacer = new Pacer(this.photoOptions.pace ?? { workMs: 15, restMs: 30 });
+    const enter = whole ? this.photoOptions.computerFolders?.() ?? (() => true) : undefined;
+    const albums = new Map<string, number>();
     const found: FoundFile[] = [];
     const unreadableDirs: string[] = [];
     const seen = new Set<string>();
@@ -175,7 +237,14 @@ export class Scanner {
         const { stat, mount } = await readRoot(root, mounts.get(root));
         rootStats.set(root, stat);
         if (mount) this.catalog.rememberRootMount?.(lib.id, root, mount);
-        entryCount = await walk(root, root, found, this.status.errors, unreadableDirs, seen, seriesPoster);
+        entryCount = gallery
+          ? await walkGallery(root, stat, found, whole ? [] : this.status.errors, unreadableDirs, seen, {
+            extensions: models ? MODEL_EXTENSIONS : PHOTO_EXTENSIONS,
+            enter,
+            pace: () => pacer.step(),
+            gate: () => this.gate,
+          })
+          : await walk(root, root, found, this.status.errors, unreadableDirs, seen, seriesPoster);
         if (entryCount < 0 || !sameFolder(stat, (await readRoot(root, mount)).stat)) throw new Error('Root changed.');
       } catch {
         found.length = before;
@@ -217,6 +286,35 @@ export class Scanner {
         seen.add(f.file);
         const prev = existing.get(f.file);
         const info = rootMeta.get(f.root);
+        if (gallery) {
+          await pacer.step();
+          if (prev && prev.size === f.size && prev.mtime === f.mtime) {
+            this.status.processed++;
+            continue;
+          }
+          try {
+            const kept = models ? await this.indexModel(lib, f, prev?.id, albums) : await this.indexPhoto(lib, f, prev?.id, whole, albums);
+            if (!kept) seen.delete(f.file);
+            else if (!prev) {
+              this.status.added++;
+              if (info) info.added++;
+            } else if (info) {
+              info.updated++;
+            }
+          } catch {
+            const msg = models ? 'A 3D model could not be indexed.' : 'A photo could not be indexed.';
+            this.status.errors.push(msg);
+            if (info) {
+              info.errors++;
+              if (info.state === 'online') {
+                info.state = 'partial';
+                info.reason = msg;
+              }
+            }
+          }
+          this.status.processed++;
+          continue;
+        }
         try {
           if (prev && prev.size === f.size && prev.mtime === f.mtime) {
             // Unchanged media, but subtitle or poster files beside it may have changed.
@@ -244,7 +342,8 @@ export class Scanner {
         this.status.processed++;
       }
     };
-    await Promise.all(Array.from({ length: 4 }, worker));
+    // Photos and models are read one at a time to keep the scan light; ffprobe on videos is mostly I/O bound.
+    await Promise.all(Array.from({ length: gallery ? 1 : 4 }, worker));
     if (this.stopped) return;
 
     // A drive can disappear while ffprobe is working. Check again before deleting any rows.
@@ -263,6 +362,8 @@ export class Scanner {
     for (const [file, row] of existing) {
       if (!roots.length || seen.has(file)) continue;
       const owner = roots.find((r) => isInside(r, file));
+      // A whole-computer library keeps files on a drive that is unplugged now, until it comes back.
+      if (whole && !owner) continue;
       if (unreadableDirs.some((dir) => isInside(dir, file))) {
         if (owner) rootMeta.get(owner)!.retained++;
         continue;
@@ -270,7 +371,9 @@ export class Scanner {
       removeIds.push(row.id);
       if (owner) rootMeta.get(owner)!.removed++;
     }
-    this.catalog.finalizeLibraryScan(lib.id, removeIds);
+    if (photos) this.catalog.finalizePhotoScan!(lib.id, removeIds);
+    else if (models) this.catalog.finalizeModelScan!(lib.id, removeIds);
+    else this.catalog.finalizeLibraryScan(lib.id, removeIds);
     this.status.removed += removeIds.length;
 
     const attemptAt = now();
@@ -407,6 +510,51 @@ export class Scanner {
     );
   }
 
+  /** Reads one picture's headers and saves it. False when a whole-computer search leaves it out as too small. */
+  private async indexPhoto(lib: LibraryInfo, f: FoundFile, existingId: number | undefined, whole: boolean, albums: Map<string, number>) {
+    const meta = await readPhotoMeta(f.file);
+    if (meta.width === null || meta.height === null) {
+      // Headers that this reader doesn't know: ask ffprobe, at the lowest priority.
+      try {
+        const probe = await this.ff.probe(f.file, { lowPriority: true });
+        const video = probe.streams.find((s) => s.codec_type === 'video' && s.width && s.height);
+        if (video) Object.assign(meta, { width: video.width, height: video.height });
+      } catch {
+        // Kept with no size: the viewer shows a format tile if nothing can decode it.
+      }
+    }
+    const shown = displaySize(meta);
+    if (whole && shown.width && shown.height && Math.min(shown.width, shown.height) < MIN_COMPUTER_PHOTO_SIDE) return false;
+    const folder = path.dirname(f.file);
+    let albumId = albums.get(folder);
+    if (albumId === undefined) {
+      albumId = this.catalog.ensureAlbum!(lib.id, f.root, folder);
+      albums.set(folder, albumId);
+    }
+    this.catalog.upsertPhoto!({
+      libraryId: lib.id, albumId, path: f.file, size: f.size, mtime: f.mtime, format: photoFormat(f.file),
+      width: shown.width, height: shown.height, orientation: meta.orientation, takenAt: meta.takenAt, camera: meta.camera,
+      preview: meta.preview,
+    }, existingId);
+    return true;
+  }
+
+  /**
+   * Saves one 3D model. Only its first bytes are read, to leave out files that share a model's extension, such as
+   * compilers' .obj files. False when it isn't a model.
+   */
+  private async indexModel(lib: LibraryInfo, f: FoundFile, existingId: number | undefined, albums: Map<string, number>) {
+    if (!(await looksLikeModel(f.file))) return false;
+    const folder = path.dirname(f.file);
+    let albumId = albums.get(folder);
+    if (albumId === undefined) {
+      albumId = this.catalog.ensureAlbum!(lib.id, f.root, folder);
+      albums.set(folder, albumId);
+    }
+    this.catalog.upsertModel!({ libraryId: lib.id, albumId, path: f.file, size: f.size, mtime: f.mtime, format: modelFormat(f.file) }, existingId);
+    return true;
+  }
+
   /** Cheap refresh for unchanged media: names, folders and sidecar files, without re-probing. */
   private refreshSidecars(id: number, f: FoundFile, lib: LibraryInfo) {
     const meta = describe(lib.type, f);
@@ -482,6 +630,72 @@ async function walk(
   }
   if (subtitlesByVideo.size) assignSubtitles(dir, names, subtitlesByVideo);
   return entries.length;
+}
+
+/**
+ * Collects the pictures or models (by `extensions`) under a library root. It doesn't follow folder links, and rests
+ * between bursts of work. A whole-computer search (`enter` given) also stays on the root's own disk: another disk is a root of its own. Returns how many entries the
+ * root folder itself holds, or -1 if it can't be read.
+ */
+async function walkGallery(
+  root: string, rootStat: fs.Stats, out: FoundFile[], errors: string[], unreadableDirs: string[], seen: Set<string>,
+  opts: {
+    extensions: Set<string>; enter?: (dir: string, name: string) => boolean; pace: () => Promise<void>;
+    gate: () => Promise<void> | undefined;
+  },
+): Promise<number> {
+  const noImages = new Map<string, string>();
+  const stack = [root];
+  let rootEntries = -1;
+  while (stack.length) {
+    const dir = stack.pop()!;
+    let gate = opts.gate();
+    while (gate) {
+      await gate;
+      gate = opts.gate();
+    }
+    await opts.pace();
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      if (dir === root) return -1;
+      errors.push('A library subfolder could not be read.');
+      unreadableDirs.push(dir);
+      continue;
+    }
+    if (dir === root) rootEntries = entries.length;
+    // Sorted so albums and photos are added in a stable order.
+    entries.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+    for (const e of entries) {
+      if (e.name.startsWith('.')) continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (PHOTO_SKIP_DIRS.has(e.name.toLowerCase())) continue;
+        if (opts.enter && !opts.enter(dir, e.name)) continue;
+        const st = await fs.promises.lstat(full).catch(() => null);
+        if (!st) {
+          unreadableDirs.push(full);
+          continue;
+        }
+        // A whole-computer search walks each disk from its own root.
+        if (opts.enter && st.dev !== rootStat.dev) continue;
+        stack.push(full);
+      } else if (e.isFile() || e.isSymbolicLink()) {
+        if (!opts.extensions.has(path.extname(e.name).toLowerCase())) continue;
+        try {
+          const st = await fs.promises.stat(full);
+          if (!st.isFile()) continue;
+          out.push({ root, file: full, size: st.size, mtime: Math.floor(st.mtimeMs), subtitles: [], images: noImages, seriesPoster: null });
+        } catch (err) {
+          errors.push('A file could not be read during the scan.');
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') seen.add(full);
+        }
+      }
+    }
+  }
+  return rootEntries;
 }
 
 interface Described {

@@ -480,6 +480,13 @@ dialog::backdrop { background: rgba(8,10,16,.72); backdrop-filter: blur(3px); ov
   @starting-style { dialog[open] { opacity: 0; translate: 0 10px; } }
 }
 dialog.confirm { width: min(440px, calc(100vw - 32px)); }
+/* PIN pad: six boxes, big enough to tap, that fit a small phone. */
+.pin-boxes { display: grid; grid-template-columns: repeat(6, minmax(0, 52px)); gap: 8px; justify-content: center; margin: 8px 0; }
+.pin-box {
+  width: 100%; aspect-ratio: 4 / 5; padding: 0; text-align: center; font-size: 26px; font-weight: 700;
+  border-radius: 10px; font-variant-numeric: tabular-nums;
+}
+.pin-box:focus-visible { outline: 2px solid var(--lamp); outline-offset: 1px; }
 .picker { display: grid; gap: 12px; }
 .storage-page { max-width: 860px; }
 .storage-form, .storage-nav { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
@@ -1044,4 +1051,129 @@ body.has-mini-player .main { padding-bottom: 120px; }
 ::view-transition-old(hero-art), ::view-transition-new(hero-art) { height: 100%; object-fit: cover; }
 @media (prefers-reduced-motion: reduce) {
   ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
+}
+
+/* ---------- Photos ---------- */
+.album-grid { grid-template-columns: repeat(auto-fill, minmax(clamp(150px, 16vw, 220px), 1fr)); }
+.album-art, .photo-art { aspect-ratio: 1; }
+.album-art.all-photos { border-color: var(--lamp); }
+.album-badge {
+  position: absolute; left: 8px; bottom: 8px; display: inline-flex; gap: 4px; align-items: center; padding: 2px 8px 2px 6px;
+  border-radius: 999px; background: rgba(20,24,35,.8); color: var(--lamp); font-size: 12px; font-weight: 600;
+}
+.album-badge svg { width: 14px; height: 14px; }
+.crumbs { overflow-wrap: anywhere; }
+.photo-format {
+  position: absolute; inset: 0; display: grid; place-items: center; color: var(--dim);
+  font-family: var(--display); font-stretch: condensed; font-size: 15px; letter-spacing: .06em;
+}
+.photo-format svg { width: 34px; height: 34px; }
+.back-link { margin: 0 0 8px -8px; }
+.photo-month { margin: 28px 0 10px; font-size: 19px; }
+.photo-month:first-of-type { margin-top: 4px; }
+.photo-grid { display: grid; gap: 4px; grid-template-columns: repeat(auto-fill, minmax(clamp(104px, 12vw, 168px), 1fr)); }
+.photo-tile { position: relative; display: block; aspect-ratio: 1; overflow: hidden; border-radius: 3px; background: var(--wall); }
+.photo-tile img { width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .25s; }
+.photo-tile img.loaded { opacity: 1; }
+.photo-tile:focus-visible { outline: 2px solid var(--lamp); outline-offset: 2px; }
+@media (hover: hover) { .photo-tile:hover img { filter: brightness(1.08); } }
+.photo-more { height: 1px; }
+.photo-card .art { width: var(--poster); }
+@media (max-width: 760px) {
+  .photo-grid { gap: 2px; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); }
+  .photo-tile { border-radius: 0; }
+}
+
+/* The viewer covers the page; the album stays underneath so Back finds it where it was. */
+html.photo-open { overflow: hidden; }
+.photo-viewer {
+  position: fixed; inset: 0; z-index: 60; background: #07080c; color: var(--screen); outline: none;
+  display: grid; grid-template-columns: 1fr auto; grid-template-rows: 1fr;
+}
+.pv-stage {
+  grid-column: 1; grid-row: 1; position: relative; overflow: hidden; display: grid; place-items: center;
+  touch-action: none; user-select: none; -webkit-user-select: none;
+  padding: max(56px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+}
+.pv-img { max-width: 100%; max-height: 100%; object-fit: contain; transform-origin: center; will-change: transform; }
+.pv-zoomed .pv-stage { cursor: grab; }
+.pv-zoomed .pv-stage:active { cursor: grabbing; }
+.pv-top {
+  position: absolute; left: 0; right: 0; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px;
+  padding: max(10px, env(safe-area-inset-top)) 14px 24px; background: linear-gradient(rgba(7,8,12,.85), transparent);
+  transition: opacity .25s;
+}
+.pv-with-info .pv-top { right: min(320px, 85vw); }
+.pv-title { flex: 1; min-width: 0; }
+.pv-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pv-position { color: var(--dim); font-size: 13px; }
+.pv-actions { display: flex; gap: 6px; }
+.pv-btn {
+  display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; border: 1px solid rgba(255,255,255,.14);
+  background: rgba(20,24,35,.6); color: var(--screen); cursor: pointer; transition: opacity .25s, background .15s;
+}
+.pv-btn:hover { background: rgba(38,44,63,.9); }
+.pv-btn svg { width: 20px; height: 20px; }
+.pv-btn[aria-pressed="true"] { color: var(--lamp); border-color: var(--lamp); }
+.pv-side { position: absolute; top: 50%; translate: 0 -50%; z-index: 2; width: 52px; height: 52px; }
+.pv-prev { left: max(12px, env(safe-area-inset-left)); }
+.pv-next { right: max(12px, env(safe-area-inset-right)); }
+.pv-with-info .pv-next { right: calc(min(320px, 85vw) + 12px); }
+.pv-idle :is(.pv-top, .pv-side) { opacity: 0; pointer-events: none; }
+.pv-idle .pv-stage { cursor: none; }
+.pv-info {
+  grid-column: 2; grid-row: 1; width: min(320px, 85vw); overflow-y: auto; padding: max(18px, env(safe-area-inset-top)) 20px 20px;
+  background: var(--booth); border-left: 1px solid var(--line);
+}
+.pv-info h2 { margin-bottom: 14px; }
+.pv-info dl { margin: 0; display: grid; gap: 2px 0; }
+.pv-info dt { color: var(--dim); font-size: 13px; margin-top: 10px; }
+.pv-info dd { margin: 0; overflow-wrap: anywhere; }
+.pv-status {
+  position: absolute; left: 50%; bottom: max(24px, env(safe-area-inset-bottom)); translate: -50% 0; z-index: 2;
+  padding: 8px 14px; border-radius: 8px; background: rgba(20,24,35,.9); color: var(--screen);
+}
+.pv-status:empty { display: none; }
+@media (max-width: 760px) {
+  .pv-side { display: none; }
+  /* Out of the grid's second column, which has no width on its own: a sheet across the bottom instead. */
+  .pv-info { grid-column: auto; grid-row: auto; position: absolute; inset: auto 0 0 0; width: auto; max-height: 55%; border-left: 0; border-top: 1px solid var(--line); border-radius: 14px 14px 0 0; z-index: 3; }
+  .pv-with-info .pv-top { right: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pv-top, .pv-btn, .photo-tile img { transition: none; }
+}
+
+/* ---------- 3D models ---------- */
+.model-art { aspect-ratio: 1; background: #1d2027; }
+.model-card .art { width: var(--poster); }
+.model-format {
+  position: absolute; inset: 0; display: grid; place-items: center; align-content: center; gap: 6px; color: var(--dim);
+  font-family: var(--display); font-stretch: condensed; font-size: 15px; letter-spacing: .06em;
+}
+.model-format svg { width: 34px; height: 34px; }
+.model-grid { display: grid; gap: 16px 12px; grid-template-columns: repeat(auto-fill, minmax(clamp(132px, 14vw, 200px), 1fr)); }
+.model-tile { display: block; min-width: 0; color: inherit; text-decoration: none; }
+.model-thumb { position: relative; aspect-ratio: 1; overflow: hidden; border-radius: 6px; border: 1px solid var(--line); background: #1d2027; }
+.model-thumb img { width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .25s; }
+.model-thumb img.loaded { opacity: 1; }
+.model-tile:focus-visible { outline: none; }
+.model-tile:focus-visible .model-thumb { outline: 2px solid var(--lamp); outline-offset: 2px; }
+@media (hover: hover) { .model-tile:hover .model-thumb { border-color: var(--dim); } }
+.model-name { margin-top: 6px; font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.model-meta { color: var(--dim); font-size: 12px; }
+@media (max-width: 760px) {
+  .model-grid { gap: 12px 8px; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); }
+}
+
+/* The 3D viewer shares the photo viewer's frame; the model is drawn on a canvas that fills the stage. */
+.model-viewer .mv-stage { grid-column: 1; grid-row: 1; position: relative; overflow: hidden; touch-action: none; background: #1d2027; }
+.mv-canvas { display: block; width: 100%; height: 100%; outline: none; cursor: grab; }
+.mv-canvas:active { cursor: grabbing; }
+.mv-status { display: grid; gap: 10px; justify-items: center; text-align: center; width: max-content; max-width: min(420px, 90vw); }
+.mv-status p { margin: 0; }
+.mv-preview { max-width: 240px; border-radius: 6px; }
+@media (max-width: 760px) {
+  /* Dragging turns the model, so stepping is by buttons, low in the corners where thumbs reach. */
+  .model-viewer .pv-side { display: grid; top: auto; bottom: max(20px, env(safe-area-inset-bottom)); translate: none; width: 46px; height: 46px; }
 }

@@ -22,6 +22,7 @@ export const config = object({
   captionModelPath: string,
   organizeShows: boolean,
   upscale: boolean,
+  blenderPath: string,
 });
 
 export const upscaleStatus = object({

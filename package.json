@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node src/main.ts",
     "dev": "node --watch src/main.ts --no-update --live-web",
-    "test": "node --test \"test/*.test.ts\""
+    "test": "node --test \"test/*.test.ts\"",
+    "reset-locks": "node scripts/reset-locks.ts"
   }
 }

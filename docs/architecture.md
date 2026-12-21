@@ -2,7 +2,7 @@
 
 How Rubicon fits together. It began as an audit, made before the server had typed contracts, encoder adapters and live sync. Function names are given instead of line numbers, which go stale.
 
-The server owns all state and every side effect: the SQLite database, the scan, ffmpeg and the HLS cache. Clients are the browser app in `web/`, which the Electron window in `desktop/` also shows, and the pairing window of the Windows tray app in `tray/`. Nothing else talks to the API, apart from the test harness in `agent-harness/`.
+The server owns all state and every side effect: the SQLite database, the scan, ffmpeg, the HLS cache, photo thumbnails and model thumbnails and conversions. Clients are the browser app in `web/`, which the Electron window in `desktop/` also shows, and the pairing window of the Windows tray app in `tray/`. Nothing else talks to the API, apart from the test harness in `agent-harness/`.
 
 ## How a request is handled
 
@@ -78,6 +78,43 @@ To change one of these routes, change its schema and the shapes in `test/contrac
 
 Only a local caller is sent an item's full path.
 
+### Photos
+
+| Route | Answer |
+| --- | --- |
+| `GET /api/libraries/:id` (a photos library) | `allPhotos` (count, cover, date range) and every album |
+| `GET /api/libraries/:id/photos?offset=&limit=` | a page of All Photos, newest first |
+| `GET /api/albums/:id?offset=&limit=` | an album and a page of its photos, oldest first |
+| `GET /api/photos/:id?in=album\|all` | one photo, with its previous and next photo in that album or in All Photos |
+| `GET /api/photos/:id/thumb?size=s\|m` | a JPEG thumbnail: short side up to 360 px, or long side up to 1600 px |
+| `GET /api/photos/:id/full` | the picture: the file itself for formats browsers show, otherwise a converted JPEG; `?download=1` sends the original |
+
+Pages hold at most 500 photos (200 when not asked). Only a local caller is sent a photo's full path.
+
+### 3D models
+
+| Route | Answer |
+| --- | --- |
+| `GET /api/libraries/:id` (a models library) | `allModels` (count, cover) and every album |
+| `GET /api/libraries/:id/models?offset=&limit=` | a page of All Models, most recently changed first |
+| `GET /api/albums/:id?offset=&limit=` | an album and a page of its `models`, by name (a photos album has `photos` instead) |
+| `GET /api/models/:id?in=album\|all` | one model with its neighbours, `canView` (false for a Blender file with no Blender) and `hasThumb` |
+| `GET /api/models/:id/files/<path>` | the model, or a buffer, material or picture it names, from its own folder only |
+| `GET /api/models/:id/view.glb` | a Blender file converted to glTF by Blender |
+| `GET` and `PUT /api/models/:id/thumb` | the thumbnail (404 until there is one); a browser sends one it drew as `image/jpeg`, at most 1 MB |
+| `GET /api/models/:id/download` | the file itself, as an attachment |
+
+### Locked folders
+
+| Route | Answer |
+| --- | --- |
+| `GET /api/lock` | the locked folders this device has unlocked (with paths only for this computer), when they lock again, any wait after wrong PINs, and whether this caller may reset |
+| `POST /api/lock/unlock` | `{ pin }`: opens every folder with that PIN for this device and sets the `rubicon_unlock` cookie; 403 for a wrong PIN, 429 while waiting |
+| `POST /api/lock/lock` | `{ id? }`: locks one unlocked folder again, or all of them |
+| `POST /api/lock/folders` | `{ pin, item \| series \| album \| path }`: locks a movie's folder (or the file, when it sits in a library's own folder), a show, an album, or, from this computer only, any folder |
+| `PUT` and `DELETE /api/lock/folders/:id` | changes the PIN of, or removes, a folder this device has unlocked; 404 otherwise |
+| `POST /api/lock/reset` | `{ path }`: this computer only, removes the lock on that exact folder without its PIN |
+
 ### Settings
 
 | Route | Answer |
@@ -110,6 +147,36 @@ A session's ffmpeg starts when its playlist is first asked for. After that `Play
 - stops sessions nobody has used for 45 minutes, or 4 hours for direct play
 
 `PlaySessions` and the progressive stream share one `Transcoder`, so `maxTranscodes` covers both. Both retry a conversion that fails before producing anything: first without upscaling, then on the processor.
+
+## Photos
+
+A photos library keeps its pictures in the `photos` table and its folders in `albums`, apart from `items`, so playback, watch state, live events and search never meet a picture. Folders are albums; All Photos is a query, not a row.
+
+`src/scanner.ts` scans a photos library with the same root checks, empty-folder guard and pruning as a video library, but walks it with `walkPhotos` and indexes one file at a time, resting between short bursts of work (`Pacer`). `src/photo-meta.ts` reads size, EXIF date, orientation and camera from file headers, and finds the JPEG preview inside camera RAW files; ffprobe runs, at low priority, only when it can't. A whole-computer library (`libraries.whole_computer`) gets its roots from `src/photo-roots.ts` at each scan, stays on each root's own disk, and skips the folders `computerFolderFilter` names. A whole-computer root that disappears keeps its photos.
+
+`PhotoArt` (`src/media/photos.ts`) makes thumbnails and conversions when they are first asked for, two at a time at low priority, applying the EXIF orientation itself (`-noautorotate`) so every ffmpeg version gives the same result. It falls back to ImageMagick's `magick` when ffmpeg can't read a picture. Cached files are named by photo id and file time; after each scan, files of photos that are gone or changed are deleted.
+
+Schema version 3 added photos libraries. SQLite can't change the `libraries.type` CHECK, so the migration rebuilds `libraries` with foreign keys off: with them on, dropping the table would cascade and delete every item, series and progress row. `test/photos-db.test.ts` guards this.
+
+## 3D models
+
+A models library keeps its files in the `models` table and its folders in the same `albums` table photos use. The scanner walks it like a photos library, with the same pacing and whole-computer roots, and reads only each file's first kilobyte (`looksLikeModel` in `src/model-meta.ts`) to leave out files that merely share an extension. Textures, buffers and `.mtl` files are not models and are never listed.
+
+The browser does the drawing: `web/model-3d.js` loads three.js from `web/vendor/three.js`, a bundle built by `scripts/three/build.sh`, and the Draco decoder from `web/vendor/draco/`. The decoder runs WebAssembly in a `blob:` worker, so the Content-Security-Policy allows `'wasm-unsafe-eval'` and `worker-src blob:`. Loaders fetch a model from `/api/models/:id/files/<name>`, so the relative paths inside it resolve beside it. `findModelResource` serves only the model and files with a buffer, material or picture extension from the model's folder, refuses links that lead out of it, and falls back to the file name alone for textures named by a path on another computer.
+
+`ModelArt` (`src/media/models.ts`) makes thumbnails from the preview inside Blender files (the `TEST` block, read through zstd or gzip compression and both file headers) and 3MF packages, laid on the tile colour with ffmpeg. Other thumbnails are drawn by a browser (`drawThumbnail`, or the viewer's own first view) and stored as sent, after checking they are a JPEG. Blender files are converted with `blender --background --factory-startup --disable-autoexec`, one at a time at low priority. Cached files are named by model id and file time and pruned after each scan.
+
+Schema version 4 added models libraries, rebuilding `libraries` again in the same safe way as version 3.
+
+## Locked folders
+
+`src/lock.ts` keeps locked folders in the `locked_folders` table: the path, a comparison key (case-insensitive on Windows and macOS) and a scrypt hash of the folder's own PIN. Nothing on disk changes. Unlocks live only in memory, as random tokens in the HttpOnly, SameSite=Strict `rubicon_unlock` cookie (or the `X-Rubicon-Unlock` header for the CLI). Each token belongs to the device that unlocked: this computer, a paired device's session, or a trusted address. It ends after 15 idle minutes, on Lock now, when the browser forgets the cookie, or when the server restarts.
+
+Hiding happens on the server. `server.ts` runs every API request inside `Locks.run`, which keeps the device's unlocked folders in an `AsyncLocalStorage`. The catalog registers two SQLite functions, `lock_active()` and `locked(path)`, and reads `items`, `series`, `albums`, `photos` and `models` through `visible()`, a subquery that leaves out rows in folders the request hasn't unlocked. SQLite flattens these subqueries, so indexes still apply, and `lock_active()` is asked once per statement, so nothing is checked row by row when no folder is locked. Every list, count, search, Home shelf and id lookup goes through them, so a locked id answers 404 like a missing one. Scans, thumbnails and other background work run outside any request and see everything, so a scan never mistakes a locked file for a deleted one; work a request starts stops counting as that request once it has been answered. `/api/fs`, scan status and the live event stream leave locked paths out the same way, and editing a library keeps the locked folders its editor can't see.
+
+`npm run reset-locks` (`scripts/reset-locks.ts`, through `resetLocks`) removes every lock, or one folder's, straight from `library.db`, for anyone who can run the code in the repo. A running server checks SQLite's `data_version` at the start of each request and reads the locks again when another connection changed them.
+
+An answer that touched an unlocked folder is sent with `Cache-Control: no-store`, so it doesn't stay in the browser's cache after the folder locks again. `test/lock.test.ts` sweeps every GET route while folders are locked, and fails when a new route that can show library contents isn't in the sweep.
 
 ## Live watch state
 
@@ -150,8 +217,8 @@ These are what `web/` reads without a guard, so changing one breaks the page. Th
 - **`GET /api/play/:sid/status`** gives `error` and `errorStatus`. The player treats 503 and 507 as final, retries once on 404, and tries another format for anything else.
 - **`GET /api/items/:id`** gives `media.audio` and `media.subtitles` as arrays, `previous` and `next` as a summary or null, and `duration`, which may be null.
 - **Item summaries** always have `position` as a number and `watched` as a boolean. `position` is 0 once watched.
-- **A library** has `items` for movies or `series` for shows, never both, and always all of them in title order. The client sorts, filters and pages.
-- **Home** has an entry in `recent` for every library, even an empty one, so an empty `recent` means there are no libraries.
+- **A library** has `items` for movies, `series` for shows, `allPhotos` and `albums` for photos, or `allModels` and `albums` for 3D models, never more than one kind, and always all of them in title order. The client sorts, filters and pages. Photos themselves are paged by the server.
+- **Home** has an entry in `recent` for every library, even an empty one, so an empty `recent` means there are no libraries. A photos library's entry has `photos` instead of `items` or `series`, and a 3D models library's has `models`.
 - **`GET /api/me`** has `local`, and `canPair` only when local.
 - **`POST /api/pair`** gives at least one link with `svg` markup, and the page inserts it as it is. **`GET /api/pair/:code`** changes `pairedAt` on each pairing, which is how the dialog notices a second device.
 - **URLs** in answers are relative to the page.

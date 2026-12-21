@@ -3,17 +3,21 @@ import { array, boolean, nullable, number, object, oneOf, optional, string, unio
 export const libraryInfo = object({
   id: number,
   name: string,
-  type: oneOf('movies', 'shows'),
+  type: oneOf('movies', 'shows', 'photos', 'models'),
   lastScanAt: nullable(number),
   paths: array(string),
+  /** Photos and 3D model libraries: every drive of the server's computer instead of `paths`. */
+  wholeComputer: boolean,
 });
 
 export const libraryListItem = object({
   id: number,
   name: string,
-  type: oneOf('movies', 'shows'),
+  type: oneOf('movies', 'shows', 'photos', 'models'),
   lastScanAt: nullable(number),
   paths: array(string),
+  wholeComputer: boolean,
+  /** Movies, shows, photos or 3D models. */
   count: number,
 });
 
@@ -57,11 +61,124 @@ export const seriesSummary = object({
   image: string,
 });
 
+export const albumSummary = object({
+  id: number,
+  libraryId: number,
+  name: string,
+  /** Folder names between the library folder and the album's own. */
+  crumbs: array(string),
+  count: number,
+  cover: nullable(string),
+  /** Photos: when they were taken. 3D models: when their files last changed. */
+  firstShotAt: nullable(number),
+  lastShotAt: nullable(number),
+});
+
+export const photoSummary = object({
+  id: number,
+  albumId: number,
+  name: string,
+  width: nullable(number),
+  height: nullable(number),
+  takenAt: nullable(number),
+  shotAt: number,
+  size: number,
+  format: string,
+  thumb: string,
+  full: string,
+});
+
+export const allPhotos = object({
+  count: number,
+  cover: nullable(string),
+  firstShotAt: nullable(number),
+  lastShotAt: nullable(number),
+});
+
+export const modelSummary = object({
+  id: number,
+  albumId: number,
+  name: string,
+  format: string,
+  size: number,
+  changedAt: number,
+  thumb: string,
+  /** What the viewer loads: the file, or the glTF the server's Blender makes of a .blend file. */
+  view: string,
+});
+export const allModels = object({
+  count: number,
+  cover: nullable(string),
+});
 export const libraryBrowse = union(
   object({ library: libraryInfo, items: array(itemSummary) }),
   object({ library: libraryInfo, series: array(seriesSummary) }),
+  object({ library: libraryInfo, allPhotos, albums: array(albumSummary) }),
+  object({ library: libraryInfo, allModels, albums: array(albumSummary) }),
 );
 
+/** Home's shelf for each library: its newest titles, or its newest photos. */
+export const libraryRecent = union(
+  object({ library: libraryInfo, items: array(itemSummary) }),
+  object({ library: libraryInfo, series: array(seriesSummary) }),
+  object({ library: libraryInfo, photos: array(photoSummary) }),
+  object({ library: libraryInfo, models: array(modelSummary) }),
+);
+
+/** An album's photos, or its 3D models. */
+export const albumPage = union(
+  object({ album: albumSummary, total: number, offset: number, photos: array(photoSummary) }),
+  object({ album: albumSummary, total: number, offset: number, models: array(modelSummary) }),
+);
+export const allPhotosPage = object({ library: libraryInfo, total: number, offset: number, photos: array(photoSummary) });
+
+export const photoDetail = object({
+  id: number,
+  albumId: number,
+  name: string,
+  width: nullable(number),
+  height: nullable(number),
+  takenAt: nullable(number),
+  shotAt: number,
+  size: number,
+  format: string,
+  thumb: string,
+  full: string,
+  libraryId: number,
+  albumName: string,
+  camera: nullable(string),
+  /** Only for the computer running the server. */
+  path: optional(string),
+  previous: nullable(number),
+  next: nullable(number),
+  /** Where it sits in the album or library being stepped through, from 0. */
+  index: number,
+  total: number,
+});
+
+export const allModelsPage = object({ library: libraryInfo, total: number, offset: number, models: array(modelSummary) });
+export const modelDetail = object({
+  id: number,
+  albumId: number,
+  name: string,
+  format: string,
+  size: number,
+  changedAt: number,
+  thumb: string,
+  view: string,
+  libraryId: number,
+  albumName: string,
+  /** Only for the computer running the server. */
+  path: optional(string),
+  previous: nullable(number),
+  next: nullable(number),
+  index: number,
+  total: number,
+  /** False for a Blender file when the server has no Blender to convert it. */
+  canView: boolean,
+  /** A thumbnail is already there, so a browser needn't draw one. */
+  hasThumb: boolean,
+});
 export const seriesDetail = object({
   series: object({
     id: number,
@@ -150,7 +267,7 @@ export const itemDetail = object({
 export const home = object({
   continueWatching: array(itemSummary),
   nextUp: array(itemSummary),
-  recent: array(libraryBrowse),
+  recent: array(libraryRecent),
 });
 
 export const searchResult = object({

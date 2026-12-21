@@ -7,6 +7,8 @@ import type { Device, User } from './auth.ts';
 
 export type ErrorCode =
   | 'UNPAIRED'
+  | 'WRONG_PIN'
+  | 'PIN_PAUSED'
   | 'HOST_ONLY'
   | 'INVITE_INVALID'
   | 'SOURCE_UNAVAILABLE'
@@ -53,16 +55,18 @@ interface Route {
 export class Router {
   private routes: Route[] = [];
 
+  /** `:name` matches one part of the path; a `*` at the end matches the rest of it, slashes too, as `params['*']`. */
   add(method: string, pattern: string, handler: Handler) {
     const keys: string[] = [];
-    const re = new RegExp(
-      '^' +
-        pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/:(\w+)/g, (_, k: string) => {
-          keys.push(k);
-          return '([^/]+)';
-        }) +
-        '$',
-    );
+    let source = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/:(\w+)/g, (_, k: string) => {
+      keys.push(k);
+      return '([^/]+)';
+    });
+    if (source.endsWith('\\*')) {
+      keys.push('*');
+      source = `${source.slice(0, -2)}(.+)`;
+    }
+    const re = new RegExp(`^${source}$`);
     this.routes.push({ method, re, keys, handler });
   }
 
@@ -84,6 +88,30 @@ export class Router {
     }
     return pathMatched ? 'method' : null;
   }
+}
+
+/** The request body as bytes, refusing more than `limit`. */
+export function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    // Too much is refused with an answer the client can read; the rest of what it sends is read and dropped.
+    if (Number(req.headers['content-length']) > limit) {
+      req.resume();
+      return reject(new HttpError(413, 'Request body is too large.'));
+    }
+    req.on('data', (c: Buffer) => {
+      size += c.length;
+      if (size > limit) {
+        reject(new HttpError(413, 'Request body is too large.'));
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
 }
 
 export function readJson(req: IncomingMessage, limit = 1 << 20): Promise<any> {

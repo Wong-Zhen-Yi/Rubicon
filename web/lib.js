@@ -111,7 +111,25 @@ const ICONS = {
   left: 'M15 18l-6-6 6-6',
   right: 'M9 18l6-6-6-6',
   info: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 8h.01',
+  image: 'M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 5M15 9h.01',
+  download: 'M12 4v11M7 10l5 5 5-5M5 20h14',
+  cube: 'M12 2.5 20.5 7v10L12 21.5 3.5 17V7zM3.5 7 12 11.5 20.5 7M12 11.5v10',
+  wire: 'M4 19 12 4l8 15zM8 11.5h8M12 4v15M4 19l8-7.5 8 7.5',
+  recenter: 'M12 3v4M12 17v4M3 12h4M17 12h4M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
+  lock: 'M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4M12 15v2',
+  unlock: 'M6 11h12v10H6zM8 11V7a4 4 0 0 1 7.5-2M12 15v2',
 };
+
+/** The icon for a library of this type. */
+export function libraryIcon(type) {
+  return type === 'movies' ? 'film' : type === 'photos' ? 'image' : type === 'models' ? 'cube' : 'tv';
+}
+
+/** "1 movie", "3 shows", "120 photos", "8 models". */
+export function libraryCount(lib) {
+  const noun = { movies: ['movie', 'movies'], shows: ['show', 'shows'], photos: ['photo', 'photos'], models: ['model', 'models'] }[lib.type] ?? ['item', 'items'];
+  return `${lib.count.toLocaleString()} ${noun[lib.count === 1 ? 0 : 1]}`;
+}
 
 export function icon(name) {
   const ns = 'http://www.w3.org/2000/svg';

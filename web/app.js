@@ -1,4 +1,4 @@
-import { ApiError, announce, api, fill, clock, episodeCode, h, icon, languageName, prefs, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
+import { ApiError, announce, api, fill, clock, episodeCode, h, icon, languageName, libraryIcon, prefs, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
 import { applyChange, keepFocus, liveCard, onStateChange, redrawCards, watchLive } from './live.js';
 import { homeShortcutHelp, loadPairingQr, openPairDialog } from './pair.js';
 import { playerView } from './player.js';
@@ -7,6 +7,11 @@ import { storageBrowser } from './storage.js';
 
 import { activityView, applyAppearance } from './preferences.js';
 import { interactiveCard, libraryTools, saveButton, savedTitles } from './browse.js';
+import { photoCard, photoGridView, photosLibraryView } from './photos.js';
+import { closePhotoViewer, showPhoto } from './photo-viewer.js';
+import { modelCard, modelGridView, modelsLibraryView } from './models.js';
+import { closeModelViewer, showModel } from './model-viewer.js';
+import { lockButton, lockNow, lockState, onLockChange, openUnlock, refreshLock } from './lock.js';
 
 applyAppearance();
 const app = document.getElementById('app');
@@ -21,6 +26,11 @@ const routes = [
   [/^\/series\/(\d+)$/, seriesView],
   [/^\/item\/(\d+)$/, itemView],
   [/^\/watch\/(\d+)$/, playerView],
+  [/^\/album\/(\d+)$/, (ctx) => photoGridView(ctx, 'album')],
+  [/^\/photos\/(\d+)$/, (ctx) => photoGridView(ctx, 'all')],
+  [/^\/photo\/(\d+)$/, photoView],
+  [/^\/models\/(\d+)$/, (ctx) => modelGridView(ctx, 'all')],
+  [/^\/model\/(\d+)$/, modelView],
   [/^\/search$/, searchView],
   [/^\/settings(?:\/(\w+))?$/, settingsView],
 ];
@@ -34,6 +44,43 @@ let miniPlayerSeq = 0;
 const compactNavigation = matchMedia('(max-width: 760px)');
 compactNavigation.addEventListener('change', renderRail);
 window.addEventListener('resize', syncPhoneChrome, { passive: true });
+
+/** What a page shows, by its address, to check whether it's still there after a folder locks. */
+const RESOURCES = [
+  [/^\/(?:library|photos|models)\/(\d+)$/, (id) => `/api/libraries/${id}`],
+  [/^\/series\/(\d+)$/, (id) => `/api/series/${id}`],
+  [/^\/(?:item|watch)\/(\d+)$/, (id) => `/api/items/${id}`],
+  [/^\/album\/(\d+)$/, (id) => `/api/albums/${id}?limit=1`],
+  [/^\/photo\/(\d+)$/, (id) => `/api/photos/${id}`],
+  [/^\/model\/(\d+)$/, (id) => `/api/models/${id}`],
+];
+
+async function gone(url) {
+  try {
+    await api(url);
+    return false;
+  } catch (err) {
+    return err.status === 404;
+  }
+}
+
+/** Folders showed or hid on this device: close what's now locked, and redraw the rest. */
+onLockChange(async (kind) => {
+  renderRail();
+  refreshLibraries().catch(() => {});
+  if (kind === 'locked') {
+    if (activePlayer && await gone(`/api/items/${activePlayer.itemId}`)) closeActivePlayer();
+    const { path } = currentRoute();
+    const hit = RESOURCES.map(([re, url]) => [path.match(re), url]).find(([m]) => m);
+    if (hit && await gone(hit[1](hit[0][1]))) {
+      closePhotoViewer();
+      closeModelViewer();
+      return go('/', { replace: true });
+    }
+  }
+  contentKey = null; // The same page, drawn again with what's now shown.
+  render();
+});
 
 const live = watchLive((changes) => {
   redrawCards(changes);
@@ -295,6 +342,24 @@ async function render() {
   markRail(path);
   const main = document.querySelector('.main');
 
+  if (hit && hit[1] === photoView) {
+    // The viewer opens over the album, like the player, so Back finds the grid where it was.
+    closeModelViewer();
+    setBusy(false);
+    await showPhoto(Number(hit[0][1]), query);
+    document.title = 'Rubicon';
+    return;
+  }
+  if (hit && hit[1] === modelView) {
+    closePhotoViewer();
+    setBusy(false);
+    await showModel(Number(hit[0][1]), query);
+    document.title = 'Rubicon';
+    return;
+  }
+  closePhotoViewer();
+  closeModelViewer();
+
   if (isPlayer) {
     // Leave the folder/title page in `.main` so Back can put the viewer exactly where they were.
     const [m] = hit;
@@ -470,11 +535,17 @@ function renderRail() {
     h('a', { href: '#/search', 'data-path': '/search' }, icon('search'), 'Search'),
   ];
   const libraries = state.libraries.map((l) =>
-    h('a', { href: `#/library/${l.id}`, 'data-path': `/library/${l.id}` }, icon(l.type === 'movies' ? 'film' : 'tv'), l.name, h('span.count', String(l.count))),
+    h('a', { href: `#/library/${l.id}`, 'data-path': `/library/${l.id}` }, icon(libraryIcon(l.type)), l.name, h('span.count', String(l.count))),
   );
   const activity = h('a', { href: '#/activity', 'data-path': '/activity' }, icon('activity'), 'Activity');
   const saved = h('a', { href: '#/watchlist', 'data-path': '/watchlist' }, icon('list'), 'Watchlist');
   const settings = h('a', { href: '#/settings', 'data-path': '/settings' }, icon('gear'), 'Settings');
+  // Locked folders are hidden until their PIN is entered on this device; while any is open, this locks them again.
+  const unlocked = lockState.unlocked.length > 0;
+  const lockEntry = h('a', {
+    href: '#', 'data-lock': unlocked ? 'open' : 'closed',
+    onclick: (e) => { e.preventDefault(); if (unlocked) lockNow(); else openUnlock(); },
+  }, icon(unlocked ? 'lock' : 'unlock'), unlocked ? 'Lock now' : 'Unlock');
   // Only the computer running the server can let new devices in.
   const pair = state.me?.local
     ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); openPairDialog(); } }, icon('qr'), 'Pair a device')
@@ -483,14 +554,14 @@ function renderRail() {
   if (compactNavigation.matches) {
     fill(rail, primary,
       railDisclosure('Libraries', 'film', libraries.length ? libraries : [h('a', { href: '#/settings/libraries' }, 'Manage libraries')]),
-      railDisclosure('More', 'gear', [saved, activity, settings, pair]),
+      railDisclosure('More', 'gear', [saved, activity, lockEntry, settings, pair]),
     );
   } else {
     fill(rail,
       h('a.brand', { href: '#/' }, h('img', { src: '/icon.svg', alt: '' }), 'Rubicon'),
       primary, saved,
       libraries.length ? h('div.rail-group', 'Libraries') : null,
-      libraries, h('div.spacer'), activity, pair, settings,
+      libraries, h('div.spacer'), activity, lockEntry, pair, settings,
     );
   }
   markRail(currentRoute().path);
@@ -656,6 +727,7 @@ async function start(me) {
   live.start();
   // Load the library list and the first page at the same time rather than one after the other.
   librariesReady = refreshLibraries();
+  refreshLock().then(renderRail, () => {});
   render();
   await librariesReady;
 }
@@ -906,6 +978,11 @@ function drawSpotlight(it, deferImage, eyebrow) {
   );
 }
 
+/** Stands for the photo viewer in the route table; render() opens the viewer over the page instead. */
+function photoView() {}
+/** Stands for the 3D model viewer, which render() opens over the page in the same way. */
+function modelView() {}
+
 // ---------- Home ----------
 async function watchlistView() {
   const el = h('div');
@@ -968,13 +1045,14 @@ function drawHome(el, data) {
   if (!data.recent.length) {
     el.append(
       homeTitle(false),
-      emptyState('Add your first library', 'Point the server at a folder of movies or TV shows and it will index them.', h('a.btn.primary', { href: '#/settings/libraries' }, icon('plus'), 'Add a library')),
+      emptyState('Add your first library', 'Point the server at a folder of movies, TV shows, photos or 3D models and it will index them.', h('a.btn.primary', { href: '#/settings/libraries' }, icon('plus'), 'Add a library')),
     );
     return cleanups;
   }
 
   const featured = data.continueWatching[0] ? [data.continueWatching[0], 'Continue watching'] : data.nextUp[0] ? [data.nextUp[0], 'Next up'] : null;
-  const choices = data.recent.flatMap(r => r.items || r.series);
+  // Photos and 3D model libraries have their own shelf but never fill the spotlight, which plays things.
+  const choices = data.recent.flatMap(r => r.items || r.series || []);
   el.append(homeTitle(featured || choices.length));
   if (featured) el.append(spotlight(...featured));
   else if (choices.length) {
@@ -1013,6 +1091,14 @@ function drawHome(el, data) {
   if (rest(data.continueWatching).length) shelves.set('continue', shelf('Continue watching', null, rest(data.continueWatching).map((x) => frameCard(x)), true, cleanups));
   if (rest(data.nextUp).length) shelves.set('next', shelf('Next up', null, rest(data.nextUp).map((x) => frameCard(x)), true, cleanups));
   for (const r of data.recent) {
+    if (r.photos) {
+      if (r.photos.length) shelves.set(String(r.library.id), shelf(`Recently added to ${r.library.name}`, `#/photos/${r.library.id}`, r.photos.map(photoCard), false, cleanups, r.library.name));
+      continue;
+    }
+    if (r.models) {
+      if (r.models.length) shelves.set(String(r.library.id), shelf(`Recently added to ${r.library.name}`, `#/models/${r.library.id}`, r.models.map(modelCard), false, cleanups, r.library.name));
+      continue;
+    }
     const cards = r.items ? r.items.map((item) => movieCard(item)) : r.series.map((series) => seriesCard(series));
     if (!cards.length) continue;
     shelves.set(String(r.library.id), shelf(`Recently added to ${r.library.name}`, `#/library/${r.library.id}?sort=added`, cards, false, cleanups, r.library.name));
@@ -1139,6 +1225,8 @@ function reorder(container, nodes) {
 async function libraryView({ params, query }) {
   // Always fetched in title order. Sorting happens here, so changing it is instant and needs no reload.
   const [data] = await Promise.all([api(`/api/libraries/${params[0]}`), prefs.load()]);
+  if (data.library.type === 'photos') return photosLibraryView(data);
+  if (data.library.type === 'models') return modelsLibraryView(data);
   const lib = data.library;
   const isMovies = lib.type === 'movies';
   const sorts = LIBRARY_SORTS[lib.type];
@@ -1437,6 +1525,7 @@ async function seriesView({ params, query }) {
         : null,
       saveButton(s),
       n && upscale?.available && n.height && n.height < 1080 ? upscaleToggle(upscale) : null,
+      lockButton({ series: s.id }, 'show'),
       h('button.btn', {
         type: 'button',
         async onclick() {
@@ -1625,6 +1714,7 @@ async function itemView({ params }) {
       h(resume ? 'a.btn' : 'a.btn.primary', { href: `#/watch/${it.id}` }, icon('play'), resume ? 'Play from start' : 'Play'),
       canUpscale ? upscaleToggle(upscale) : null,
       saveButton(it), watchBtn,
+      isEp ? null : lockButton({ item: it.id }, 'movie'),
     );
     fill(facts,
       it.year ? h('span', String(it.year)) : null,

@@ -1,0 +1,409 @@
+// Folders hidden behind a 6-digit PIN. Each locked folder has its own PIN, and a device that enters it sees that
+// folder until it's idle for 15 minutes, locks it again or closes the browser. Nothing on disk changes: the lock is
+// a row in library.db, and the catalog leaves the folder's files out of what a request may see (see `visible` in
+// src/catalog.ts).
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import type { RowFilter } from './catalog.ts';
+import { HttpError, parseCookies } from './http.ts';
+
+export const UNLOCK_COOKIE = 'rubicon_unlock';
+/** Clients without cookies (the CLI) send the unlock token in this header instead. */
+export const UNLOCK_HEADER = 'x-rubicon-unlock';
+export const IDLE_MS = 15 * 60_000;
+const PIN = /^\d{6}$/;
+/** Wrong PINs a device may enter before it has to wait. */
+const FREE_GUESSES = 5;
+const FIRST_PAUSE_MS = 30_000;
+const MAX_PAUSE_MS = 60 * 60_000;
+/** Wrong PINs from every device together, within an hour, that pause unlocking for everyone for an hour. */
+const ALL_DEVICES_LIMIT = 20;
+const ALL_DEVICES_PAUSE_MS = 60 * 60_000;
+// scrypt with 16 MiB of memory: slow enough to make guessing from a copied database costly, quick enough to check
+// every folder's PIN when someone unlocks.
+const SCRYPT = { N: 16384, r: 8, p: 1, keylen: 32 };
+
+export interface LockedFolder {
+  id: number;
+  path: string;
+  name: string;
+  addedAt: number;
+}
+
+interface Folder extends LockedFolder {
+  key: string;
+  hash: string;
+}
+
+interface Unlocked {
+  /** Who unlocked: a paired device's session token, or `local` for this computer. */
+  owner: string;
+  folders: Set<number>;
+  lastUsed: number;
+}
+
+/** What one request may see. */
+interface Scope {
+  unlocked: ReadonlySet<number>;
+  /** Set when the request touched a file in a folder it unlocked: its answer mustn't be cached. */
+  sawLocked: boolean;
+  /** Work a request starts can outlive it; once it's answered, that work sees everything, like any background job. */
+  open: boolean;
+}
+
+export function ensureLockTables(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS locked_folders (
+      id INTEGER PRIMARY KEY,
+      path TEXT NOT NULL,
+      path_key TEXT NOT NULL UNIQUE,   -- path as compared: see folderKey
+      pin_hash TEXT NOT NULL,          -- scrypt; the PIN itself is never stored
+      added_at INTEGER NOT NULL
+    );
+  `);
+}
+
+/** Folders compare without case on Windows and macOS, whose disks usually ignore it, and without a trailing separator. */
+export function folderKey(folder: string, platform: NodeJS.Platform = process.platform) {
+  const windows = platform === 'win32';
+  let key = windows ? folder.replaceAll('/', '\\') : folder;
+  const sep = windows ? '\\' : '/';
+  const root = (windows ? path.win32 : path.posix).parse(key).root;
+  while (key.length > root.length && key.endsWith(sep)) key = key.slice(0, -1);
+  return windows || platform === 'darwin' ? key.toLowerCase() : key;
+}
+
+/** Whether `file` (a key) is `folder` (a key) or inside it. `/a/b` is not inside `/a/bc`. */
+export function insideFolder(file: string, folder: string, platform: NodeJS.Platform = process.platform) {
+  if (file === folder) return true;
+  const sep = platform === 'win32' ? '\\' : '/';
+  return file.startsWith(folder.endsWith(sep) ? folder : folder + sep);
+}
+
+/** Who is asking, for unlocks and wrong-PIN limits: this computer, a paired device, or another trusted address. */
+export function lockOwner(ctx: { local: boolean; token: string | undefined; req: IncomingMessage }) {
+  if (ctx.local) return 'local';
+  return ctx.token ? `device:${ctx.token}` : `address:${ctx.req.socket.remoteAddress ?? ''}`;
+}
+
+/** The unlock token a request carries: the cookie, or the header for clients without cookies. */
+export function unlockToken(req: IncomingMessage): string | undefined {
+  const header = req.headers[UNLOCK_HEADER];
+  if (typeof header === 'string' && header) return header;
+  return parseCookies(req.headers.cookie)[UNLOCK_COOKIE] || undefined;
+}
+
+/**
+ * Removes every lock, or the one on `folder`, straight from library.db, without a PIN. For whoever can run
+ * Rubicon's own code on the computer (`npm run reset-locks`): they can read the data folder anyway. A running server
+ * notices the change on its next request. Returns how many locks were removed.
+ */
+export function resetLocks(db: DatabaseSync, folder?: string, platform: NodeJS.Platform = process.platform): number {
+  ensureLockTables(db);
+  const res = folder === undefined
+    ? db.prepare('DELETE FROM locked_folders').run()
+    : db.prepare('DELETE FROM locked_folders WHERE path_key = ?').run(folderKey(folder, platform));
+  return Number(res.changes);
+}
+
+export function checkPin(pin: unknown): string {
+  if (typeof pin !== 'string' || !PIN.test(pin)) throw new HttpError(400, 'Enter a PIN of 6 digits.');
+  return pin;
+}
+
+function hashPin(pin: string): Promise<string> {
+  const salt = randomBytes(16);
+  return new Promise((resolve, reject) => {
+    scrypt(pin, salt, SCRYPT.keylen, { N: SCRYPT.N, r: SCRYPT.r, p: SCRYPT.p }, (err, key) => {
+      if (err) reject(err);
+      else resolve(`scrypt:${SCRYPT.N}:${SCRYPT.r}:${SCRYPT.p}:${salt.toString('base64')}:${key.toString('base64')}`);
+    });
+  });
+}
+
+function pinMatches(pin: string, stored: string): Promise<boolean> {
+  const [kind, n, r, p, salt, hash] = stored.split(':');
+  if (kind !== 'scrypt' || !salt || !hash) return Promise.resolve(false);
+  const expected = Buffer.from(hash, 'base64');
+  return new Promise((resolve) => {
+    scrypt(pin, Buffer.from(salt, 'base64'), expected.length, { N: Number(n), r: Number(r), p: Number(p) }, (err, key) => {
+      resolve(!err && key.length === expected.length && timingSafeEqual(key, expected));
+    });
+  });
+}
+
+export interface LockOptions {
+  now?: () => number;
+  platform?: NodeJS.Platform;
+  log?: (line: string) => void;
+}
+
+export class Locks {
+  private db: DatabaseSync;
+  private now: () => number;
+  private platform: NodeJS.Platform;
+  private log: (line: string) => void;
+  private folders: Folder[] = [];
+  private unlocks = new Map<string, Unlocked>();
+  private scopes = new AsyncLocalStorage<Scope>();
+  /** Wrong PINs in a row from each device, and when it may try again. */
+  private guesses = new Map<string, { wrong: number; until: number }>();
+  /** When each recent wrong PIN was entered, from any device. */
+  private recentWrong: number[] = [];
+  private everyoneWaitsUntil = 0;
+  /** SQLite's count of changes made by other connections, such as `npm run reset-locks`. */
+  private dataVersion = -1;
+
+  /** For the catalog: hides the files of folders the current request hasn't unlocked. */
+  readonly filter: RowFilter = {
+    active: () => this.folders.length > 0 && !!this.scope(),
+    hidden: (file) => this.hidden(file),
+  };
+
+  constructor(db: DatabaseSync, opts: LockOptions = {}) {
+    this.db = db;
+    this.now = opts.now ?? Date.now;
+    this.platform = opts.platform ?? process.platform;
+    this.log = opts.log ?? ((line) => console.warn(line));
+    ensureLockTables(db);
+    this.load();
+  }
+
+  /** Reads the locks again when another program changed the database. */
+  private reloadIfChanged() {
+    const { data_version: version } = this.db.prepare('PRAGMA data_version').get() as { data_version: number };
+    if (version === this.dataVersion) return;
+    this.dataVersion = version;
+    this.load();
+  }
+
+  private load() {
+    const rows = this.db.prepare('SELECT id, path, path_key, pin_hash, added_at FROM locked_folders ORDER BY id').all() as
+      { id: number; path: string; path_key: string; pin_hash: string; added_at: number }[];
+    this.folders = rows.map((r) => ({
+      id: r.id, path: r.path, key: r.path_key, hash: r.pin_hash, addedAt: r.added_at, name: folderName(r.path, this.platform),
+    }));
+  }
+
+  private scope() {
+    const s = this.scopes.getStore();
+    return s?.open ? s : undefined;
+  }
+
+  // ---- Requests -----------------------------------------------------------------------------
+
+  /**
+   * Answers one request with what its device may see. `token` is the unlock cookie or header, `owner` the device
+   * asking. `renew` keeps an unlock alive; status polling passes false so an open page alone doesn't.
+   */
+  run<T>(res: ServerResponse, token: string | undefined, owner: string, renew: boolean, handler: () => T): T {
+    this.reloadIfChanged();
+    const scope: Scope = { unlocked: this.unlockedBy(token, owner, renew), sawLocked: false, open: true };
+    res.once('close', () => { scope.open = false; });
+    // Anything from a folder the device unlocked is sent with no-store, so it doesn't stay in the browser's cache
+    // after the folder locks again. Handlers send headers in writeHead (directly, or through write and end).
+    const writeHead = res.writeHead;
+    res.writeHead = function (this: ServerResponse, ...args: any[]) {
+      if (scope.sawLocked) {
+        const headers = args.find((a, i) => i > 0 && a && typeof a === 'object' && !Array.isArray(a));
+        if (headers) for (const name of Object.keys(headers)) if (name.toLowerCase() === 'cache-control') delete headers[name];
+        this.setHeader('Cache-Control', 'no-store');
+      }
+      return (writeHead as (...a: any[]) => ServerResponse).apply(this, args);
+    } as typeof res.writeHead;
+    return this.scopes.run(scope, handler);
+  }
+
+  /** Whether the current request is kept from seeing `file`. Outside a request nothing is hidden. */
+  hidden(file: string): boolean {
+    const scope = this.scope();
+    if (!scope || !this.folders.length) return false;
+    const key = folderKey(file, this.platform);
+    let hidden = false;
+    for (const f of this.folders) {
+      if (!insideFolder(key, f.key, this.platform)) continue;
+      if (scope.unlocked.has(f.id)) scope.sawLocked = true;
+      else hidden = true;
+    }
+    return hidden;
+  }
+
+  /** Whether a device may see `file`, outside its own requests (for the events it's sent). */
+  visibleTo(token: string | undefined, owner: string, file: string): boolean {
+    if (!this.folders.length) return true;
+    const unlocked = this.record(token, owner)?.folders;
+    const key = folderKey(file, this.platform);
+    return this.folders.every((f) => !insideFolder(key, f.key, this.platform) || !!unlocked?.has(f.id));
+  }
+
+    private record(token: string | undefined, owner: string): Unlocked | null {
+    if (!token) return null;
+    const rec = this.unlocks.get(token);
+    if (!rec) return null;
+    if (rec.owner !== owner || this.now() - rec.lastUsed >= IDLE_MS) {
+      if (rec.owner === owner) this.unlocks.delete(token);
+      return null;
+    }
+    return rec;
+  }
+
+  private unlockedBy(token: string | undefined, owner: string, renew: boolean): ReadonlySet<number> {
+    const rec = this.record(token, owner);
+    if (!rec) return new Set();
+    if (renew) rec.lastUsed = this.now();
+    return rec.folders;
+  }
+
+  // ---- Unlocking ----------------------------------------------------------------------------
+
+  /** Seconds a device must wait before entering another PIN, or 0. */
+  retryAfter(owner: string): number {
+    const t = this.now();
+    const wait = Math.max(this.everyoneWaitsUntil, this.guesses.get(owner)?.until ?? 0) - t;
+    return wait > 0 ? Math.ceil(wait / 1000) : 0;
+  }
+
+  /**
+   * Opens every locked folder whose PIN this is, for this device only. Returns the unlock token to keep and how many
+   * folders opened. A PIN that opens nothing counts toward the limits.
+   */
+  async unlock(pin: unknown, owner: string, token: string | undefined): Promise<{ token: string; opened: number }> {
+    const wait = this.retryAfter(owner);
+    if (wait) {
+      throw new HttpError(429, `Too many wrong PINs. Try again in ${waitText(wait)}.`, 'PIN_PAUSED');
+    }
+    const value = checkPin(pin);
+    const folders = [...this.folders];
+    const matches = await Promise.all(folders.map((f) => pinMatches(value, f.hash)));
+    const opened = folders.filter((_, i) => matches[i]).map((f) => f.id);
+    if (!opened.length) {
+      this.wrongGuess(owner);
+      throw new HttpError(403, 'That PIN doesn’t open any folder.', 'WRONG_PIN');
+    }
+    this.guesses.delete(owner);
+    return { token: this.grant(owner, token, opened), opened: opened.length };
+  }
+
+  private grant(owner: string, token: string | undefined, ids: number[]) {
+    const rec = this.record(token, owner);
+    if (rec && token) {
+      for (const id of ids) rec.folders.add(id);
+      rec.lastUsed = this.now();
+      return token;
+    }
+    for (const [old, r] of this.unlocks) if (this.now() - r.lastUsed >= IDLE_MS) this.unlocks.delete(old);
+    const fresh = randomBytes(24).toString('base64url');
+    this.unlocks.set(fresh, { owner, folders: new Set(ids), lastUsed: this.now() });
+    return fresh;
+  }
+
+  private wrongGuess(owner: string) {
+    const t = this.now();
+    const g = this.guesses.get(owner) ?? { wrong: 0, until: 0 };
+    g.wrong++;
+    if (g.wrong >= FREE_GUESSES) g.until = t + Math.min(MAX_PAUSE_MS, FIRST_PAUSE_MS * 2 ** (g.wrong - FREE_GUESSES));
+    this.guesses.set(owner, g);
+    this.recentWrong = this.recentWrong.filter((at) => t - at < ALL_DEVICES_PAUSE_MS);
+    this.recentWrong.push(t);
+    if (this.recentWrong.length >= ALL_DEVICES_LIMIT) {
+      this.recentWrong = [];
+      this.everyoneWaitsUntil = t + ALL_DEVICES_PAUSE_MS;
+      this.log('[lock] Too many wrong PINs: unlocking folders is paused for an hour on every device.');
+    }
+  }
+
+  /** Whether every device is waiting after too many wrong PINs. */
+  get pausedForEveryone() {
+    return this.everyoneWaitsUntil > this.now();
+  }
+
+  /** Locks again what this device unlocked: one folder, or all of them. */
+  lock(token: string | undefined, owner: string, id?: number) {
+    const rec = this.record(token, owner);
+    if (!rec || !token) return;
+    if (id === undefined) this.unlocks.delete(token);
+    else rec.folders.delete(id);
+  }
+
+  /** Ends every device's unlock, for a device that's unpaired. */
+  forgetOwner(owner: string) {
+    for (const [token, rec] of this.unlocks) if (rec.owner === owner) this.unlocks.delete(token);
+  }
+
+  /** Folders the current device has unlocked: the only ones it can see in the list, change or remove. */
+  unlockedFolders(token: string | undefined, owner: string): LockedFolder[] {
+    const rec = this.record(token, owner);
+    if (!rec) return [];
+    return this.folders.filter((f) => rec.folders.has(f.id)).map(({ id, path: p, name, addedAt }) => ({ id, path: p, name, addedAt }));
+  }
+
+  /** Seconds until this device's unlock ends unless it's used, or null when nothing is unlocked. */
+  expiresIn(token: string | undefined, owner: string): number | null {
+    const rec = this.record(token, owner);
+    if (!rec || !rec.folders.size) return null;
+    return Math.max(0, Math.ceil((rec.lastUsed + IDLE_MS - this.now()) / 1000));
+  }
+
+  // ---- Locked folders -----------------------------------------------------------------------
+
+  /** Locks a folder (or a single file) with its own PIN. Nothing on disk changes. */
+  async add(folder: string, pin: unknown): Promise<LockedFolder> {
+    const value = checkPin(pin);
+    const format = this.platform === 'win32' ? path.win32 : path.posix;
+    if (!format.isAbsolute(folder)) throw new HttpError(400, 'Choose a folder in a library.');
+    if (format.parse(folder).root === folder) throw new HttpError(400, 'A whole drive can’t be locked. Choose a folder on it.');
+    const key = folderKey(folder, this.platform);
+    if (this.folders.some((f) => f.key === key)) throw new HttpError(409, 'That folder is already locked.');
+    const hash = await hashPin(value);
+    const res = this.db.prepare('INSERT INTO locked_folders (path, path_key, pin_hash, added_at) VALUES (?, ?, ?, ?)')
+      .run(folder, key, hash, this.now());
+    this.load();
+    const added = this.folders.find((f) => f.id === Number(res.lastInsertRowid))!;
+    return { id: added.id, path: added.path, name: added.name, addedAt: added.addedAt };
+  }
+
+  async changePin(id: number, pin: unknown) {
+    const hash = await hashPin(checkPin(pin));
+    this.db.prepare('UPDATE locked_folders SET pin_hash = ? WHERE id = ?').run(hash, id);
+    this.load();
+  }
+
+  remove(id: number) {
+    this.db.prepare('DELETE FROM locked_folders WHERE id = ?').run(id);
+    this.load();
+    for (const rec of this.unlocks.values()) rec.folders.delete(id);
+  }
+
+  /** For a forgotten PIN, on the computer running Rubicon: removes the lock on this exact folder. */
+  removePath(folder: string): boolean {
+    const key = folderKey(folder, this.platform);
+    const found = this.folders.find((f) => f.key === key);
+    if (!found) return false;
+    this.remove(found.id);
+    return true;
+  }
+
+  /** Whether `folder` is locked itself, for a request that may see it. */
+  isLockedFolder(folder: string) {
+    const key = folderKey(folder, this.platform);
+    return this.folders.find((f) => f.key === key) ?? null;
+  }
+
+  /** Locked folders exist: requests then have their rows checked. */
+  get any() {
+    return this.folders.length > 0;
+  }
+}
+
+function folderName(folder: string, platform: NodeJS.Platform) {
+  return (platform === 'win32' ? path.win32 : path.posix).basename(folder) || folder;
+}
+
+function waitText(seconds: number) {
+  if (seconds < 90) return `${seconds} seconds`;
+  const minutes = Math.ceil(seconds / 60);
+  return `${minutes} minutes`;
+}

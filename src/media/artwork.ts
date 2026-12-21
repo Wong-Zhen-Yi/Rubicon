@@ -8,7 +8,7 @@ import type { FFmpeg } from '../ffmpeg.ts';
 import { HttpError, sendFile } from '../http.ts';
 
 /** Limits concurrent ffmpeg helper jobs (thumbnails, subtitle extraction) and dedupes identical ones. */
-class JobPool {
+export class JobPool {
   private active = 0;
   private waiting: (() => void)[] = [];
   private inflight = new Map<string, Promise<void>>();

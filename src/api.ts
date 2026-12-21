@@ -1,14 +1,16 @@
 import net from 'node:net';
 import path from 'node:path';
 import type { Auth } from './auth.ts';
-import type { Catalog } from './catalog.ts';
+import { isGallery, type Catalog } from './catalog.ts';
 import { HW_ACCELS, type Config, type ConfigStore } from './config.ts';
 import { checkResponse, ContractError, readRequest, type PairingStatus, type RequestOf, type ResponseOf, type RouteKey } from './contracts/index.ts';
 import { now } from './db.ts';
 import { WatchEvents } from './events.ts';
 import type { FFmpeg } from './ffmpeg.ts';
-import { HttpError, parseCookies, type Ctx, type Router } from './http.ts';
+import { HttpError, parseCookies, readBody, type Ctx, type Router } from './http.ts';
+import { folderKey, insideFolder, lockOwner, unlockToken, UNLOCK_COOKIE, type LockedFolder, type Locks } from './lock.ts';
 import type { MediaService } from './media.ts';
+import { MAX_THUMB_BYTES } from './media/models.ts';
 import { isLoopbackHost, isPairingAddress, networkAddresses } from './network.ts';
 import { formatCode, type Pairing, type PairingCode } from './pairing.ts';
 import { qrRows, qrSvg } from './qr.ts';
@@ -27,6 +29,7 @@ export interface Deps {
   ff: FFmpeg;
   scanner: Scanner;
   media: MediaService;
+  locks: Locks;
   /** Missing only in a server started before titles could be translated, until it restarts. */
   translator?: TitleTranslator;
   updater?: () => Updater | undefined;
@@ -50,14 +53,14 @@ function sessionCookie(ctx: Ctx, token: string, maxAge: number) {
 }
 
 /** Settings naming programs or local endpoints the server runs. Only the computer running it may change them (see PUT /api/settings). */
-const LOCAL_ONLY_SETTINGS: (keyof Config)[] = ['ffmpegPath', 'ffprobePath', 'ollamaUrl', 'translateModel', 'whisperPath', 'captionModelPath'];
+const LOCAL_ONLY_SETTINGS: (keyof Config)[] = ['ffmpegPath', 'ffprobePath', 'ollamaUrl', 'translateModel', 'whisperPath', 'captionModelPath', 'blenderPath'];
 
 /** View choices the web app remembers for the household: `sort.<library id>` and `libraryView`. */
 const PREF_KEY = /^(sort\.\d{1,9}|libraryView)$/;
 const MAX_PREF_BYTES = 512;
 
 export function registerRoutes(r: Router, d: Deps) {
-  const { catalog, auth, pairing, store, scanner, media } = d;
+  const { catalog, auth, pairing, store, scanner, media, locks } = d;
 
   /** Registers a route listed in src/contracts: `body` reads the request, and the answer is checked before it's sent. */
   function route<K extends RouteKey>(
@@ -79,12 +82,21 @@ export function registerRoutes(r: Router, d: Deps) {
   }
 
   const events = new WatchEvents((ctx) => ctx.local
-    || auth.devices().some((dev) => dev.id === ctx.device?.id && dev.pairedAt === ctx.device.pairedAt));
+    || auth.devices().some((dev) => dev.id === ctx.device?.id && dev.pairedAt === ctx.device.pairedAt), undefined, (ctx, items) => {
+    if (!locks.any) return items;
+    const token = unlockToken(ctx.req);
+    const owner = lockOwner(ctx);
+    return items.filter((i) => {
+      const file = catalog.itemPath(i.itemId);
+      return !file || locks.visibleTo(token, owner, file);
+    });
+  });
   catalog.onWatchChange = (changes, cursor) => events.publish(changes, cursor);
 
   /** Ends everything an unpaired device still has open. */
   function revoke(token: string) {
     events.closeOwner(token);
+    locks.forgetOwner(`device:${token}`);
     return media.revokeOwner(token);
   }
 
@@ -237,6 +249,69 @@ export function registerRoutes(r: Router, d: Deps) {
     return out;
   });
 
+  /** `offset` and `limit` of a page of photos or models: at most 500, 200 when not asked. */
+  function pageParams(ctx: Ctx) {
+    const offset = Number(ctx.query.get('offset') ?? 0);
+    const limit = Number(ctx.query.get('limit') ?? 200);
+    if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw new HttpError(400, 'Ask for between 1 and 500 at a time, from a position of 0 or more.');
+    }
+    return { offset, limit };
+  }
+
+  route('GET /api/libraries/:id/photos', (ctx) => {
+    const library = catalog.getLibrary(intParam(ctx, 'id'));
+    if (!library || library.type !== 'photos') throw new HttpError(404, 'Photos library not found.');
+    const { offset, limit } = pageParams(ctx);
+    return { library, ...catalog.photoPage({ libraryId: library.id }, offset, limit) };
+  });
+
+  route('GET /api/albums/:id', (ctx) => {
+    const id = intParam(ctx, 'id');
+    const album = catalog.album(id);
+    if (!album) throw new HttpError(404, 'That album is no longer in the library.');
+    const { offset, limit } = pageParams(ctx);
+    if (catalog.albumKind(id) === 'models') return { album, ...catalog.modelPage({ albumId: album.id }, offset, limit) };
+    return { album, ...catalog.photoPage({ albumId: album.id }, offset, limit) };
+  });
+
+  route('GET /api/libraries/:id/models', (ctx) => {
+    const library = catalog.getLibrary(intParam(ctx, 'id'));
+    if (!library || library.type !== 'models') throw new HttpError(404, '3D models library not found.');
+    const { offset, limit } = pageParams(ctx);
+    return { library, ...catalog.modelPage({ libraryId: library.id }, offset, limit) };
+  });
+
+  route('GET /api/models/:id', async (ctx) => {
+    const scope = ctx.query.get('in') === 'all' ? 'all' : 'album';
+    const found = catalog.modelDetail(intParam(ctx, 'id'), scope);
+    if (!found) throw new HttpError(404, 'That model is no longer in the library.');
+    const model = media.model(found.id);
+    const out = {
+      ...found,
+      canView: model.format !== 'blend' || (await media.models.canConvert()),
+      hasThumb: media.models.hasThumb(model),
+    };
+    // Paired phones see the file name; the folder path stays on this computer.
+    if (!ctx.local) {
+      const { path: _path, ...rest } = out;
+      return rest;
+    }
+    return out;
+  });
+
+  route('GET /api/photos/:id', (ctx) => {
+    const scope = ctx.query.get('in') === 'all' ? 'all' : 'album';
+    const out = catalog.photoDetail(intParam(ctx, 'id'), scope);
+    if (!out) throw new HttpError(404, 'That photo is no longer in the library.');
+    // Paired phones see the file name; the folder path stays on this computer.
+    if (!ctx.local) {
+      const { path: _path, ...rest } = out;
+      return rest;
+    }
+    return out;
+  });
+
   route('GET /api/series/:id', (ctx) => {
     const out = catalog.getSeriesDetail(ctx.user!.id, intParam(ctx, 'id'));
     if (!out) throw new HttpError(404, 'Series not found.');
@@ -316,11 +391,118 @@ export function registerRoutes(r: Router, d: Deps) {
   r.get('/api/items/:id/chapters', ctx => media.chapters(intParam(ctx, 'id')));
   r.get('/api/items/:id/image', (ctx) => media.itemImage(ctx.req, ctx.res, media.imageSource(intParam(ctx, 'id')), ctx.query.get('animated') === '1'));
   r.get('/api/series/:id/image', (ctx) => media.seriesImage(ctx.req, ctx.res, intParam(ctx, 'id'), ctx.query.get('animated') === '1'));
+  r.get('/api/photos/:id/thumb', (ctx) => {
+    const size = ctx.query.get('size') ?? 's';
+    if (size !== 's' && size !== 'm') throw new HttpError(400, 'Thumbnail size must be s or m.');
+    return media.photoThumb(ctx.req, ctx.res, intParam(ctx, 'id'), size, ctx.query.has('v'));
+  });
+  r.get('/api/photos/:id/full', (ctx) => media.photoFull(ctx.req, ctx.res, intParam(ctx, 'id'), ctx.query.get('download') === '1'));
+  r.get('/api/models/:id/thumb', (ctx) => media.models.thumb(ctx.req, ctx.res, media.model(intParam(ctx, 'id')), ctx.query.has('v')));
+  // A browser that drew a model sends its picture, so every device gets the thumbnail.
+  r.put('/api/models/:id/thumb', async (ctx) => {
+    const model = media.model(intParam(ctx, 'id'));
+    if (ctx.req.headers['content-type'] !== 'image/jpeg') throw new HttpError(415, 'Send the thumbnail as image/jpeg.');
+    await media.models.saveThumb(model, await readBody(ctx.req, MAX_THUMB_BYTES + 1));
+    return { ok: true };
+  });
+  r.get('/api/models/:id/files/*', (ctx) => media.models.file(ctx.req, ctx.res, media.model(intParam(ctx, 'id')), ctx.params['*']));
+  r.get('/api/models/:id/view.glb', (ctx) => media.models.view(ctx.req, ctx.res, media.model(intParam(ctx, 'id'))));
+  r.get('/api/models/:id/download', (ctx) => media.models.download(ctx.req, ctx.res, media.model(intParam(ctx, 'id'))));
+
+  // ---- Folders locked with a PIN (src/lock.ts) -----------------------------------------------
+  // Each locked folder has its own PIN, and each device unlocks for itself. A device only hears about the locked
+  // folders it has unlocked, so it can't learn what else is locked.
+  function unlockCookie(ctx: Ctx, token: string, clear = false) {
+    // No Max-Age: the browser forgets it when it closes, which locks the folders again on that device.
+    const secure = ctx.req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+    return `${UNLOCK_COOKIE}=${clear ? '' : encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict${clear ? '; Max-Age=0' : ''}${secure}`;
+  }
+  const folderOut = (ctx: Ctx, f: LockedFolder) => ({ id: f.id, name: f.name, ...(ctx.local ? { path: f.path } : {}), addedAt: f.addedAt });
+  /** A folder this device unlocked, or 404: one it hasn't unlocked might as well not exist. */
+  function unlockedFolder(ctx: Ctx) {
+    const id = intParam(ctx, 'id');
+    const found = locks.unlockedFolders(unlockToken(ctx.req), lockOwner(ctx)).find((f) => f.id === id);
+    if (!found) throw new HttpError(404, 'Unlock that folder first.');
+    return found;
+  }
+  /** What "lock this" means for something in a library. A folder that holds a whole library folder would hide more than was chosen. */
+  function lockPath(target: { folder: string | null; roots: string[] } | null, file?: string): string {
+    if (!target) throw new HttpError(404, 'That is no longer in the library.');
+    const holdsRoot = (folder: string) => target.roots.some((root) => insideFolder(folderKey(root), folderKey(folder)));
+    if (target.folder && !holdsRoot(target.folder)) return target.folder;
+    if (file) return file;
+    throw new HttpError(400, 'This is a library’s own folder. Lock the folders inside it instead.');
+  }
+
+  route('GET /api/lock', (ctx) => {
+    const owner = lockOwner(ctx);
+    const token = unlockToken(ctx.req);
+    return {
+      unlocked: locks.unlockedFolders(token, owner).map((f) => folderOut(ctx, f)),
+      expiresIn: locks.expiresIn(token, owner),
+      retryAfter: locks.retryAfter(owner),
+      pausedForEveryone: locks.pausedForEveryone,
+      canReset: ctx.local,
+    };
+  });
+
+  route('POST /api/lock/unlock', async (ctx, body) => {
+    const { pin } = await body();
+    const { token, opened } = await locks.unlock(pin, lockOwner(ctx), unlockToken(ctx.req));
+    ctx.res.setHeader('Set-Cookie', unlockCookie(ctx, token));
+    return { opened };
+  });
+
+  route('POST /api/lock/lock', async (ctx, body) => {
+    const { id } = await body();
+    locks.lock(unlockToken(ctx.req), lockOwner(ctx), id);
+    if (id === undefined) ctx.res.setHeader('Set-Cookie', unlockCookie(ctx, '', true));
+    return { ok: true };
+  });
+
+  route('POST /api/lock/folders', async (ctx, body) => {
+    const { pin, item, series, album, path: chosen } = await body();
+    let folder: string;
+    if (item !== undefined) {
+      const row = catalog.findItem(item);
+      if (!row) throw new HttpError(404, 'That item is no longer in the library.');
+      folder = lockPath({ folder: path.dirname(row.path), roots: catalog.libraryPaths(row.library_id) }, row.path);
+    } else if (series !== undefined) {
+      folder = lockPath(catalog.seriesFolder(series));
+    } else if (album !== undefined) {
+      folder = lockPath(catalog.albumFolder(album));
+    } else if (chosen !== undefined) {
+      requireLocal(ctx, 'Choose a folder to lock from its page in the library.');
+      folder = storagePath(chosen);
+      if (locks.hidden(folder)) throw new HttpError(404, 'Rubicon cannot find that folder.');
+    } else {
+      throw new HttpError(400, 'Choose a folder to lock.');
+    }
+    return folderOut(ctx, await locks.add(folder, pin));
+  });
+
+  route('PUT /api/lock/folders/:id', async (ctx, body) => {
+    const folder = unlockedFolder(ctx);
+    await locks.changePin(folder.id, (await body()).pin);
+    return { ok: true };
+  });
+
+  route('DELETE /api/lock/folders/:id', (ctx) => {
+    locks.remove(unlockedFolder(ctx).id);
+    return { ok: true };
+  });
+
+  /** A forgotten PIN: someone at the computer running Rubicon can remove the lock from a folder they name. */
+  route('POST /api/lock/reset', async (ctx, body) => {
+    requireLocal(ctx, 'A forgotten PIN can only be reset on the computer running Rubicon.');
+    const folder = storagePath((await body()).path);
+    return { removed: locks.removePath(folder) };
+  });
 
   // ---- Administration ---------------------------------------------------------------------
   r.post('/api/libraries', async (ctx) => {
-    const { name, type, paths } = await validateLibrary(await ctx.body());
-    const lib = catalog.createLibrary(name, type, paths);
+    const { name, type, paths, wholeComputer } = await validateLibrary(await ctx.body());
+    const lib = catalog.createLibrary(name, type, paths, wholeComputer);
     scanner.enqueue([lib.id]);
     return lib;
   });
@@ -329,8 +511,11 @@ export function registerRoutes(r: Router, d: Deps) {
     const id = intParam(ctx, 'id');
     const lib = catalog.getLibrary(id);
     if (!lib) throw new HttpError(404, 'Library not found.');
-    const { name, paths } = await validateLibrary({ ...(await ctx.body()), type: lib.type }, lib.paths);
-    const out = catalog.updateLibrary(id, name, paths);
+    const saved = catalog.libraryPaths(id);
+    const { name, paths, wholeComputer } = await validateLibrary({ ...(await ctx.body()), type: lib.type }, saved);
+    // Keep the locked folders this device can't see: it couldn't have meant to remove them.
+    const locked = saved.filter((p) => locks.hidden(p) && !paths.includes(p));
+    const out = catalog.updateLibrary(id, name, [...paths, ...locked], wholeComputer);
     if (!out) throw new HttpError(404, 'Library not found.');
     scanner.enqueue([id]);
     return out;
@@ -345,7 +530,7 @@ export function registerRoutes(r: Router, d: Deps) {
 
   function scanStatusFor(ctx: Ctx) {
     const s = scanner.status;
-    const roots = catalog.listRootScans();
+    const roots = catalog.listRootScans().filter((r) => !locks.hidden(r.root));
     return {
       ...s,
       roots: ctx.local ? roots : roots.map((r) => ({ ...r, root: path.basename(r.root) || 'Folder' })),
@@ -469,6 +654,7 @@ export function registerRoutes(r: Router, d: Deps) {
     const allowed: (keyof Config)[] = [
       'ffmpegPath', 'ffprobePath', 'hwAccel', 'vaapiDevice', 'maxTranscodes', 'maxHlsCacheBytes', 'scanIntervalMinutes',
       'translateTitles', 'ollamaUrl', 'translateModel', 'upscale', 'autoCaptions', 'whisperPath', 'captionModelPath', 'organizeShows',
+      'blenderPath',
     ];
     const patch: Partial<Config> = {};
     for (const k of allowed) if (k in body) (patch as any)[k] = body[k];
@@ -513,13 +699,21 @@ export function registerRoutes(r: Router, d: Deps) {
   let loadingLocations: ReturnType<typeof systemLocations> | undefined;
   const roots = () => loadingLocations ??= systemLocations().finally(() => { loadingLocations = undefined; });
 
+  // Locked folders are left out of the folder browser too, and can't be opened or searched.
+  const notLocked = (entry: { path: string }) => !locks.hidden(entry.path);
+  const cannotOpen = () => new HttpError(400, 'Rubicon cannot open that folder. Check that it is connected and accessible to the server.');
   route('GET /api/fs', async (ctx) => {
     const folder = ctx.query.get('path') || (process.platform === 'win32' ? '' : '/');
-    return folder ? listFolder(folder, ctx.query.get('files') === '1') : { path: '', parent: null, dirs: await roots() };
+    if (!folder) return { path: '', parent: null, dirs: (await roots()).filter(notLocked) };
+    if (locks.hidden(folder)) throw cannotOpen();
+    const out = await listFolder(folder, ctx.query.get('files') === '1');
+    return { ...out, dirs: out.dirs.filter(notLocked), ...(out.files ? { files: out.files.filter(notLocked) } : {}) };
   });
 
-  route('GET /api/fs/locations', async () => ({ platform: process.platform, roots: await roots(), mounts: catalog.listMounts() }));
-  route('GET /api/fs/mounts', () => catalog.listMounts());
+  route('GET /api/fs/locations', async () => ({
+    platform: process.platform, roots: (await roots()).filter(notLocked), mounts: catalog.listMounts().filter(notLocked),
+  }));
+  route('GET /api/fs/mounts', () => catalog.listMounts().filter(notLocked));
   route('POST /api/fs/mounts', async (_ctx, body) => {
     const folder = storagePath((await body()).path);
     await checkFolder(folder);
@@ -538,7 +732,10 @@ export function registerRoutes(r: Router, d: Deps) {
     ctx.res.once('close', cancel);
     searches++;
     try {
-      return await searchFolder(ctx.query.get('path') ?? '', ctx.query.get('q') ?? '', ctx.query.get('kind') ?? 'all', controller.signal);
+      const from = ctx.query.get('path') ?? '';
+      if (from && locks.hidden(from)) throw new HttpError(400, 'Rubicon cannot search that folder.');
+      const out = await searchFolder(from, ctx.query.get('q') ?? '', ctx.query.get('kind') ?? 'all', controller.signal);
+      return { ...out, matches: out.matches.filter(notLocked) };
     } finally {
       searches--;
       ctx.res.off('close', cancel);
@@ -546,10 +743,16 @@ export function registerRoutes(r: Router, d: Deps) {
   });
 }
 
-async function validateLibrary(body: any, existing: string[] = []): Promise<{ name: string; type: 'movies' | 'shows'; paths: string[] }> {
+async function validateLibrary(body: any, existing: string[] = []): Promise<{
+  name: string; type: 'movies' | 'shows' | 'photos' | 'models'; paths: string[]; wholeComputer: boolean;
+}> {
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   if (!name) throw new HttpError(400, 'Give the library a name.');
-  if (body.type !== 'movies' && body.type !== 'shows') throw new HttpError(400, 'Library type must be movies or shows.');
+  if (body.type !== 'movies' && body.type !== 'shows' && body.type !== 'photos' && body.type !== 'models') {
+    throw new HttpError(400, 'Library type must be movies, shows, photos or models.');
+  }
+  // A whole-computer photos or 3D models library finds its folders at each scan.
+  if (isGallery(body.type) && body.wholeComputer === true) return { name, type: body.type, paths: [], wholeComputer: true };
   if (!Array.isArray(body.paths) || body.paths.length === 0) throw new HttpError(400, 'Add at least one folder.');
   const paths = new Map<string, string>();
   for (const p of body.paths) {
@@ -561,5 +764,5 @@ async function validateLibrary(body: any, existing: string[] = []): Promise<{ na
     if (!saved) await checkFolder(abs);
     paths.set(key, saved ?? abs);
   }
-  return { name, type: body.type, paths: [...paths.values()] };
+  return { name, type: body.type, paths: [...paths.values()], wholeComputer: false };
 }

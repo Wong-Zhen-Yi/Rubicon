@@ -1,0 +1,251 @@
+// The full-screen 3D model viewer. Like the photo viewer it opens over the folder page, so Back returns to the same
+// place, and moving to another model replaces the history entry. Drag turns the model, right-drag or two fingers
+// move it, the wheel or a pinch zooms.
+import { api, bytes, h, icon } from './lib.js';
+import { canGoBack, go } from './app.js';
+import { formatName, modelFacts } from './models.js';
+
+const IDLE_MS = 3000;
+/** On a phone or tablet, models bigger than this are loaded only when asked. */
+const ASK_FIRST_BYTES = 100 * 1024 * 1024;
+
+let v = null;
+
+function build() {
+  const canvas = h('canvas.mv-canvas', { 'aria-label': '3D model. Drag to turn it, scroll or pinch to zoom.', tabIndex: -1 });
+  const stage = h('div.mv-stage', canvas);
+  const name = h('div.pv-name');
+  const position = h('div.pv-position');
+  const btn = (label, title, glyph, extra = {}) => h('button.pv-btn', { type: 'button', 'aria-label': label, title, ...extra }, icon(glyph));
+  const close = btn('Close model', 'Close (Esc)', 'close');
+  const infoBtn = btn('Model details', 'Details (I)', 'info', { 'aria-pressed': 'false' });
+  const wireBtn = btn('Wireframe', 'Wireframe (W)', 'wire', { 'aria-pressed': 'false' });
+  const resetBtn = btn('Reset view', 'Reset view (R)', 'recenter');
+  const playBtn = btn('Pause animation', 'Play or pause (Space)', 'pause', { hidden: true });
+  const download = h('a.pv-btn', { 'aria-label': 'Download model', title: 'Download model', download: '' }, icon('download'));
+  const prev = h('button.pv-btn.pv-side.pv-prev', { type: 'button', 'aria-label': 'Previous model', title: 'Previous (←)' }, icon('left'));
+  const next = h('button.pv-btn.pv-side.pv-next', { type: 'button', 'aria-label': 'Next model', title: 'Next (→)' }, icon('right'));
+  const info = h('aside.pv-info', { hidden: true, 'aria-label': 'Model details' });
+  const status = h('div.pv-status.mv-status', { role: 'status' });
+  const el = h('div.photo-viewer.model-viewer', { role: 'dialog', 'aria-modal': 'true', 'aria-label': '3D model viewer', tabIndex: -1 },
+    stage,
+    h('div.pv-top', close, h('div.pv-title', name, position), h('div.pv-actions', playBtn, wireBtn, resetBtn, infoBtn, download)),
+    prev, next, info, status,
+  );
+  const s = {
+    el, stage, canvas, name, position, close, infoBtn, wireBtn, resetBtn, playBtn, download, prev, next, info, status,
+    model: null, stats: null, scope: 'album', seq: 0, returnFocus: null, idleTimer: 0, three: null, view: null, wire: false,
+    resize: null,
+  };
+  close.addEventListener('click', () => leave(s));
+  prev.addEventListener('click', () => step(s, -1));
+  next.addEventListener('click', () => step(s, 1));
+  infoBtn.addEventListener('click', () => toggleInfo(s));
+  wireBtn.addEventListener('click', () => toggleWire(s));
+  resetBtn.addEventListener('click', () => s.view?.resetView());
+  playBtn.addEventListener('click', () => togglePlay(s));
+  el.addEventListener('keydown', (e) => onKey(s, e));
+  el.addEventListener('pointermove', () => wake(s));
+  el.addEventListener('pointerdown', () => wake(s));
+  s.resize = new ResizeObserver(() => s.view?.resize(stage.clientWidth, stage.clientHeight));
+  s.resize.observe(stage);
+  return s;
+}
+
+/** Shows model `id`, opening the viewer if it is closed. `in=all` steps through the whole library. */
+export async function showModel(id, query) {
+  const scope = query.get('in') === 'all' ? 'all' : 'album';
+  if (!v) {
+    v = build();
+    v.returnFocus = document.activeElement;
+    document.body.append(v.el);
+    document.documentElement.classList.add('photo-open');
+    v.el.focus();
+  }
+  const s = v;
+  const seq = ++s.seq;
+  s.scope = scope;
+  wake(s);
+  s.view?.clear();
+  s.stats = null;
+  s.playBtn.hidden = true;
+  let model;
+  try {
+    model = await api(`/api/models/${id}?in=${scope}`);
+  } catch (err) {
+    if (seq === s.seq) s.status.textContent = err.message;
+    return;
+  }
+  if (seq !== s.seq || v !== s) return;
+  s.model = model;
+  s.name.textContent = model.name;
+  s.position.textContent = `${(model.index + 1).toLocaleString()} of ${model.total.toLocaleString()}`;
+  s.prev.hidden = model.previous === null;
+  s.next.hidden = model.next === null;
+  s.download.href = `/api/models/${model.id}/download`;
+  drawInfo(s);
+
+  if (!model.canView) {
+    s.status.replaceChildren(h('p', 'This Blender file can’t be opened in 3D: Blender isn’t installed on the server.'),
+      model.hasThumb ? h('img.mv-preview', { src: model.thumb, alt: '' }) : null);
+    return;
+  }
+  const coarse = matchMedia('(pointer: coarse)').matches;
+  if (coarse && model.size > ASK_FIRST_BYTES) {
+    await new Promise((resolve) => {
+      s.status.replaceChildren(
+        h('p', `This model is ${bytes(model.size)}. Loading it may take a while and use a lot of memory.`),
+        h('button.btn.primary', { type: 'button', onclick: resolve }, 'Load it anyway'));
+    });
+    if (seq !== s.seq || v !== s) return;
+  }
+  await load(s, seq);
+}
+
+async function load(s, seq) {
+  const model = s.model;
+  s.status.textContent = model.format === 'blend' ? 'Converting the Blender file…' : 'Loading…';
+  try {
+    s.three ??= await import('./model-3d.js');
+    if (seq !== s.seq || v !== s) return;
+    s.view ??= s.three.createStage(s.canvas);
+    s.view.resize(s.stage.clientWidth, s.stage.clientHeight);
+    const { object, animations } = await s.three.loadModel(model, {
+      onProgress(fraction) {
+        if (seq === s.seq && fraction !== null) s.status.textContent = `Loading… ${Math.round(fraction * 100)}%`;
+      },
+    });
+    if (seq !== s.seq || v !== s) {
+      // Another model was asked for while this one loaded: throw it away.
+      object.traverse((o) => o.geometry?.dispose());
+      return;
+    }
+    s.view.show(object, animations);
+    if (s.wire) s.view.setWireframe(true);
+    s.stats = s.three.modelStats(object);
+    s.status.textContent = '';
+    s.playBtn.hidden = !s.view.hasAnimation;
+    syncPlay(s);
+    drawInfo(s);
+    s.el.dataset.loaded = String(model.id);
+    // This model has been drawn: keep its first view as the thumbnail every device sees.
+    if (!model.hasThumb) {
+      try {
+        const blob = await s.view.snapshot();
+        await fetch(`/api/models/${model.id}/thumb`, {
+          method: 'PUT', body: blob, headers: { 'Content-Type': 'image/jpeg', 'X-Requested-With': 'rubicon' }, credentials: 'same-origin',
+        });
+        model.hasThumb = true;
+      } catch {
+        // A thumbnail is a nicety; the model is shown either way.
+      }
+    }
+  } catch (err) {
+    if (seq !== s.seq) return;
+    s.status.textContent = err?.message && !/^[A-Z]+Loader/.test(err.message) && err.message.length < 200
+      ? err.message
+      : `This ${formatName(model.format)} file couldn’t be shown.`;
+  }
+}
+
+export function closeModelViewer() {
+  if (!v) return;
+  const s = v;
+  v = null;
+  s.seq++;
+  clearTimeout(s.idleTimer);
+  s.resize.disconnect();
+  s.view?.dispose();
+  s.el.remove();
+  document.documentElement.classList.remove('photo-open');
+  const tile = s.model && document.querySelector(`[data-model="${s.model.id}"]`);
+  const target = tile ?? (s.returnFocus?.isConnected ? s.returnFocus : null);
+  target?.focus({ preventScroll: !tile });
+  if (tile) tile.scrollIntoView({ block: 'nearest' });
+}
+
+function leave(s) {
+  if (canGoBack()) history.back();
+  else go(s.model ? (s.scope === 'all' ? `/models/${s.model.libraryId}` : `/album/${s.model.albumId}`) : '/', { replace: true });
+}
+
+function step(s, dir) {
+  const target = dir < 0 ? s.model?.previous : s.model?.next;
+  if (target === null || target === undefined) return;
+  go(`/model/${target}?in=${s.scope}`, { replace: true });
+}
+
+function toggleInfo(s) {
+  s.info.hidden = !s.info.hidden;
+  s.infoBtn.setAttribute('aria-pressed', String(!s.info.hidden));
+  s.el.classList.toggle('pv-with-info', !s.info.hidden);
+  // The drawing area changes width with the panel.
+  requestAnimationFrame(() => s.view?.resize(s.stage.clientWidth, s.stage.clientHeight));
+}
+
+function toggleWire(s) {
+  s.wire = !s.wire;
+  s.wireBtn.setAttribute('aria-pressed', String(s.wire));
+  s.view?.setWireframe(s.wire);
+}
+
+function togglePlay(s) {
+  if (!s.view?.hasAnimation) return;
+  s.view.setPlaying(!s.view.playing);
+  syncPlay(s);
+}
+
+function syncPlay(s) {
+  const playing = !!s.view?.playing;
+  s.playBtn.replaceChildren(icon(playing ? 'pause' : 'play'));
+  s.playBtn.setAttribute('aria-label', playing ? 'Pause animation' : 'Play animation');
+}
+
+function drawInfo(s) {
+  if (!s.model) return;
+  s.info.replaceChildren(h('h2', 'Details'), h('dl', modelFacts(s.model, s.stats).flatMap(([k, val]) => [h('dt', k), h('dd', val)])));
+}
+
+function onKey(s, e) {
+  wake(s);
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (key === 'Escape') {
+    e.preventDefault();
+    leave(s);
+  } else if (key === 'ArrowLeft') {
+    e.preventDefault();
+    step(s, -1);
+  } else if (key === 'ArrowRight') {
+    e.preventDefault();
+    step(s, 1);
+  } else if (key === 'i') {
+    toggleInfo(s);
+  } else if (key === 'w') {
+    toggleWire(s);
+  } else if (key === 'r' || key === '0') {
+    s.view?.resetView();
+  } else if (key === ' ' && e.target === s.el || key === ' ' && e.target === s.canvas) {
+    e.preventDefault();
+    togglePlay(s);
+  } else if (key === 'Tab') {
+    const items = [...s.el.querySelectorAll('button:not([hidden]), a[href]')].filter((x) => !x.closest('[hidden]'));
+    if (!items.length) return;
+    const i = items.indexOf(document.activeElement);
+    if (e.shiftKey && i <= 0) {
+      e.preventDefault();
+      items.at(-1).focus();
+    } else if (!e.shiftKey && i === items.length - 1) {
+      e.preventDefault();
+      items[0].focus();
+    }
+  }
+}
+
+function wake(s) {
+  s.el.classList.remove('pv-idle');
+  clearTimeout(s.idleTimer);
+  s.idleTimer = setTimeout(() => {
+    if (!s.el.matches(':focus-within') || document.activeElement === s.el) s.el.classList.add('pv-idle');
+  }, IDLE_MS);
+}

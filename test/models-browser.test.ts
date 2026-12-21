@@ -1,0 +1,161 @@
+// The 3D model pages and viewer in headless Chrome with software WebGL, against a scratch server holding made-up
+// models only.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import zlib from 'node:zlib';
+import { startServer } from '../src/main.ts';
+import { chrome, openChrome, PRELUDE, SOFTWARE_WEBGL } from './chrome.ts';
+import { asciiStl, blendFile, glbTriangle, gltfWithSidecars, objWithMaterial, png, threeMf } from './model-fixtures.ts';
+import { hasFfmpeg } from './photo-fixtures.ts';
+
+const hasBlender = spawnSync('blender', ['--background', '--factory-startup', '--version'], { stdio: 'ignore', timeout: 60000 }).status === 0;
+
+/** How many pixels of a PNG are clearly red: the test models are red, the stage around them grey. */
+function redPixels(file: string) {
+  const r = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', file, '-vf', 'scale=320:-2', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']);
+  assert.equal(r.status, 0, r.stderr.toString());
+  let n = 0;
+  for (let i = 0; i + 2 < r.stdout.length; i += 3) if (r.stdout[i] > 120 && r.stdout[i] > r.stdout[i + 1] + 50 && r.stdout[i] > r.stdout[i + 2] + 50) n++;
+  return n;
+}
+
+test('3D model pages, thumbnails and the viewer work on a desktop and a phone', { skip: (!chrome || !hasFfmpeg) && 'needs Chrome and ffmpeg' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-models-browser-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const models = path.join(root, 'Models');
+  const write = (rel: string, data: Buffer | string) => {
+    fs.mkdirSync(path.dirname(path.join(models, rel)), { recursive: true });
+    fs.writeFileSync(path.join(models, rel), data);
+  };
+  const red: [number, number, number] = [0.9, 0.02, 0.02];
+  write('Ships/boat.glb', glbTriangle(red));
+  const { gltf, bin } = gltfWithSidecars();
+  write('Ships/raft.gltf', gltf);
+  write('Ships/scene.bin', bin);
+  write('Ships/textures/wood.png', png(8, 8, [230, 20, 20, 255]));
+  write('Prints/bracket.stl', asciiStl());
+  const { obj, mtl } = objWithMaterial();
+  write('Prints/square.obj', obj);
+  write('Prints/square.mtl', mtl);
+  write('Prints/clip.3mf', threeMf(png(32, 32, [0, 200, 0, 255])));
+  write('scene.blend', zlib.zstdCompressSync(blendFile({ header: 'v5', thumb: { width: 32, height: 32, top: [200, 200, 0, 255], bottom: [0, 0, 200, 255] } })));
+  if (hasBlender) {
+    // Blender's starting cube, saved as glTF with Draco-compressed meshes: the decoder must run under the page's CSP.
+    const made = spawnSync('blender', ['--background', '--factory-startup', '-noaudio', '--python-expr',
+      `import bpy; bpy.ops.export_scene.gltf(filepath=${JSON.stringify(path.join(models, 'Ships', 'zz-draco.glb'))}, export_format='GLB', export_draco_mesh_compression_enable=True)`,
+    ], { timeout: 120000 });
+    assert.equal(made.status, 0, made.stderr.toString());
+  }
+  const total = hasBlender ? 7 : 6;
+
+  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true });
+  t.after(() => app.close());
+  const base = `http://127.0.0.1:${app.port}`;
+  const add = await fetch(base + '/api/libraries', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'test' },
+    body: JSON.stringify({ name: 'Models', type: 'models', paths: [models] }),
+  });
+  assert.equal(add.status, 200);
+  const lib = await add.json();
+  await app.scanner.idle();
+  const all = (await (await fetch(`${base}/api/libraries/${lib.id}/models`)).json()).models;
+  const id = (name: string) => all.find((m: any) => m.name === name).id;
+  const folders = (await (await fetch(`${base}/api/libraries/${lib.id}`)).json()).albums;
+  const ships = folders.find((a: any) => a.name === 'Ships').id;
+
+  for (const [size, phone] of [['1280,800', false], ['390,844', true]] as const) {
+    const page = await openChrome(`${base}/#/library/${lib.id}`, size, path.join(root, `profile-${phone}`), SOFTWARE_WEBGL);
+    try {
+      const grid = await page.run(`${PRELUDE}
+        location.hash = '#/';
+        await wait(() => [...document.querySelectorAll('.shelf h2')].some((x) => x.textContent.includes('Models')), 'the Home models shelf');
+        location.hash = '#/library/${lib.id}';
+        await wait(() => document.querySelectorAll('.album-card').length === 4, 'folder cards');
+        const albums = [...document.querySelectorAll('.album-card .card-title')].map((x) => x.textContent);
+
+        // All Models: every model gets a thumbnail, drawn here for those without one of their own.
+        location.hash = '#/models/${lib.id}';
+        await wait(() => document.querySelectorAll('.model-tile').length === ${total}, 'model tiles');
+        await wait(() => document.querySelectorAll('.model-tile img.loaded').length === ${total}, 'every thumbnail', 90000);
+        const tile = document.querySelector('.model-thumb');
+        return {
+          albums, square: Math.abs(tile.offsetWidth - tile.offsetHeight) <= 1,
+          noSideScroll: document.documentElement.scrollWidth <= innerWidth,
+          names: [...document.querySelectorAll('.model-name')].map((x) => x.textContent),
+        };
+      `);
+      assert.deepEqual(grid.albums, ['All Models', 'Models', 'Prints', 'Ships']);
+      assert.ok(grid.square, 'square thumbnails');
+      assert.ok(grid.noSideScroll, 'nothing wider than the screen');
+      assert.equal(grid.names.length, total);
+
+      // The viewer: the model is drawn, the details count it, and keys step and close.
+      const viewer = await page.run(`${PRELUDE}
+        location.hash = '#/album/${ships}';
+        await wait(() => document.querySelectorAll('.model-tile').length === ${hasBlender ? 3 : 2}, 'the Ships folder');
+        document.querySelector('[data-model="${id('boat.glb')}"]').click();
+        await wait(() => document.querySelector('.model-viewer')?.dataset.loaded === '${id('boat.glb')}', 'the model to be drawn', 30000);
+        await settle();
+        const el = document.querySelector('.model-viewer');
+        const canvas = document.querySelector('.mv-canvas');
+        const fills = Math.abs(el.offsetWidth - innerWidth) <= 1 && Math.abs(el.offsetHeight - innerHeight) <= 1;
+        const canvasSize = [canvas.clientWidth, canvas.clientHeight];
+        document.querySelector('[aria-label="Model details"]').click();
+        const info = document.querySelector('.pv-info');
+        await wait(() => info.textContent.includes('Triangles'), 'model details');
+        return {
+          fills, canvasSize, infoShown: inView(info), triangles: info.textContent.match(/Triangles(\\d+)/)?.[1],
+          status: document.querySelector('.mv-status').textContent, title: document.title,
+          sides: [...document.querySelectorAll('.pv-side')].map((b) => !b.hidden && inView(b)),
+        };
+      `);
+      assert.ok(viewer.fills, 'the viewer covers the page');
+      assert.ok(viewer.canvasSize[0] > 300 && viewer.canvasSize[1] > 300, `the drawing fills the stage: ${viewer.canvasSize}`);
+      assert.ok(viewer.infoShown, 'details on screen');
+      assert.equal(viewer.triangles, '1');
+      assert.equal(viewer.status, '');
+      assert.equal(viewer.title, 'Rubicon', 'no file names in the window title');
+      // boat.glb is first in its folder: no previous model, a next one, both reachable on a phone too.
+      assert.deepEqual(viewer.sides, [false, true]);
+      await page.run(`document.querySelector('[aria-label="Model details"]').click(); await new Promise((r) => setTimeout(r, 400));`);
+      const shot = path.join(root, `viewer-${phone}.png`);
+      await page.screenshot(shot);
+      assert.ok(redPixels(shot) > 200, 'the red triangle is drawn');
+
+      const stepped = await page.run(`${PRELUDE}
+        const el = document.querySelector('.model-viewer');
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+        await wait(() => el.dataset.loaded === '${id('raft.gltf')}', 'the next model, with its texture', 30000);
+        const position = document.querySelector('.pv-position').textContent;
+        const status = document.querySelector('.mv-status').textContent;
+        ${hasBlender ? `
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+        // Loaded, or failed: progress ("Loading… 40%") is neither.
+        const failed = () => { const s = document.querySelector('.mv-status').textContent; return s && !s.startsWith('Loading'); };
+        await wait(() => el.dataset.loaded === '${hasBlender ? id('zz-draco.glb') : 0}' || failed(), 'the Draco model', 60000);
+        const draco = document.querySelector('.mv-status').textContent;` : 'const draco = "";'}
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await wait(() => !document.querySelector('.model-viewer') && location.hash.startsWith('#/album/'), 'the viewer to close');
+        return { position, status, draco, tiles: document.querySelectorAll('.model-tile').length };
+      `);
+      assert.equal(stepped.position, `2 of ${hasBlender ? 3 : 2}`);
+      assert.equal(stepped.status, '', 'the glTF with a separate buffer and texture loads');
+      assert.equal(stepped.draco, '', 'Draco-compressed meshes decode');
+      assert.equal(stepped.tiles, hasBlender ? 3 : 2, 'back on the folder');
+    } finally {
+      await page.close();
+    }
+  }
+
+  // The thumbnails drawn in the browser were kept by the server, and show the model.
+  const cache = path.join(root, 'data', 'cache', 'models');
+  for (const name of ['boat.glb', 'raft.gltf', 'bracket.stl', 'square.obj', 'clip.3mf', 'scene.blend']) {
+    assert.ok(fs.readdirSync(cache).some((f) => f.startsWith(`${id(name)}-`) && f.endsWith('.jpg')), `${name} has a thumbnail`);
+  }
+  const boat = fs.readdirSync(cache).find((f) => f.startsWith(`${id('boat.glb')}-`))!;
+  assert.ok(redPixels(path.join(cache, boat)) > 100, 'the drawn thumbnail shows the red triangle');
+});

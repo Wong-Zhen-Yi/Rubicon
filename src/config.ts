@@ -42,6 +42,8 @@ export interface Config {
   organizeShows: boolean;
   /** Upscale videos below 1080p to 1080p on the server's GPU with libplacebo before streaming. */
   upscale: boolean;
+  /** Blender, which turns .blend files into glTF for the 3D viewer. Empty means "look on PATH and where it installs". */
+  blenderPath: string;
 }
 
 /** NVIDIA comes first: it's the default, and conversions fall back to the processor when it isn't there. */
@@ -67,6 +69,7 @@ const DEFAULTS: Config = {
   captionModelPath: '',
   organizeShows: false,
   upscale: false,
+  blenderPath: '',
 };
 
 /** Per-OS application data folder: %APPDATA%\Rubicon on Windows, XDG data dir elsewhere. */
@@ -107,7 +110,7 @@ export class ConfigStore {
     this.dataDir = dataDir;
     this.file = path.join(dataDir, 'config.json');
     fs.mkdirSync(dataDir, { recursive: true });
-    for (const sub of ['cache/thumbs', 'cache/subs', 'cache/posters']) {
+    for (const sub of ['cache/thumbs', 'cache/subs', 'cache/posters', 'cache/photos', 'cache/models']) {
       fs.mkdirSync(path.join(dataDir, sub), { recursive: true });
     }
     this.config = this.load();
@@ -133,6 +136,7 @@ export class ConfigStore {
     if (env.RUBICON_PORT) cfg.port = Number(env.RUBICON_PORT);
     if (env.RUBICON_FFMPEG) cfg.ffmpegPath = env.RUBICON_FFMPEG;
     if (env.RUBICON_FFPROBE) cfg.ffprobePath = env.RUBICON_FFPROBE;
+    if (env.RUBICON_BLENDER) cfg.blenderPath = env.RUBICON_BLENDER;
     return cfg;
   }
 
@@ -171,7 +175,7 @@ function sanitize(c: Config): Config {
   out.organizeShows = typeof out.organizeShows === 'boolean' ? out.organizeShows : DEFAULTS.organizeShows;
   out.upscale = typeof out.upscale === 'boolean' ? out.upscale : DEFAULTS.upscale;
   out.scanIntervalMinutes = clampInt(out.scanIntervalMinutes, 0, 7 * 24 * 60, DEFAULTS.scanIntervalMinutes);
-  for (const k of ['host', 'ffmpegPath', 'ffprobePath', 'vaapiDevice', 'whisperPath', 'captionModelPath'] as const) {
+  for (const k of ['host', 'ffmpegPath', 'ffprobePath', 'vaapiDevice', 'whisperPath', 'captionModelPath', 'blenderPath'] as const) {
     out[k] = typeof out[k] === 'string' ? out[k] : DEFAULTS[k];
   }
   for (const k of ['ollamaUrl', 'translateModel'] as const) {

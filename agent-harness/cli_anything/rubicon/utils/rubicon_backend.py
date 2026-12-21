@@ -14,13 +14,18 @@ class BackendError(Exception):
     """An API, transport or output failure safe to print."""
 
 
+UNLOCK_COOKIE = "rubicon_unlock="
+
+
 class RubiconBackend:
-    def __init__(self, port: int, fixture_dir):
+    def __init__(self, port: int, fixture_dir, session=None):
         if not 1 <= port <= 65535 or port == 8420:
             raise ValueError("Choose a loopback test port other than 8420.")
         self.port = port
         self.fixture_dir = Path(fixture_dir)
         self._verified = False
+        # Holds `unlock`, the token that shows locked folders after `lock unlock`.
+        self._session = session
 
     @contextmanager
     def request(self, method, path, body=None):
@@ -53,6 +58,9 @@ class RubiconBackend:
     def _send(self, method, path, body=None):
         connection = HTTPConnection("127.0.0.1", self.port, timeout=30)
         headers = {"X-Requested-With": "cli-anything-rubicon"}
+        unlock = getattr(self._session, "unlock", None)
+        if unlock:
+            headers["X-Rubicon-Unlock"] = unlock
         payload = None
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -65,11 +73,21 @@ class RubiconBackend:
                 raise BackendError(TRANSFER_FAILED) from exc
             # Errors raised while the caller reads or saves the body are left for the caller to report.
             with response:
+                self._keep_unlock(response)
                 if response.status != 200:
                     raise BackendError(f"Rubicon returned HTTP {response.status}.")
                 yield response
         finally:
             connection.close()
+
+    def _keep_unlock(self, response):
+        """Remember the unlock token the server sets, or forget it when the server clears it."""
+        if self._session is None:
+            return
+        for header in response.headers.get_all("Set-Cookie") or []:
+            first = header.split(";", 1)[0].strip()
+            if first.startswith(UNLOCK_COOKIE):
+                self._session.unlock = first[len(UNLOCK_COOKIE):] or None
 
 
 def _parse(response):

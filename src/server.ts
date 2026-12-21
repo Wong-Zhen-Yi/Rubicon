@@ -8,7 +8,8 @@ import { Auth } from './auth.ts';
 import { ConfigStore } from './config.ts';
 import { openDb } from './db.ts';
 import { HttpError, Router, createStaticHandler, parseCookies, readJson, sendJson, type Ctx } from './http.ts';
-import { isOwnAddress, networkAddresses } from './network.ts';
+import { Locks, lockOwner, unlockToken } from './lock.ts';
+import { isOwnAddress, isTailnetPeer, networkAddresses, tailscaleAddresses } from './network.ts';
 import { Pairing } from './pairing.ts';
 import { watchForUpdates, type Updater } from './update.ts';
 
@@ -37,19 +38,36 @@ type Library = Awaited<ReturnType<typeof loadLibrary>>;
 
 /** Everything a client needs beyond pairing: catalog, ffmpeg, scanner, playback and the API routes. */
 async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: Auth; pairing: Pairing; host: string; updater: () => Updater | undefined }) {
-  const [{ registerRoutes }, { Catalog }, { FFmpeg }, { MediaService, isHlsMediaFile, isPlayMediaFile }, { Scanner }, { TitleTranslator }] = await Promise.all([
+  const [
+    { registerRoutes }, { Catalog }, { FFmpeg }, { MediaService, isHlsMediaFile, isPlayMediaFile }, { Scanner }, { TitleTranslator },
+    { computerRoots, computerFolderFilter },
+  ] = await Promise.all([
     import('./api.ts'), import('./catalog.ts'), import('./ffmpeg.ts'), import('./media.ts'), import('./scanner.ts'), import('./translate.ts'),
+    import('./photo-roots.ts'),
   ]);
   const { db, store, auth, pairing, host } = core;
   const ff = new FFmpeg(() => store.config);
   const catalog = new Catalog(db);
-  const scanner = new Scanner(catalog, ff, () => store.config.organizeShows);
+  // Folders locked with a PIN are hidden from requests that haven't unlocked them; the files on disk never change.
+  const locks = new Locks(db);
+  catalog.rowFilter = locks.filter;
+  const scanner = new Scanner(catalog, ff, () => store.config.organizeShows, {
+    computerRoots: () => computerRoots(),
+    // A whole-computer search for photos or 3D models stays out of Rubicon's own data (cached thumbnails) and the
+    // video libraries' folders.
+    computerFolders: () => computerFolderFilter([
+      store.dataDir,
+      ...catalog.listLibraries().filter((l) => l.type === 'movies' || l.type === 'shows').flatMap((l) => l.paths),
+    ]),
+  });
   const media = new MediaService(catalog, ff, store);
   const translator = new TitleTranslator(db, () => store.config);
   catalog.englishTitles = store.config.translateTitles;
   scanner.onIdle = () => {
     translator.schedule();
     media.captions.schedule();
+    void media.photos.prune(catalog.photoVersions());
+    void media.models.prune(catalog.modelVersions());
   };
   let scanTimer: NodeJS.Timeout | undefined;
   let connectionTimer: NodeJS.Timeout | undefined;
@@ -57,13 +75,14 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
   const scheduleScans = () => {
     clearInterval(scanTimer);
     const minutes = store.config.scanIntervalMinutes;
-    if (minutes > 0) scanTimer = setInterval(() => scanner.enqueueAll(), minutes * 60_000).unref();
+    if (minutes > 0) scanTimer = setInterval(() => scanner.enqueueAll({ automatic: true }), minutes * 60_000).unref();
   };
   const router = new Router();
   registerRoutes(router, {
-    catalog, auth, pairing, store, ff, scanner, media, host, translator, updater: core.updater,
+    catalog, auth, pairing, store, ff, scanner, media, locks, host, translator, updater: core.updater,
     onConfigChange: (config) => {
       ff.refreshPaths();
+      media.models.refreshPaths();
       void ff.pickEncoder();
       void media.refreshUpscale();
       scheduleScans();
@@ -77,7 +96,7 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
   const start = () => {
     void ff.pickEncoder(); // Test the graphics encoder now, so the first conversion doesn't wait for it.
     scheduleScans();
-    scanner.enqueueAll();
+    scanner.enqueueAll({ automatic: true });
     connectionTimer = setInterval(() => {
       void scanner.checkConnections().catch(() => {});
     }, 15_000).unref();
@@ -88,7 +107,7 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
     translator.stop();
     await Promise.all([scanner.stop(), media.stopAll()]);
   };
-  return { ff, scanner, media, router, start, close, isHlsMediaFile, isPlayMediaFile };
+  return { ff, scanner, media, locks, router, start, close, isHlsMediaFile, isPlayMediaFile };
 }
 
 export async function startServer(opts: StartOptions = {}) {
@@ -166,7 +185,10 @@ export async function startServer(opts: StartOptions = {}) {
       // No accounts: this computer is trusted, and other devices are trusted once paired.
       const local = isLocalRequest(req, store.config.trustLocal);
       const device = local ? null : auth.deviceForToken(token);
-      let user = local || device ? auth.household : null;
+      // RUBICON_TRUST_TAILNET=1: other devices on the Tailscale network get the household profile without pairing,
+      // but not the host-only powers of `local`. Devices on the local network still pair.
+      const tailnet = !local && !device && process.env.RUBICON_TRUST_TAILNET === '1' && isTailnetRequest(req);
+      let user = local || device || tailnet ? auth.household : null;
       const routeKey = `${method} ${url.pathname}`;
       const control = url.pathname.startsWith('/api/control/');
       const controlOk = control && !!controlToken && !!bearer && sameSecret(bearer, controlToken);
@@ -214,7 +236,10 @@ export async function startServer(opts: StartOptions = {}) {
         body: () => (bodyPromise ??= peekedBody !== undefined ? Promise.resolve(peekedBody) : readJson(req)),
         keepOpen: finished,
       };
-      const result = await match.handler(ctx);
+      // Each request sees only the locked folders its device has unlocked (src/lock.ts). Status polling and the
+      // event stream don't count as using the device, so an open page alone doesn't keep folders unlocked.
+      const renew = !polling && routeKey !== 'GET /api/lock' && url.pathname !== '/api/events';
+      const result = await lib.locks.run(res, unlockToken(req), lockOwner(ctx), renew, () => match.handler(ctx));
       if (!res.headersSent && !res.writableEnded) sendJson(res, 200, result ?? { ok: true });
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
@@ -300,6 +325,16 @@ function isLocalRequest(req: http.IncomingMessage, trustLocal: boolean): boolean
   return host === 'localhost' || net.isIP(host) !== 0;
 }
 
+/** Whether a request reached this computer's Tailscale address directly from another Tailscale device. */
+function isTailnetRequest(req: http.IncomingMessage): boolean {
+  if (req.headers['x-forwarded-for'] || req.headers.forwarded || req.headers['x-real-ip']) return false;
+  const localAddress = (req.socket.localAddress ?? '').replace(/^::ffff:/i, '');
+  if (!tailscaleAddresses().has(localAddress) || !isTailnetPeer(req.socket.remoteAddress ?? '')) return false;
+  // As for local requests: an IP address or MagicDNS name, so a rebound domain can't borrow the trust.
+  const host = (req.headers.host ?? '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
+  return net.isIP(host) !== 0 || host.endsWith('.ts.net');
+}
+
 /**
  * Whether a browser request came from Rubicon's own pages (or the address bar), going by the Sec-Fetch-Site header
  * browsers add. Requests without it come from other programs or old browsers, which can't be told apart.
@@ -311,7 +346,8 @@ function fromOwnPages(req: http.IncomingMessage): boolean {
 
 const SECURITY_HEADERS: [string, string][] = [
   // Other sites can't embed the app in a frame (clickjacking) or load its streams, pictures and data.
-  ['Content-Security-Policy', "script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"],
+    // The 3D viewer's decoders for compressed models are WebAssembly run in workers it starts from blob: addresses.
+  ['Content-Security-Policy', "script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"],
   ['X-Frame-Options', 'DENY'],
   ['Cross-Origin-Resource-Policy', 'same-origin'],
   ['X-Content-Type-Options', 'nosniff'],

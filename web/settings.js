@@ -1,8 +1,9 @@
-import { api, confirmDialog, fill, h, icon, store, toast, uid } from './lib.js';
+import { api, confirmDialog, fill, h, icon, libraryCount, libraryIcon, store, toast, uid } from './lib.js';
 import { emptyState, go, refreshLibraries, state } from './app.js';
 import { homeShortcutHelp, openPairDialog } from './pair.js';
 import { appearanceTab } from './preferences.js';
 import { chooseStorage } from './storage.js';
+import { lockedFoldersTab } from './lock.js';
 
 // Devices comes first, and is where Settings opens, so paired devices are easy to check.
 const TABS = [
@@ -13,6 +14,7 @@ const TABS = [
   ['captions', 'Subtitles & captions'],
   ['language', 'Language & translation'],
   ['appearance', 'Appearance'],
+  ['locks', 'Locked folders'],
   ['server', 'Server & updates'],
 ];
 
@@ -22,7 +24,7 @@ export async function settingsView({ params }) {
     go(`/settings/${TABS[0][0]}`);
     return {};
   }
-  const view = { libraries: librariesTab, drives: drivesTab, devices: devicesTab, appearance: appearanceTab }[tab] ?? (() => serverTab(tab));
+  const view = { libraries: librariesTab, drives: drivesTab, devices: devicesTab, appearance: appearanceTab, locks: lockedFoldersTab }[tab] ?? (() => serverTab(tab));
   const out = await view();
   const el = h('div',
     h('div.page-head', h('h1', 'Settings')),
@@ -47,7 +49,7 @@ async function librariesTab() {
     refreshLibraries().catch(() => {});
     fill(panel, 
       h('div.form-row', { style: { justifyContent: 'space-between' } },
-        h('p.muted', { style: { margin: 0, flex: '1 1 300px' } }, 'Each library is a set of folders on this server. Movies and TV shows are kept apart so episodes group into seasons.'),
+        h('p.muted', { style: { margin: 0, flex: '1 1 300px' } }, 'Each library is a set of folders on this server. Movies and TV shows are kept apart so episodes group into seasons. In a photos or 3D models library each folder is an album.'),
         h('div.toolbar', { style: { flex: '0 0 auto' } },
           libs.length ? h('button.btn', { type: 'button', onclick: scanAll }, icon('refresh'), 'Scan all') : null,
           libs.length ? h('button.btn', { type: 'button', onclick: translateAll, title: 'Translate titles in other languages to English, on this computer' }, icon('translate'), 'Translate') : null,
@@ -59,11 +61,11 @@ async function librariesTab() {
       libs.length
         ? h('div.list', libs.map((l) =>
             h('div.list-item',
-              h('div', { style: { color: 'var(--dim)' } }, icon(l.type === 'movies' ? 'film' : 'tv')),
+              h('div', { style: { color: 'var(--dim)' } }, icon(libraryIcon(l.type))),
               h('div.grow',
                 h('div', { style: { fontWeight: 600 } }, l.name),
-                h('div.paths', l.paths.join('\n')),
-                h('div.muted.small', `${l.count} ${l.type === 'movies' ? (l.count === 1 ? 'movie' : 'movies') : (l.count === 1 ? 'show' : 'shows')}, ${l.lastScanAt ? `last scanned ${new Date(l.lastScanAt * 1000).toLocaleString()}` : 'not scanned yet'}`),
+                h('div.paths', l.wholeComputer ? 'This whole computer' : l.paths.join('\n')),
+                h('div.muted.small', `${libraryCount(l)}, ${l.lastScanAt ? `last scanned ${new Date(l.lastScanAt * 1000).toLocaleString()}` : 'not scanned yet'}`),
               ),
               h('div.toolbar',
                 h('button.btn.small', { type: 'button', 'aria-label': `Scan ${l.name}`, onclick: () => scanOne(l) }, 'Scan'),
@@ -73,7 +75,7 @@ async function librariesTab() {
             )))
         : emptyState(
             'No libraries yet',
-            'Add a folder of movies or TV shows to get started. For shows, use one folder per show with season folders inside, like Shows/Severance/Season 1.',
+            'Add a folder of movies, TV shows, photos or 3D models to get started. For shows, use one folder per show with season folders inside, like Shows/Severance/Season 1.',
             h('button.btn.primary', { type: 'button', onclick: () => editLibrary(null, draw) }, icon('plus'), 'Add library'),
           ),
     );
@@ -226,8 +228,11 @@ function editLibrary(lib, onSaved) {
   const type = h('select', { disabled: !!lib },
     h('option', { value: 'movies', selected: lib?.type === 'movies' }, 'Movies'),
     h('option', { value: 'shows', selected: lib?.type === 'shows' }, 'TV shows'),
+    h('option', { value: 'photos', selected: lib?.type === 'photos' }, 'Photos'),
+    h('option', { value: 'models', selected: lib?.type === 'models' }, '3D models'),
   );
   const paths = h('div.path-list');
+  const whole = h('input', { type: 'checkbox', checked: !!lib?.wholeComputer });
   const addPath = (value = '') => {
     const input = h('input', { type: 'text', value, placeholder: 'Server folder path', 'aria-label': 'Folder path', autocapitalize: 'off', spellcheck: 'false' });
     const row = h('div.form-row',
@@ -272,6 +277,22 @@ function editLibrary(lib, onSaved) {
       }
     },
   }, 'Drop folders here') : null;
+  const folderField = h('div.field', h('span.muted.small', 'Folders'), dropZone, paths,
+    h('button.btn.small.ghost', { type: 'button', onclick: () => addPath(), style: { justifySelf: 'start' } }, icon('plus'), 'Add another folder'));
+  const wholeHelp = h('span.muted.small');
+  const wholeField = h('div.field', h('label.check', whole, 'Search this whole computer'), wholeHelp);
+  const syncKind = () => {
+    const gallery = type.value === 'photos' || type.value === 'models';
+    wholeField.hidden = !gallery;
+    folderField.hidden = gallery && whole.checked;
+    wholeHelp.textContent = type.value === 'models'
+      ? 'Finds 3D models and Blender files on every drive, leaving out system and program folders and files that only share a model’s extension. The search runs slowly in the background so the computer stays responsive.'
+      : 'Finds pictures on every drive, leaving out system and program folders and small images like icons. The search runs slowly in the background so the computer stays responsive.';
+    name.placeholder = { photos: 'Photos', models: '3D models', shows: 'TV shows' }[type.value] ?? 'Movies';
+  };
+  type.addEventListener('change', syncKind);
+  whole.addEventListener('change', syncKind);
+  syncKind();
   const titleId = uid('library');
   const dialog = h('dialog', { 'aria-labelledby': titleId });
   const form = h('form.form', {
@@ -283,6 +304,7 @@ function editLibrary(lib, onSaved) {
         name: name.value,
         type: type.value,
         paths: [...paths.querySelectorAll('input')].map((i) => i.value.trim()).filter(Boolean),
+        wholeComputer: (type.value === 'photos' || type.value === 'models') && whole.checked,
       };
       try {
         if (lib) await api(`/api/libraries/${lib.id}`, { method: 'PUT', body });
@@ -297,8 +319,8 @@ function editLibrary(lib, onSaved) {
   },
     h('h1', { id: titleId }, lib ? `Edit ${lib.name}` : 'Add library'),
     h('div.form-row', h('label.field', 'Name', name), h('label.field', 'Contains', type)),
-    h('div.field', h('span.muted.small', 'Folders'), dropZone, paths,
-      h('button.btn.small.ghost', { type: 'button', onclick: () => addPath(), style: { justifySelf: 'start' } }, icon('plus'), 'Add another folder')),
+    wholeField,
+    folderField,
     error,
     h('div.dialog-actions',
       h('button.btn.ghost', { type: 'button', onclick: () => dialog.close() }, 'Cancel'),
@@ -696,6 +718,7 @@ async function serverTab(tab) {
   const captions = tab !== 'captions' ? null : captionSetup(await api('/api/captions/setup').catch(() => null), c, programs);
   const ffmpegPath = h('input', { type: 'text', value: c.ffmpegPath, placeholder: s.ffmpegResolved.ffmpeg, disabled: !programs });
   const ffprobePath = h('input', { type: 'text', value: c.ffprobePath, placeholder: s.ffmpegResolved.ffprobe, disabled: !programs });
+  const blenderPath = h('input', { type: 'text', value: c.blenderPath, placeholder: 'blender', disabled: !programs });
   const hw = h('select', s.hwAccelOptions.map((o) => h('option', { value: o, selected: o === c.hwAccel }, HW_LABELS[o] ?? o)));
   const vaapi = h('input', { type: 'text', value: c.vaapiDevice });
   const maxT = h('input', { type: 'number', min: 1, max: 64, value: c.maxTranscodes });
@@ -768,7 +791,7 @@ async function serverTab(tab) {
             } : tab === 'captions' ? captions.settings() : {
               scanIntervalMinutes: Number(interval.value),
               organizeShows: organizeShows.checked,
-              ...(programs ? { ffmpegPath: ffmpegPath.value.trim(), ffprobePath: ffprobePath.value.trim() } : {}),
+              ...(programs ? { ffmpegPath: ffmpegPath.value.trim(), ffprobePath: ffprobePath.value.trim(), blenderPath: blenderPath.value.trim() } : {}),
             },
           });
           toast('Server settings saved');
@@ -786,11 +809,12 @@ async function serverTab(tab) {
         : `Upscale videos below 1080p (${s.upscale?.reason ?? 'unavailable'})`),
       ] : tab === 'server' ? [
       h('label.field', 'Rescan libraries every (minutes, 0 = never)', interval),
-      h('details.advanced', h('summary', 'Advanced FFmpeg settings'),
+      h('details.advanced', h('summary', 'Advanced program settings'),
       h('p.muted', { style: { margin: 0 } }, programs
-        ? 'Leave empty to use the copy in the app’s bin folder or the one on PATH.'
+        ? 'Leave empty to use the copy in the app’s bin folder or the one on PATH. Blender, if installed, opens .blend files in the 3D viewer.'
         : 'These can only be changed on the computer running Rubicon.'),
-      h('div.form-row', h('label.field', 'ffmpeg', ffmpegPath), h('label.field', 'ffprobe', ffprobePath))),
+      h('div.form-row', h('label.field', 'ffmpeg', ffmpegPath), h('label.field', 'ffprobe', ffprobePath)),
+      h('div.form-row', h('label.field', 'Blender', blenderPath))),
       h('h2', 'Show folders'),
       h('label.check', organizeShows, 'Move loose episodes and their subtitle files into show subfolders during scans'),
       ] : tab === 'language' ? [

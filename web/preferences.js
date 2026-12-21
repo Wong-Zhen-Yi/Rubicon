@@ -62,7 +62,7 @@ export async function activityView() {
     try {
       const data = await api('/api/activity');
       if (disposed || id !== version) return;
-      const { scan, captions, translation, previews } = data;
+      const { scan, captions, translation, previews, photos = 0, models = 0 } = data;
       paused = data.paused;
       fill(sessions, data.sessions.length ? data.sessions.map(s =>
         h('div.list-item', h('strong.grow', s.device),
@@ -72,6 +72,8 @@ export async function activityView() {
         task('Library scan', (scan.running ? 'Scanning' : 'Idle') + ' · ' + scan.processed + ' of ' + scan.found + ' checked · ' + scan.errors + ' errors', scan.running && !paused, scan.processed, scan.found),
         task('Movie captions', (captions.problem ? 'Check caption settings' : captions.running ? 'Generating' : 'Idle') + ' · ' + captions.completed + ' generated · ' + captions.failed + ' failed', captions.running, captions.checked, captions.total),
         task('Animated previews', previews ? previews + ' active or queued' : 'Idle', previews > 0),
+        task('Photo thumbnails', photos ? photos + ' being made' : 'Idle', photos > 0),
+        task('3D model thumbnails and Blender files', models ? models + ' being made' : 'Idle', models > 0),
         translation && task('English titles', translation.failed ? 'Translation failed' : translation.running ? 'Translating' : 'Idle', translation.running, translation.done, translation.total));
       toggle.hidden = !data.canManage;
       toggle.textContent = paused ? 'Resume background work' : 'Pause background work';

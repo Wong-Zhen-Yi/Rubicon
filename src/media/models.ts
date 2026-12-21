@@ -1,0 +1,242 @@
+import fs from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import path from 'node:path';
+import type { ConfigStore } from '../config.ts';
+import type { ModelRow } from '../db.ts';
+import { run, type FFmpeg } from '../ffmpeg.ts';
+import { HttpError, sendFile } from '../http.ts';
+import { BLENDER_MODEL_FORMATS, findModelResource, read3mfThumbnail, readBlendThumbnail } from '../model-meta.ts';
+import { JobPool } from './artwork.ts';
+
+/** Thumbnails are kept within this many pixels on their long side. */
+const THUMB_SIDE = 512;
+/** The biggest thumbnail a browser may send. Its own renders are about 40 KB. */
+export const MAX_THUMB_BYTES = 1024 * 1024;
+/** Background behind models with a transparent preview, the colour of the app's tiles. */
+const BACKDROP = '0x1d2027';
+
+const TYPES: Record<string, string> = {
+  '.gltf': 'model/gltf+json', '.glb': 'model/gltf-binary', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.jpe': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.avif': 'image/avif',
+};
+
+/** Where Blender usually is when it isn't on PATH. */
+function blenderCandidates(): string[] {
+  if (process.platform === 'win32') {
+    const roots = [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean) as string[];
+    const out: string[] = [];
+    for (const root of roots) {
+      const base = path.join(root, 'Blender Foundation');
+      let names: string[] = [];
+      try {
+        names = fs.readdirSync(base).sort().reverse();
+      } catch {
+        continue;
+      }
+      for (const n of names) out.push(path.join(base, n, 'blender.exe'));
+    }
+    return ['blender', ...out];
+  }
+  if (process.platform === 'darwin') return ['blender', '/Applications/Blender.app/Contents/MacOS/Blender'];
+  return ['blender', '/snap/bin/blender', '/usr/local/bin/blender'];
+}
+
+/**
+ * 3D model files for the browser's viewer: the files themselves and the textures beside them, thumbnails, and
+ * Blender files converted to glTF. Thumbnails come from the preview a file carries (Blender, 3MF) or are drawn by a
+ * browser and sent back, since drawing 3D on the server would need a graphics card it may not have.
+ */
+export class ModelArt {
+  private ff: FFmpeg;
+  private store: ConfigStore;
+  private jobs = new JobPool(2);
+  /** Blender takes a few seconds and a lot of memory, so one conversion at a time. */
+  private conversions = new JobPool(1);
+  private blender: Promise<string | null> | null = null;
+  /** Models known to carry no preview, by id, with the file time that was checked. */
+  private noPreview = new Map<number, number>();
+
+  constructor(ff: FFmpeg, store: ConfigStore) {
+    this.ff = ff;
+    this.store = store;
+  }
+
+  get busy() {
+    return this.jobs.busy || this.conversions.busy;
+  }
+
+  get count() {
+    return this.jobs.count + this.conversions.count;
+  }
+
+  private cached(model: ModelRow, ext: 'jpg' | 'glb') {
+    return this.store.path('cache', 'models', `${model.id}-${model.mtime}.${ext}`);
+  }
+
+  /** The cached thumbnail, or one made from the preview inside the file. 404 when there is neither yet. */
+  async thumb(req: IncomingMessage, res: ServerResponse, model: ModelRow, versioned = true) {
+    const out = this.cached(model, 'jpg');
+    if (!fs.existsSync(out) && this.noPreview.get(model.id) !== model.mtime) {
+      try {
+        await this.jobs.run(out, async () => {
+          if (!res.destroyed && !fs.existsSync(out)) await this.fromPreview(model, out);
+        });
+      } catch {
+        console.error(`[model] ${model.id}: the preview inside a ${model.format} file could not be read`);
+      }
+      if (!fs.existsSync(out)) this.noPreview.set(model.id, model.mtime);
+    }
+    if (!fs.existsSync(out)) throw new HttpError(404, 'This model has no thumbnail yet.');
+    if (!res.destroyed) sendFile(req, res, out, { type: 'image/jpeg', cache: versioned ? 'private, max-age=604800' : 'private, no-cache' });
+  }
+
+  /** Whether a thumbnail is already there, so a browser knows not to draw one. */
+  hasThumb(model: ModelRow) {
+    return fs.existsSync(this.cached(model, 'jpg'));
+  }
+
+  /** Keeps a thumbnail a browser drew. It must be a JPEG; the server never decodes it, the browser only shows it. */
+  async saveThumb(model: ModelRow, body: Buffer) {
+    if (body.length < 4 || body.length > MAX_THUMB_BYTES || body[0] !== 0xff || body[1] !== 0xd8 || body[2] !== 0xff) {
+      throw new HttpError(400, 'Send the thumbnail as a JPEG picture of at most 1 MB.');
+    }
+    const out = this.cached(model, 'jpg');
+    await fs.promises.mkdir(path.dirname(out), { recursive: true });
+    const tmp = `${out}.${process.pid}-${Date.now()}.tmp`;
+    await fs.promises.writeFile(tmp, body);
+    await fs.promises.rename(tmp, out);
+    this.noPreview.delete(model.id);
+  }
+
+  /**
+   * The model, or a file it loads from its own folder (`rel`). Nothing outside that folder, and only files a model
+   * can use: buffers, materials and pictures.
+   */
+  async file(req: IncomingMessage, res: ServerResponse, model: ModelRow, rel: string) {
+    const file = await findModelResource(model.path, rel);
+    if (!file) throw new HttpError(404, 'That file is not beside this model.');
+    const isModel = path.resolve(file) === path.resolve(model.path);
+    sendFile(req, res, file, {
+      type: TYPES[path.extname(file).toLowerCase()] ?? 'application/octet-stream',
+      cache: isModel ? 'private, max-age=86400' : 'private, no-cache',
+    });
+  }
+
+  download(req: IncomingMessage, res: ServerResponse, model: ModelRow) {
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(model.name)}`);
+    sendFile(req, res, model.path, { type: 'application/octet-stream', cache: 'private, max-age=86400' });
+  }
+
+  /** A Blender file as glTF, converted once by Blender and kept. */
+  async view(req: IncomingMessage, res: ServerResponse, model: ModelRow) {
+    if (!BLENDER_MODEL_FORMATS.has(model.format)) throw new HttpError(404, 'Open this model as it is.');
+    const out = this.cached(model, 'glb');
+    if (!fs.existsSync(out)) {
+      const blender = await this.findBlender();
+      if (!blender) throw new HttpError(415, 'Install Blender on the server to open Blender files.');
+      if (!fs.existsSync(model.path)) throw new HttpError(404, 'That model is no longer on disk.');
+      try {
+        await this.conversions.run(out, async () => {
+          if (!fs.existsSync(out)) await this.convert(blender, model, out);
+        });
+      } catch {
+        console.error(`[model] ${model.id}: Blender could not convert the file`);
+        throw new HttpError(415, 'Blender could not open this file.');
+      }
+      if (!fs.existsSync(out)) throw new HttpError(503, 'The model is not ready yet.');
+    }
+    if (!res.destroyed) sendFile(req, res, out, { type: 'model/gltf-binary', cache: 'private, max-age=86400' });
+  }
+
+  /** Whether Blender files can be shown in 3D: Blender is installed on this computer. */
+  async canConvert() {
+    return !!(await this.findBlender());
+  }
+
+  /** Forget the Blender found before, after its setting changes. */
+  refreshPaths() {
+    this.blender = null;
+  }
+
+  /** Deletes cached thumbnails and conversions of models that are gone or have changed. */
+  async prune(current: Map<number, number>) {
+    const dir = this.store.path('cache', 'models');
+    const names = await fs.promises.readdir(dir).catch(() => [] as string[]);
+    for (const name of names) {
+      const m = name.match(/^(\d+)-(\d+)\.(jpg|glb)$/);
+      if (m && current.get(Number(m[1])) === Number(m[2])) continue;
+      await fs.promises.rm(path.join(dir, name), { force: true }).catch(() => {});
+    }
+    for (const id of this.noPreview.keys()) if (!current.has(id)) this.noPreview.delete(id);
+  }
+
+  private async fromPreview(model: ModelRow, out: string) {
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    const tmp = `${out}.tmp.jpg`;
+    const input = `${out}.in`;
+    let args: string[];
+    if (model.format === 'blend') {
+      const image = await readBlendThumbnail(model.path);
+      if (!image) return;
+      await fs.promises.writeFile(input, image.pixels);
+      args = ['-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${image.width}x${image.height}`, '-i', input];
+    } else if (model.format === '3mf') {
+      const bytes = await read3mfThumbnail(model.path);
+      if (!bytes) return;
+      await fs.promises.writeFile(input, bytes);
+      args = ['-i', input];
+    } else {
+      return;
+    }
+    try {
+      // Transparent previews are laid on the tile colour; a JPEG has no transparency.
+      const scale = `scale='if(gte(iw,ih),min(iw,${THUMB_SIDE}),-2)':'if(gte(iw,ih),-2,min(ih,${THUMB_SIDE}))'`;
+      const r = await run(this.ff.ffmpeg, [
+        '-hide_banner', '-loglevel', 'error', '-y', ...args, '-frames:v', '1',
+        '-filter_complex', `[0:v]format=rgba,split[a][b];[a]drawbox=c=${BACKDROP}@1:t=fill[bg];[bg][b]overlay=format=auto,${scale},format=yuvj420p`,
+        '-q:v', '3', '-f', 'image2', '-c:v', 'mjpeg', tmp,
+      ], { timeoutMs: 60000, lowPriority: true });
+      if (r.code === 0 && fs.existsSync(tmp)) fs.renameSync(tmp, out);
+    } finally {
+      fs.rmSync(tmp, { force: true });
+      fs.rmSync(input, { force: true });
+    }
+  }
+
+  private async convert(blender: string, model: ModelRow, out: string) {
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    const tmp = `${out}.tmp.glb`;
+    // Scripts saved in the file never run (--disable-autoexec): only this export does.
+    const script = [
+      'import bpy, sys',
+      'out = sys.argv[sys.argv.index("--") + 1]',
+      'bpy.ops.export_scene.gltf(filepath=out, export_format="GLB", use_selection=False, export_apply=True, export_animations=True)',
+    ].join('\n');
+    try {
+      const r = await run(blender, [
+        '--background', '--factory-startup', '--disable-autoexec', '-noaudio', model.path, '--python-exit-code', '1', '--python-expr', script, '--', tmp,
+      ], { timeoutMs: 5 * 60_000, lowPriority: true });
+      if (r.code !== 0 || !fs.existsSync(tmp)) throw new Error('Blender failed');
+      fs.renameSync(tmp, out);
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  }
+
+  /** Blender from the settings, on PATH, or where its installer puts it. Looked for once. */
+  private findBlender() {
+    this.blender ??= (async () => {
+      const configured = this.store.config.blenderPath?.trim();
+      for (const bin of configured ? [configured] : blenderCandidates()) {
+        try {
+          const r = await run(bin, ['--background', '--factory-startup', '--version'], { timeoutMs: 30000 });
+          if (r.code === 0 && /Blender/.test(r.stdout.toString())) return bin;
+        } catch {
+          // Not this one.
+        }
+      }
+      return null;
+    })();
+    return this.blender;
+  }
+}

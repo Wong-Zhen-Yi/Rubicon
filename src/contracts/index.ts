@@ -1,6 +1,7 @@
 // What the server and its clients agree on: the JSON each playback and pairing route takes and returns.
 // src/api.ts registers these routes through this table, so a route that drifts from it fails.
 import * as catalog from './catalog.ts';
+import * as lock from './lock.ts';
 import * as pairing from './pairing.ts';
 import * as playback from './playback.ts';
 import * as settings from './settings.ts';
@@ -9,6 +10,7 @@ import { ContractError, object, optional, string, type Infer, type Schema } from
 export { ContractError } from './schema.ts';
 export type * from './catalog.ts';
 export type * from './events.ts';
+export type * from './lock.ts';
 export type * from './pairing.ts';
 export type * from './playback.ts';
 export type * from './settings.ts';
@@ -48,6 +50,11 @@ export const api = {
   // Catalog and scans
   'GET /api/libraries': { response: catalog.libraries },
   'GET /api/libraries/:id': { response: catalog.libraryBrowse },
+  'GET /api/libraries/:id/photos': { response: catalog.allPhotosPage },
+  'GET /api/albums/:id': { response: catalog.albumPage },
+  'GET /api/photos/:id': { response: catalog.photoDetail },
+  'GET /api/libraries/:id/models': { response: catalog.allModelsPage },
+  'GET /api/models/:id': { response: catalog.modelDetail },
   'GET /api/series/:id': { response: catalog.seriesDetail },
   'GET /api/items/:id': { response: catalog.itemDetail },
   'GET /api/home': { response: catalog.home },
@@ -55,6 +62,14 @@ export const api = {
   'GET /api/scan': { response: catalog.scanStatus },
   'POST /api/scan': { response: catalog.scanStatus },
   'POST /api/libraries/:id/scan': { response: catalog.scanStatus },
+  // Folders locked with a PIN
+  'GET /api/lock': { response: lock.lockStatus },
+  'POST /api/lock/unlock': { request: lock.unlockRequest, response: lock.unlocked },
+  'POST /api/lock/lock': { request: lock.lockRequest, response: pairing.ok },
+  'POST /api/lock/folders': { request: lock.addLockRequest, response: lock.lockedFolder },
+  'PUT /api/lock/folders/:id': { request: lock.changePinRequest, response: pairing.ok },
+  'DELETE /api/lock/folders/:id': { response: pairing.ok },
+  'POST /api/lock/reset': { request: lock.resetRequest, response: lock.resetResult },
   // Settings
   'GET /api/upscale': { response: settings.upscaleStatus },
   'GET /api/settings': { response: settings.settingsResponse },

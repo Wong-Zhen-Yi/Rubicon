@@ -274,7 +274,7 @@ test('a page follows what another device watches, without reloading', { skip: (!
     await page.until(`[...document.querySelectorAll('.actions button')].some((b) => b.textContent === 'Mark watched')`);
     await new Promise((r) => setTimeout(r, 300));
     assert.equal((await call('GET', `/api/items/${movieId}`)).json.watched, false);
-    assert.equal(await page.run(`[...document.querySelectorAll('.actions button')].at(-1).textContent`), 'Mark watched');
+    assert.equal(await page.run(`[...document.querySelectorAll('.actions button')].find((b) => b.textContent.startsWith('Mark')).textContent`), 'Mark watched');
   });
 
   await t.test('Home, where progress redraws a card and a finished episode changes the shelves', async (t) => {
@@ -328,8 +328,8 @@ test('a page follows what another device watches, without reloading', { skip: (!
       t.after(page.close);
       await watchOn(movieId, 25);
       await page.open(`#/item/${movieId}`, `document.querySelector('.actions a')?.textContent === 'Resume from 0:25'`);
-      await page.run(`[...document.querySelectorAll('.actions button')].at(-1).click()`);
-      await page.until(`[...document.querySelectorAll('.actions button')].at(-1).textContent === 'Mark unwatched'`);
+      await page.run(`[...document.querySelectorAll('.actions button')].find((b) => b.textContent === 'Mark watched').click()`);
+      await page.until(`[...document.querySelectorAll('.actions button')].some((b) => b.textContent === 'Mark unwatched')`);
       await page.run('location.hash = "#/"');
       await page.until(`document.querySelector('.shelf') && document.querySelector('[data-item]')`);
       assert.deepEqual(await page.run('window.failures'), []);

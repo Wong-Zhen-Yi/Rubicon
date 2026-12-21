@@ -30,12 +30,24 @@ def split_command(line, windows=os.name == "nt"):
 
 
 class Session:
-    def __init__(self, port, fixture_dir, json_output, dry_run, in_repl):
+    def __init__(self, port, fixture_dir, json_output, dry_run, in_repl, parent=None):
         self.port = port
         self.fixture_dir = fixture_dir
         self.json_output = json_output
         self.dry_run = dry_run
         self.in_repl = in_repl
+        # Each REPL command gets its own Session; the REPL's own one keeps the unlock token for locked folders.
+        self._root = parent._root if isinstance(parent, Session) else self
+        self._unlock = None
+
+    @property
+    def unlock(self):
+        """The token that shows locked folders after `lock unlock`. Never printed."""
+        return self._root._unlock
+
+    @unlock.setter
+    def unlock(self, token):
+        self._root._unlock = token
 
     def backend(self):
         if self.port is None:
@@ -43,7 +55,7 @@ class Session:
         if self.fixture_dir is None:
             raise BackendError("Pass --fixture-dir with the fixture server's RUBICON_DATA_DIR.")
         try:
-            return RubiconBackend(self.port, self.fixture_dir)
+            return RubiconBackend(self.port, self.fixture_dir, session=self)
         except ValueError as exc:
             raise BackendError(str(exc)) from exc
 
@@ -81,7 +93,7 @@ class RubiconGroup(click.Group):
 @click.pass_context
 def cli(ctx, port, fixture_dir, json_output, dry_run):
     """Operate an isolated local Rubicon server."""
-    ctx.obj = Session(port, fixture_dir, json_output, dry_run, in_repl=ctx.obj is not None)
+    ctx.obj = Session(port, fixture_dir, json_output, dry_run, in_repl=ctx.obj is not None, parent=ctx.obj)
     if ctx.invoked_subcommand is None:
         ctx.invoke(repl)
 
@@ -109,13 +121,13 @@ def list_libraries(session):
 @click.argument("library_id", type=ID)
 @click.pass_obj
 def show(session, library_id):
-    """Browse the movies or shows in a library."""
+    """Browse the movies, shows, photo albums or 3D model folders in a library."""
     session.call(f"/api/libraries/{library_id}")
 
 
 @library.command()
 @click.argument("name")
-@click.argument("kind", type=click.Choice(["movies", "shows"]))
+@click.argument("kind", type=click.Choice(["movies", "shows", "photos", "models"]))
 @click.argument("folders", nargs=-1, required=True, type=FOLDER)
 @click.pass_obj
 def add(session, name, kind, folders):
@@ -260,6 +272,34 @@ def show_series(session, series_id):
 def series_watched(session, series_id, state):
     """Set or clear watched status for the episodes in a series."""
     session.call(f"/api/series/{series_id}/watched", "POST", {"watched": state == "yes"})
+
+
+@cli.group()
+def lock():
+    """Show folders locked with a PIN. An unlock lasts for this REPL session, until it is idle for 15 minutes."""
+
+
+@lock.command("status")
+@click.pass_obj
+def lock_status(session):
+    """List the locked folders this session has unlocked, and any wait after wrong PINs."""
+    session.call("/api/lock")
+
+
+@lock.command("unlock")
+@click.option("--pin", prompt=True, hide_input=True, help="The folder's 6-digit PIN.")
+@click.pass_obj
+def lock_unlock(session, pin):
+    """Show every locked folder that opens with this PIN."""
+    session.call("/api/lock/unlock", "POST", {"pin": pin})
+
+
+@lock.command("lock")
+@click.argument("folder_id", required=False, type=ID)
+@click.pass_obj
+def lock_again(session, folder_id):
+    """Hide one unlocked folder again, or all of them."""
+    session.call("/api/lock/lock", "POST", {} if folder_id is None else {"id": folder_id})
 
 
 @cli.command()

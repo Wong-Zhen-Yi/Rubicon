@@ -11,11 +11,16 @@ export class WatchEvents {
   private heartbeat?: NodeJS.Timeout;
   private stillPaired: (ctx: Ctx) => boolean;
   private heartbeatMs: number;
+  private shown: (ctx: Ctx, items: WatchState[]) => WatchState[];
 
-  /** `stillPaired` must not count as the device being used: an open page alone doesn't keep a device paired. */
-  constructor(stillPaired: (ctx: Ctx) => boolean, heartbeatMs = HEARTBEAT_MS) {
+  /**
+   * `stillPaired` must not count as the device being used: an open page alone doesn't keep a device paired.
+   * `shown` picks the changes a stream's device may hear about (none from folders it hasn't unlocked).
+   */
+  constructor(stillPaired: (ctx: Ctx) => boolean, heartbeatMs = HEARTBEAT_MS, shown: (ctx: Ctx, items: WatchState[]) => WatchState[] = (_, items) => items) {
     this.stillPaired = stillPaired;
     this.heartbeatMs = heartbeatMs;
+    this.shown = shown;
   }
 
   /** Answers a request with a stream that stays open. `missed` is what changed since the client was last connected. */
@@ -43,7 +48,12 @@ export class WatchEvents {
 
   publish(items: WatchState[], cursor?: number) {
     if (!items.length || !this.streams.size) return;
-    this.send(message('watch', cursor ?? items[0].updatedAt, watch.check({ items }, 'watch')));
+    const id = cursor ?? items[0].updatedAt;
+    const all = message('watch', id, watch.check({ items }, 'watch'));
+    for (const ctx of this.streams) {
+      const shown = this.shown(ctx, items);
+      if (shown.length) this.write(ctx, shown.length === items.length ? all : message('watch', id, watch.check({ items: shown }, 'watch')));
+    }
   }
 
   /** Ends the streams of a device that was just unpaired. */
@@ -57,11 +67,13 @@ export class WatchEvents {
   }
 
   private send(text: string) {
-    for (const ctx of this.streams) {
-      if (ctx.res.destroyed) continue;
-      if (ctx.res.writableLength > MAX_BACKLOG_BYTES) ctx.res.destroy();
-      else ctx.res.write(text);
-    }
+    for (const ctx of this.streams) this.write(ctx, text);
+  }
+
+  private write(ctx: Ctx, text: string) {
+    if (ctx.res.destroyed) return;
+    if (ctx.res.writableLength > MAX_BACKLOG_BYTES) ctx.res.destroy();
+    else ctx.res.write(text);
   }
 }
 

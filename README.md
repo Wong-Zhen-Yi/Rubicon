@@ -1,8 +1,11 @@
 # Rubicon
 
-A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your movie and TV folders and watch them in any modern browser on your network. It runs the same way on Windows and Linux.
+A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your movie, TV, photo and 3D model folders and watch them in any modern browser on your network. It runs the same way on Windows and Linux.
 
 - **Libraries** for movies and TV shows, built from your folder and file names
+- **Photos libraries** from chosen folders or the whole computer, with an album per folder, an All Photos timeline and a full-screen viewer. JPEG, PNG, GIF, WebP, AVIF, BMP, TIFF, HEIC, JPEG XL and camera RAW
+- **3D model libraries** with a viewer you can turn, zoom and step through: glTF/GLB, OBJ, STL, PLY, FBX, COLLADA, 3MF, AMF, 3DS, USD/USDZ, VRML, MagicaVoxel, LightWave, and Blender files when Blender is installed
+- **Folders locked with a PIN**: hide a movie, show, album or any folder behind its own 6-digit PIN, on every device, without touching the files
 - **Plays files as they are when the browser can**, and converts them with ffmpeg on the fly when it can't (MKV, HEVC, 10-bit, AC3/DTS audio, and so on)
 - **Hardware conversion** with NVIDIA NVENC, Intel Quick Sync, VAAPI, AMD AMF or Apple VideoToolbox
 - **Audio track switching, subtitles** (embedded or `.srt`/`.ass`/`.vtt` files next to the video), and burned-in picture subtitles (PGS/VobSub)
@@ -56,6 +59,45 @@ Use the **•••** menu on a card to play a title, change its watched status 
 Hover over the timeline or drag it for a scene preview. Rubicon generates up to 120 preview frames per video version on demand. Double-tap the left or right side of a video to skip ten seconds. The player’s gear menu includes speed, chapters, statistics, control locking and text subtitle styling. Subtitle timing resets for each video.
 
 Open **Activity** to see playback sessions, scans, automatic captions, translation and preview work. On the server computer, pause background work between jobs or resume it. Pausing lasts until you resume or restart the server.
+
+### Photos
+
+Add a library of type **Photos** under **Settings → Libraries**. Each folder that holds pictures becomes an album, and every photos library also has **All Photos**: every picture, newest first, grouped by month. Photos are sorted by the date the camera recorded, or by when the file last changed when there is none. Albums open oldest first.
+
+Tick **Search this whole computer** instead of choosing folders to find pictures on every drive. Rubicon leaves out system and program folders (Windows, Program Files, AppData, `/usr`, `/proc` and so on), package and game folders, its own data folder, the folders of your video libraries, and pictures smaller than 256 pixels on their short side, which are mostly icons. A drive that is unplugged keeps its photos in the library until it is back. The search is deliberately light: it reads picture sizes and dates from file headers rather than running ffprobe, handles one file at a time, rests between short bursts of work, and runs any helper program at the lowest priority. A first search of a big disk can take a while; **Activity** shows its progress and can pause it. Automatic rescans of a whole-computer library happen at most once a day; **Scan** in Settings runs one at any time.
+
+Thumbnails are made when someone first looks at a picture and kept in the data folder's `cache/photos`. JPEG, PNG, GIF, WebP, AVIF and BMP files are sent to the browser as they are. TIFF, HEIC/HEIF and JPEG XL are converted to JPEG with ffmpeg; HEIC needs ffmpeg 7.1 or newer. Camera RAW files (DNG, CR2, CR3, NEF, ARW, ORF, RW2, RAF, PEF, SRW and others) are shown from the JPEG preview the camera stores inside them. When ffmpeg can't read a picture and ImageMagick 7 (`magick`) is installed, Rubicon tries that instead. Anything nothing can decode shows a tile with its format.
+
+In the viewer, use the arrow keys or swipe to move between photos, double-click or double-tap to see the picture at full size, pinch or scroll to zoom, and press **I** for details such as the date, size and camera. **Esc**, Back or a swipe down closes it.
+
+### 3D models
+
+Add a library of type **3D models** under **Settings → Libraries**, from chosen folders or with **Search this whole computer**. The search is as light as the one for photos, and it also leaves out files that only share a model's extension, such as the `.obj` files compilers make. Each folder of models is an album, and **All Models** lists every model, most recently changed first.
+
+The viewer draws models in the browser with WebGL, on the device's own graphics card: drag to turn the model, right-drag or drag with two fingers to move it, and scroll or pinch to zoom. Use the arrow keys or the side buttons to move between models. **W** shows the wireframe, **R** resets the view, **Space** plays or pauses animations, and **I** shows details such as the triangle count and size. Models that keep their textures and buffers in separate files load them from their own folder; Rubicon serves nothing else from beside a model. On a phone, a model over 100 MB asks before loading.
+
+Thumbnails come from the picture a file carries when it has one (Blender and 3MF files usually do). Otherwise the first browser that shows the model draws one and sends it to the server, so every device sees it; models over 50 MB keep a tile with their format until someone opens them. They are kept in the data folder's `cache/models`.
+
+Blender (`.blend`) files are opened by converting them to glTF once with Blender, at low priority, with any scripts in the file turned off. Install Blender on the server computer; Rubicon finds it on PATH or where its installer puts it, or set its path in **Settings → Server → Advanced program settings** or with `RUBICON_BLENDER`. Without Blender, Blender files still show their thumbnail.
+
+The 3D viewer uses [three.js](https://threejs.org), kept in `web/vendor/` so it works offline; `scripts/three/README.md` says how to update it.
+
+### Locked folders
+
+Choose **Lock this movie**, **Lock this show**, **Lock this album** or **Lock this folder** on its page, or **Settings → Locked folders → Lock a folder** on the computer running Rubicon, and pick a 6-digit PIN. Each locked folder has its own PIN. Until it's entered, the folder is hidden on every device: its titles, thumbnails, Home shelves, Continue watching, search results, library counts and the folder browser all leave it out, and its pages answer as if it didn't exist.
+
+**Unlock** in the side bar (under **More** on a phone) asks for a PIN and shows every folder that PIN opens, on that device only: unlocking on a phone doesn't unlock the desktop app. A folder stays shown until the device has been idle for 15 minutes, **Lock now** is pressed, the browser closes or the server restarts. Five wrong PINs make a device wait 30 seconds, then twice as long after each wrong one; 20 wrong PINs from all devices within an hour pause unlocking everywhere for an hour.
+
+The lock is Rubicon's own: the files on disk aren't moved, renamed, encrypted or given new permissions, and other programs and people using the computer can still open them, along with the thumbnails in the data folder's cache. The PIN is kept only as a scrypt hash in `library.db`. If a PIN is forgotten, someone at the computer running Rubicon can remove that folder's lock in **Settings → Locked folders** by typing where the folder is; locked folders aren't listed anywhere else.
+
+Anyone who can run Rubicon's code from its folder can also remove locks without a PIN, while the server is running or not:
+
+```sh
+npm run reset-locks                        # every lock
+npm run reset-locks -- "/path/to/folder"   # the lock on one folder
+```
+
+It uses the server's data folder, or `RUBICON_DATA_DIR` when that's set: for the systemd service, run it as that service's user with `RUBICON_DATA_DIR=/var/lib/rubicon`. Only the lock rows in `library.db` change, and a running server shows the folders again on its next request.
 
 ### Search files and mount drives
 
