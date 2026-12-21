@@ -1,4 +1,5 @@
-import { api, fill, h, store, toast } from './lib.js';
+import { api, fill, h, icon, store, toast } from './lib.js';
+import { sectionHeader, settingCard, switchRow } from './settings-ui.js';
 
 export function applyAppearance() {
   const root = document.documentElement;
@@ -8,32 +9,193 @@ export function applyAppearance() {
   root.dataset.motion = store.get('reduceMotion', false) ? 'reduced' : 'normal';
 }
 
+const THEMES = [
+  { id: 'Dark', desc: 'Cinema slate', booth: '#141823', wall: '#1b2030', line: '#333a50', ink: '#ebe6da' },
+  { id: 'OLED black', desc: 'True black', booth: '#000000', wall: '#0d0d10', line: '#383840', ink: '#ebe6da' },
+  { id: 'Light', desc: 'Daylight paper', booth: '#f6f7fa', wall: '#ffffff', line: '#cdd4df', ink: '#162238' },
+];
+
+const ACCENTS = [
+  { id: 'Amber', dark: '#f2b544', light: '#915500' },
+  { id: 'Sky', dark: '#79cbff', light: '#00669d' },
+  { id: 'Mint', dark: '#7de2bc', light: '#006b51' },
+  { id: 'Rose', dark: '#ffa6bc', light: '#aa2957' },
+];
+
+const DENSITIES = [
+  { id: 'Compact', desc: 'More titles on screen', cols: 4 },
+  { id: 'Comfortable', desc: 'Balanced poster grid', cols: 3 },
+  { id: 'Large posters', desc: 'Big artwork focus', cols: 2 },
+];
+
 export function appearanceTab() {
+  const message = h('span.s-saved-note', { role: 'status' });
+  let msgTimer;
+  const announceSaved = (text = 'Saved on this device') => {
+    message.textContent = text;
+    clearTimeout(msgTimer);
+    msgTimer = setTimeout(() => { message.textContent = ''; }, 2400);
+  };
+
+  let theme = store.get('theme', 'Dark');
+  let accent = store.get('accent', 'Amber');
+  let density = store.get('density', 'Comfortable');
+
+  const themeBtns = [];
+  const accentBtns = [];
+  const densityBtns = [];
+
   function save(key, value) {
     store.set(key, value);
     applyAppearance();
-    message.textContent = 'Saved on this device';
+    announceSaved();
   }
-  const message = h('span.muted.small', { role: 'status' });
-  function choice(label, key, values) {
-    const selected = store.get(key, values[0]);
-    const select = h('select', { onchange: () => save(key, select.value) },
-      values.map(value => h('option', { value, selected: value === selected }, value)));
-    return h('label.field', label, select);
+
+  function syncChoices() {
+    for (const [id, btn] of themeBtns) btn.setAttribute('aria-pressed', String(id === theme));
+    for (const [id, btn] of accentBtns) btn.setAttribute('aria-pressed', String(id === accent));
+    for (const [id, btn] of densityBtns) btn.setAttribute('aria-pressed', String(id === density));
   }
-  function toggle(label, key, defaultValue) {
-    const input = h('input', { type: 'checkbox', checked: store.get(key, defaultValue), onchange: () => save(key, input.checked) });
-    return h('label.check', input, label);
-  }
-  return { el: h('div.panel',
-    h('div.form', h('h2', 'Appearance'),
-      h('div.form-row', choice('Theme', 'theme', ['Dark', 'OLED black', 'Light']),
-        choice('Accent', 'accent', ['Amber', 'Sky', 'Mint', 'Rose']),
-        choice('Layout', 'density', ['Comfortable', 'Compact', 'Large posters'])),
-      toggle('Show resolution, HDR and subtitle badges', 'badges', true),
-      toggle('Play animated previews', 'previews', true),
-      toggle('Reduce motion and disable animated previews', 'reduceMotion', false),
-      message)) };
+
+  const themeGrid = h('div.s-theme-grid', THEMES.map((t) => {
+    const btn = h('button.s-theme-card', {
+      type: 'button',
+      'aria-pressed': String(t.id === theme),
+      onclick() {
+        theme = t.id;
+        save('theme', t.id);
+        syncChoices();
+      },
+    },
+      h('span.s-theme-preview', {
+        'aria-hidden': 'true',
+        style: { background: t.booth, borderColor: t.line },
+      },
+        h('span.s-theme-rail', { style: { background: t.wall, borderColor: t.line } },
+          h('span.s-theme-bar.is-accent'),
+          h('span.s-theme-bar', { style: { background: t.line } }),
+          h('span.s-theme-bar', { style: { background: t.line } }),
+        ),
+        h('span.s-theme-stage',
+          h('span.s-theme-hero', { style: { background: t.wall, borderColor: t.line } },
+            h('span.s-theme-dot.is-accent'),
+            h('span.s-theme-line', { style: { background: t.ink } }),
+          ),
+          h('span.s-theme-posters',
+            h('span', { style: { background: t.wall, borderColor: t.line } }),
+            h('span', { style: { background: t.wall, borderColor: t.line } }),
+            h('span', { style: { background: t.wall, borderColor: t.line } }),
+          ),
+        ),
+      ),
+      h('span.s-theme-meta',
+        h('strong', t.id),
+        h('span.muted.small', t.desc),
+      ),
+    );
+    themeBtns.push([t.id, btn]);
+    return btn;
+  }));
+
+  const accentGrid = h('div.s-accent-grid', ACCENTS.map((a) => {
+    const btn = h('button.s-accent-pill', {
+      type: 'button',
+      'aria-pressed': String(a.id === accent),
+      onclick() {
+        accent = a.id;
+        save('accent', a.id);
+        syncChoices();
+      },
+    },
+      h('span.s-swatch', {
+        'aria-hidden': 'true',
+        style: { '--swatch-dark': a.dark, '--swatch-light': a.light },
+      }, icon('check')),
+      h('span', a.id),
+    );
+    accentBtns.push([a.id, btn]);
+    return btn;
+  }));
+
+  const densityGrid = h('div.s-density-grid', DENSITIES.map((d) => {
+    const btn = h('button.s-density-card', {
+      type: 'button',
+      'aria-pressed': String(d.id === density),
+      onclick() {
+        density = d.id;
+        save('density', d.id);
+        syncChoices();
+      },
+    },
+      h('span.s-density-preview', {
+        'aria-hidden': 'true',
+        style: { gridTemplateColumns: `repeat(${d.cols}, 1fr)` },
+      }, Array.from({ length: d.cols }, () => h('span.s-density-poster'))),
+      h('span.s-theme-meta',
+        h('strong', d.id),
+        h('span.muted.small', d.desc),
+      ),
+    );
+    densityBtns.push([d.id, btn]);
+    return btn;
+  }));
+
+  const badgesSwitch = switchRow({
+    label: 'Show resolution, HDR and subtitle badges',
+    description: 'Display 4K, HDR and caption tags on movie and episode artwork.',
+    checked: store.get('badges', true),
+    onchange: (e) => save('badges', e.target.checked),
+  });
+  const previewsSwitch = switchRow({
+    label: 'Play animated previews',
+    description: 'Preview video clips automatically when hovering or focusing cards.',
+    checked: store.get('previews', true),
+    onchange: (e) => save('previews', e.target.checked),
+  });
+  const motionSwitch = switchRow({
+    label: 'Reduce motion and disable animated previews',
+    description: 'Turns off page transitions, hover lifts and animated previews across Rubicon.',
+    checked: store.get('reduceMotion', false),
+    onchange: (e) => save('reduceMotion', e.target.checked),
+  });
+
+  const resetBtn = h('button.btn.small.ghost', {
+    type: 'button',
+    onclick() {
+      theme = 'Dark';
+      accent = 'Amber';
+      density = 'Comfortable';
+      store.set('theme', theme);
+      store.set('accent', accent);
+      store.set('density', density);
+      store.set('badges', true);
+      store.set('previews', true);
+      store.set('reduceMotion', false);
+      badgesSwitch.input.checked = true;
+      previewsSwitch.input.checked = true;
+      motionSwitch.input.checked = false;
+      applyAppearance();
+      syncChoices();
+      announceSaved('Reset to defaults');
+    },
+  }, icon('reset'), 'Reset');
+
+  return {
+    el: h('div.panel.s-stack',
+      sectionHeader({
+        title: 'Appearance',
+        subtitle: 'Tailor colors, poster sizing and motion. Changes apply immediately on this browser.',
+        scope: 'device',
+        actions: h('div.toolbar', message, resetBtn),
+      }),
+      settingCard({ title: 'Theme', description: 'Pick a color mode suited to your screen and room lighting.' }, themeGrid),
+      settingCard({ title: 'Accent color', description: 'Used for active controls, progress bars and highlights.' }, accentGrid),
+      settingCard({ title: 'Library layout', description: 'Default poster card size across library grids.' }, densityGrid),
+      settingCard({ title: 'Display & motion' },
+        h('div.s-rows', badgesSwitch.row, previewsSwitch.row, motionSwitch.row),
+      ),
+    ),
+  };
 }
 
 export async function activityView() {

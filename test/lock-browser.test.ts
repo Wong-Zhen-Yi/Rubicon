@@ -135,3 +135,91 @@ test('a folder locks from its page, unlocks with the PIN pad and closes when loc
   assert.equal(hash(okapiFile), before.hash, 'the file on disk is unchanged');
   assert.deepEqual([after.mode, after.mtimeMs, after.size], [before.stat.mode, before.stat.mtimeMs, before.stat.size]);
 });
+
+test('a paired phone can set up a folder PIN from Settings → Locked folders', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-phone-setup-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const models = path.join(root, 'Models');
+  fs.mkdirSync(path.join(models, 'Ships'), { recursive: true });
+  fs.mkdirSync(path.join(models, 'Okapi Parts'), { recursive: true });
+  fs.writeFileSync(path.join(models, 'Ships', 'boat.glb'), glbTriangle());
+  fs.writeFileSync(path.join(models, 'Okapi Parts', 'okapi.stl'), asciiStl());
+
+  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true, controlToken: 'tray' });
+  t.after(() => app.close());
+  const base = `http://127.0.0.1:${app.port}`;
+  const add = await fetch(base + '/api/libraries', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'test' },
+    body: JSON.stringify({ name: 'Models', type: 'models', paths: [models] }),
+  });
+  const lib = await add.json();
+  await app.scanner.idle();
+  const { code } = await (await fetch(base + '/api/control/pair', {
+    method: 'POST', headers: { Authorization: 'Bearer tray', 'Content-Type': 'application/json' }, body: '{}',
+  })).json();
+  // Simulate a remote paired phone (not trusted as the local computer).
+  app.store.update({ trustLocal: false });
+
+  const phone = await openChrome(`${base}/#/pair/${code}`, '390,844', path.join(root, 'profile-phone'));
+  try {
+    const out = await phone.run(`${PRELUDE}
+      const typePin = async (pin) => {
+        const boxes = await wait(() => { const b = document.querySelectorAll('dialog[open] .pin-box'); return b.length === 6 && b; }, 'the PIN pad');
+        for (const [i, d] of [...pin].entries()) {
+          boxes[i].focus();
+          boxes[i].value = d;
+          boxes[i].dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      };
+      const folderNames = () => [...document.querySelectorAll('.album-card .card-title')].map((x) => x.textContent).filter((n) => n !== 'All Models');
+
+      // Wait until paired and inside the app (dismiss splash if shown).
+      await wait(() => document.querySelector('.rail') || document.querySelector('.splash-card button'), 'paired shell');
+      const openBtn = document.querySelector('.splash-card button') || [...document.querySelectorAll('.auth-card button')].find((b) => b.textContent.includes('Open library'));
+      if (openBtn) openBtn.click();
+      await wait(() => document.querySelector('.rail'), 'main shell');
+
+      // Open Settings → Locked folders on the paired phone.
+      location.hash = '#/settings/locks';
+      const lockFolderBtn = await wait(() => [...document.querySelectorAll('.panel button')].find((b) => b.textContent.includes('Lock a folder')), 'Lock a folder button on phone');
+      const hasForgot = [...document.querySelectorAll('.panel h2')].some((h) => h.textContent.includes('Forgot a PIN'));
+      lockFolderBtn.click();
+
+      // Choose Models → Okapi Parts from the storage browser.
+      const modelsEntry = await wait(() => [...document.querySelectorAll('dialog.storage-dialog .picker-list button')].find((b) => b.textContent.includes('Models')), 'Models library shortcut');
+      modelsEntry.click();
+      const okapiEntry = await wait(() => [...document.querySelectorAll('dialog.storage-dialog .picker-list button')].find((b) => b.textContent.includes('Okapi Parts')), 'Okapi Parts folder');
+      okapiEntry.click();
+      const chooseBtn = await wait(() => {
+        const b = [...document.querySelectorAll('dialog.storage-dialog .dialog-actions button')].find((x) => x.textContent.includes('Choose folder'));
+        return b && !b.disabled && b;
+      }, 'Choose folder button');
+      chooseBtn.click();
+
+      // Set and confirm the 6-digit PIN.
+      await typePin('519283');
+      await wait(() => document.querySelector('dialog[open] h1')?.textContent.includes('again'), 'PIN confirmation');
+      await typePin('519283');
+      await wait(() => !document.querySelector('dialog[open]'), 'PIN dialog closed');
+
+      // Confirm Okapi Parts is hidden, then unlock it with the PIN just set.
+      location.hash = '#/library/${lib.id}';
+      await wait(() => folderNames().length === 1, 'Okapi Parts hidden');
+      const hidden = folderNames();
+
+      document.querySelector('.rail details:last-of-type summary').click();
+      const unlockEntry = await wait(() => document.querySelector('.rail a[data-lock]'), 'Unlock entry');
+      unlockEntry.click();
+      await typePin('519283');
+      await wait(() => folderNames().length === 2, 'Okapi Parts unlocked');
+      const shown = folderNames();
+
+      return { hasForgot, hidden, shown };
+    `);
+    assert.equal(out.hasForgot, false, 'Forgot a PIN recovery stays local-only');
+    assert.deepEqual(out.hidden, ['Ships']);
+    assert.deepEqual(out.shown.sort(), ['Okapi Parts', 'Ships']);
+  } finally {
+    await phone.close();
+  }
+});

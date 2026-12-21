@@ -26,7 +26,7 @@ export const lockRequest = body({ id: maybe(numeric) });
 
 /**
  * What to lock, with its new PIN: a movie or episode (its folder, or the file when the folder is a library's own),
- * a show, an album, or (from this computer only) any folder by path.
+ * a show, an album, or any server folder by path.
  */
 export const addLockRequest = body({
   pin: anything,

@@ -260,8 +260,8 @@ test('locked folders are hidden from every route until a device enters the PIN',
   assert.equal((await lock({ item: quokka, pin: OTHER })).path, path.join(media, 'Movies', 'Quokka Movie (2004).mp4'),
     'a movie loose in the library folder locks by itself, not the whole library');
   assert.equal((await desktop('/api/lock/folders', { method: 'POST', body: { item: zebra, pin: PIN } })).status, 404, 'already hidden');
-  assert.equal((await phone('/api/lock/folders', { method: 'POST', body: { path: path.join(media, 'Photos'), pin: PIN } })).status, 403,
-    'only this computer can lock by path');
+  assert.equal((await phone('/api/lock/folders', { method: 'POST', body: { path: path.join(media, 'Movies', 'Zebra Movie (2003)'), pin: PIN } })).status, 404,
+    'a paired phone cannot probe or re-lock an already hidden folder');
   assert.equal((await desktop('/api/lock/folders', { method: 'POST', body: { album: photoAlbums.find((a: any) => a.name === 'Trips').id, pin: '1' } })).status, 400);
 
   const lockedItems = [zebra, quokka, walrusEpisode];
@@ -423,6 +423,21 @@ test('locked folders are hidden from every route until a device enters the PIN',
     const after = (await phone(`/api/libraries/${libs.Models}`)).json;
     assert.deepEqual(after.library.paths, paths, 'the locked folder is still in the library');
     assert.ok(after.albums.some((a: any) => a.name === 'Parts'));
+  });
+
+  await t.test('a paired phone can set up a folder PIN by choosing a folder path', async () => {
+    const tripsPath = path.join(media, 'Photos', 'Trips');
+    const created = await phone('/api/lock/folders', { method: 'POST', body: { path: tripsPath, pin: '918273' } });
+    assert.equal(created.status, 200, created.text);
+    assert.equal(created.json.name, 'Trips');
+    assert.equal(created.json.path, undefined, 'paths still stay on the server computer');
+    assert.equal((await desktop(`/api/libraries/${libs.Photos}`)).json.albums.some((a: any) => a.name === 'Trips'), false);
+    assert.equal((await phone(`/api/libraries/${libs.Photos}`)).json.albums.some((a: any) => a.name === 'Trips'), false);
+    const unlocked = await phone('/api/lock/unlock', { method: 'POST', body: { pin: '918273' } });
+    assert.equal(unlocked.status, 200);
+    phoneUnlock = unlockCookie(unlocked);
+    assert.equal((await phone(`/api/libraries/${libs.Photos}`)).json.albums.some((a: any) => a.name === 'Trips'), true);
+    assert.equal((await phone('/api/lock/reset', { method: 'POST', body: { path: tripsPath } })).status, 403, 'resetting a forgotten PIN stays local-only');
   });
 });
 

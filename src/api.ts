@@ -472,7 +472,6 @@ export function registerRoutes(r: Router, d: Deps) {
     } else if (album !== undefined) {
       folder = lockPath(catalog.albumFolder(album));
     } else if (chosen !== undefined) {
-      requireLocal(ctx, 'Choose a folder to lock from its page in the library.');
       folder = storagePath(chosen);
       if (locks.hidden(folder)) throw new HttpError(404, 'Rubicon cannot find that folder.');
     } else {

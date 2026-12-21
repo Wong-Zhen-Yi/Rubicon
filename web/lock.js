@@ -3,6 +3,7 @@
 // server hides locked folders; nothing on disk changes. This device only ever hears about folders it has unlocked.
 import { api, confirmDialog, fill, h, icon, toast, uid } from './lib.js';
 import { chooseStorage } from './storage.js';
+import { copyChip, sectionHeader, settingCard, statusPill } from './settings-ui.js';
 
 export const lockState = { unlocked: [], expiresIn: null, retryAfter: 0, pausedForEveryone: false, canReset: false };
 const listeners = new Set();
@@ -190,63 +191,67 @@ export function lockButton(what, noun) {
 }
 
 /** Settings → Locked folders. */
-export async function lockedFoldersTab() {
-  const panel = h('div.panel');
+export async function lockedFoldersTab({ libraries = [] } = {}) {
+  const panel = h('div.panel.s-stack');
   const draw = async () => {
     await refreshLock();
     const s = lockState;
     fill(panel,
-      h('div.form-row', { style: { justifyContent: 'space-between' } },
-        h('p.muted', { style: { margin: 0, flex: '1 1 300px' } },
-          'A locked folder is hidden in Rubicon on every device until its PIN is entered, and each folder has its own PIN. '
-          + 'Unlocking shows it on that device only, until it’s idle for 15 minutes or you lock it again. '
-          + 'This doesn’t protect the files: they stay as they are on disk, and other programs and people using this computer can still open them.'),
-        h('div.toolbar', { style: { flex: '0 0 auto' } },
+      sectionHeader({
+        title: 'Locked folders',
+        subtitle: 'Hide specific folders in Rubicon behind a 6-digit PIN. Unlocking reveals a folder only on this device until 15 minutes of inactivity or until you lock it again.',
+        scope: 'both',
+        actions: h('div.toolbar',
           s.unlocked.length ? h('button.btn', { type: 'button', onclick: async () => { await lockNow(); draw(); } }, icon('lock'), 'Lock now') : null,
           h('button.btn', { type: 'button', onclick: async () => { await openUnlock(); draw(); } }, icon('unlock'), 'Unlock a folder'),
-          s.canReset ? h('button.btn.primary', { type: 'button', onclick: () => lockByPath(draw) }, icon('plus'), 'Lock a folder') : null,
+          h('button.btn.primary', { type: 'button', onclick: () => lockByPath(draw, libraries) }, icon('plus'), 'Lock a folder'),
         ),
+      }),
+      s.retryAfter ? h('div.s-alert.bad', { role: 'alert' }, icon('info'), `Too many wrong PINs. This device can try again in ${s.retryAfter} seconds.`) : null,
+      settingCard({
+        title: 'Unlocked on this device',
+        badge: s.unlocked.length ? statusPill('accent', `${s.unlocked.length} unlocked`) : statusPill('muted', 'All locked'),
+      },
+        s.unlocked.length
+          ? h('div.list.s-list', s.unlocked.map((f) => h('div.list-item.s-list-item',
+              h('div.s-icon-tile.is-accent', icon('unlock')),
+              h('div.grow.s-item-body',
+                h('div.s-item-title', f.name),
+                f.path ? h('div.paths.s-mono', f.path) : null,
+                h('div.muted.small', 'Unlocked on this device'),
+              ),
+              h('div.toolbar.s-item-actions',
+                h('button.btn.small', { type: 'button', 'aria-label': `Lock ${f.name} again`, async onclick() {
+                  await api('/api/lock/lock', { method: 'POST', body: { id: f.id } }).catch((err) => toast(err.message, 'error'));
+                  changed('locked');
+                  draw();
+                } }, 'Lock'),
+                h('button.btn.small', { type: 'button', 'aria-label': `Change the PIN of ${f.name}`, async onclick() {
+                  const done = await newPin({
+                    title: 'Choose a new PIN', text: `For ${f.name}.`,
+                    save: (pin) => api(`/api/lock/folders/${f.id}`, { method: 'PUT', body: { pin } }),
+                  });
+                  if (done) toast('PIN changed.');
+                } }, 'Change PIN'),
+                h('button.btn.small.danger', { type: 'button', 'aria-label': `Remove the lock from ${f.name}`, async onclick() {
+                  const ok = await confirmDialog({
+                    title: `Remove the lock from ${f.name}?`, text: 'It will show on every device again.', confirm: 'Remove lock', danger: true,
+                  });
+                  if (!ok) return;
+                  try {
+                    await api(`/api/lock/folders/${f.id}`, { method: 'DELETE' });
+                    toast('Lock removed.');
+                    changed('unlocked');
+                  } catch (err) {
+                    toast(err.message, 'error');
+                  }
+                  draw();
+                } }, 'Remove lock'),
+              ),
+            )))
+          : h('p.s-card-desc', 'Locked folders you unlock on this device appear here so you can change their PIN or remove the lock. Use Lock a folder above, or open any movie, show or album and choose Lock.'),
+        h('p.muted.small.s-local-note', icon('info'), 'Locking hides folders inside Rubicon only — files stay untouched on disk and other programs on this computer can still open them.'),
       ),
-      s.retryAfter ? h('p.error-text', `Too many wrong PINs. This device can try again in ${s.retryAfter} seconds.`) : null,
-      s.unlocked.length
-        ? h('div.list', s.unlocked.map((f) => h('div.list-item',
-            h('div', { style: { color: 'var(--dim)' } }, icon('unlock')),
-            h('div.grow',
-              h('div', { style: { fontWeight: 600 } }, f.name),
-              f.path ? h('div.paths', f.path) : null,
-              h('div.muted.small', 'Unlocked on this device'),
-            ),
-            h('div.toolbar',
-              h('button.btn.small', { type: 'button', 'aria-label': `Lock ${f.name} again`, async onclick() {
-                await api('/api/lock/lock', { method: 'POST', body: { id: f.id } }).catch((err) => toast(err.message, 'error'));
-                changed('locked');
-                draw();
-              } }, 'Lock'),
-              h('button.btn.small', { type: 'button', 'aria-label': `Change the PIN of ${f.name}`, async onclick() {
-                const done = await newPin({
-                  title: 'Choose a new PIN', text: `For ${f.name}.`,
-                  save: (pin) => api(`/api/lock/folders/${f.id}`, { method: 'PUT', body: { pin } }),
-                });
-                if (done) toast('PIN changed.');
-              } }, 'Change PIN'),
-              h('button.btn.small.danger', { type: 'button', 'aria-label': `Remove the lock from ${f.name}`, async onclick() {
-                const ok = await confirmDialog({
-                  title: `Remove the lock from ${f.name}?`, text: 'It will show on every device again.', confirm: 'Remove lock', danger: true,
-                });
-                if (!ok) return;
-                try {
-                  await api(`/api/lock/folders/${f.id}`, { method: 'DELETE' });
-                  toast('Lock removed.');
-                  changed('unlocked');
-                } catch (err) {
-                  toast(err.message, 'error');
-                }
-                draw();
-              } }, 'Remove lock'),
-            ),
-          )))
-        : h('p.muted', 'Locked folders you unlock on this device are listed here, so you can change their PIN or remove the lock. '
-          + 'To lock a folder, open it in a library and choose Lock this folder.'),
       s.canReset ? forgotten(draw) : null,
     );
   };
@@ -254,17 +259,18 @@ export async function lockedFoldersTab() {
   return { el: panel, cleanup: onLockChange(() => draw()) };
 }
 
-/** On this computer: lock any folder chosen from the disk. */
-async function lockByPath(draw) {
-  const folder = await chooseStorage({ title: 'Lock a folder', button: 'Choose folder', onChoose: (path) => path });
+/** Lock any folder chosen from the server's storage browser (works from both this computer and paired phones). */
+async function lockByPath(draw, libraries = []) {
+  const folder = await chooseStorage({ title: 'Lock a folder', button: 'Choose folder', libraries, onChoose: (path) => path });
   if (!folder) return;
+  const label = folder.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || folder;
   const done = await newPin({
     title: 'Choose a PIN',
-    text: 'The folder is hidden on every device until someone enters it. The files on disk don’t change.',
+    text: `Set a 6-digit PIN for “${label}”. It will be hidden on every device until someone enters it. The files on disk don’t change.`,
     save: (pin) => api('/api/lock/folders', { method: 'POST', body: { path: folder, pin } }),
   });
   if (!done) return;
-  toast('Locked.');
+  toast('Locked. Enter its PIN from Unlock to see it again.');
   changed('locked');
   draw();
 }
@@ -273,11 +279,12 @@ async function lockByPath(draw) {
 function forgotten(draw) {
   const id = uid('forgot');
   const input = h('input', { id, type: 'text', placeholder: 'Full path of the locked folder', autocomplete: 'off', spellcheck: false });
-  return h('section', { style: { display: 'grid', gap: '8px', marginTop: '24px' } },
-    h('h2', 'Forgot a PIN?'),
-    h('p.muted.small', { style: { margin: 0 } },
-      'On the computer running Rubicon you can remove the lock from a folder without its PIN. Locked folders aren’t listed anywhere, so type where it is. '
-      + 'From Rubicon’s own folder, npm run reset-locks removes every lock.'),
+  return settingCard({
+    title: 'Forgot a PIN?',
+    description: 'On the computer running Rubicon you can remove a lock without its PIN. Locked folders are never listed, so enter the folder’s full path.',
+    scope: 'local',
+    className: 's-card-danger',
+  },
     h('form.form-row', {
       async onsubmit(e) {
         e.preventDefault();
@@ -301,6 +308,10 @@ function forgotten(draw) {
       h('label.visually-hidden', { for: id }, 'Locked folder path'),
       h('div.grow', input),
       h('button.btn.danger', { type: 'submit', style: { flex: '0 0 auto' } }, 'Remove lock'),
+    ),
+    h('div.s-helper-box',
+      h('span.muted.small', 'To remove every lock from Rubicon’s install folder, run:'),
+      copyChip('npm run reset-locks', 'Copy reset-locks command'),
     ),
   );
 }
