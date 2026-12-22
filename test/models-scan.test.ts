@@ -245,4 +245,22 @@ test('3D model folder and library covers pick the largest drawable model over ne
   assert.equal(afterBlendClear.Alpha, planeGlb, 'non-blend failure kept');
   catalog.clearAllModelThumbFailures();
   assert.equal(coverId((catalog.browseLibrary(1, lib.id)! as any).allModels.cover), mainGlb, 'all failures cleared');
+
+  // Manual cover overrides, pins, tags and muted albums persist and affect covers/pre-warming cleanly.
+  assert.equal(catalog.setAlbumCover(alphaAlbum, mainBlend), false, 'cannot set cover from another album');
+  assert.equal(catalog.setAlbumCover(alphaAlbum, planeGlb), true);
+  catalog.setAlbumPinned(alphaAlbum, true);
+  assert.deepEqual(catalog.setAlbumTags(alphaAlbum, ['  Game  Ready ', 'hero', 'HERO', '']), ['game ready', 'hero']);
+  catalog.setAlbumHidden(alphaAlbum, true);
+  const org = catalog.browseLibrary(1, lib.id)! as any;
+  const alphaOut = org.albums.find((a: any) => a.name === 'Alpha');
+  assert.deepEqual([alphaOut.coverModelId, alphaOut.coverOverride, alphaOut.pinned, alphaOut.hidden], [planeGlb, true, true, true]);
+  assert.deepEqual(alphaOut.tags, ['game ready', 'hero']);
+  assert.deepEqual(alphaOut.formats, ['blend', 'glb', 'obj']);
+  assert.equal(alphaOut.helperCount, 1);
+  assert.equal(coverId(org.allModels.cover), mainBlend, 'All Models cover skips muted albums');
+  assert.ok(!catalog.modelCoverCandidates(4).flat().some((m) => m.album_id === alphaAlbum), 'pre-warm skips muted albums');
+  catalog.setAlbumCover(alphaAlbum, null);
+  catalog.setAlbumHidden(alphaAlbum, false);
+  assert.equal((catalog.album(alphaAlbum)!).coverModelId, mainGlb, 'resetting override restores automatic main model');
 });

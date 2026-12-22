@@ -1,7 +1,7 @@
 // The full-screen 3D model viewer. Like the photo viewer it opens over the folder page, so Back returns to the same
 // place, and moving to another model replaces the history entry. Drag turns the model, right-drag or two fingers
 // move it, the wheel or a pinch zooms.
-import { api, bytes, h, icon } from './lib.js';
+import { api, bytes, h, icon, toast } from './lib.js';
 import { canGoBack, go } from './nav.js';
 import { formatName, modelFacts, refreshModelThumb, resumeModelThumbs, thumbUrl, wantsAnimated } from './models.js';
 
@@ -257,7 +257,22 @@ function syncPlay(s) {
 
 function drawInfo(s) {
   if (!s.model) return;
-  s.info.replaceChildren(h('h2', 'Details'), h('dl', modelFacts(s.model, s.stats).flatMap(([k, val]) => [h('dt', k), h('dd', val)])));
+  const coverBtn = h('button.btn.small', {
+    type: 'button',
+    async onclick() {
+      try {
+        await api(`/api/albums/${s.model.albumId}/cover`, { method: 'PUT', body: { modelId: s.model.id } });
+        toast(`Set as cover for ${s.model.albumName}`);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    },
+  }, '★ Use as folder cover');
+  s.info.replaceChildren(
+    h('h2', 'Details'),
+    h('div.mv-info-actions', coverBtn),
+    h('dl', modelFacts(s.model, s.stats).flatMap(([k, val]) => [h('dt', k), h('dd', val)])),
+  );
 }
 
 function onKey(s, e) {

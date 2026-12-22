@@ -324,15 +324,143 @@ function thumbImage(model, { retry = true, animated = wantsAnimated() } = {}) {
 
 // ---- Pages -------------------------------------------------------------------------------------
 
-function albumCard({ href, name, crumbs = [], count, size, cover, all = false, fallback = null }) {
-  return h('a.card.album-card', { href },
-    h('div.art.album-art.model-art', { class: all ? 'all-photos' : undefined },
-      cover ? coverImage(cover, fallback) : h('span.model-format', icon('cube')),
-      all ? h('span.album-badge', icon('grid'), 'All') : null),
-    h('div.card-title', name),
-    crumbs.length ? h('div.card-meta.crumbs', crumbs.join(' › ')) : null,
-    h('div.card-meta', `${modelCount(count)} · ${bytes(size)}`),
+/** Files smaller than this are treated as tiny helper meshes (matches HELPER_MODEL_MAX_BYTES in src/catalog.ts). */
+const HELPER_MAX_BYTES = 100 * 1024;
+/** Generic path folders skipped when inferring a project root from a folder's breadcrumbs. */
+const GENERIC_DIRS = new Set([
+  'home', 'users', 'user', 'documents', 'desktop', 'downloads', 'github', 'gitlab', 'repos', 'repositories',
+  'projects', 'work', 'workspace', 'media', 'assets', '3d', 'models', '3d models', '3d-models', 'library', 'mnt', 'volumes',
+]);
+
+/** Groups an album under a meaningful project root from its breadcrumbs (works for both folder and whole-computer libraries). */
+function projectOf(album) {
+  const crumbs = album.crumbs ?? [];
+  if (!crumbs.length) return null;
+  let i = 0;
+  // Skip OS home prefix like home/<username> or Users/<username>.
+  if (i + 1 < crumbs.length && (crumbs[i].toLowerCase() === 'home' || crumbs[i].toLowerCase() === 'users')) i += 2;
+  // Skip Windows drive roots like C: or /mnt/<drive>.
+  if (i < crumbs.length && /^[a-z]:$/i.test(crumbs[i])) i++;
+  if (i + 1 < crumbs.length && (crumbs[i].toLowerCase() === 'mnt' || crumbs[i].toLowerCase() === 'volumes')) i += 2;
+  while (i < crumbs.length && GENERIC_DIRS.has(crumbs[i].toLowerCase())) i++;
+  const idx = i < crumbs.length ? i : crumbs.length - 1;
+  return {
+    key: crumbs.slice(0, idx + 1).join('/').toLowerCase(),
+    name: crumbs[idx],
+    path: crumbs.slice(0, idx + 1).join(' › '),
+    subCrumbs: crumbs.slice(idx + 1),
+  };
+}
+
+const FORMAT_GROUPS = [
+  { key: 'all', label: 'All', match: () => true },
+  { key: 'glb', label: 'GLB / glTF', match: (fmts) => fmts.includes('glb') || fmts.includes('gltf') },
+  { key: 'blend', label: 'Blender', match: (fmts) => fmts.includes('blend') },
+  { key: 'print', label: 'STL / 3MF', match: (fmts) => fmts.includes('stl') || fmts.includes('3mf') || fmts.includes('amf') },
+  { key: 'fbx', label: 'FBX', match: (fmts) => fmts.includes('fbx') },
+  { key: 'obj', label: 'OBJ', match: (fmts) => fmts.includes('obj') },
+  { key: 'other', label: 'Other', match: (fmts) => fmts.some((f) => !['glb', 'gltf', 'blend', 'stl', '3mf', 'amf', 'fbx', 'obj'].includes(f)) },
+];
+
+function formatPillLabel(fmt) {
+  return fmt === 'blend' ? 'BLEND' : fmt.toUpperCase();
+}
+
+function formatPillClass(fmt) {
+  if (fmt === 'glb' || fmt === 'gltf') return 'glb';
+  if (fmt === 'blend') return 'blend';
+  if (fmt === 'stl' || fmt === '3mf' || fmt === 'amf') return 'print';
+  if (fmt === 'fbx') return 'fbx';
+  return 'other';
+}
+
+function albumCard({
+  href, name, crumbs = [], count, size, cover, all = false, fallback = null,
+  formats = [], tags = [], pinned = false, hidden = false, coverName = null,
+  onPin = null, onInspect = null,
+}) {
+  const art = h('div.art.album-art.model-art', { class: all ? 'all-photos' : undefined },
+    cover ? coverImage(cover, fallback) : h('span.model-format', icon('cube')),
+    all ? h('span.album-badge', icon('grid'), 'All') : null,
   );
+  let pinBtn = null;
+  if (onPin) {
+    pinBtn = h('button.model-card-pin', {
+      type: 'button',
+      'aria-pressed': String(!!pinned),
+      'aria-label': pinned ? `Unpin ${name}` : `Pin ${name}`,
+      title: pinned ? 'Unpin folder' : 'Pin folder',
+      onclick(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        onPin();
+      },
+    }, pinned ? '★' : '☆');
+    art.append(pinBtn);
+  }
+  if (onInspect) {
+    art.append(h('button.model-card-inspect', {
+      type: 'button',
+      'aria-label': `Inspect ${name}`,
+      title: 'Inspect files, tags & cover',
+      onclick(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        onInspect();
+      },
+    }, icon('info')));
+  }
+  const crumbsEl = crumbs.length ? h('div.card-meta.crumbs', crumbs.join(' › ')) : null;
+  const coverEl = !all && coverName ? h('div.card-meta.model-cover-name', coverName) : null;
+  const pillRow = !all && (formats.length || tags.length)
+    ? h('div.model-pills',
+        ...formats.slice(0, 4).map((f) => h('span.model-pill', { class: formatPillClass(f) }, formatPillLabel(f))),
+        ...tags.slice(0, 3).map((t) => h('span.model-pill.tag', `#${t}`)),
+      )
+    : null;
+  const metaEl = h('div.card-meta', `${modelCount(count)} · ${bytes(size)}`);
+  const card = h('a.card.album-card', { href, class: hidden ? 'is-hidden-album' : undefined },
+    art,
+    h('div.card-title', name),
+    crumbsEl,
+    coverEl,
+    pillRow,
+    metaEl,
+  );
+  card._sync = (a, subCrumbs = a.crumbs) => {
+    card.classList.toggle('is-hidden-album', !!a.hidden);
+    if (pinBtn) {
+      pinBtn.setAttribute('aria-pressed', String(!!a.pinned));
+      pinBtn.setAttribute('aria-label', a.pinned ? `Unpin ${a.name}` : `Pin ${a.name}`);
+      pinBtn.title = a.pinned ? 'Unpin folder' : 'Pin folder';
+      pinBtn.textContent = a.pinned ? '★' : '☆';
+    }
+    if (crumbsEl) {
+      crumbsEl.textContent = (subCrumbs ?? []).join(' › ');
+      crumbsEl.hidden = !(subCrumbs ?? []).length;
+    }
+    if (coverEl) {
+      coverEl.textContent = a.coverName ?? '';
+      coverEl.hidden = !a.coverName;
+    }
+    if (pillRow) {
+      const nextTags = a.tags ?? [];
+      const nextFmts = a.formats ?? [];
+      pillRow.replaceChildren(
+        ...nextFmts.slice(0, 4).map((f) => h('span.model-pill', { class: formatPillClass(f) }, formatPillLabel(f))),
+        ...nextTags.slice(0, 3).map((t) => h('span.model-pill.tag', `#${t}`)),
+      );
+      pillRow.hidden = !nextFmts.length && !nextTags.length;
+    }
+    metaEl.textContent = `${modelCount(a.count)} · ${bytes(a.size)}`;
+  };
+  card._setCover = (newSrc, nextFallback) => {
+    const old = art.querySelector('img, span.model-format');
+    const fresh = newSrc ? coverImage(newSrc, nextFallback) : h('span.model-format', icon('cube'));
+    if (old) old.replaceWith(fresh);
+    else art.prepend(fresh);
+  };
+  return card;
 }
 
 function loadedCoverImage(src, id = null) {
@@ -429,27 +557,139 @@ export function albumQuery() {
   return sortQuery('album', savedSort('album'));
 }
 
-/** A 3D models library: All Models, then every folder that holds models. */
+/** A 3D models library: Projects tree, flat Assets grid, or Smart Shelves, plus live filters and quick inspector. */
 export function modelsLibraryView(data) {
   const { library: lib, allModels, albums } = data;
-  const el = h('div');
+  const el = h('div.models-org');
   if (!allModels.count) {
     fill(el, hiddenNote(lib), h('div.page-head', h('h1', lib.name), hideButton(lib)), emptyState('This library has no 3D models yet',
       lib.lastScanAt ? 'No 3D model files were found in its folders.' : 'The first scan has not finished yet. A whole-computer search can take a while.',
       h('a.btn', { href: '#/settings/libraries' }, 'Check library folders')));
     return { el };
   }
+
   const sortKey = `albumSort.${lib.id}`;
+  const viewKey = `modelOrgView.${lib.id}`;
+  const helperKey = `modelHideHelpers.${lib.id}`;
   let sort = ALBUM_SORTS[store.get(sortKey, 'name')] ? store.get(sortKey, 'name') : 'name';
+  let view = ['projects', 'assets', 'shelves'].includes(store.get(viewKey, 'projects')) ? store.get(viewKey, 'projects') : 'projects';
+  let format = 'all';
+  let pinnedOnly = false;
+  let hideHelpers = Boolean(store.get(helperKey, false));
+  let showHidden = false;
+  let drillKey = null;
+  let inspectedId = null;
   let filterTimer = 0;
+
+  const makeFallback = (scope, scopeId, n) => (n > 1 ? { scope, scopeId, count: n, tried: new Set(), candidates: null, loading: false } : null);
+  const allCard = albumCard({ href: `#/models/${lib.id}`, name: 'All Models', all: true, fallback: makeFallback('all', lib.id, allModels.count), ...allModels });
+
+  const albumEntries = albums.map((a) => {
+    const project = projectOf(a);
+    const entry = {
+      a,
+      project,
+      search: '',
+      node: null,
+    };
+    entry.refreshSearch = () => {
+      entry.search = [a.name, ...a.crumbs, project?.name ?? '', a.coverName ?? '', ...(a.formats ?? []), ...(a.tags ?? [])].join(' ').toLowerCase();
+    };
+    entry.refreshSearch();
+    entry.node = albumCard({
+      href: `#/album/${a.id}`,
+      fallback: makeFallback('album', a.id, a.count),
+      ...a,
+      onPin: () => void togglePin(entry),
+      onInspect: () => {
+        inspectedId = inspectedId === a.id ? null : a.id;
+        renderInspector();
+      },
+    });
+    return entry;
+  });
+
+  // Determine whether project grouping is meaningful (at least one folder has parent breadcrumbs).
+  const hasHierarchy = albumEntries.some((e) => e.project !== null);
+  // Pre-expand all projects when the library is small, or top 3 largest projects when large.
+  const openProjects = new Set();
+  if (hasHierarchy) {
+    const bySize = new Map();
+    for (const e of albumEntries) {
+      const k = e.project?.key ?? '__root__';
+      bySize.set(k, (bySize.get(k) ?? 0) + (e.a.size ?? 0));
+    }
+    const keys = [...bySize.entries()].sort((x, y) => y[1] - x[1]).map(([k]) => k);
+    const initialOpen = albums.length <= 24 ? keys : keys.slice(0, 3);
+    for (const k of initialOpen) openProjects.add(k);
+  }
+
+  async function togglePin(entry) {
+    const next = !entry.a.pinned;
+    try {
+      await api(`/api/albums/${entry.a.id}/pin`, { method: 'PUT', body: { pinned: next } });
+      entry.a.pinned = next;
+      entry.node._sync(entry.a, view === 'projects' && hasHierarchy ? entry.project?.subCrumbs : entry.a.crumbs);
+      toast(next ? `Pinned ${entry.a.name}` : `Unpinned ${entry.a.name}`);
+      draw();
+      if (inspectedId === entry.a.id) renderInspector();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function toggleHidden(entry) {
+    const next = !entry.a.hidden;
+    try {
+      await api(`/api/albums/${entry.a.id}/hidden`, { method: 'PUT', body: { hidden: next } });
+      entry.a.hidden = next;
+      entry.node._sync(entry.a, view === 'projects' && hasHierarchy ? entry.project?.subCrumbs : entry.a.crumbs);
+      toast(next ? `Muted ${entry.a.name}` : `Restored ${entry.a.name}`);
+      draw();
+      if (inspectedId === entry.a.id) renderInspector();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function saveTags(entry, nextTags) {
+    try {
+      const res = await api(`/api/albums/${entry.a.id}/tags`, { method: 'PUT', body: { tags: nextTags } });
+      entry.a.tags = res.tags;
+      entry.refreshSearch();
+      entry.node._sync(entry.a, view === 'projects' && hasHierarchy ? entry.project?.subCrumbs : entry.a.crumbs);
+      draw();
+      if (inspectedId === entry.a.id) renderInspector();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function setCover(entry, model) {
+    try {
+      await api(`/api/albums/${entry.a.id}/cover`, { method: 'PUT', body: { modelId: model ? model.id : null } });
+      const fresh = await api(`/api/albums/${entry.a.id}?limit=1`);
+      Object.assign(entry.a, fresh.album);
+      entry.refreshSearch();
+      entry.node._setCover(entry.a.cover, makeFallback('album', entry.a.id, entry.a.count));
+      entry.node._sync(entry.a, view === 'projects' && hasHierarchy ? entry.project?.subCrumbs : entry.a.crumbs);
+      toast(model ? `Cover set to ${model.name}` : 'Cover reset to automatic');
+      if (inspectedId === entry.a.id) renderInspector();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  // Controls
   const select = h('select', { 'aria-label': 'Sort folders', onchange() {
     sort = select.value;
     store.set(sortKey, sort);
     draw();
   } }, Object.entries(ALBUM_SORTS).map(([key, s]) => h('option', { value: key, selected: key === sort }, s.label)));
+
   const filter = h('input', {
     type: 'search',
-    placeholder: 'Filter folders',
+    placeholder: 'Filter folders, projects, tags',
     'aria-label': `Filter folders in ${lib.name}`,
     enterKeyHint: 'search',
     oninput() {
@@ -457,32 +697,376 @@ export function modelsLibraryView(data) {
       filterTimer = setTimeout(draw, 120);
     },
   });
-  const grid = h('div.grid.album-grid');
+
+  const viewButtons = [
+    ['projects', 'Projects'],
+    ['assets', 'Assets'],
+    ['shelves', 'Smart Shelves'],
+  ].map(([key, label]) => h('button', {
+    type: 'button',
+    'aria-pressed': String(view === key),
+    onclick() {
+      view = key;
+      if (view !== 'projects') drillKey = null;
+      store.set(viewKey, view);
+      syncControls();
+      draw();
+    },
+  }, label));
+  const viewSwitch = h('div.segment.model-view-switch', { role: 'group', 'aria-label': 'Organization view' }, ...viewButtons);
+
+  // Only show format chips that exist in this library (plus All).
+  const libFormats = new Set(albums.flatMap((a) => a.formats ?? []));
+  const activeFormatGroups = FORMAT_GROUPS.filter((g) => g.key === 'all' || g.match([...libFormats]));
+  const fmtButtons = activeFormatGroups.map((g) => h('button.model-chip', {
+    type: 'button',
+    'data-fmt': g.key,
+    'aria-pressed': String(format === g.key),
+    onclick() {
+      format = g.key;
+      syncControls();
+      draw();
+    },
+  }, g.label));
+  const pinChip = h('button.model-chip', {
+    type: 'button',
+    'aria-pressed': String(pinnedOnly),
+    onclick() {
+      pinnedOnly = !pinnedOnly;
+      syncControls();
+      draw();
+    },
+  }, '★ Pinned');
+  const helperChip = h('button.model-chip', {
+    type: 'button',
+    'aria-pressed': String(hideHelpers),
+    onclick() {
+      hideHelpers = !hideHelpers;
+      store.set(helperKey, hideHelpers);
+      syncControls();
+      draw();
+    },
+  }, 'Hide helpers');
+  const hiddenChip = h('button.model-chip', {
+    type: 'button',
+    'aria-pressed': String(showHidden),
+    hidden: true,
+    onclick() {
+      showHidden = !showHidden;
+      syncControls();
+      draw();
+    },
+  });
+  const filterStrip = h('div.model-filter-bar', viewSwitch, h('div.model-chips', ...fmtButtons, pinChip, helperChip, hiddenChip));
+
+  const crumbBar = h('div.model-crumb-bar', { hidden: true });
+  const workspace = h('div.model-workspace');
+  const content = h('div.model-workspace-main');
+  const inspectorHost = h('aside.model-inspector', { hidden: true, 'aria-label': 'Folder inspector' });
+  workspace.append(content, inspectorHost);
+
   const count = h('div.sub');
-  const makeFallback = (scope, scopeId, count) => (count > 1 ? { scope, scopeId, count, tried: new Set(), candidates: null, loading: false } : null);
-  const allCard = albumCard({ href: `#/models/${lib.id}`, name: 'All Models', all: true, fallback: makeFallback('all', lib.id, allModels.count), ...allModels });
-  const albumEntries = albums.map((a) => ({
-    a,
-    search: [a.name, ...a.crumbs].join(' ').toLowerCase(),
-    node: albumCard({ href: `#/album/${a.id}`, fallback: makeFallback('album', a.id, a.count), ...a }),
-  }));
   const noMatches = h('p.muted', 'No folders match.');
+
+  function syncControls() {
+    viewButtons.forEach((b, i) => b.setAttribute('aria-pressed', String(['projects', 'assets', 'shelves'][i] === view)));
+    fmtButtons.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.fmt === format)));
+    pinChip.setAttribute('aria-pressed', String(pinnedOnly));
+    helperChip.setAttribute('aria-pressed', String(hideHelpers));
+    const hiddenTotal = albumEntries.filter((e) => e.a.hidden).length;
+    hiddenChip.hidden = hiddenTotal === 0;
+    hiddenChip.textContent = showHidden ? `Showing ${hiddenTotal} muted` : `Muted (${hiddenTotal})`;
+    hiddenChip.setAttribute('aria-pressed', String(showHidden));
+  }
+
+  // Inspector state & rendering
+  const inspectorFilesCache = new Map();
+  let inspectorSeq = 0;
+
+  function renderInspector() {
+    const entry = albumEntries.find((e) => e.a.id === inspectedId);
+    for (const e of albumEntries) e.node.classList.toggle('is-inspected', e.a.id === inspectedId);
+    if (!entry) {
+      inspectorHost.hidden = true;
+      workspace.classList.remove('has-inspector');
+      inspectorHost.replaceChildren();
+      return;
+    }
+    const a = entry.a;
+    inspectorHost.hidden = false;
+    workspace.classList.add('has-inspector');
+    const seq = ++inspectorSeq;
+
+    const preview = h('div.mi-preview', a.cover ? coverImage(a.cover, makeFallback('album', a.id, a.count)) : h('span.model-format', icon('cube')));
+    const tagInput = h('input.mi-tag-input', {
+      type: 'text',
+      placeholder: 'Add tag…',
+      maxLength: 32,
+      'aria-label': 'Add tag',
+      onkeydown(e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const val = tagInput.value.trim();
+          if (val) {
+            tagInput.value = '';
+            void saveTags(entry, [...(a.tags ?? []), val]);
+          }
+        }
+      },
+    });
+    const tagsEl = h('div.mi-tags',
+      ...(a.tags ?? []).map((t) => h('span.model-pill.tag', `#${t}`, h('button', {
+        type: 'button',
+        'aria-label': `Remove tag ${t}`,
+        onclick: () => void saveTags(entry, (a.tags ?? []).filter((x) => x !== t)),
+      }, '×'))),
+      tagInput,
+    );
+
+    const filesBox = h('div.mi-files', h('p.muted.small', 'Loading files…'));
+    inspectorHost.replaceChildren(
+      h('div.mi-head',
+        h('div', h('h2', a.name), a.crumbs.length ? h('div.sub.crumbs', a.crumbs.join(' › ')) : null),
+        h('button.btn.ghost.small', { type: 'button', 'aria-label': 'Close inspector', onclick: () => { inspectedId = null; renderInspector(); } }, icon('close')),
+      ),
+      preview,
+      h('div.mi-actions',
+        h('a.btn.primary.small', { href: `#/album/${a.id}` }, 'Open folder'),
+        a.coverModelId ? h('a.btn.small', { href: `#/model/${a.coverModelId}?in=album` }, 'View 3D') : null,
+        h('button.btn.small', { type: 'button', onclick: () => void togglePin(entry) }, a.pinned ? '★ Pinned' : '☆ Pin'),
+        h('button.btn.small', { type: 'button', onclick: () => void toggleHidden(entry) }, a.hidden ? 'Restore folder' : 'Mute folder'),
+      ),
+      h('div.mi-section', h('div.mi-label', 'Tags'), tagsEl),
+      h('div.mi-section',
+        h('div.mi-label-row',
+          h('div.mi-label', `Files (${a.count} · ${bytes(a.size)})`),
+          a.coverOverride ? h('button.mi-reset', { type: 'button', onclick: () => void setCover(entry, null) }, 'Reset auto cover') : null,
+        ),
+        filesBox,
+      ),
+    );
+
+    const loadFiles = async () => {
+      let models = inspectorFilesCache.get(a.id);
+      if (!models) {
+        try {
+          const page = await api(`/api/albums/${a.id}?offset=0&limit=100&sort=size&order=desc`);
+          models = page.models ?? [];
+          inspectorFilesCache.set(a.id, models);
+        } catch {
+          if (seq === inspectorSeq) filesBox.replaceChildren(h('p.muted.small', 'Could not load files.'));
+          return;
+        }
+      }
+      if (seq !== inspectorSeq) return;
+      const hasMain = models.some((m) => m.size >= HELPER_MAX_BYTES);
+      const mainFiles = hasMain ? models.filter((m) => m.size >= HELPER_MAX_BYTES) : models;
+      const helperFiles = hasMain ? models.filter((m) => m.size < HELPER_MAX_BYTES) : [];
+      let showHelpers = false;
+
+      const renderFileRow = (m) => {
+        const isCover = a.coverModelId === m.id;
+        return h('div.mi-file', { class: isCover ? 'is-cover' : undefined },
+          h('a.mi-file-info', { href: `#/model/${m.id}?in=album` },
+            h('span.mi-file-name', m.name),
+            h('span.mi-file-meta', `${formatName(m.format)} · ${bytes(m.size)}`),
+          ),
+          isCover
+            ? h('span.mi-cover-badge', '★ Cover')
+            : h('button.btn.small.ghost', { type: 'button', onclick: () => void setCover(entry, m) }, 'Use cover'),
+        );
+      };
+
+      const paintFiles = () => {
+        const rows = (showHelpers ? models : mainFiles).map(renderFileRow);
+        if (helperFiles.length) {
+          rows.push(h('button.mi-helper-toggle', {
+            type: 'button',
+            onclick() {
+              showHelpers = !showHelpers;
+              paintFiles();
+            },
+          }, `${showHelpers ? '▾ Hide' : '▸ Show'} ${helperFiles.length} tiny helper mesh${helperFiles.length === 1 ? '' : 'es'} (< 100 KB)`));
+        }
+        filesBox.replaceChildren(...rows);
+      };
+      paintFiles();
+    };
+    void loadFiles();
+  }
+
   const draw = () => {
+    syncControls();
     const term = filter.value.trim().toLowerCase();
+    const fmtGroup = FORMAT_GROUPS.find((g) => g.key === format) ?? FORMAT_GROUPS[0];
+    const filtering = Boolean(term || format !== 'all' || pinnedOnly || hideHelpers || drillKey);
+
     const shown = albumEntries
-      .filter((e) => !term || e.search.includes(term))
+      .filter((e) => {
+        if (!showHidden && e.a.hidden) return false;
+        if (pinnedOnly && !e.a.pinned) return false;
+        if (hideHelpers && e.a.maxSize !== undefined && e.a.maxSize < HELPER_MAX_BYTES) return false;
+        if (format !== 'all' && !fmtGroup.match(e.a.formats ?? [])) return false;
+        if (drillKey && (e.project?.key ?? '__root__') !== drillKey) return false;
+        if (term && !e.search.includes(term)) return false;
+        return true;
+      })
       .sort((x, y) => ALBUM_SORTS[sort].compare(x.a, y.a));
-    const nodes = term ? shown.map((e) => e.node) : [allCard, ...shown.map((e) => e.node)];
-    if (term && !shown.length) nodes.push(noMatches);
+
+    const visibleTotal = albumEntries.filter((e) => showHidden || !e.a.hidden).length;
+    count.textContent = `${modelCount(allModels.count)} in ${visibleTotal.toLocaleString()} folder${visibleTotal === 1 ? '' : 's'}`;
+
+    // Breadcrumb bar when focused on a single project
+    if (drillKey && view === 'projects') {
+      const sample = albumEntries.find((e) => (e.project?.key ?? '__root__') === drillKey);
+      crumbBar.hidden = false;
+      crumbBar.replaceChildren(
+        h('div.model-crumb-nav',
+          h('button.btn.ghost.small', { type: 'button', onclick: () => { drillKey = null; draw(); } }, icon('back'), 'All Projects'),
+          h('strong', sample?.project?.name ?? 'Top-level folders'),
+          sample?.project?.path ? h('span.muted.small', sample.project.path) : null,
+        ),
+        h('span.muted.small', `${shown.length} folder${shown.length === 1 ? '' : 's'}`),
+      );
+    } else {
+      crumbBar.hidden = true;
+    }
+
+    if (view === 'shelves') {
+      const shelves = [
+        { title: '★ Pinned folders', items: shown.filter((e) => e.a.pinned) },
+        { title: 'Game-ready (GLB / glTF / FBX)', items: shown.filter((e) => (e.a.formats ?? []).some((f) => ['glb', 'gltf', 'fbx'].includes(f))) },
+        { title: '3D printing (STL / 3MF / AMF)', items: shown.filter((e) => (e.a.formats ?? []).some((f) => ['stl', '3mf', 'amf'].includes(f))) },
+        { title: 'Blender sources (.blend)', items: shown.filter((e) => (e.a.formats ?? []).includes('blend')) },
+        { title: 'Large folders (100 MB+)', items: shown.filter((e) => (e.a.size ?? 0) >= 100 * 1024 * 1024) },
+      ].filter((s) => s.items.length);
+
+      if (!shelves.length) {
+        content.replaceChildren(noMatches);
+      } else {
+        // Clone lightweight wrappers only when an album appears in multiple shelves; reuse primary node on first occurrence.
+        const used = new Set();
+        const sections = shelves.map((s) => {
+          const cards = s.items.map((e) => {
+            if (!used.has(e.a.id)) {
+              used.add(e.a.id);
+              e.node._sync(e.a, e.a.crumbs);
+              return e.node;
+            }
+            return albumCard({
+              href: `#/album/${e.a.id}`,
+              fallback: makeFallback('album', e.a.id, e.a.count),
+              ...e.a,
+              onPin: () => void togglePin(e),
+              onInspect: () => { inspectedId = inspectedId === e.a.id ? null : e.a.id; renderInspector(); },
+            });
+          });
+          return h('section.model-shelf',
+            h('div.model-shelf-head', h('h2', s.title), h('span.muted.small', `${s.items.length} folder${s.items.length === 1 ? '' : 's'}`)),
+            h('div.grid.album-grid', ...cards),
+          );
+        });
+        content.replaceChildren(...sections);
+      }
+      requeueCovers(content);
+      return;
+    }
+
+    if (view === 'projects' && hasHierarchy && !drillKey) {
+      const groups = new Map();
+      for (const e of shown) {
+        const key = e.project?.key ?? '__root__';
+        if (!groups.has(key)) {
+          groups.set(key, {
+            key,
+            name: e.project?.name ?? 'Top-level folders',
+            path: e.project?.path ?? '',
+            entries: [],
+            size: 0,
+            count: 0,
+            formats: new Set(),
+          });
+        }
+        const g = groups.get(key);
+        g.entries.push(e);
+        g.size += e.a.size ?? 0;
+        g.count += e.a.count;
+        for (const f of e.a.formats ?? []) g.formats.add(f);
+      }
+      const orderedGroups = [...groups.values()].sort((a, b) => {
+        if (sort === 'size') return b.size - a.size;
+        if (sort === 'count') return b.count - a.count;
+        if (sort === 'newest') {
+          const al = Math.max(...a.entries.map((e) => e.a.lastShotAt ?? 0));
+          const bl = Math.max(...b.entries.map((e) => e.a.lastShotAt ?? 0));
+          return bl - al;
+        }
+        return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+      });
+
+      const sections = [];
+      if (!filtering) {
+        sections.push(h('div.grid.album-grid.model-all-row', allCard));
+      }
+      if (!orderedGroups.length) {
+        sections.push(noMatches);
+      } else {
+        for (const g of orderedGroups) {
+          const isOpen = openProjects.has(g.key) || Boolean(term);
+          const head = h('div.model-project-head',
+            h('button.model-project-toggle', {
+              type: 'button',
+              'aria-expanded': String(isOpen),
+              onclick() {
+                if (openProjects.has(g.key)) openProjects.delete(g.key);
+                else openProjects.add(g.key);
+                draw();
+              },
+            },
+              h('span.model-chev', isOpen ? '▾' : '▸'),
+              h('span.model-project-title', g.name),
+              g.path && g.path !== g.name ? h('span.model-project-path', g.path) : null,
+            ),
+            h('div.model-project-meta',
+              ...(!isOpen ? [...g.formats].sort().slice(0, 4).map((f) => h('span.model-pill', { class: formatPillClass(f) }, formatPillLabel(f))) : []),
+              h('span.muted.small', `${g.entries.length} folder${g.entries.length === 1 ? '' : 's'} · ${modelCount(g.count)} · ${bytes(g.size)}`),
+              h('button.btn.ghost.small', { type: 'button', onclick: () => { drillKey = g.key; draw(); } }, 'Focus →'),
+            ),
+          );
+          const body = isOpen
+            ? h('div.grid.album-grid.model-project-body', ...g.entries.map((e) => {
+                e.node._sync(e.a, e.project?.subCrumbs ?? []);
+                return e.node;
+              }))
+            : null;
+          sections.push(h('section.model-project', { class: isOpen ? 'is-open' : undefined }, head, body));
+        }
+      }
+      content.replaceChildren(...sections);
+      requeueCovers(content);
+      return;
+    }
+
+    // Flat Assets grid (also used when a library has no nested project folders or when focused on one project).
+    const grid = h('div.grid.album-grid');
+    const cards = shown.map((e) => {
+      e.node._sync(e.a, drillKey ? (e.project?.subCrumbs ?? []) : e.a.crumbs);
+      return e.node;
+    });
+    const nodes = filtering ? cards : [allCard, ...cards];
+    if (filtering && !cards.length) nodes.push(noMatches);
     grid.replaceChildren(...nodes);
-    requeueCovers(grid);
-    count.textContent = `${modelCount(allModels.count)} in ${albums.length.toLocaleString()} folder${albums.length === 1 ? '' : 's'}`;
+    content.replaceChildren(grid);
+    requeueCovers(content);
   };
+
   draw();
   fill(el,
     hiddenNote(lib),
     h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', h('label.search-field.compact', icon('search'), filter), select, hideButton(lib))),
-    grid,
+    filterStrip,
+    crumbBar,
+    workspace,
   );
   return { el, cleanup: () => clearTimeout(filterTimer) };
 }
@@ -517,13 +1101,49 @@ export async function modelGridView({ params }, scope, first = null) {
     fill(order, dirs.map((d, i) => h('option', { value: d, selected: d === by.order }, orders[i])));
   };
   fillOrder();
+  const albumActions = [];
+  if (scope === 'album') {
+    let isPinned = Boolean(first.album.pinned);
+    const pinBtn = h('button.btn.ghost.small', {
+      type: 'button',
+      'aria-pressed': String(isPinned),
+      async onclick() {
+        try {
+          await api(`/api/albums/${id}/pin`, { method: 'PUT', body: { pinned: !isPinned } });
+          isPinned = !isPinned;
+          pinBtn.setAttribute('aria-pressed', String(isPinned));
+          pinBtn.textContent = isPinned ? '★ Pinned' : '☆ Pin';
+          toast(isPinned ? 'Pinned folder' : 'Unpinned folder');
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      },
+    }, isPinned ? '★ Pinned' : '☆ Pin');
+    let isHidden = Boolean(first.album.hidden);
+    const muteBtn = h('button.btn.ghost.small', {
+      type: 'button',
+      'aria-pressed': String(isHidden),
+      async onclick() {
+        try {
+          await api(`/api/albums/${id}/hidden`, { method: 'PUT', body: { hidden: !isHidden } });
+          isHidden = !isHidden;
+          muteBtn.setAttribute('aria-pressed', String(isHidden));
+          muteBtn.textContent = isHidden ? 'Restore folder' : 'Mute folder';
+          toast(isHidden ? 'Folder muted from default view' : 'Folder restored');
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      },
+    }, isHidden ? 'Restore folder' : 'Mute folder');
+    albumActions.push(pinBtn, muteBtn, lockButton({ album: id }, 'folder'));
+  }
   el.append(h('div.page-head',
     h('div',
       h('a.btn.ghost.small.back-link', { href: `#/library/${back}` }, icon('back'), scope === 'all' ? first.library.name : 'Folders'),
       h('h1', title),
       crumbs,
       h('div.sub', modelCount(first.total))),
-    h('div.toolbar', first.total ? [sortBy, order] : null, scope === 'album' ? lockButton({ album: id }, 'folder') : null),
+    h('div.toolbar', first.total ? [sortBy, order] : null, ...albumActions),
   ));
   if (!first.total) {
     el.append(emptyState('No models here', 'The files in this folder may have been moved or deleted.'));

@@ -69,6 +69,12 @@ export const seriesSummary = object({
   image: string,
 });
 
+export const albumCoverRequest = body({ modelId: nullable(number) });
+export const albumPinRequest = body({ pinned: flag });
+export const albumTagsRequest = body({ tags: array(string) });
+export const albumTagsResponse = object({ tags: array(string) });
+export const albumHiddenRequest = body({ hidden: flag });
+
 export const albumSummary = object({
   id: number,
   libraryId: number,
@@ -82,6 +88,23 @@ export const albumSummary = object({
   lastShotAt: nullable(number),
   /** 3D models only: bytes its model files take up together. */
   size: optional(number),
+  /** 3D models only: distinct file formats present in this folder (sorted). */
+  formats: optional(array(string)),
+  /** 3D models only: ID and file name of the model chosen as cover. */
+  coverModelId: optional(nullable(number)),
+  coverName: optional(nullable(string)),
+  /** 3D models only: true when the cover model was chosen manually. */
+  coverOverride: optional(boolean),
+  /** 3D models only: number of tiny helper files (< 100 KB) in this folder. */
+  helperCount: optional(number),
+  /** 3D models only: size in bytes of the largest file in this folder. */
+  maxSize: optional(number),
+  /** 3D models only: custom tags attached to this folder. */
+  tags: optional(array(string)),
+  /** 3D models only: true when pinned/starred by the user. */
+  pinned: optional(boolean),
+  /** 3D models only: true when muted/hidden from the default library view. */
+  hidden: optional(boolean),
 });
 
 export const photoSummary = object({

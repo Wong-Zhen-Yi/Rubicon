@@ -299,3 +299,103 @@ test('server-side background pre-warming caches unlocked folder covers and skips
   assert.equal(activity.modelThumbs.running, false);
   assert.equal(activity.modelThumbs.completed, 2);
 });
+
+test('3D model organization: project grouping, smart shelves, format/pin/helper filters, and inspector overrides', { skip: (!chrome || !hasFfmpeg) && 'needs Chrome and ffmpeg' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-models-org-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const models = path.join(root, 'Models');
+  const write = (rel: string, data: Buffer | string) => {
+    const file = path.join(models, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, data);
+  };
+  const red: [number, number, number] = [0.9, 0.02, 0.02];
+  const blue: [number, number, number] = [0.05, 0.2, 0.9];
+  // Project "Orbital": two subfolders, one with a >100 KB main STL + tiny helper GLB.
+  write('Orbital/Ships/hero-cruiser.stl', asciiStl() + ' '.repeat(130 * 1024));
+  write('Orbital/Ships/alt-scout.glb', glbTriangle(blue));
+  write('Orbital/Units/mech.glb', glbTriangle(red));
+  // Project "Tabletop": one subfolder with only a tiny STL.
+  write('Tabletop/Prints/tower.stl', asciiStl());
+
+  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true });
+  t.after(() => app.close());
+  const base = `http://127.0.0.1:${app.port}`;
+  const lib = await (await fetch(base + '/api/libraries', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'test' },
+    body: JSON.stringify({ name: 'Models', type: 'models', paths: [models] }),
+  })).json();
+  await app.scanner.idle();
+
+  const page = await openChrome(`${base}/#/library/${lib.id}`, '1280,900', path.join(root, 'profile'), SOFTWARE_WEBGL);
+  try {
+    const result = await page.run(`${PRELUDE}
+      await wait(() => document.querySelectorAll('.model-project').length === 2, 'project groups');
+      const projects = [...document.querySelectorAll('.model-project-title')].map((x) => x.textContent);
+
+      // Focus into Orbital project and back out.
+      document.querySelector('.model-project button.btn').click();
+      await wait(() => !document.querySelector('.model-crumb-bar').hidden, 'project breadcrumb bar');
+      const focusedCards = [...document.querySelectorAll('.album-card .card-title')].map((x) => x.textContent);
+      document.querySelector('.model-crumb-bar button').click();
+      await wait(() => document.querySelector('.model-crumb-bar').hidden, 'back to all projects');
+
+      // Open Inspector on Ships, pin it, add a tag, and override cover to alt-scout.glb.
+      document.querySelector('[aria-label="Inspect Ships"]').click();
+      await wait(() => !document.querySelector('.model-inspector').hidden && document.querySelectorAll('.mi-file').length >= 1, 'inspector files');
+      // Expand tiny helper mesh (alt-scout.glb is <100 KB beside >130 KB hero-cruiser.stl) and set it as cover.
+      document.querySelector('.mi-helper-toggle').click();
+      await wait(() => document.querySelectorAll('.mi-file').length === 2, 'helper mesh revealed');
+      const useBtn = [...document.querySelectorAll('.mi-file')].find((row) => row.textContent.includes('alt-scout.glb')).querySelector('button');
+      useBtn.click();
+      await wait(() => document.querySelector('.mi-reset'), 'cover override active');
+
+      // Pin Ships and add a custom tag.
+      [...document.querySelectorAll('.mi-actions button')].find((b) => b.textContent.includes('Pin')).click();
+      await wait(() => document.querySelector('.mi-actions')?.textContent.includes('Pinned'), 'Ships pinned');
+      const tagInput = document.querySelector('.mi-tag-input');
+      tagInput.value = 'hero';
+      tagInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await wait(() => document.querySelector('.mi-tags').textContent.includes('#hero'), 'tag added');
+
+      // Mute Units folder, verify it disappears until Muted toggle is clicked.
+      document.querySelector('[aria-label="Inspect Units"]').click();
+      await wait(() => document.querySelector('.mi-head h2')?.textContent === 'Units', 'Units inspector');
+      const muteBtn = [...document.querySelectorAll('.mi-actions button')].find((b) => b.textContent.includes('Mute'));
+      muteBtn.click();
+      await wait(() => [...document.querySelectorAll('.model-chip')].some((c) => c.textContent.includes('Muted (1)')), 'Muted chip shown');
+      const titlesAfterMute = [...document.querySelectorAll('.album-card .card-title')].map((x) => x.textContent);
+
+      // Switch to Smart Shelves and verify Pinned shelf appears.
+      [...document.querySelectorAll('.model-view-switch button')].find((b) => b.textContent === 'Smart Shelves').click();
+      await wait(() => document.querySelectorAll('.model-shelf').length >= 2, 'smart shelves');
+      const shelves = [...document.querySelectorAll('.model-shelf h2')].map((x) => x.textContent);
+
+      // Switch to Assets view and test Hide helpers filter (Tabletop/Prints only has <100 KB files, Ships has >130 KB).
+      [...document.querySelectorAll('.model-view-switch button')].find((b) => b.textContent === 'Assets').click();
+      await wait(() => document.querySelectorAll('.model-shelf').length === 0, 'assets view');
+      [...document.querySelectorAll('.model-chip')].find((b) => b.textContent === 'Hide helpers').click();
+      const titlesHideHelpers = [...document.querySelectorAll('.album-card .card-title')].map((x) => x.textContent);
+
+      return { projects, focusedCards, titlesAfterMute, shelves, titlesHideHelpers, noSideScroll: document.documentElement.scrollWidth <= innerWidth };
+    `);
+    assert.deepEqual(result.projects, ['Orbital', 'Tabletop']);
+    assert.deepEqual(result.focusedCards, ['Ships', 'Units']);
+    assert.ok(!result.titlesAfterMute.includes('Units'), 'muted folder hidden from default view');
+    assert.ok(result.shelves.includes('★ Pinned folders'), 'Pinned shelf shown');
+    assert.deepEqual(result.titlesHideHelpers, ['Ships'], 'Hide helpers hides helper-only folders');
+    assert.ok(result.noSideScroll, 'no horizontal scroll');
+
+    // Verify all changes persisted on the server across fresh API reads.
+    const after = await (await fetch(`${base}/api/libraries/${lib.id}`)).json();
+    const ships = after.albums.find((a: any) => a.name === 'Ships');
+    const units = after.albums.find((a: any) => a.name === 'Units');
+    assert.equal(ships.coverName, 'alt-scout.glb');
+    assert.equal(ships.coverOverride, true);
+    assert.equal(ships.pinned, true);
+    assert.deepEqual(ships.tags, ['hero']);
+    assert.equal(units.hidden, true);
+  } finally {
+    await page.close();
+  }
+});

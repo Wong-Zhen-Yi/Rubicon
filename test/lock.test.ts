@@ -304,6 +304,13 @@ test('locked folders are hidden from every route until a device enters the PIN',
     ...[`/api/albums/${okapiAlbum}`, `/api/models/${okapi}`, `/api/models/${okapi}/thumb`, `/api/models/${okapi}/files/okapi.stl`,
       `/api/models/${okapi}/view.glb`, `/api/models/${okapi}/view.glb?light=1`, `/api/models/${okapi}/download`].map((u): [string, string] => ['Okapi', u]),
   ];
+  for (const who of [desktop, phone]) {
+    assert.equal((await who(`/api/albums/${okapiAlbum}/cover`, { method: 'PUT', body: { modelId: okapi } })).status, 404);
+    assert.equal((await who(`/api/albums/${okapiAlbum}/pin`, { method: 'PUT', body: { pinned: true } })).status, 404);
+    assert.equal((await who(`/api/albums/${okapiAlbum}/tags`, { method: 'PUT', body: { tags: ['secret'] } })).status, 404);
+    assert.equal((await who(`/api/albums/${okapiAlbum}/hidden`, { method: 'PUT', body: { hidden: true } })).status, 404);
+    assert.equal((await who(`/api/models/${okapi}/thumb-failed`, { method: 'POST' })).status, 404);
+  }
   const normalizeSwept = (u: string) => u
     .split('?')[0]
     .replace(/\/subtitles\/[^/]+$/, '/subtitles/:key')

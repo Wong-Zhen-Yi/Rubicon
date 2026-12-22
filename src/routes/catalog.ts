@@ -35,6 +35,41 @@ export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents) {
     return { album, ...catalog.photoPage({ albumId: album.id }, offset, limit) };
   });
 
+  const requireModelAlbum = (id: number) => {
+    const album = catalog.album(id);
+    if (!album || catalog.albumKind(id) !== 'models') throw new HttpError(404, 'That 3D model folder is no longer in the library.');
+    return album;
+  };
+
+  route(r, 'PUT /api/albums/:id/cover', async (ctx, body) => {
+    const id = intParam(ctx, 'id');
+    requireModelAlbum(id);
+    const { modelId } = await body();
+    if (modelId !== null && (!Number.isInteger(modelId) || modelId <= 0)) throw new HttpError(400, 'Invalid model ID.');
+    if (!catalog.setAlbumCover(id, modelId)) throw new HttpError(400, 'That model does not belong to this folder.');
+    return { ok: true };
+  });
+
+  route(r, 'PUT /api/albums/:id/pin', async (ctx, body) => {
+    const id = intParam(ctx, 'id');
+    requireModelAlbum(id);
+    catalog.setAlbumPinned(id, (await body()).pinned);
+    return { ok: true };
+  });
+
+  route(r, 'PUT /api/albums/:id/tags', async (ctx, body) => {
+    const id = intParam(ctx, 'id');
+    requireModelAlbum(id);
+    return { tags: catalog.setAlbumTags(id, (await body()).tags) };
+  });
+
+  route(r, 'PUT /api/albums/:id/hidden', async (ctx, body) => {
+    const id = intParam(ctx, 'id');
+    requireModelAlbum(id);
+    catalog.setAlbumHidden(id, (await body()).hidden);
+    return { ok: true };
+  });
+
   route(r, 'GET /api/libraries/:id/models', (ctx) => {
     const library = catalog.getLibrary(intParam(ctx, 'id'));
     if (!library || library.type !== 'models') throw new HttpError(404, '3D models library not found.');

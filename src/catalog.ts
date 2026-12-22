@@ -120,6 +120,23 @@ export interface AlbumSummary {
   lastShotAt: number | null;
   /** 3D models only: how many bytes its model files take up together. */
   size?: number;
+  /** 3D models only: distinct file formats present in this folder (sorted). */
+  formats?: string[];
+  /** 3D models only: ID and file name of the model chosen as cover. */
+  coverModelId?: number | null;
+  coverName?: string | null;
+  /** 3D models only: true when the cover model was chosen manually. */
+  coverOverride?: boolean;
+  /** 3D models only: number of tiny helper files (< 100 KB) in this folder. */
+  helperCount?: number;
+  /** 3D models only: size in bytes of the largest file in this folder. */
+  maxSize?: number;
+  /** 3D models only: custom tags attached to this folder. */
+  tags?: string[];
+  /** 3D models only: true when pinned/starred. */
+  pinned?: boolean;
+  /** 3D models only: true when muted/hidden from the default library view. */
+  hidden?: boolean;
 }
 
 export interface PhotoSummary {
@@ -345,6 +362,22 @@ export function ensureCatalogTables(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS model_thumb_failures (
       model_id INTEGER PRIMARY KEY REFERENCES models(id) ON DELETE CASCADE,
       mtime INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS album_cover_overrides (
+      album_id INTEGER PRIMARY KEY REFERENCES albums(id) ON DELETE CASCADE,
+      model_id INTEGER NOT NULL REFERENCES models(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS album_pins (
+      album_id INTEGER PRIMARY KEY REFERENCES albums(id) ON DELETE CASCADE,
+      pinned_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS album_tags (
+      album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+      tag TEXT NOT NULL,
+      PRIMARY KEY (album_id, tag)
+    );
+    CREATE TABLE IF NOT EXISTS hidden_albums (
+      album_id INTEGER PRIMARY KEY REFERENCES albums(id) ON DELETE CASCADE
     );`);
   const progressCols = db.prepare('PRAGMA table_info(progress)').all() as { name: string }[];
   if (!progressCols.some((c) => c.name === 'change_seq')) {
@@ -520,16 +553,52 @@ function photoSummary(r: PhotoListRow): PhotoSummary {
   };
 }
 
-type AlbumListRow = AlbumRow & { n: number; first: number | null; last: number | null; cover: number | null; cover_mtime: number | null; bytes: number | null };
+/** Files smaller than this are counted as tiny helper meshes (e.g. colliders, planes) for optional hiding. */
+export const HELPER_MODEL_MAX_BYTES = 100 * 1024;
+
+type AlbumListRow = AlbumRow & {
+  n: number;
+  first: number | null;
+  last: number | null;
+  cover: number | null;
+  cover_mtime: number | null;
+  cover_name?: string | null;
+  cover_override?: number;
+  bytes: number | null;
+  helper_count?: number | null;
+  max_size?: number | null;
+  formats?: string | null;
+  tags?: string | null;
+  pinned?: number;
+  hidden?: number;
+};
 
 function albumSummary(a: AlbumListRow, kind: Gallery = 'photos'): AlbumSummary {
   const rel = path.relative(a.root, a.path);
   const crumbs = rel && !rel.startsWith('..') ? rel.split(path.sep).slice(0, -1) : [];
+  if (kind !== 'models') {
+    return {
+      id: a.id, libraryId: a.library_id, name: a.name, crumbs, count: a.n,
+      cover: a.cover === null ? null : `/api/${kind}/${a.cover}/thumb?v=${a.cover_mtime}`,
+      firstShotAt: a.first, lastShotAt: a.last,
+    };
+  }
+  const formats = a.formats ? a.formats.split(',').filter(Boolean).sort() : [];
+  const tags = a.tags ? a.tags.split('\n').filter(Boolean).sort() : [];
   return {
     id: a.id, libraryId: a.library_id, name: a.name, crumbs, count: a.n,
-    cover: a.cover === null ? null : `/api/${kind}/${a.cover}/thumb?v=${a.cover_mtime}`,
+    cover: a.cover === null ? null : `/api/models/${a.cover}/thumb?v=${a.cover_mtime}`,
     firstShotAt: a.first, lastShotAt: a.last,
-    ...(kind === 'models' ? { size: a.bytes ?? 0 } : {}),
+    size: a.bytes ?? 0,
+    formats,
+    coverModelId: a.cover,
+    coverName: a.cover_name ?? null,
+    ...(a.cover_override ? { coverOverride: true } : {}),
+    helperCount: a.helper_count ?? 0,
+    maxSize: a.max_size ?? 0,
+    tags,
+    ...(a.pinned ? { pinned: true } : {}),
+    ...(a.hidden ? { hidden: true } : {}),
   };
 }
 
@@ -544,12 +613,22 @@ const GALLERY: Record<Gallery, { table: string; date: string }> = {
 type ModelListRow = Pick<ModelRow, 'id' | 'album_id' | 'name' | 'format' | 'size' | 'mtime' | 'changed_at'>;
 const MODEL_COLS = 'm.id, m.album_id, m.name, m.format, m.size, m.mtime, m.changed_at';
 /**
- * Picks the main model for a folder or library cover: the largest file browsers can draw as a thumbnail
- * (GLB up to 300 MB via light copies; other formats and Blender quick-converts up to 50 MB), falling back
- * to the largest file overall when every model in the folder is bigger than that, and pushing models that
- * permanently failed to render (for their current mtime) to the back.
+ * Picks the main model for a folder or library cover: a manual per-album override first, then the largest file
+ * browsers can draw as a thumbnail (GLB up to 300 MB via light copies; other formats and Blender quick-converts
+ * up to 50 MB), falling back to the largest file overall when every model in the folder is bigger than that, and
+ * pushing models that permanently failed to render (for their current mtime) to the back.
  */
 const MODEL_COVER_ORDER = `CASE
+  WHEN EXISTS (SELECT 1 FROM album_cover_overrides o WHERE o.album_id = m.album_id AND o.model_id = m.id) THEN -1
+  WHEN EXISTS (SELECT 1 FROM model_thumb_failures f WHERE f.model_id = m.id AND f.mtime = m.mtime) THEN 2
+  WHEN m.format = 'glb' AND m.size <= ${300 * 1024 * 1024} THEN 0
+  WHEN m.format != 'glb' AND m.size <= ${50 * 1024 * 1024} THEN 0
+  ELSE 1
+END ASC, m.size DESC, m.changed_at DESC, m.sort_name DESC, m.id DESC`;
+
+/** Library-wide cover ranking for All Models: ignores per-album manual overrides and muted folders. */
+const ALL_MODELS_COVER_ORDER = `CASE
+  WHEN EXISTS (SELECT 1 FROM hidden_albums h WHERE h.album_id = m.album_id) THEN 3
   WHEN EXISTS (SELECT 1 FROM model_thumb_failures f WHERE f.model_id = m.id AND f.mtime = m.mtime) THEN 2
   WHEN m.format = 'glb' AND m.size <= ${300 * 1024 * 1024} THEN 0
   WHEN m.format != 'glb' AND m.size <= ${50 * 1024 * 1024} THEN 0
@@ -1257,28 +1336,59 @@ export class Catalog implements CatalogStore {
   private albums(libraryId: number, kind: Gallery = 'photos'): AlbumSummary[] {
     const { date } = GALLERY[kind];
     const table = this.galleryRows(kind);
-    const coverOrder = kind === 'models' ? MODEL_COVER_ORDER : `m.${date} DESC, m.sort_name DESC, m.id DESC`;
+    if (kind !== 'models') {
+      const rows = this.db.prepare(
+        `WITH ranked AS (
+           SELECT m.album_id, m.id, m.mtime, m.size, m.${date} AS d,
+                  ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY m.${date} DESC, m.sort_name DESC, m.id DESC) AS rn
+           FROM ${table} m
+           WHERE m.library_id = ?
+         ),
+         stats AS (
+           SELECT album_id, COUNT(*) AS n, MIN(d) AS first, MAX(d) AS last, SUM(size) AS bytes,
+                  MAX(CASE WHEN rn = 1 THEN id END) AS cover,
+                  MAX(CASE WHEN rn = 1 THEN mtime END) AS cover_mtime
+           FROM ranked
+           GROUP BY album_id
+         )
+         SELECT a.*, s.n, s.first, s.last, s.bytes, s.cover, s.cover_mtime
+         FROM ${this.albumsTable()} a
+         JOIN stats s ON s.album_id = a.id
+         WHERE a.library_id = ?
+         ORDER BY a.sort_name, a.id`,
+      ).all(libraryId, libraryId) as unknown as AlbumListRow[];
+      return rows.map((r) => albumSummary(r, kind));
+    }
     const rows = this.db.prepare(
       `WITH ranked AS (
-         SELECT m.album_id, m.id, m.mtime, m.size, m.${date} AS d,
-                ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY ${coverOrder}) AS rn
+         SELECT m.album_id, m.id, m.mtime, m.size, m.name, m.format, m.changed_at AS d,
+                ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY ${MODEL_COVER_ORDER}) AS rn
          FROM ${table} m
          WHERE m.library_id = ?
        ),
        stats AS (
          SELECT album_id, COUNT(*) AS n, MIN(d) AS first, MAX(d) AS last, SUM(size) AS bytes,
+                SUM(CASE WHEN size < ${HELPER_MODEL_MAX_BYTES} THEN 1 ELSE 0 END) AS helper_count,
+                MAX(size) AS max_size,
+                GROUP_CONCAT(DISTINCT format) AS formats,
                 MAX(CASE WHEN rn = 1 THEN id END) AS cover,
-                MAX(CASE WHEN rn = 1 THEN mtime END) AS cover_mtime
+                MAX(CASE WHEN rn = 1 THEN mtime END) AS cover_mtime,
+                MAX(CASE WHEN rn = 1 THEN name END) AS cover_name
          FROM ranked
          GROUP BY album_id
        )
-       SELECT a.*, s.n, s.first, s.last, s.bytes, s.cover, s.cover_mtime
+       SELECT a.*, s.n, s.first, s.last, s.bytes, s.helper_count, s.max_size, s.formats,
+              s.cover, s.cover_mtime, s.cover_name,
+              (SELECT 1 FROM album_cover_overrides o WHERE o.album_id = a.id AND o.model_id = s.cover) AS cover_override,
+              (SELECT 1 FROM album_pins p WHERE p.album_id = a.id) AS pinned,
+              (SELECT 1 FROM hidden_albums h WHERE h.album_id = a.id) AS hidden,
+              (SELECT GROUP_CONCAT(t.tag, char(10)) FROM album_tags t WHERE t.album_id = a.id) AS tags
        FROM ${this.albumsTable()} a
        JOIN stats s ON s.album_id = a.id
        WHERE a.library_id = ?
        ORDER BY a.sort_name, a.id`,
     ).all(libraryId, libraryId) as unknown as AlbumListRow[];
-    return rows.map((r) => albumSummary(r, kind));
+    return rows.map((r) => albumSummary(r, 'models'));
   }
 
   private allPhotosSummary(libraryId: number) {
@@ -1306,12 +1416,44 @@ export class Catalog implements CatalogStore {
     if (!kind) return null;
     const { date } = GALLERY[kind];
     const table = this.galleryRows(kind);
+    if (kind !== 'models') {
+      const row = this.db.prepare(
+        `SELECT a.*, COUNT(p.id) AS n, MIN(p.${date}) AS first, MAX(p.${date}) AS last, SUM(p.size) AS bytes, NULL AS cover, NULL AS cover_mtime
+         FROM ${this.albumsTable()} a LEFT JOIN ${table} p ON p.album_id = a.id WHERE a.id = ? GROUP BY a.id`,
+      ).get(albumId) as AlbumListRow | undefined;
+      if (row && !row.n && this.hidesAnything()) return null;
+      return row ? albumSummary(row, kind) : null;
+    }
     const row = this.db.prepare(
-      `SELECT a.*, COUNT(p.id) AS n, MIN(p.${date}) AS first, MAX(p.${date}) AS last, SUM(p.size) AS bytes, NULL AS cover, NULL AS cover_mtime
-       FROM ${this.albumsTable()} a LEFT JOIN ${table} p ON p.album_id = a.id WHERE a.id = ? GROUP BY a.id`,
-    ).get(albumId) as AlbumListRow | undefined;
+      `WITH ranked AS (
+         SELECT m.album_id, m.id, m.mtime, m.size, m.name, m.format, m.changed_at AS d,
+                ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY ${MODEL_COVER_ORDER}) AS rn
+         FROM ${table} m
+         WHERE m.album_id = ?
+       ),
+       stats AS (
+         SELECT album_id, COUNT(*) AS n, MIN(d) AS first, MAX(d) AS last, SUM(size) AS bytes,
+                SUM(CASE WHEN size < ${HELPER_MODEL_MAX_BYTES} THEN 1 ELSE 0 END) AS helper_count,
+                MAX(size) AS max_size,
+                GROUP_CONCAT(DISTINCT format) AS formats,
+                MAX(CASE WHEN rn = 1 THEN id END) AS cover,
+                MAX(CASE WHEN rn = 1 THEN mtime END) AS cover_mtime,
+                MAX(CASE WHEN rn = 1 THEN name END) AS cover_name
+         FROM ranked
+         GROUP BY album_id
+       )
+       SELECT a.*, COALESCE(s.n, 0) AS n, s.first, s.last, s.bytes, s.helper_count, s.max_size, s.formats,
+              s.cover, s.cover_mtime, s.cover_name,
+              (SELECT 1 FROM album_cover_overrides o WHERE o.album_id = a.id AND o.model_id = s.cover) AS cover_override,
+              (SELECT 1 FROM album_pins p WHERE p.album_id = a.id) AS pinned,
+              (SELECT 1 FROM hidden_albums h WHERE h.album_id = a.id) AS hidden,
+              (SELECT GROUP_CONCAT(t.tag, char(10)) FROM album_tags t WHERE t.album_id = a.id) AS tags
+       FROM ${this.albumsTable()} a
+       LEFT JOIN stats s ON s.album_id = a.id
+       WHERE a.id = ?`,
+    ).get(albumId, albumId) as AlbumListRow | undefined;
     if (row && !row.n && this.hidesAnything()) return null;
-    return row ? albumSummary(row, kind) : null;
+    return row ? albumSummary(row, 'models') : null;
   }
 
   /** A page of photos: an album oldest first, or a whole library newest first. */
@@ -1441,7 +1583,7 @@ export class Catalog implements CatalogStore {
     const modelsTbl = this.modelsTable();
     const { n, bytes } = this.db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM ${modelsTbl} WHERE library_id = ?`)
       .get(libraryId) as { n: number; bytes: number };
-    const cover = this.db.prepare(`SELECT m.id, m.mtime FROM ${modelsTbl} m WHERE m.library_id = ? ORDER BY ${MODEL_COVER_ORDER} LIMIT 1`)
+    const cover = this.db.prepare(`SELECT m.id, m.mtime FROM ${modelsTbl} m WHERE m.library_id = ? ORDER BY ${ALL_MODELS_COVER_ORDER} LIMIT 1`)
       .get(libraryId) as { id: number; mtime: number } | undefined;
     return { count: n, size: bytes, cover: cover ? `/api/models/${cover.id}/thumb?v=${cover.mtime}` : null };
   }
@@ -1515,8 +1657,51 @@ export class Catalog implements CatalogStore {
     this.db.prepare("DELETE FROM model_thumb_failures WHERE model_id IN (SELECT id FROM models WHERE format = 'blend')").run();
   }
 
+  /** Sets or clears a manual cover model override for a 3D model album. Returns false if `modelId` is not in `albumId`. */
+  setAlbumCover(albumId: number, modelId: number | null): boolean {
+    if (modelId === null) {
+      this.db.prepare('DELETE FROM album_cover_overrides WHERE album_id = ?').run(albumId);
+      return true;
+    }
+    const row = this.db.prepare(`SELECT id FROM ${this.modelsTable()} WHERE id = ? AND album_id = ?`).get(modelId, albumId) as { id: number } | undefined;
+    if (!row) return false;
+    this.db.prepare('INSERT OR REPLACE INTO album_cover_overrides (album_id, model_id) VALUES (?, ?)').run(albumId, modelId);
+    return true;
+  }
+
+  /** Stars or unstars a 3D model album across devices. */
+  setAlbumPinned(albumId: number, pinned: boolean) {
+    if (pinned) this.db.prepare('INSERT OR REPLACE INTO album_pins (album_id, pinned_at) VALUES (?, ?)').run(albumId, now());
+    else this.db.prepare('DELETE FROM album_pins WHERE album_id = ?').run(albumId);
+  }
+
+  /** Replaces custom tags on a 3D model album (normalized, deduplicated, capped at 20 tags of 32 chars). */
+  setAlbumTags(albumId: number, rawTags: string[]): string[] {
+    const clean: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawTags) {
+      const t = raw.trim().toLowerCase().replace(/\s+/g, ' ').slice(0, 32);
+      if (!t || seen.has(t)) continue;
+      seen.add(t);
+      clean.push(t);
+      if (clean.length >= 20) break;
+    }
+    clean.sort();
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM album_tags WHERE album_id = ?').run(albumId);
+      const ins = this.db.prepare('INSERT INTO album_tags (album_id, tag) VALUES (?, ?)');
+      for (const tag of clean) ins.run(albumId, tag);
+    });
+    return clean;
+  }
+
+  /** Mutes or restores a 3D model album from the default library view (not a lock). */
+  setAlbumHidden(albumId: number, hidden: boolean) {
+    this.db.prepare(hidden ? 'INSERT OR IGNORE INTO hidden_albums (album_id) VALUES (?)' : 'DELETE FROM hidden_albums WHERE album_id = ?').run(albumId);
+  }
+
   /**
-   * Top non-failed cover candidates for every 3D model album, ordered largest album first, for background
+   * Top non-failed cover candidates for every non-hidden 3D model album, ordered largest album first, for background
    * pre-warming. Callers must check folder locks on each returned model before touching it.
    */
   modelCoverCandidates(limitPerAlbum = 4): ModelRow[][] {
@@ -1526,7 +1711,8 @@ export class Catalog implements CatalogStore {
                 SUM(m.size) OVER (PARTITION BY m.album_id) AS album_bytes,
                 ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY ${MODEL_COVER_ORDER}) AS rn
          FROM models m
-         WHERE NOT EXISTS (SELECT 1 FROM model_thumb_failures f WHERE f.model_id = m.id AND f.mtime = m.mtime)
+         WHERE NOT EXISTS (SELECT 1 FROM hidden_albums h WHERE h.album_id = m.album_id)
+           AND NOT EXISTS (SELECT 1 FROM model_thumb_failures f WHERE f.model_id = m.id AND f.mtime = m.mtime)
        )
        SELECT id, library_id, album_id, path, size, mtime, name, sort_name, format, changed_at, added_at
        FROM ranked

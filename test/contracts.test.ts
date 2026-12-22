@@ -300,11 +300,31 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     assert.equal(created.type, 'models');
     await app.scanner.idle();
     const scanned = { ...lib, lastScanAt: 'number' };
-    const album = { id: 'number', libraryId: 'number', name: 'string', crumbs: [], count: 'number', cover: 'string', firstShotAt: 'number', lastShotAt: 'number', size: 'number' };
+    const album = {
+      id: 'number', libraryId: 'number', name: 'string', crumbs: [], count: 'number', cover: 'string',
+      firstShotAt: 'number', lastShotAt: 'number', size: 'number', formats: ['string'],
+      coverModelId: 'number', coverName: 'string', helperCount: 'number', maxSize: 'number', tags: [],
+    };
     const { json: browse } = await expect({ library: scanned, allModels: { count: 'number', size: 'number', cover: 'string' }, albums: [album] }, 'GET /api/libraries/:id', { id: created.id });
     const model = { id: 'number', albumId: 'number', name: 'string', format: 'string', size: 'number', changedAt: 'number', thumb: 'string', view: 'string' };
     const page = { total: 'number', offset: 'number', models: [model] };
-    const { json: albumPage } = await expect({ album: { ...album, cover: 'null' }, ...page }, 'GET /api/albums/:id', { id: browse.albums[0].id });
+    const { json: albumPage } = await expect({ album, ...page }, 'GET /api/albums/:id', { id: browse.albums[0].id });
+    const albumId = browse.albums[0].id;
+    const raft = albumPage.models.find((m: any) => m.name === 'raft.stl')!;
+    await expect(OK, 'PUT /api/albums/:id/cover', { id: albumId }, { body: { modelId: raft.id } });
+    assert.equal((await call('GET /api/albums/:id', { id: albumId })).json.album.coverOverride, true);
+    await expect(OK, 'PUT /api/albums/:id/cover', { id: albumId }, { body: { modelId: null } });
+    await call('PUT /api/albums/:id/cover', { id: albumId }, { body: { modelId: 9999 }, status: 400 });
+    await expect(OK, 'PUT /api/albums/:id/pin', { id: albumId }, { body: { pinned: true } });
+    assert.equal((await call('GET /api/albums/:id', { id: albumId })).json.album.pinned, true);
+    await expect(OK, 'PUT /api/albums/:id/pin', { id: albumId }, { body: { pinned: false } });
+    const { json: tagged } = await expect({ tags: ['string'] }, 'PUT /api/albums/:id/tags', { id: albumId }, { body: { tags: ['  Hero ', 'hero', 'Vehicle'] } });
+    assert.deepEqual(tagged.tags, ['hero', 'vehicle']);
+    await expect({ tags: [] }, 'PUT /api/albums/:id/tags', { id: albumId }, { body: { tags: [] } });
+    await expect(OK, 'PUT /api/albums/:id/hidden', { id: albumId }, { body: { hidden: true } });
+    assert.equal((await call('GET /api/albums/:id', { id: albumId })).json.album.hidden, true);
+    await expect(OK, 'PUT /api/albums/:id/hidden', { id: albumId }, { body: { hidden: false } });
+    await call('PUT /api/albums/:id/pin', { id: 999 }, { body: { pinned: true }, status: 404 });
     await expect({ library: scanned, ...page }, 'GET /api/libraries/:id/models?offset=0&limit=5', { id: created.id });
     await expect({ library: scanned, ...page }, 'GET /api/libraries/:id/models?sort=size&order=asc', { id: created.id });
     await call('GET /api/libraries/:id/models', { id: 1 }, { status: 404 });
