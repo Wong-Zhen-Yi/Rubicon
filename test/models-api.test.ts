@@ -131,8 +131,13 @@ test('models are served with the files beside them, and nothing else from the di
   const drawn = await request(base, stl.thumb);
   assert.equal(drawn.status, 200);
   assert.deepEqual(drawn.body, picture);
-  assert.equal(drawn.headers['cache-control'], 'private, max-age=604800');
+  assert.equal(drawn.headers['cache-control'], 'private, max-age=604800, immutable');
   assert.equal((await json(`/api/models/${stl.id}`)).hasThumb, true);
+
+  // Marking a model with an existing thumbnail as failed is ignored; marking one without shifts the folder cover until uploaded.
+  assert.equal((await request(base, `/api/models/${stl.id}/thumb-failed`, { method: 'POST' })).status, 200);
+  assert.equal((await request(base, `/api/models/${raft.id}/thumb-failed`, { method: 'POST' })).status, 200);
+  assert.equal((await request(base, `/api/models/999/thumb-failed`, { method: 'POST' })).status, 404);
 
   // Turntable frames (concatenated JPEGs) produce a looping GIF served on ?animated=1, and also populate the static JPEG.
   const frameA = jpegBytes(tmp, 64, 64, 'red');
@@ -148,7 +153,7 @@ test('models are served with the files beside them, and nothing else from the di
   assert.equal(gif.status, 200);
   assert.equal(gif.headers['content-type'], 'image/gif');
   assert.equal(gif.body.subarray(0, 6).toString('latin1'), 'GIF89a');
-  assert.equal(gif.headers['cache-control'], 'private, max-age=604800');
+  assert.equal(gif.headers['cache-control'], 'private, max-age=604800, immutable');
   // A model without a static JPEG yet also gets frame 0 as its static thumbnail from the turntable upload.
   assert.equal((await request(base, `/api/models/${raft.id}/thumb`, { method: 'PUT', body: mjpeg, headers: { 'Content-Type': 'video/x-motion-jpeg' } })).status, 200);
   assert.equal((await request(base, `${raft.thumb}&animated=1`)).headers['content-type'], 'image/gif');

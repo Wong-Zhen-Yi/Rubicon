@@ -4,7 +4,7 @@ import { MAX_ANIMATED_THUMB_BYTES, MAX_THUMB_BYTES } from '../media/models.ts';
 import { intParam, route, type Deps } from './helpers.ts';
 
 export function registerPlaybackRoutes(r: Router, d: Deps) {
-  const { media } = d;
+  const { catalog, media } = d;
 
   // ---- Media delivery ---------------------------------------------------------------------
   route(r, 'POST /api/items/:id/play', async (ctx, body) =>
@@ -65,11 +65,18 @@ export function registerPlaybackRoutes(r: Router, d: Deps) {
     } else {
       throw new HttpError(415, 'Send the thumbnail as image/jpeg, image/gif, or video/x-motion-jpeg.');
     }
+    catalog.clearModelThumbFailure(model.id);
+    return { ok: true };
+  });
+  // Remember models that permanently fail to render (empty/corrupt/unviewable) so folder covers skip them on reload.
+  r.post('/api/models/:id/thumb-failed', (ctx) => {
+    const model = media.model(intParam(ctx, 'id'));
+    if (!media.models.hasThumb(model)) catalog.recordModelThumbFailure(model.id, model.mtime);
     return { ok: true };
   });
   r.get('/api/models/:id/files/*', (ctx) => media.models.file(ctx.req, ctx.res, media.model(intParam(ctx, 'id')), ctx.params['*']));
   r.get('/api/models/:id/view.glb', (ctx) => media.models.view(ctx.req, ctx.res, media.model(intParam(ctx, 'id')), {
-    light: ctx.query.get('light') === '1', quick: ctx.query.get('quick') === '1',
+    light: ctx.query.get('light') === '1', quick: ctx.query.get('quick') === '1', compact: ctx.query.get('compact') === '1',
   }));
   r.get('/api/models/:id/download', (ctx) => media.models.download(ctx.req, ctx.res, media.model(intParam(ctx, 'id'))));
 }

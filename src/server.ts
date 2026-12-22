@@ -32,12 +32,18 @@ export interface StartOptions {
   lazy?: boolean;
   /** A supervised server can restart in place once an update has been installed. */
   updates?: { commit: string; restart: () => void };
+  /** Pre-render 3D model folder covers in the background with a local headless Chromium browser when available. */
+  prewarmModels?: boolean;
 }
 
 type Library = Awaited<ReturnType<typeof loadLibrary>>;
 
 /** Everything a client needs beyond pairing: catalog, ffmpeg, scanner, playback and the API routes. */
-async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: Auth; pairing: Pairing; host: string; updater: () => Updater | undefined }) {
+async function loadLibrary(core: {
+  db: DatabaseSync; store: ConfigStore; auth: Auth; pairing: Pairing; host: string;
+  updater: () => Updater | undefined;
+  prewarm?: { origin: () => string | null; token: string };
+}) {
   const [
     { registerRoutes }, { Catalog }, { FFmpeg }, { MediaService, isHlsMediaFile, isPlayMediaFile }, { Scanner }, { TitleTranslator },
     { computerRoots, computerFolderFilter },
@@ -60,7 +66,7 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
       ...catalog.listLibraries().filter((l) => l.type === 'movies' || l.type === 'shows').flatMap((l) => l.paths),
     ]),
   }, locks);
-  const media = new MediaService(catalog, ff, store, locks);
+  const media = new MediaService(catalog, ff, store, locks, core.prewarm);
   const translator = new TitleTranslator(db, () => store.config, fetch, locks);
   catalog.englishTitles = store.config.translateTitles;
   scanner.onIdle = () => {
@@ -69,10 +75,12 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
     void media.photos.prune(catalog.photoVersions());
     void media.models.prune(catalog.modelVersions());
     void media.pruneCaches().catch(() => {});
+    media.modelThumbs.schedule();
   };
   let scanTimer: NodeJS.Timeout | undefined;
   let connectionTimer: NodeJS.Timeout | undefined;
   let organizingShows = store.config.organizeShows;
+  let blenderPath = store.config.blenderPath;
   const scheduleScans = () => {
     clearInterval(scanTimer);
     const minutes = store.config.scanIntervalMinutes;
@@ -90,6 +98,11 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
       catalog.englishTitles = store.config.translateTitles;
       translator.schedule();
       media.captions.schedule();
+      if (config.blenderPath !== blenderPath) {
+        blenderPath = config.blenderPath;
+        catalog.clearBlendThumbFailures();
+        media.modelThumbs.schedule();
+      }
       if (config.organizeShows && !organizingShows) scanner.enqueueAll();
       organizingShows = config.organizeShows;
     },
@@ -102,13 +115,16 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
       void scanner.checkConnections().catch(() => {});
     }, 15_000).unref();
   };
+  const onListening = () => {
+    media.modelThumbs.schedule();
+  };
   const close = async () => {
     clearInterval(scanTimer);
     clearInterval(connectionTimer);
     translator.stop();
     await Promise.all([scanner.stop(), media.stopAll()]);
   };
-  return { ff, scanner, media, locks, router, start, close, isHlsMediaFile, isPlayMediaFile };
+  return { ff, scanner, media, locks, router, start, onListening, close, isHlsMediaFile, isPlayMediaFile };
 }
 
 export async function startServer(opts: StartOptions = {}) {
@@ -125,17 +141,27 @@ export async function startServer(opts: StartOptions = {}) {
   const host = opts.host ?? cfg.host;
   const controlToken = opts.controlToken ?? process.env.RUBICON_CONTROL_TOKEN ?? '';
   delete process.env.RUBICON_CONTROL_TOKEN; // Keep it out of ffmpeg's environment.
+  const prewarmToken = opts.prewarmModels ? crypto.randomBytes(32).toString('hex') : '';
   const log = opts.quiet ? () => {} : opts.log ?? console.log;
 
   let library: Library | null = null;
   let loading: Promise<Library> | null = null;
   let closed = false;
   let listening = false;
+  let actualPort = 0;
   let updater: Updater | undefined;
   let startupNotes: string[] = [];
+  const prewarmOrigin = () => {
+    if (!actualPort) return null;
+    const h = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '[::1]' : host.includes(':') ? `[${host}]` : host;
+    return `http://${h}:${actualPort}`;
+  };
   /** Loads the library stack once, checks ffmpeg and starts scans. A failed load is retried by the next request. */
   const loadOnce = () => loading ??= (async () => {
-    const lib = await loadLibrary({ db, store, auth, pairing, host, updater: () => updater });
+    const lib = await loadLibrary({
+      db, store, auth, pairing, host, updater: () => updater,
+      prewarm: prewarmToken ? { origin: prewarmOrigin, token: prewarmToken } : undefined,
+    });
     const notes = await ffmpegNotes(lib.ff, store);
     if (closed) {
       await lib.close();
@@ -146,6 +172,7 @@ export async function startServer(opts: StartOptions = {}) {
     else startupNotes = notes;
     library = lib;
     lib.start();
+    if (listening) lib.onListening();
     return lib;
   })().catch((err) => {
     loading = null;
@@ -183,13 +210,16 @@ export async function startServer(opts: StartOptions = {}) {
       // ovs_session: devices paired before the rename to Rubicon.
       const cookie = cookies.rubicon_session ?? cookies.ovs_session;
       const token = bearer ?? cookie;
+      // Internal headless pre-warmer: loopback-only, restricted to /api/models/*, and never sees locked folders.
+      const prewarm = !!prewarmToken && !!bearer && url.pathname.startsWith('/api/models/')
+        && isOwnAddress(req.socket.remoteAddress ?? '') && sameSecret(bearer, prewarmToken);
       // No accounts: this computer is trusted, and other devices are trusted once paired.
-      const local = isLocalRequest(req, store.config.trustLocal);
-      const device = local ? null : auth.deviceForToken(token);
+      const local = !prewarm && isLocalRequest(req, store.config.trustLocal);
+      const device = local || prewarm ? null : auth.deviceForToken(token);
       // RUBICON_TRUST_TAILNET=1: other devices on the Tailscale network get the household profile without pairing,
       // but not the host-only powers of `local`. Devices on the local network still pair.
-      const tailnet = !local && !device && process.env.RUBICON_TRUST_TAILNET === '1' && isTailnetRequest(req);
-      let user = local || device || tailnet ? auth.household : null;
+      const tailnet = !local && !device && !prewarm && process.env.RUBICON_TRUST_TAILNET === '1' && isTailnetRequest(req);
+      let user = local || device || tailnet || prewarm ? auth.household : null;
       const routeKey = `${method} ${url.pathname}`;
       const control = url.pathname.startsWith('/api/control/');
       const controlOk = control && !!controlToken && !!bearer && sameSecret(bearer, controlToken);
@@ -239,14 +269,14 @@ export async function startServer(opts: StartOptions = {}) {
       };
       // Each request sees only the locked folders its device has unlocked (src/lock.ts). Status polling and the
       // event stream don't count as using the device, so an open page alone doesn't keep folders unlocked.
-      const renew = !polling && routeKey !== 'GET /api/lock' && url.pathname !== '/api/events';
+      const renew = !polling && !prewarm && routeKey !== 'GET /api/lock' && url.pathname !== '/api/events';
       const result = await lib.locks.run(
         res,
         unlockToken(req),
         lockOwner(ctx),
         renew,
         () => match.handler(ctx),
-        { denyUnlock: isAgentRequest(req) },
+        { denyUnlock: isAgentRequest(req) || prewarm },
       );
       if (!res.headersSent && !res.writableEnded) await sendJson(res, 200, result ?? { ok: true });
     } catch (err) {
@@ -271,8 +301,9 @@ export async function startServer(opts: StartOptions = {}) {
     server.once('error', reject);
     server.listen(port, host, () => resolve());
   });
-  const actualPort = (server.address() as { port: number }).port;
+  actualPort = (server.address() as { port: number }).port;
   listening = true;
+  library?.onListening();
 
   log(`Rubicon is running.`);
   log(`  Data folder: ${store.dataDir}`);
@@ -302,6 +333,11 @@ export async function startServer(opts: StartOptions = {}) {
     get scanner() {
       if (!library) throw new Error('The library has not loaded yet.');
       return library.scanner;
+    },
+    /** The background 3D model cover pre-warmer. Throws on a headless server whose library has not loaded yet. */
+    get modelThumbs() {
+      if (!library) throw new Error('The library has not loaded yet.');
+      return library.media.modelThumbs;
     },
   };
 }

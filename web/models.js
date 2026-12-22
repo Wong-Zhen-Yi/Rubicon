@@ -8,12 +8,14 @@ import { lockButton } from './lock.js';
 const PAGE = 200;
 /** Thumbnails are drawn only for models up to this size: a bigger one could stall a phone. */
 const THUMB_MAX_BYTES = 50 * 1024 * 1024;
-/** A computer draws bigger GLB and Blender files too, since the server sends them with smaller textures. */
+/** GLB and Blender files draw up to this size too, since the server sends lighter copies with smaller textures. */
 const LIGHT_THUMB_MAX_BYTES = 300 * 1024 * 1024;
+/** How many models a folder card will try before giving up on a cover thumbnail. */
+const MAX_COVER_TRIES = 4;
 const coarsePointer = matchMedia('(pointer: coarse)');
 
 function tooBigToDraw(model) {
-  const light = (model.format === 'glb' || model.format === 'blend') && !coarsePointer.matches;
+  const light = model.format === 'glb' || model.format === 'blend';
   return model.size > (light ? LIGHT_THUMB_MAX_BYTES : THUMB_MAX_BYTES);
 }
 
@@ -33,6 +35,7 @@ export function formatName(format) {
 const queue = [];
 const pending = new Set();
 const failed = new Set();
+const coverFallbacks = new WeakMap();
 let drawing = false;
 let activeId = null;
 let resumeWake = null;
@@ -76,6 +79,58 @@ function swapThumbs(model, { animated }) {
   }
 }
 
+function failCoverTargets(id) {
+  for (const el of document.querySelectorAll(`[data-model-cover="${id}"]`)) {
+    if (el.tagName === 'IMG') {
+      // Static cover already loaded, or still loading (its error handler checks `failed` if it 404s).
+      if (el.classList.contains('loaded')) delete el.dataset.modelCover;
+      continue;
+    }
+    delete el.dataset.modelCover;
+    const fb = coverFallbacks.get(el);
+    if (fb) void nextCoverFallback(el, fb);
+  }
+}
+
+async function nextCoverFallback(el, fb) {
+  if (!fb || !el.isConnected || fb.tried.size >= MAX_COVER_TRIES || fb.tried.size >= fb.count) return;
+  if (!fb.candidates) {
+    if (fb.loading) return;
+    fb.loading = true;
+    try {
+      const url = fb.scope === 'all'
+        ? `/api/libraries/${fb.scopeId}/models?offset=0&limit=12&sort=size&order=desc`
+        : `/api/albums/${fb.scopeId}?offset=0&limit=12&sort=size&order=desc`;
+      const page = await api(url);
+      fb.candidates = page.models ?? [];
+    } catch {
+      fb.candidates = [];
+      return;
+    } finally {
+      fb.loading = false;
+    }
+  }
+  if (!el.isConnected) return;
+  const untried = fb.candidates.filter((m) => !fb.tried.has(m.id) && !failed.has(m.id));
+  const next = untried.find((m) => !tooBigToDraw(m)) ?? untried[0];
+  if (!next) return;
+  el.replaceWith(coverImage(next.thumb, fb));
+}
+
+function requeueCovers(root) {
+  const animated = wantsAnimated();
+  for (const el of root.querySelectorAll('span[data-model-cover]')) {
+    const id = Number(el.dataset.modelCover);
+    if (!Number.isFinite(id)) continue;
+    if (failed.has(id)) {
+      delete el.dataset.modelCover;
+      const fb = coverFallbacks.get(el);
+      if (fb) void nextCoverFallback(el, fb);
+    } else if (!pending.has(id)) {
+      wantCoverThumbnail(id, el.dataset.modelCoverSrc ?? `/api/models/${id}/thumb`, animated);
+    }
+  }
+}
 /** Updates any visible tile or folder cover of `model` after the viewer saves a fresh poster for it. */
 export function refreshModelThumb(model, animated = wantsAnimated()) {
   failed.delete(model.id);
@@ -165,6 +220,21 @@ function wantCoverThumbnail(id, thumb, animated) {
   void drain();
 }
 
+function reportPermanentFailure(model) {
+  if (!model || model.hasThumb) return;
+  void fetch(`/api/models/${model.id}/thumb-failed`, {
+    method: 'POST', headers: { 'X-Requested-With': 'rubicon' }, credentials: 'same-origin',
+  }).catch(() => {});
+}
+
+function isPermanentRenderError(err) {
+  if (!err || err.transient) return false;
+  if (err.permanent) return true;
+  if (err instanceof TypeError) return false;
+  const msg = String(err?.message ?? err ?? '');
+  return !/\b(401|403|404|413|429|5\d\d)\b/.test(msg);
+}
+
 async function drain() {
   if (drawing) return;
   drawing = true;
@@ -186,7 +256,8 @@ async function drain() {
       try {
         if (!model) {
           model = await api(`/api/models/${job.id}`);
-          if (!model.canView || tooBigToDraw(model)) throw new Error('skip');
+          if (!model.canView) throw Object.assign(new Error('unviewable'), { permanent: true });
+          if (tooBigToDraw(model)) throw Object.assign(new Error('skip'), { transient: true });
         }
         if (failed.has(model.id)) {
           if (job.animated) swapThumbs(model, { animated: false });
@@ -194,13 +265,16 @@ async function drain() {
         }
         three ??= await import('./model-3d.js');
         const shouldStop = () => !thumbTargets(job.id).length || viewerOpen();
+        const compact = coarsePointer.matches;
         const blob = job.animated
-          ? await three.drawTurntable(model, { shouldStop })
-          : await three.drawThumbnail(model);
+          ? await three.drawTurntable(model, { shouldStop, compact })
+          : await three.drawThumbnail(model, { compact });
         if (!blob) {
           if (viewerOpen() && thumbTargets(job.id).length) {
             queue.unshift(job);
             requeued = true;
+          } else if (thumbTargets(job.id).length) {
+            throw Object.assign(new Error('empty'), { permanent: true });
           }
           continue;
         }
@@ -208,12 +282,18 @@ async function drain() {
         const res = await fetch(`/api/models/${model.id}/thumb`, {
           method: 'PUT', body: blob, headers: { 'Content-Type': type, 'X-Requested-With': 'rubicon' }, credentials: 'same-origin',
         });
-        if (!res.ok) throw new Error(String(res.status));
+        if (!res.ok) throw Object.assign(new Error(String(res.status)), { transient: true });
         // Every tile and folder cover of this model on the page shows the new picture.
         swapThumbs(model, { animated: job.animated });
-      } catch {
+      } catch (err) {
         failed.add(job.id);
-        if (job.animated && model) swapThumbs(model, { animated: false });
+        if (model && isPermanentRenderError(err)) reportPermanentFailure(model);
+        if (job.animated && model) {
+          for (const el of document.querySelectorAll(`[data-model-thumb="${model.id}"]`)) {
+            el.replaceWith(thumbImage(model, { retry: false, animated: false }));
+          }
+        }
+        failCoverTargets(job.id);
       } finally {
         activeId = null;
         setRendering(job.id, false);
@@ -244,10 +324,10 @@ function thumbImage(model, { retry = true, animated = wantsAnimated() } = {}) {
 
 // ---- Pages -------------------------------------------------------------------------------------
 
-function albumCard({ href, name, crumbs = [], count, size, cover, all = false }) {
+function albumCard({ href, name, crumbs = [], count, size, cover, all = false, fallback = null }) {
   return h('a.card.album-card', { href },
     h('div.art.album-art.model-art', { class: all ? 'all-photos' : undefined },
-      cover ? coverImage(cover) : h('span.model-format', icon('cube')),
+      cover ? coverImage(cover, fallback) : h('span.model-format', icon('cube')),
       all ? h('span.album-badge', icon('grid'), 'All') : null),
     h('div.card-title', name),
     crumbs.length ? h('div.card-meta.crumbs', crumbs.join(' › ')) : null,
@@ -264,29 +344,37 @@ function loadedCoverImage(src, id = null) {
   return img;
 }
 
-/** An album cover: the newest model's GIF or static thumbnail, rendered automatically if missing. */
-function coverImage(src) {
+/** An album cover: the main model's GIF or static thumbnail, rendered automatically if missing, with fallback. */
+function coverImage(src, fallback = null) {
   const animated = wantsAnimated();
   const idMatch = /^\/api\/models\/(\d+)\/thumb\b/.exec(src);
   const id = idMatch ? Number(idMatch[1]) : null;
+  if (fallback && id !== null) fallback.tried.add(id);
   const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', src: thumbUrl(src, animated) });
   img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
   let triedStatic = !animated;
   img.addEventListener('error', () => {
     if (!triedStatic) {
       triedStatic = true;
-      if (id !== null) {
+      if (id !== null && !failed.has(id)) {
         img.dataset.modelCover = String(id);
         img.dataset.modelStatic = String(id);
+        if (fallback) coverFallbacks.set(img, fallback);
         wantCoverThumbnail(id, src, true);
       }
       img.src = src;
       return;
     }
-    const tile = h('span.model-format', id !== null ? { 'data-model-cover': id } : {}, icon('cube'));
+    const alreadyFailed = id !== null && failed.has(id);
+    const tile = h('span.model-format', id !== null && !alreadyFailed ? { 'data-model-cover': id, 'data-model-cover-src': src } : {}, icon('cube'));
+    if (fallback) coverFallbacks.set(tile, fallback);
     if (id !== null && activeId === id) tile.classList.add('is-rendering');
     img.replaceWith(tile);
-    if (id !== null && !animated) wantCoverThumbnail(id, src, false);
+    if (alreadyFailed) {
+      if (fallback) void nextCoverFallback(tile, fallback);
+    } else if (id !== null && !animated) {
+      wantCoverThumbnail(id, src, false);
+    }
   });
   return img;
 }
@@ -371,11 +459,12 @@ export function modelsLibraryView(data) {
   });
   const grid = h('div.grid.album-grid');
   const count = h('div.sub');
-  const allCard = albumCard({ href: `#/models/${lib.id}`, name: 'All Models', all: true, ...allModels });
+  const makeFallback = (scope, scopeId, count) => (count > 1 ? { scope, scopeId, count, tried: new Set(), candidates: null, loading: false } : null);
+  const allCard = albumCard({ href: `#/models/${lib.id}`, name: 'All Models', all: true, fallback: makeFallback('all', lib.id, allModels.count), ...allModels });
   const albumEntries = albums.map((a) => ({
     a,
     search: [a.name, ...a.crumbs].join(' ').toLowerCase(),
-    node: albumCard({ href: `#/album/${a.id}`, ...a }),
+    node: albumCard({ href: `#/album/${a.id}`, fallback: makeFallback('album', a.id, a.count), ...a }),
   }));
   const noMatches = h('p.muted', 'No folders match.');
   const draw = () => {
@@ -386,6 +475,7 @@ export function modelsLibraryView(data) {
     const nodes = term ? shown.map((e) => e.node) : [allCard, ...shown.map((e) => e.node)];
     if (term && !shown.length) nodes.push(noMatches);
     grid.replaceChildren(...nodes);
+    requeueCovers(grid);
     count.textContent = `${modelCount(allModels.count)} in ${albums.length.toLocaleString()} folder${albums.length === 1 ? '' : 's'}`;
   };
   draw();

@@ -114,7 +114,7 @@ export interface AlbumSummary {
   /** Folder names between the library folder and this album. */
   crumbs: string[];
   count: number;
-  /** Thumbnail of its newest photo. */
+  /** Thumbnail of its newest photo, or of its main 3D model. */
   cover: string | null;
   firstShotAt: number | null;
   lastShotAt: number | null;
@@ -341,6 +341,10 @@ export function ensureCatalogTables(db: DatabaseSync) {
     );
     CREATE TABLE IF NOT EXISTS hidden_libraries (
       library_id INTEGER PRIMARY KEY REFERENCES libraries(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS model_thumb_failures (
+      model_id INTEGER PRIMARY KEY REFERENCES models(id) ON DELETE CASCADE,
+      mtime INTEGER NOT NULL
     );`);
   const progressCols = db.prepare('PRAGMA table_info(progress)').all() as { name: string }[];
   if (!progressCols.some((c) => c.name === 'change_seq')) {
@@ -539,6 +543,19 @@ const GALLERY: Record<Gallery, { table: string; date: string }> = {
 
 type ModelListRow = Pick<ModelRow, 'id' | 'album_id' | 'name' | 'format' | 'size' | 'mtime' | 'changed_at'>;
 const MODEL_COLS = 'm.id, m.album_id, m.name, m.format, m.size, m.mtime, m.changed_at';
+/**
+ * Picks the main model for a folder or library cover: the largest file browsers can draw as a thumbnail
+ * (GLB up to 300 MB via light copies; other formats and Blender quick-converts up to 50 MB), falling back
+ * to the largest file overall when every model in the folder is bigger than that, and pushing models that
+ * permanently failed to render (for their current mtime) to the back.
+ */
+const MODEL_COVER_ORDER = `CASE
+  WHEN EXISTS (SELECT 1 FROM model_thumb_failures f WHERE f.model_id = m.id AND f.mtime = m.mtime) THEN 2
+  WHEN m.format = 'glb' AND m.size <= ${300 * 1024 * 1024} THEN 0
+  WHEN m.format != 'glb' AND m.size <= ${50 * 1024 * 1024} THEN 0
+  ELSE 1
+END ASC, m.size DESC, m.changed_at DESC, m.sort_name DESC, m.id DESC`;
+
 /** What models can be sorted by. Every column runs the same way, so the viewer can find neighbours by comparing rows. */
 const MODEL_SORTS = {
   name: { cols: ['sort_name', 'id'], dir: 'asc' },
@@ -1240,12 +1257,13 @@ export class Catalog implements CatalogStore {
   private albums(libraryId: number, kind: Gallery = 'photos'): AlbumSummary[] {
     const { date } = GALLERY[kind];
     const table = this.galleryRows(kind);
+    const coverOrder = kind === 'models' ? MODEL_COVER_ORDER : `m.${date} DESC, m.sort_name DESC, m.id DESC`;
     const rows = this.db.prepare(
       `WITH ranked AS (
-         SELECT album_id, id, mtime, size, ${date} AS d,
-                ROW_NUMBER() OVER (PARTITION BY album_id ORDER BY ${date} DESC, sort_name DESC, id DESC) AS rn
-         FROM ${table}
-         WHERE library_id = ?
+         SELECT m.album_id, m.id, m.mtime, m.size, m.${date} AS d,
+                ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY ${coverOrder}) AS rn
+         FROM ${table} m
+         WHERE m.library_id = ?
        ),
        stats AS (
          SELECT album_id, COUNT(*) AS n, MIN(d) AS first, MAX(d) AS last, SUM(size) AS bytes,
@@ -1423,7 +1441,7 @@ export class Catalog implements CatalogStore {
     const modelsTbl = this.modelsTable();
     const { n, bytes } = this.db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM ${modelsTbl} WHERE library_id = ?`)
       .get(libraryId) as { n: number; bytes: number };
-    const cover = this.db.prepare(`SELECT m.id, m.mtime FROM ${modelsTbl} m WHERE m.library_id = ? ORDER BY m.changed_at DESC, m.sort_name DESC, m.id DESC LIMIT 1`)
+    const cover = this.db.prepare(`SELECT m.id, m.mtime FROM ${modelsTbl} m WHERE m.library_id = ? ORDER BY ${MODEL_COVER_ORDER} LIMIT 1`)
       .get(libraryId) as { id: number; mtime: number } | undefined;
     return { count: n, size: bytes, cover: cover ? `/api/models/${cover.id}/thumb?v=${cover.mtime}` : null };
   }
@@ -1478,6 +1496,53 @@ export class Catalog implements CatalogStore {
   modelVersions(): Map<number, number> {
     const rows = this.db.prepare('SELECT id, mtime FROM models').all() as { id: number; mtime: number }[];
     return new Map(rows.map((r) => [r.id, r.mtime]));
+  }
+
+  /** Remembers that `modelId` at `mtime` could not be rendered as a thumbnail, so folder covers pick another model. */
+  recordModelThumbFailure(modelId: number, mtime: number) {
+    this.db.prepare('INSERT OR REPLACE INTO model_thumb_failures (model_id, mtime) VALUES (?, ?)').run(modelId, mtime);
+  }
+
+  clearModelThumbFailure(modelId: number) {
+    this.db.prepare('DELETE FROM model_thumb_failures WHERE model_id = ?').run(modelId);
+  }
+
+  clearAllModelThumbFailures() {
+    this.db.prepare('DELETE FROM model_thumb_failures').run();
+  }
+
+  clearBlendThumbFailures() {
+    this.db.prepare("DELETE FROM model_thumb_failures WHERE model_id IN (SELECT id FROM models WHERE format = 'blend')").run();
+  }
+
+  /**
+   * Top non-failed cover candidates for every 3D model album, ordered largest album first, for background
+   * pre-warming. Callers must check folder locks on each returned model before touching it.
+   */
+  modelCoverCandidates(limitPerAlbum = 4): ModelRow[][] {
+    const rows = this.db.prepare(
+      `WITH ranked AS (
+         SELECT m.*,
+                SUM(m.size) OVER (PARTITION BY m.album_id) AS album_bytes,
+                ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY ${MODEL_COVER_ORDER}) AS rn
+         FROM models m
+         WHERE NOT EXISTS (SELECT 1 FROM model_thumb_failures f WHERE f.model_id = m.id AND f.mtime = m.mtime)
+       )
+       SELECT id, library_id, album_id, path, size, mtime, name, sort_name, format, changed_at, added_at
+       FROM ranked
+       WHERE rn <= ?
+       ORDER BY album_bytes DESC, album_id ASC, rn ASC`,
+    ).all(limitPerAlbum) as unknown as ModelRow[];
+    const byAlbum = new Map<number, ModelRow[]>();
+    for (const row of rows) {
+      let list = byAlbum.get(row.album_id);
+      if (!list) {
+        list = [];
+        byAlbum.set(row.album_id, list);
+      }
+      list.push(row);
+    }
+    return [...byAlbum.values()];
   }
 
   listModelFiles(libraryId: number): Map<string, Pick<ModelRow, 'id' | 'size' | 'mtime'>> {

@@ -10,7 +10,7 @@ import { BLENDER_MODEL_FORMATS, findModelResource, read3mfThumbnail, readBlendTh
 import { JobPool } from './artwork.ts';
 import { writeLightGlb } from './glb-light.ts';
 
-export type ModelArtLocks = Pick<Locks, 'hidden'>;
+export type ModelArtLocks = Pick<Locks, 'hidden' | 'isLocked'>;
 
 /** Thumbnails are kept within this many pixels on their long side. */
 const THUMB_SIDE = 512;
@@ -99,11 +99,13 @@ export class ModelArt {
    * cached turntable GIF if present; falls back to the static preview only for Blender files when Blender is absent.
    */
   async thumb(req: IncomingMessage, res: ServerResponse, model: ModelRow, versioned = true, animated = false) {
-    const cache = versioned ? 'private, max-age=604800' : 'private, no-cache';
+    const locked = !!this.locks?.isLocked(model.path, model.library_id);
+    const immutableCache = locked ? 'private, no-store' : versioned ? 'private, max-age=604800, immutable' : 'private, no-cache';
+    const fallbackCache = locked ? 'private, no-store' : versioned ? 'private, max-age=604800' : 'private, no-cache';
     if (animated) {
       const gif = this.cached(model, 'gif');
       if (fs.existsSync(gif)) {
-        if (!res.destroyed) sendFile(req, res, gif, { type: 'image/gif', cache });
+        if (!res.destroyed) sendFile(req, res, gif, { type: 'image/gif', cache: immutableCache });
         return;
       }
       if (!BLENDER_MODEL_FORMATS.has(model.format) || (await this.canConvert())) {
@@ -113,22 +115,40 @@ export class ModelArt {
     const out = this.cached(model, 'jpg');
     if (!fs.existsSync(out) && this.noPreview.get(model.id) !== model.mtime) {
       if (res.destroyed) return;
-      try {
-        await this.jobs.run(out, async () => {
-          if (!fs.existsSync(out)) await this.fromPreview(model, out);
-        });
-      } catch {
-        console.error(`[model] ${model.id}: the preview inside a ${model.format} file could not be read`);
-      }
-      if (!fs.existsSync(out)) this.noPreview.set(model.id, model.mtime);
+      await this.tryExtractPreview(model);
     }
     if (!fs.existsSync(out)) throw new HttpError(404, 'This model has no thumbnail yet.');
-    if (!res.destroyed) sendFile(req, res, out, { type: 'image/jpeg', cache });
+    if (!res.destroyed) sendFile(req, res, out, { type: 'image/jpeg', cache: animated ? fallbackCache : immutableCache });
+  }
+
+  /** Extracts an embedded preview from a .blend or .3mf file into the static JPEG cache if one exists. */
+  async tryExtractPreview(model: ModelRow): Promise<boolean> {
+    const out = this.cached(model, 'jpg');
+    if (fs.existsSync(out)) return true;
+    if (this.noPreview.get(model.id) === model.mtime) return false;
+    try {
+      await this.jobs.run(out, async () => {
+        if (!fs.existsSync(out)) await this.fromPreview(model, out);
+      });
+    } catch {
+      console.error(`[model] ${model.id}: the preview inside a ${model.format} file could not be read`);
+    }
+    if (fs.existsSync(out)) return true;
+    this.noPreview.set(model.id, model.mtime);
+    return false;
   }
 
   /** Whether a thumbnail is already there, so a browser knows not to draw one. */
   hasThumb(model: ModelRow) {
-    return fs.existsSync(this.cached(model, 'jpg')) || fs.existsSync(this.cached(model, 'gif'));
+    return this.hasStaticThumb(model) || this.hasAnimatedThumb(model);
+  }
+
+  hasStaticThumb(model: ModelRow) {
+    return fs.existsSync(this.cached(model, 'jpg'));
+  }
+
+  hasAnimatedThumb(model: ModelRow) {
+    return fs.existsSync(this.cached(model, 'gif'));
   }
 
   /** Keeps a thumbnail a browser drew. It must be a JPEG; the server never decodes it, the browser only shows it. */
@@ -228,13 +248,18 @@ export class ModelArt {
   /**
    * A GLB to look at: the model itself, or for a Blender file the GLB exported beside it, or else one Blender makes
    * once. `light` sends a copy with smaller textures, made once and kept. `quick` is for thumbnails, which aren't worth
-   * a long conversion.
+   * a long conversion. `compact` refuses thumbnails whose light copy is still too big for a phone or tablet.
    */
-  async view(req: IncomingMessage, res: ServerResponse, model: ModelRow, { light = false, quick = false } = {}) {
+  async view(req: IncomingMessage, res: ServerResponse, model: ModelRow, { light = false, quick = false, compact = false } = {}) {
     const blend = BLENDER_MODEL_FORMATS.has(model.format);
     if (!blend && !(light && model.format === 'glb')) throw new HttpError(404, 'Open this model as it is.');
     const source = blend ? await this.blendSource(model, quick) : model.path;
     const file = light ? await this.lightCopy(model, source) : source;
+    if (compact) {
+      const st = await fs.promises.stat(file).catch(() => null);
+      if (!st) throw new HttpError(404, 'That model is no longer on disk.');
+      if (st.size > QUICK_CONVERT_BYTES) throw new HttpError(413, 'This model is too large for a mobile thumbnail.');
+    }
     // Checked each time, since a GLB beside a Blender file can change on its own.
     if (!res.destroyed) await sendFile(req, res, file, { type: 'model/gltf-binary', cache: 'private, no-cache' });
   }

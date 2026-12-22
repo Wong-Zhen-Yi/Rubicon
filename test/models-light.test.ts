@@ -137,6 +137,11 @@ test('the viewer opens big models light, switches textures and picks animations'
     body: JSON.stringify({ name: 'Models', type: 'models', paths: [models] }),
   })).json();
   await app.scanner.idle();
+  // Mobile/tablet thumbnails ask for compact=1: a >50 MB GLB still succeeds once its light copy shrinks under 50 MB.
+  const [robot] = (await (await fetch(`${base}/api/libraries/${lib.id}/models`)).json()).models;
+  const compact = await fetch(`${base}/api/models/${robot.id}/view.glb?light=1&quick=1&compact=1`);
+  assert.equal(compact.status, 200);
+  assert.ok((await compact.arrayBuffer()).byteLength < 50 * 1024 * 1024);
   const page = await openChrome(`${base}/#/models/${lib.id}`, '1280,800', path.join(root, 'profile'), SOFTWARE_WEBGL);
   try {
     const out = await page.run(`${PRELUDE}

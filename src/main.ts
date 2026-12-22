@@ -211,6 +211,7 @@ async function serve({ background, port }: WorkerSettings, flags: CliFlags) {
     dataDir: flags.dataDir,
     liveWeb: flags.liveWeb,
     lazy: flags.headless,
+    prewarmModels: true,
   };
   if (commit) options.updates = { commit, restart: () => void shutdown(UPDATE_EXIT) };
   if (background) options.log = (line) => logs.push(line);

@@ -162,22 +162,29 @@ export async function activityView() {
     try {
       const data = await api('/api/activity');
       if (disposed || id !== version) return;
-      const { scan, captions, translation, previews, photos = 0, models = 0 } = data;
+      const { scan, captions, translation, previews, photos = 0, models = 0, modelThumbs } = data;
       paused = data.paused;
       fill(sessions, data.sessions.length ? data.sessions.map(s =>
         h('div.list-item', h('strong.grow', s.device),
           s.mode === 'direct' ? 'Direct play' : 'Converting', [s.transport, s.height && s.height + 'p'].filter(Boolean).join(' · ')))
         : h('div.list-item.muted', 'No open playback sessions'));
+      const modelThumbText = modelThumbs?.running
+        ? `Caching covers · ${modelThumbs.checked} of ${modelThumbs.total}` + (modelThumbs.failed ? ` · ${modelThumbs.failed} failed` : '')
+        : models
+          ? `${models} being made`
+          : modelThumbs?.failed
+            ? `Idle · ${modelThumbs.completed} cached · ${modelThumbs.failed} failed`
+            : 'Idle';
       fill(jobs,
         task('Library scan', (scan.running ? 'Scanning' : 'Idle') + ' · ' + scan.processed + ' of ' + scan.found + ' checked · ' + scan.errors + ' errors', scan.running && !paused, scan.processed, scan.found),
         task('Movie captions', (captions.problem ? 'Check caption settings' : captions.running ? 'Generating' : 'Idle') + ' · ' + captions.completed + ' generated · ' + captions.failed + ' failed', captions.running, captions.checked, captions.total),
         task('Animated previews', previews ? previews + ' active or queued' : 'Idle', previews > 0),
         task('Photo thumbnails', photos ? photos + ' being made' : 'Idle', photos > 0),
-        task('3D model thumbnails and Blender files', models ? models + ' being made' : 'Idle', models > 0),
+        task('3D model thumbnails and Blender files', modelThumbText, Boolean(modelThumbs?.running || models > 0), modelThumbs?.checked, modelThumbs?.total),
         translation && task('English titles', translation.failed ? 'Translation failed' : translation.running ? 'Translating' : 'Idle', translation.running, translation.done, translation.total));
       toggle.hidden = !data.canManage;
       toggle.textContent = paused ? 'Resume background work' : 'Pause background work';
-      retry.hidden = !data.canManage || paused || !(scan.errors || captions.failed || captions.problem || translation?.failed);
+      retry.hidden = !data.canManage || paused || !(scan.errors || captions.failed || captions.problem || translation?.failed || modelThumbs?.failed);
       note.textContent = (paused ? 'Paused after current jobs finish. ' : '') + (data.canManage
         ? 'Playback continues during a pause. Retrying runs a new scan and checks missing captions and translations.'
         : 'Manage background work on the server computer.');

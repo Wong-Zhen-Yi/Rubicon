@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import zlib from 'node:zlib';
 import { startServer } from '../src/main.ts';
 import { chrome, openChrome, PRELUDE, SOFTWARE_WEBGL } from './chrome.ts';
-import { asciiStl, blendFile, glbTriangle, gltfWithSidecars, objWithMaterial, png, threeMf } from './model-fixtures.ts';
+import { asciiStl, blendFile, glbEmpty, glbTriangle, gltfWithSidecars, objWithMaterial, png, threeMf } from './model-fixtures.ts';
 import { hasFfmpeg } from './photo-fixtures.ts';
 
 const hasBlender = spawnSync('blender', ['--background', '--factory-startup', '--version'], { stdio: 'ignore', timeout: 60000 }).status === 0;
@@ -168,4 +168,134 @@ test('3D model pages, thumbnails and the viewer work on a desktop and a phone', 
   assert.equal(Number(probed.stdout.toString().trim()), 30, 'turntable GIF has 30 smooth orbit frames');
   const boatJpg = path.join(cache, cached.find((f) => f.startsWith(`${id('boat.glb')}-`) && f.endsWith('.jpg'))!);
   assert.ok(redPixels(boatJpg) > 100, 'the drawn thumbnail shows the red triangle');
+});
+
+test('folder covers fall back to the next largest working model when the primary cover cannot render', { skip: (!chrome || !hasFfmpeg) && 'needs Chrome and ffmpeg' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-models-cover-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const models = path.join(root, 'Models');
+  const write = (rel: string, data: Buffer | string, mtimeSec?: number) => {
+    const file = path.join(models, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, data);
+    if (mtimeSec) fs.utimesSync(file, mtimeSec, mtimeSec);
+  };
+  const red: [number, number, number] = [0.9, 0.02, 0.02];
+  // Folder 1: largest file is an empty GLB (no geometry), next largest is a red triangle, smallest is newer.
+  write('EmptyFirst/empty-scene.glb', glbEmpty(8000), 1_600_000_000);
+  write('EmptyFirst/main-red.glb', glbTriangle(red), 1_500_000_000);
+  // Folder 2: largest file is a .blend with no preview and no Blender, next largest is a renderable GLB.
+  write('BlendFirst/project.blend', Buffer.concat([blendFile({ header: 'v5' }), Buffer.alloc(4000)]), 1_600_000_000);
+  write('BlendFirst/export.glb', glbTriangle(red), 1_500_000_000);
+
+  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true });
+  t.after(() => app.close());
+  app.store.update({ blenderPath: path.join(root, 'no-blender') });
+  const base = `http://127.0.0.1:${app.port}`;
+  const add = await fetch(base + '/api/libraries', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'test' },
+    body: JSON.stringify({ name: 'Models', type: 'models', paths: [models] }),
+  });
+  assert.equal(add.status, 200);
+  const lib = await add.json();
+  await app.scanner.idle();
+  const all = (await (await fetch(`${base}/api/libraries/${lib.id}/models`)).json()).models;
+  const id = (name: string) => all.find((m: any) => m.name === name).id;
+
+  const page = await openChrome(`${base}/#/library/${lib.id}`, '1280,800', path.join(root, 'profile'), SOFTWARE_WEBGL);
+  try {
+    const covers = await page.run(`${PRELUDE}
+      await wait(() => document.querySelectorAll('.album-card').length === 3, 'folder cards');
+      await wait(() => document.querySelectorAll('.album-card img.loaded').length === 3, 'all fallback covers loaded', 60000);
+      return [...document.querySelectorAll('.album-card')].map((card) => ({
+        title: card.querySelector('.card-title').textContent,
+        src: card.querySelector('img')?.getAttribute('src'),
+      }));
+    `);
+    const byTitle = Object.fromEntries(covers.map((c: any) => [c.title, c.src]));
+    assert.match(byTitle.EmptyFirst, new RegExp(`^/api/models/${id('main-red.glb')}/thumb\\b`), 'EmptyFirst falls back past empty GLB');
+    assert.match(byTitle.BlendFirst, new RegExp(`^/api/models/${id('export.glb')}/thumb\\b`), 'BlendFirst falls back past unviewable .blend');
+    assert.ok(
+      new RegExp(`^/api/models/(${id('main-red.glb')}|${id('export.glb')})/thumb\\b`).test(byTitle['All Models']),
+      `All Models falls back to a working model: ${byTitle['All Models']}`,
+    );
+  } finally {
+    await page.close();
+  }
+
+  // Empty GLB must never cache a blank thumbnail.
+  const cache = path.join(root, 'data', 'cache', 'models');
+  const cached = fs.readdirSync(cache);
+  assert.equal(cached.some((f) => f.startsWith(`${id('empty-scene.glb')}-`)), false, 'no blank thumbnail cached for empty GLB');
+
+  // Permanent failures were persisted on the server, so the next library load returns the working fallback directly.
+  const browseAfter = await (await fetch(`${base}/api/libraries/${lib.id}`)).json();
+  const serverCovers = Object.fromEntries(browseAfter.albums.map((a: any) => [a.name, a.cover]));
+  assert.match(serverCovers.EmptyFirst, new RegExp(`^/api/models/${id('main-red.glb')}/thumb\\b`), 'server persists skip past empty GLB');
+  assert.match(serverCovers.BlendFirst, new RegExp(`^/api/models/${id('export.glb')}/thumb\\b`), 'server persists skip past unviewable .blend');
+  assert.ok(
+    new RegExp(`^/api/models/(${id('main-red.glb')}|${id('export.glb')})/thumb\\b`).test(browseAfter.allModels.cover),
+    `server persists All Models fallback: ${browseAfter.allModels.cover}`,
+  );
+});
+
+test('server-side background pre-warming caches unlocked folder covers and skips locked folders', { skip: (!chrome || !hasFfmpeg) && 'needs Chrome and ffmpeg' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-models-prewarm-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const models = path.join(root, 'Models');
+  const write = (rel: string, data: Buffer | string) => {
+    const file = path.join(models, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, data);
+  };
+  const red: [number, number, number] = [0.9, 0.02, 0.02];
+  write('Ships/boat.glb', glbTriangle(red));
+  write('Fallback/empty.glb', glbEmpty(8000));
+  write('Fallback/real.glb', glbTriangle(red));
+  write('Private/secret.glb', glbTriangle(red));
+
+  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true, prewarmModels: true });
+  t.after(() => app.close());
+  const base = `http://127.0.0.1:${app.port}`;
+  const req = (url: string, init: RequestInit = {}) => fetch(base + url, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'test', ...(init.headers as Record<string, string>) },
+  });
+
+  // Lock the Private folder before adding/scanning the library so the pre-warmer must never touch it.
+  const locked = await req('/api/lock/folders', { method: 'POST', body: JSON.stringify({ path: path.join(models, 'Private'), pin: '123456' }) });
+  assert.equal(locked.status, 200);
+  // Also turn off trustLocal after creating the library to prove the internal pre-warm token works without trustLocal.
+  const lib = await (await req('/api/libraries', { method: 'POST', body: JSON.stringify({ name: 'Models', type: 'models', paths: [models] }) })).json();
+  app.store.update({ trustLocal: false });
+  await app.scanner.idle();
+  await app.modelThumbs.idle();
+  app.store.update({ trustLocal: true });
+
+  const all = (await (await fetch(`${base}/api/libraries/${lib.id}/models`)).json()).models;
+  const id = (name: string) => all.find((m: any) => m.name === name).id;
+  const cache = path.join(root, 'data', 'cache', 'models');
+  const cached = fs.readdirSync(cache);
+  for (const name of ['boat.glb', 'real.glb']) {
+    assert.ok(cached.some((f) => f.startsWith(`${id(name)}-`) && f.endsWith('.gif')), `${name} pre-warmed GIF`);
+    assert.ok(cached.some((f) => f.startsWith(`${id(name)}-`) && f.endsWith('.jpg')), `${name} pre-warmed JPEG`);
+  }
+  assert.equal(cached.some((f) => f.startsWith(`${id('empty.glb')}-`)), false, 'empty GLB not cached');
+
+  // Unlock Private and confirm its model was never pre-warmed and serves with no-store if fetched.
+  const unlock = await req('/api/lock/unlock', { method: 'POST', body: JSON.stringify({ pin: '123456' }) });
+  const cookie = unlock.headers.get('set-cookie')!.split(';')[0];
+  const unlockedAll = (await (await fetch(`${base}/api/libraries/${lib.id}/models`, { headers: { Cookie: cookie } })).json()).models;
+  const secretId = unlockedAll.find((m: any) => m.name === 'secret.glb').id;
+  assert.equal(cached.some((f) => f.startsWith(`${secretId}-`)), false, 'locked folder was skipped by pre-warmer');
+
+  // Server cover for Fallback already points straight to real.glb on the first API fetch.
+  const browse = await (await fetch(`${base}/api/libraries/${lib.id}`)).json();
+  const fallbackAlbum = browse.albums.find((a: any) => a.name === 'Fallback');
+  assert.match(fallbackAlbum.cover, new RegExp(`^/api/models/${id('real.glb')}/thumb\\b`));
+
+  // Activity reports the completed pre-warm run.
+  const activity = await (await fetch(`${base}/api/activity`)).json();
+  assert.equal(activity.modelThumbs.running, false);
+  assert.equal(activity.modelThumbs.completed, 2);
 });

@@ -12,6 +12,7 @@ import { CaptionSetup } from './media/caption-setup.ts';
 import { Captions } from './media/captions.ts';
 import { decide, DIRECT_TYPES, sessionMimeType, transcodeRequest, type PlayTransport } from './media/decision.ts';
 import { ModelArt } from './media/models.ts';
+import { ModelThumbs, type ModelPrewarmAuth } from './media/model-thumbs.ts';
 import { PhotoArt } from './media/photos.ts';
 import { MediaProbe } from './media/probe.ts';
 import { PlaySessions, sendDirectFile, type SessionLockContext } from './media/sessions.ts';
@@ -41,10 +42,11 @@ export class MediaService {
   private chapterCache = new Map<string, { start: number; title: string | null }[]>();
   readonly photos: PhotoArt;
   readonly models: ModelArt;
+  readonly modelThumbs: ModelThumbs;
   readonly captions: Captions;
   readonly captionSetup: CaptionSetup;
 
-  constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore, locks?: Locks) {
+  constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore, locks?: Locks, prewarm?: ModelPrewarmAuth) {
     this.catalog = catalog;
     this.ff = ff;
     this.locks = locks;
@@ -54,6 +56,7 @@ export class MediaService {
     this.artwork = new Artwork(catalog, ff, store, locks);
     this.photos = new PhotoArt(ff, store);
     this.models = new ModelArt(ff, store, locks);
+    this.modelThumbs = new ModelThumbs(catalog, this.models, locks, prewarm);
     this.captions = new Captions(catalog, ff, store, locks);
     this.captionSetup = new CaptionSetup(store, () => this.captions.schedule());
     void this.refreshUpscale();
@@ -65,13 +68,17 @@ export class MediaService {
 
   activity(auth: Auth) {
     return {
-      sessions: this.sessions.activity(auth), previews: this.artwork.previews, photos: this.photos.count, models: this.models.count, captions: this.captions.activity,
+      sessions: this.sessions.activity(auth), previews: this.artwork.previews, photos: this.photos.count, models: this.models.count,
+      modelThumbs: this.modelThumbs.activity, captions: this.captions.activity,
     };
   }
 
   pauseBackground(paused: boolean) {
-    this.artwork.paused = this.captions.paused = paused;
-    if (!paused) this.captions.schedule();
+    this.artwork.paused = this.captions.paused = this.modelThumbs.paused = paused;
+    if (!paused) {
+      this.captions.schedule();
+      this.modelThumbs.schedule();
+    }
   }
 
   get busy() {
@@ -383,6 +390,6 @@ export class MediaService {
   }
 
   stopAll() {
-    return Promise.all([this.sessions.stopAll(), this.captions.stop(), this.captionSetup.stop()]);
+    return Promise.all([this.sessions.stopAll(), this.captions.stop(), this.captionSetup.stop(), this.modelThumbs.stop()]);
   }
 }

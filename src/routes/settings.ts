@@ -53,8 +53,10 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
     const { action } = await ctx.body();
     if (action === 'retry') {
       if (scanner.paused) throw new HttpError(409, 'Resume background work first.');
+      catalog.clearAllModelThumbFailures();
       scanner.enqueueAll();
       media.captions.schedule();
+      media.modelThumbs.schedule();
       d.translator?.schedule();
     } else {
       if (action !== 'pause' && action !== 'resume') throw new HttpError(400, 'Unknown activity action.');

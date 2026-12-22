@@ -31,20 +31,21 @@ function plainMaterial(geometry) {
 /** GLBs bigger than this are first shown from the server's copy with smaller textures. */
 const LIGHT_OVER_BYTES = 8 * 1024 * 1024;
 
-function viewUrl(model, { full, quick }) {
+function viewUrl(model, { full, quick, compact }) {
   const light = !full && (model.format === 'blend' || (model.format === 'glb' && model.size > LIGHT_OVER_BYTES));
   if (!light) return model.view;
   const version = model.view.split('?')[1];
-  return `/api/models/${model.id}/view.glb?${version}&light=1${quick ? '&quick=1' : ''}`;
+  return `/api/models/${model.id}/view.glb?${version}&light=1${quick ? '&quick=1' : ''}${compact ? '&compact=1' : ''}`;
 }
 
 /**
  * Loads a model (a summary from the API) as a three.js object. `onProgress(fraction)` follows the download when
  * the server says how big it is. Big GLBs come with smaller textures unless `full` is asked for; `light` in the result
- * says when they did. `quick` is for thumbnails: the server then refuses long conversions. Textures and buffers a model names are fetched from beside it by the loaders.
+ * says when they did. `quick` is for thumbnails: the server then refuses long conversions. `compact` asks the server
+ * to refuse light copies that are still too big for a phone or tablet. Textures and buffers a model names are fetched from beside it by the loaders.
  */
-export async function loadModel(model, { onProgress, full = false, quick = false } = {}) {
-  const url = viewUrl(model, { full, quick });
+export async function loadModel(model, { onProgress, full = false, quick = false, compact = false } = {}) {
+  const url = viewUrl(model, { full, quick, compact });
   const format = model.format === 'blend' ? 'glb' : model.format;
   const progress = (e) => onProgress?.(e.lengthComputable && e.total ? e.loaded / e.total : null);
   const manager = new T.LoadingManager();
@@ -437,12 +438,11 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         if (grid) grid.visible = false;
         if (saved.wire) applyWireframe(false);
         const orbit = computeOrbit(1, { tight: true });
-        if (orbit) {
-          camera.position.copy(orbit.center).addScaledVector(orbit.dir, orbit.distance);
-          camera.near = orbit.distance / 200;
-          camera.far = orbit.distance * 50;
-          camera.lookAt(orbit.center);
-        }
+        if (!orbit) return null;
+        camera.position.copy(orbit.center).addScaledVector(orbit.dir, orbit.distance);
+        camera.near = orbit.distance / 200;
+        camera.far = orbit.distance * 50;
+        camera.lookAt(orbit.center);
         camera.updateProjectionMatrix();
         renderer.render(scene, camera);
         // Snapshot straight after drawing, before restoring the stage.
@@ -486,12 +486,11 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         if (grid) grid.visible = false;
         if (saved.wire) applyWireframe(false);
         const orbit = computeOrbit(1, { tight: true });
-        if (orbit) {
-          camera.near = orbit.distance / 200;
-          camera.far = orbit.distance * 50;
-        }
+        if (!orbit) return null;
+        camera.near = orbit.distance / 200;
+        camera.far = orbit.distance * 50;
         camera.updateProjectionMatrix();
-        const count = orbit ? frames : 1;
+        const count = frames;
         let slice = performance.now();
         for (let i = 0; i < count; i++) {
           if (shouldStop?.()) {
@@ -583,8 +582,8 @@ function releaseThumbStage() {
  * the server to turn into a looping GIF poster. Yields periodically so scrolling stays smooth, and returns null if
  * `shouldStop` becomes true before it finishes.
  */
-export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 12, shouldStop = null } = {}) {
-  const { object, animations } = await loadModel(model, { quick: true });
+export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 12, shouldStop = null, compact = false } = {}) {
+  const { object, animations } = await loadModel(model, { quick: true, compact });
   if (shouldStop?.()) {
     dispose(object);
     return null;
@@ -603,8 +602,9 @@ export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 
  * Draws a model's thumbnail off screen and returns it as a JPEG blob. One drawing surface is kept for all of them,
  * since a browser allows only a few at a time, and is disposed after 30 seconds of idle.
  */
-export async function drawThumbnail(model, side = 512) {
-  const { object } = await loadModel(model, { quick: true });
+export async function drawThumbnail(model, opts = 512) {
+  const { side = 512, compact = false } = typeof opts === 'number' ? { side: opts } : opts;
+  const { object } = await loadModel(model, { quick: true, compact });
   const stage = acquireThumbStage(side);
   try {
     stage.resize(side, side);

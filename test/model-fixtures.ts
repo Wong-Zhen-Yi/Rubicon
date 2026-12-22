@@ -68,6 +68,16 @@ export function glbTextured(texture: Buffer, { alphaMode = 'OPAQUE', clips = [] 
   }, Buffer.concat(chunks));
 }
 
+/** A valid GLB whose scene holds no meshes, optionally padded in JSON to test size ordering. */
+export function glbEmpty(pad = 0): Buffer {
+  const json = {
+    asset: { version: '2.0', ...(pad > 0 ? { extras: { pad: 'x'.repeat(pad) } } : {}) },
+    scene: 0,
+    scenes: [{ nodes: [] }],
+  };
+  return glb(json, Buffer.alloc(4));
+}
+
 function glb(json: object, bin: Buffer): Buffer {
   let text = Buffer.from(JSON.stringify(json));
   text = Buffer.concat([text, Buffer.alloc((4 - (text.length % 4)) % 4, 0x20)]);

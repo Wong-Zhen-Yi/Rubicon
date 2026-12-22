@@ -184,3 +184,65 @@ test('a whole-computer search for models skips system, program and avoided folde
   await scan(lib.id);
   assert.deepEqual(names(), ['robot.blend', 'robot.glb', 'vase.stl']);
 });
+
+test('3D model folder and library covers pick the largest drawable model over newer helpers and oversized files', (t) => {
+  const { dir, catalog } = setup(t);
+  const root = path.join(dir, 'Models');
+  const lib = catalog.createLibrary('Models', 'models', [root]);
+  const MB = 1024 * 1024;
+  const add = (folder: string, name: string, format: string, size: number, mtime: number) => {
+    const albumId = catalog.ensureAlbum(lib.id, root, path.join(root, folder));
+    catalog.upsertModel({ libraryId: lib.id, albumId, path: path.join(root, folder, name), size, mtime, format });
+    return catalog.listModelFiles(lib.id).get(path.join(root, folder, name))!.id;
+  };
+
+  // Folder A: older main GLB beats a newer tiny helper mesh, AND beats an oversized .blend and oversized .obj.
+  const mainGlb = add('Alpha', 'hero.glb', 'glb', 120 * MB, 1_500_000_000_000);
+  add('Alpha', 'plane.glb', 'glb', 2048, 1_900_000_000_000);
+  add('Alpha', 'scene.blend', 'blend', 250 * MB, 1_800_000_000_000);
+  add('Alpha', 'raw.obj', 'obj', 180 * MB, 1_700_000_000_000);
+
+  // Folder B: a drawable .blend (<= 50 MB) still beats a tiny helper GLB.
+  const mainBlend = add('Beta', 'character.blend', 'blend', 35 * MB, 1_500_000_000_000);
+  add('Beta', 'box.glb', 'glb', 4096, 1_950_000_000_000);
+
+  // Folder C: when every file is oversized, fall back to the largest file overall.
+  const hugeBlend = add('Gamma', 'world.blend', 'blend', 450 * MB, 1_500_000_000_000);
+  add('Gamma', 'world.glb', 'glb', 350 * MB, 1_900_000_000_000);
+
+  const browse = catalog.browseLibrary(1, lib.id)! as any;
+  const coverId = (url: string | null) => Number(/^\/api\/models\/(\d+)\/thumb\b/.exec(url ?? '')?.[1]);
+  const byName = Object.fromEntries(browse.albums.map((a: any) => [a.name, coverId(a.cover)]));
+  assert.equal(byName.Alpha, mainGlb, 'largest drawable GLB wins over newer tiny plane and oversized files');
+  assert.equal(byName.Beta, mainBlend, 'drawable .blend beats tiny helper GLB');
+  assert.equal(byName.Gamma, hugeBlend, 'oversized-only folder falls back to largest file');
+  assert.equal(coverId(browse.allModels.cover), mainGlb, 'All Models picks the largest drawable model in the library');
+
+  // Recording a permanent render failure moves that model behind working candidates until its mtime changes or failures clear.
+  const planeGlb = catalog.listModelFiles(lib.id).get(path.join(root, 'Alpha', 'plane.glb'))!.id;
+  catalog.recordModelThumbFailure(mainGlb, 1_500_000_000_000);
+  const afterFail = catalog.browseLibrary(1, lib.id)! as any;
+  const byNameAfterFail = Object.fromEntries(afterFail.albums.map((a: any) => [a.name, coverId(a.cover)]));
+  assert.equal(byNameAfterFail.Alpha, planeGlb, 'failed main model yields to next drawable candidate');
+  assert.equal(coverId(afterFail.allModels.cover), mainBlend, 'All Models skips failed model');
+
+  // modelCoverCandidates orders largest albums first and omits failed models.
+  const candidates = catalog.modelCoverCandidates(4);
+  assert.deepEqual(candidates.map((list) => list[0].id), [hugeBlend, planeGlb, mainBlend]);
+  assert.ok(!candidates.flat().some((m) => m.id === mainGlb), 'failed model is excluded from pre-warm candidates');
+
+  // Updating the file's mtime makes it eligible again automatically.
+  const alphaAlbum = afterFail.albums.find((a: any) => a.name === 'Alpha').id;
+  catalog.upsertModel({ libraryId: lib.id, albumId: alphaAlbum, path: path.join(root, 'Alpha', 'hero.glb'), size: 120 * MB, mtime: 1_999_000_000_000, format: 'glb' }, mainGlb);
+  assert.equal(coverId((catalog.browseLibrary(1, lib.id)! as any).allModels.cover), mainGlb, 'newer mtime retries previously failed model');
+
+  // clearBlendThumbFailures clears only .blend failures; clearAllModelThumbFailures clears all.
+  catalog.recordModelThumbFailure(mainBlend, 1_500_000_000_000);
+  catalog.recordModelThumbFailure(mainGlb, 1_999_000_000_000);
+  catalog.clearBlendThumbFailures();
+  const afterBlendClear = Object.fromEntries((catalog.browseLibrary(1, lib.id)! as any).albums.map((a: any) => [a.name, coverId(a.cover)]));
+  assert.equal(afterBlendClear.Beta, mainBlend, '.blend failure cleared');
+  assert.equal(afterBlendClear.Alpha, planeGlb, 'non-blend failure kept');
+  catalog.clearAllModelThumbFailures();
+  assert.equal(coverId((catalog.browseLibrary(1, lib.id)! as any).allModels.cover), mainGlb, 'all failures cleared');
+});
