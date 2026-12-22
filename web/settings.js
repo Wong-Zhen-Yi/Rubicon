@@ -4,7 +4,7 @@ import { homeShortcutHelp, openPairDialog } from './pair.js';
 import { appearanceTab } from './preferences.js';
 import { chooseStorage } from './storage.js';
 import { lockedFoldersTab, lockLibrary, lockState, onLockChange } from './lock.js';
-import { copyChip, saveBar, scopeBadge, sectionHeader, settingCard, statusPill, stepper, switchRow } from './settings-ui.js';
+import { copyChip, draftInput, sectionHeader, selectControl, settingCard, settingRow, statusPill, stepper, switchRow } from './settings-ui.js';
 
 // Devices comes first, and is where Settings opens, so paired devices are easy to check.
 const NAV_GROUPS = [
@@ -20,59 +20,72 @@ const NAV_GROUPS = [
     label: 'Media',
     items: [
       { id: 'libraries', label: 'Libraries', icon: 'film' },
-      { id: 'drives', label: 'Storage & drives', icon: 'drive' },
+      { id: 'drives', label: 'Storage', icon: 'drive' },
     ],
   },
   {
-    label: 'Playback & AI',
+    label: 'Playback',
     items: [
-      { id: 'playback', label: 'Playback & quality', icon: 'quality' },
-      { id: 'captions', label: 'Subtitles & captions', icon: 'cc' },
-      { id: 'language', label: 'Language & translation', icon: 'translate' },
+      { id: 'playback', label: 'Playback', icon: 'quality' },
+      { id: 'captions', label: 'Subtitles', icon: 'cc' },
+      { id: 'language', label: 'Translation', icon: 'translate' },
     ],
   },
   {
     label: 'System',
     items: [
-      { id: 'server', label: 'Server & updates', icon: 'server' },
+      { id: 'server', label: 'Server', icon: 'server' },
     ],
   },
 ];
 
 const TABS = NAV_GROUPS.flatMap((g) => g.items);
 
-/** Client-side index so users can jump straight to any setting from the Settings search bar. */
+/** What the Settings search finds. `target` is the id of the row or section it scrolls to. */
 const SEARCH_INDEX = [
-  { tab: 'devices', title: 'Paired devices', desc: 'Pair a phone, tablet or browser via QR code or link, or remove paired devices', keywords: 'pair qr code phone tablet browser unpair remove' },
-  { tab: 'devices', title: 'Autoplay next video', desc: 'Automatically play the next episode or video on this device', keywords: 'next episode continuous playback' },
-  { tab: 'devices', title: 'Privacy screen on open', desc: 'Hide your library behind the welcome screen until you choose to enter', keywords: 'splash hide cover screen' },
-  { tab: 'appearance', title: 'Theme', desc: 'Switch between Dark, OLED black and Light themes', keywords: 'dark light oled black color mode' },
-  { tab: 'appearance', title: 'Accent color', desc: 'Choose Amber, Sky, Mint or Rose highlights', keywords: 'amber sky mint rose highlight' },
-  { tab: 'appearance', title: 'Library layout density', desc: 'Comfortable, Compact or Large posters grid', keywords: 'poster size grid compact comfortable large' },
-  { tab: 'appearance', title: 'Badges, previews & reduced motion', desc: 'Resolution/HDR badges, animated previews and reduced motion', keywords: 'hdr 4k resolution subtitle animation motion accessibility' },
-  { tab: 'locks', title: 'Locked folders & PINs', desc: 'Hide folders behind a 6-digit PIN, unlock or lock now, or reset a forgotten PIN', keywords: 'pin hide private password forgot reset' },
-  { tab: 'libraries', title: 'Media libraries', desc: 'Add, edit, scan or remove Movies, TV shows, Photos and 3D models libraries', keywords: 'movies shows tv photos 3d models blender scan add folder' },
-  { tab: 'drives', title: 'Mounted drives & folders', desc: 'Mount server drives or network locations for browsing and libraries', keywords: 'storage disk mount unmount nas folder path' },
-  { tab: 'playback', title: 'Hardware conversion (GPU)', desc: 'Choose Processor, NVIDIA NVENC, Intel Quick Sync, VAAPI, AMD AMF or VideoToolbox', keywords: 'transcode transcoding gpu nvenc nvidia intel qsv vaapi amd amf videotoolbox cpu encoder' },
-  { tab: 'playback', title: 'Concurrent transcodes', desc: 'Limit how many streams convert at the same time', keywords: 'max transcodes streams limit simultaneous' },
-  { tab: 'playback', title: 'Video upscaling', desc: 'Upscale videos below 1080p during playback', keywords: 'upscale 1080p super resolution gpu quality' },
-  { tab: 'captions', title: 'Automatic movie captions', desc: 'One-click whisper.cpp setup to generate English captions locally', keywords: 'whisper auto captions speech text model ggml' },
-  { tab: 'captions', title: 'Subtitle appearance', desc: 'Customize subtitle size, background opacity and vertical position with live preview', keywords: 'cc font size opacity background lift position style' },
-  { tab: 'language', title: 'English title translation', desc: 'Translate titles in other scripts locally with Ollama or OpenAI-compatible server', keywords: 'translate ollama local llm model japanese chinese korean cyrillic' },
-  { tab: 'server', title: 'System health & status', desc: 'Inspect ffmpeg, ffprobe, active encoder, platform, address and data folder', keywords: 'ffmpeg ffprobe status health node data folder port address' },
-  { tab: 'server', title: 'Software updates', desc: 'Check version, enable automatic updates or install updates now', keywords: 'update version git commit automatic reload' },
-  { tab: 'server', title: 'Automatic library rescans', desc: 'Schedule how often Rubicon rescans folders for new media', keywords: 'scan interval minutes schedule rescan' },
-  { tab: 'server', title: 'Organize show folders', desc: 'Move loose episodes and subtitle files into show subfolders during scans', keywords: 'episodes tv shows subfolders organize' },
-  { tab: 'server', title: 'Advanced program paths', desc: 'Set custom paths for ffmpeg, ffprobe and Blender', keywords: 'ffmpeg ffprobe blender executable binary path' },
+  { tab: 'devices', target: 'set-paired', title: 'Paired devices', keywords: 'pair qr code link phone tablet browser unpair remove' },
+  { tab: 'devices', target: 'set-autoplay', title: 'Autoplay next video', keywords: 'next episode continuous playback' },
+  { tab: 'devices', target: 'set-splash', title: 'Privacy screen', keywords: 'splash hide cover welcome open' },
+  { tab: 'appearance', target: 'set-theme', title: 'Theme', keywords: 'dark light oled black color mode' },
+  { tab: 'appearance', target: 'set-accent', title: 'Accent color', keywords: 'amber sky mint rose highlight' },
+  { tab: 'appearance', target: 'set-density', title: 'Poster size', keywords: 'library layout density grid compact comfortable large' },
+  { tab: 'appearance', target: 'set-badges', title: 'Quality badges', keywords: 'hdr 4k resolution subtitle tags' },
+  { tab: 'appearance', target: 'set-previews', title: 'Animated previews', keywords: 'hover clip gif video' },
+  { tab: 'appearance', target: 'set-reduceMotion', title: 'Reduce motion', keywords: 'animation transitions accessibility' },
+  { tab: 'locks', title: 'Locked folders and PINs', keywords: 'pin hide private password forgot reset unlock lock now' },
+  { tab: 'libraries', title: 'Media libraries', keywords: 'movies shows tv photos 3d models blender scan add folder lock' },
+  { tab: 'drives', title: 'Mounted drives', keywords: 'storage disk mount unmount nas network folder path' },
+  { tab: 'playback', target: 'set-encoder', title: 'Hardware conversion', keywords: 'transcode transcoding gpu nvenc nvidia intel qsv quick sync vaapi amd amf videotoolbox cpu processor encoder' },
+  { tab: 'playback', target: 'set-transcodes', title: 'Streams converting at once', keywords: 'concurrent max transcodes limit simultaneous' },
+  { tab: 'playback', target: 'set-upscale', title: 'Upscale low-resolution video', keywords: 'upscaling 1080p super resolution gpu quality' },
+  { tab: 'captions', target: 'set-captions', title: 'Automatic movie captions', keywords: 'whisper auto speech text model ggml' },
+  { tab: 'captions', target: 'set-subtitles', title: 'Subtitle appearance', keywords: 'cc font size opacity background raise lift position style' },
+  { tab: 'language', target: 'set-english', title: 'Show titles in English', keywords: 'translate japanese chinese korean cyrillic language' },
+  { tab: 'language', target: 'set-model', title: 'Local model', keywords: 'ollama llm endpoint openai translation' },
+  { tab: 'server', target: 'set-updates', title: 'Software updates', keywords: 'version git commit automatic reload' },
+  { tab: 'server', target: 'set-scan', title: 'Rescan libraries', keywords: 'scan interval minutes schedule automatic' },
+  { tab: 'server', target: 'set-organize', title: 'Organize show folders', keywords: 'episodes tv shows subfolders move' },
+  { tab: 'server', target: 'set-programs', title: 'Program paths', keywords: 'ffmpeg ffprobe blender executable binary advanced' },
+  { tab: 'server', target: 'set-system', title: 'System', keywords: 'ffmpeg ffprobe status health node platform data folder port address' },
 ];
 
-function tabMeta(id) {
-  return TABS.find((t) => t.id === id);
+const tabMeta = (id) => TABS.find((t) => t.id === id);
+
+/** The setting a search result asked for, shown once its page is on screen. */
+let pendingTarget = null;
+
+function reveal(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.scrollIntoView({ block: el.offsetHeight > innerHeight / 2 ? 'start' : 'center' });
+  el.focus({ preventScroll: true });
+  el.classList.add('is-found');
+  el.addEventListener('blur', () => el.classList.remove('is-found'), { once: true });
 }
 
 export async function settingsView({ params }) {
   const tab = params[0] ?? TABS[0].id;
-  if (!TABS.some((t) => t.id === tab)) {
+  if (!tabMeta(tab)) {
     go(`/settings/${TABS[0].id}`, { replace: true });
     return {};
   }
@@ -85,154 +98,149 @@ export async function settingsView({ params }) {
   }[tab] ?? (() => serverTab(tab));
 
   const out = await view();
+  const counts = { libraries: state.libraries?.length, locks: lockState.unlocked?.length };
 
-  // Live count badges for navigation items (updated gracefully when data is already in memory).
-  const badges = {
-    libraries: state.libraries?.length || 0,
-    locks: lockState.unlocked?.length || 0,
-  };
-
-  // Search bar + instant results overlay/panel
-  const searchInput = h('input', {
-    type: 'search',
-    placeholder: 'Search settings…',
-    'aria-label': 'Search settings',
-    autocomplete: 'off',
-    spellcheck: 'false',
-  });
-  const searchResults = h('div.s-search-results', { hidden: true, role: 'region', 'aria-label': 'Matching settings' });
-  const contentWrap = h('div.s-content-inner', out.el);
-
-  const renderSearch = () => {
-    const q = searchInput.value.trim().toLowerCase();
-    if (!q) {
-      searchResults.hidden = true;
-      contentWrap.hidden = false;
-      fill(searchResults);
-      return;
-    }
-    const terms = q.split(/\s+/).filter(Boolean);
-    const hits = SEARCH_INDEX.filter((item) => {
-      const meta = tabMeta(item.tab);
-      const hay = `${item.title} ${item.desc} ${item.keywords} ${meta?.label ?? ''}`.toLowerCase();
-      return terms.every((t) => hay.includes(t));
-    });
-    contentWrap.hidden = true;
-    searchResults.hidden = false;
-    if (!hits.length) {
-      fill(searchResults,
-        h('div.s-card.s-search-empty',
-          icon('search'),
-          h('strong', `No settings match “${searchInput.value.trim()}”`),
-          h('p.muted.small', 'Try searching for theme, upscaling, captions, Ollama, PIN, or ffmpeg.'),
-          h('button.btn.small', { type: 'button', onclick: () => { searchInput.value = ''; renderSearch(); searchInput.focus(); } }, 'Clear search'),
-        ),
-      );
-      return;
-    }
-    fill(searchResults,
-      h('div.s-search-head',
-        h('span.muted.small', `${hits.length} matching setting${hits.length === 1 ? '' : 's'}`),
-        h('button.btn.small.ghost', { type: 'button', onclick: () => { searchInput.value = ''; renderSearch(); searchInput.focus(); } }, 'Clear'),
-      ),
-      h('div.s-search-list', hits.map((item) => {
-        const meta = tabMeta(item.tab);
-        return h('a.s-search-hit', {
-          href: `#/settings/${item.tab}`,
-          onclick() {
-            searchInput.value = '';
-            renderSearch();
-          },
-        },
-          h('span.s-icon-tile', icon(meta?.icon ?? 'gear')),
-          h('span.s-search-hit-copy',
-            h('strong', item.title),
-            h('span.muted.small', item.desc),
-          ),
-          h('span.s-search-hit-tab', meta?.label ?? item.tab, icon('chevron')),
-        );
-      })),
-    );
-  };
-
-  searchInput.addEventListener('input', renderSearch);
-  searchInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && searchInput.value) {
-      e.preventDefault();
-      searchInput.value = '';
-      renderSearch();
-    } else if (e.key === 'Enter') {
-      const first = searchResults.querySelector('a.s-search-hit');
-      if (first) {
-        e.preventDefault();
-        first.click();
-      }
-    }
-  });
-
-  const navLink = (item) => {
-    const count = badges[item.id];
-    const active = item.id === tab;
-    return h('a.s-nav-item', {
-      href: `#/settings/${item.id}`,
-      'aria-current': active ? 'page' : undefined,
-      'data-tab': item.id,
-    },
-      icon(item.icon),
-      h('span.s-nav-label', item.label),
-      count ? h('span.s-nav-badge', { class: item.id === 'locks' ? 'is-accent' : undefined }, String(count)) : null,
-    );
-  };
-
-  const sidebarNav = h('nav.s-nav', { 'aria-label': 'Settings sections' },
+  const nav = h('nav.s-nav', { 'aria-label': 'Settings sections' },
     NAV_GROUPS.map((group) => h('div.s-nav-group',
       h('div.s-nav-group-label', group.label),
-      group.items.map(navLink),
-    )),
-  );
-
-  // Mobile horizontal pill strip — keeps all 9 sections 1 tap away without eating half the viewport.
-  const mobileNav = h('nav.s-mobile-tabs', { 'aria-label': 'Settings sections' },
-    TABS.map((item) => {
-      const count = badges[item.id];
-      return h('a.s-mobile-tab', {
+      group.items.map((item) => h('a.s-nav-item', {
         href: `#/settings/${item.id}`,
         'aria-current': item.id === tab ? 'page' : undefined,
+        'data-tab': item.id,
       },
         icon(item.icon),
-        h('span', item.label),
-        count ? h('span.s-nav-badge', { class: item.id === 'locks' ? 'is-accent' : undefined }, String(count)) : null,
-      );
-    }),
+        h('span.s-nav-label', item.label),
+        counts[item.id] ? h('span.s-nav-count', String(counts[item.id])) : null,
+      )),
+    )),
   );
+  const search = settingsSearch(tab, nav);
 
   const el = h('div.settings-shell',
-    h('div.settings-top',
-      h('div.settings-top-titles',
-        h('h1', 'Settings'),
-        h('p.muted.small', 'Manage this device, media libraries, playback and server health.'),
-      ),
-      h('div.search-field.compact.s-search', icon('search'), searchInput),
-    ),
-    mobileNav,
-    h('div.settings-grid',
-      h('aside.settings-aside', sidebarNav),
-      h('div.settings-body', searchResults, contentWrap),
+    h('aside.settings-aside', search.el, nav),
+    h('div.settings-body',
+      h('header.s-topbar', h('h1', h('span.s-crumb', 'Settings'), ' ', icon('chevron'), ' ', tabMeta(tab).label)),
+      h('div.s-content', out.el),
     ),
   );
 
-  // Center the active tab in the mobile horizontal strip when switching sections.
-  requestAnimationFrame(() => {
-    const activeMobile = mobileNav.querySelector('[aria-current="page"]');
-    activeMobile?.scrollIntoView?.({ block: 'nearest', inline: 'center' });
-  });
+  return {
+    el,
+    onShown() {
+      // On a phone the sections are a strip; bring the current one into view.
+      const current = nav.querySelector('[aria-current="page"]');
+      nav.scrollLeft = current.offsetLeft - (nav.clientWidth - current.offsetWidth) / 2;
+      if (pendingTarget) reveal(pendingTarget);
+      pendingTarget = null;
+    },
+    cleanup() {
+      search.cleanup();
+      out.cleanup?.();
+    },
+  };
+}
 
-  return { el, cleanup: out.cleanup };
+/** The search box above the sections. Its results take the place of `nav` while there is a query. */
+function settingsSearch(tab, nav) {
+  const listId = uid('settings-results');
+  let hits = [];
+  let active = 0;
+
+  const input = h('input', {
+    type: 'text',
+    placeholder: 'Search',
+    role: 'combobox',
+    'aria-label': 'Search settings',
+    'aria-autocomplete': 'list',
+    'aria-controls': listId,
+    'aria-expanded': 'false',
+    autocomplete: 'off',
+    spellcheck: 'false',
+    oninput: () => { active = 0; draw(); },
+    onkeydown(e) {
+      if (e.isComposing) return;
+      if (e.key === 'Escape' && input.value) clear();
+      else if (e.key === 'ArrowDown' && hits.length) mark((active + 1) % hits.length);
+      else if (e.key === 'ArrowUp' && hits.length) mark((active - 1 + hits.length) % hits.length);
+      else if (e.key === 'Enter' && hits.length) results.children[active].click();
+      else return;
+      e.preventDefault();
+    },
+  });
+  const key = h('kbd', { 'aria-hidden': 'true' }, '/');
+  const clearBtn = h('button.s-search-clear', { type: 'button', 'aria-label': 'Clear settings search', hidden: true, onclick: () => clear() }, icon('close'));
+  const results = h('div.s-search-results', { id: listId, role: 'listbox', 'aria-label': 'Matching settings', hidden: true });
+  const none = h('p.s-search-none', { role: 'status', hidden: true }, 'No settings found');
+
+  function clear() {
+    input.value = '';
+    draw();
+    input.focus();
+  }
+
+  function mark(i) {
+    active = i;
+    [...results.children].forEach((el, n) => el.setAttribute('aria-selected', String(n === active)));
+    results.children[active].scrollIntoView({ block: 'nearest' });
+    input.setAttribute('aria-activedescendant', results.children[active].id);
+  }
+
+  function draw() {
+    const terms = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    hits = terms.length ? SEARCH_INDEX.filter((item) => {
+      const text = `${item.title} ${item.keywords} ${tabMeta(item.tab).label}`.toLowerCase();
+      return terms.every((t) => text.includes(t));
+    }) : [];
+    // Titles that match come before settings found by a keyword.
+    const inTitle = (item) => terms.every((t) => item.title.toLowerCase().includes(t));
+    hits.sort((x, y) => inTitle(y) - inTitle(x));
+    nav.hidden = key.hidden = terms.length > 0;
+    clearBtn.hidden = !terms.length;
+    results.hidden = !hits.length;
+    none.hidden = !terms.length || hits.length > 0;
+    input.setAttribute('aria-expanded', String(hits.length > 0));
+    input.removeAttribute('aria-activedescendant');
+    fill(results, hits.map((item, i) => h('a.s-search-hit', {
+      id: `${listId}-${i}`,
+      href: `#/settings/${item.tab}`,
+      role: 'option',
+      tabIndex: -1,
+      onclick(e) {
+        if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+        if (item.tab !== tab) {
+          pendingTarget = item.target ?? null;
+          return;
+        }
+        e.preventDefault();
+        clear();
+        if (item.target) reveal(item.target);
+      },
+    },
+      icon(tabMeta(item.tab).icon),
+      h('span', h('span.s-search-hit-title', item.title), h('span.s-search-hit-tab', tabMeta(item.tab).label)),
+    )));
+    if (hits.length) mark(active);
+  }
+
+  // "/" jumps to the search box, as long as nothing else is taking the typing.
+  const onKey = (e) => {
+    if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+    if (document.querySelector('dialog[open]') || e.target.closest?.('input, textarea, select')) return;
+    e.preventDefault();
+    input.focus();
+    input.select();
+  };
+  window.addEventListener('keydown', onKey);
+
+  return {
+    el: h('div.s-search', h('div.s-search-box', icon('search'), input, key, clearBtn), results, none),
+    cleanup: () => window.removeEventListener('keydown', onKey),
+  };
 }
 
 // ---------- Libraries ----------
 async function librariesTab() {
-  const panel = h('div.panel.s-stack');
+  const panel = h('div.panel');
   const status = h('div');
   const translateStatus = h('div');
   let timer;
@@ -245,44 +253,46 @@ async function librariesTab() {
     fill(panel,
       sectionHeader({
         title: 'Libraries',
-        subtitle: 'Each library points at folders on this server. Movies and TV shows stay separate so episodes group into seasons; in photos and 3D models each folder is an album.',
+        subtitle: 'Folders on the server that Rubicon shows as movies, TV shows, photos or 3D models.',
         scope: 'server',
-        actions: libs.length ? h('div.toolbar',
-          h('button.btn', { type: 'button', onclick: scanAll }, icon('refresh'), 'Scan all'),
-          h('button.btn', { type: 'button', onclick: translateAll, title: 'Translate titles in other languages to English, on this computer' }, icon('translate'), 'Translate'),
-          h('button.btn.primary', { type: 'button', onclick: () => editLibrary(null, draw) }, icon('plus'), 'Add library'),
-        ) : null,
       }),
       status,
       translateStatus,
-      libs.length
-        ? h('div.list.s-list', libs.map((l) =>
-            h('div.list-item.s-list-item',
-              h('div.s-icon-tile', { 'data-kind': l.type }, icon(libraryIcon(l.type))),
+      settingCard({
+        title: 'Libraries',
+        action: libs.length ? [
+          h('button.btn.small.ghost', { type: 'button', onclick: scanAll }, icon('refresh'), 'Scan all'),
+          h('button.btn.small.ghost', { type: 'button', onclick: translateAll, title: 'Translate titles in other languages to English, on this computer' }, icon('translate'), 'Translate'),
+          h('button.btn.small', { type: 'button', onclick: () => editLibrary(null, draw) }, icon('plus'), 'Add library'),
+        ] : null,
+      },
+        libs.length
+          ? libs.map((l) => h('div.list-item',
+              h('div.s-icon-tile', icon(libraryIcon(l.type))),
               h('div.grow.s-item-body',
-                h('div.s-item-title-row',
-                  h('span.s-item-title', l.name),
-                  h('span.s-tag', LIBRARY_TYPE_LABELS[l.type] ?? l.type),
-                  h('span.s-tag.subtle', libraryCount(l)),
-                  l.locked ? statusPill('accent', 'Unlocked') : null,
-                ),
+                h('div.s-item-title', l.name, l.locked ? statusPill('accent', 'Unlocked') : null),
+                h('div.s-row-desc', [
+                  LIBRARY_TYPE_LABELS[l.type] ?? l.type,
+                  libraryCount(l),
+                  l.lastScanAt ? `Scanned ${ago(l.lastScanAt)}` : 'Not scanned yet',
+                ].join(' · ')),
                 l.wholeComputer
-                  ? h('div.s-path-chips', h('span.s-path-chip.is-whole', 'This whole computer'))
-                  : h('div.paths.s-path-chips', l.paths.map((p) => h('span.s-path-chip', p))),
-                h('div.muted.small', l.lastScanAt ? `Last scanned ${new Date(l.lastScanAt * 1000).toLocaleString()}` : 'Not scanned yet'),
+                  ? h('div.s-path', 'This whole computer')
+                  : l.paths.map((p) => h('div.s-path.s-mono', p)),
               ),
-              h('div.toolbar.s-item-actions',
+              h('div.s-item-actions',
                 h('button.btn.small', { type: 'button', 'aria-label': `Scan ${l.name}`, onclick: () => scanOne(l) }, 'Scan'),
                 h('button.btn.small', { type: 'button', 'aria-label': `Edit ${l.name}`, onclick: () => editLibrary(l, draw) }, 'Edit'),
                 h('button.btn.small', { type: 'button', 'aria-label': l.locked ? `Lock ${l.name} again` : `Lock ${l.name}`, onclick: () => lockLibrary(l) }, icon('lock'), 'Lock'),
                 h('button.btn.small.danger', { type: 'button', 'aria-label': `Remove ${l.name}`, onclick: () => removeLibrary(l) }, 'Remove'),
               ),
-            )))
-        : emptyState(
-            'No libraries yet',
-            'Add a folder of movies, TV shows, photos or 3D models to get started. For shows, use one folder per show with season folders inside, like Shows/Severance/Season 1.',
-            h('button.btn.primary', { type: 'button', onclick: () => editLibrary(null, draw) }, icon('plus'), 'Add library'),
-          ),
+            ))
+          : emptyState(
+              'No libraries yet',
+              'Add a folder of movies, TV shows, photos or 3D models. For shows, use one folder per show with season folders inside, like Shows/Severance/Season 1.',
+              h('button.btn.primary', { type: 'button', onclick: () => editLibrary(null, draw) }, icon('plus'), 'Add library'),
+            ),
+      ),
     );
   };
 
@@ -397,7 +407,7 @@ const LIBRARY_TYPE_OPTIONS = [
 
 /** Progress of translating titles. Stays out of the way until a run has happened or was asked for. */
 function translationStatus(t, asked) {
-  if (!t.running && !t.finishedAt && !asked) return h('div');
+  if (!t.running && !t.finishedAt && !asked) return null;
   const plural = (n) => `${n} title${n === 1 ? '' : 's'}`;
   return h('div.status.s-banner',
     h('div.s-banner-row',
@@ -417,7 +427,7 @@ function translationStatus(t, asked) {
 
 function scanStatus(s) {
   // A finished scan with no libraries left is noise next to "No libraries yet".
-  if (!s.running && (!s.finishedAt || !state.libraries.length)) return h('div');
+  if (!s.running && (!s.finishedAt || !state.libraries.length)) return null;
   const errors = s.errors.slice(-5).map(shortScanError);
   const offlineRoots = s.roots.filter((root) => root.state === 'offline' || root.state === 'confirmationRequired');
   return h('div.status.s-banner',
@@ -468,7 +478,7 @@ function editLibrary(lib, onSaved) {
     });
     return h('label.s-type-card', { class: lib ? 'is-locked' : undefined },
       radio,
-      h('span.s-icon-tile', { 'data-kind': opt.value }, icon(opt.icon)),
+      h('span.s-icon-tile', icon(opt.icon)),
       h('span.s-type-card-copy',
         h('strong', opt.label),
         h('span.muted.small', opt.hint),
@@ -477,14 +487,13 @@ function editLibrary(lib, onSaved) {
   });
 
   const paths = h('div.path-list');
-  const wholeHelp = h('span.s-row-desc');
+  const wholeHelp = h('span');
   const { row: wholeRow, input: whole } = switchRow({
     label: 'Search this whole computer',
-    description: '',
+    description: wholeHelp,
     checked: !!lib?.wholeComputer,
     onchange: () => syncKind(),
   });
-  wholeRow.querySelector('.s-row-copy').append(wholeHelp);
 
   const addPath = (value = '') => {
     const input = h('input', { type: 'text', value, placeholder: 'Server folder path', 'aria-label': 'Folder path', autocapitalize: 'off', spellcheck: 'false' });
@@ -531,7 +540,7 @@ function editLibrary(lib, onSaved) {
     },
   }, 'Drop folders here') : null;
 
-  const folderField = h('div.field', h('span.muted.small', 'Folders'), dropZone, paths,
+  const folderField = h('div.field', h('span.s-label', 'Folders'), dropZone, paths,
     h('button.btn.small.ghost', { type: 'button', onclick: () => addPath(), style: { justifySelf: 'start' } }, icon('plus'), 'Add another folder'));
   const wholeField = h('div.s-dialog-switch', wholeRow);
 
@@ -573,7 +582,7 @@ function editLibrary(lib, onSaved) {
     h('h1', { id: titleId }, lib ? `Edit ${lib.name}` : 'Add library'),
     h('label.field', 'Library name', name),
     h('fieldset.s-fieldset',
-      h('legend.muted.small', lib ? 'Library type (locked after creation)' : 'What does this library contain?'),
+      h('legend', lib ? 'Type (can’t be changed)' : 'Type'),
       h('div.s-type-grid', typeCards),
     ),
     wholeField,
@@ -591,9 +600,9 @@ function editLibrary(lib, onSaved) {
   name.focus();
 }
 
-// ---------- Storage & drives ----------
+// ---------- Storage ----------
 async function drivesTab() {
-  const rows = h('div');
+  const panel = h('div.panel');
   const openMount = async () => {
     const mounted = await chooseStorage({
       title: 'Mount a drive', button: 'Mount drive', libraries: state.libraries,
@@ -607,57 +616,59 @@ async function drivesTab() {
       toast(err.message, 'error');
     }
   };
+  const unmount = async (mount) => {
+    const ok = await confirmDialog({
+      title: 'Unmount drive?',
+      text: 'This removes the saved location from Rubicon. Libraries that use this path will keep using it.',
+      confirm: 'Unmount',
+    });
+    if (!ok) return;
+    try {
+      await api(`/api/fs/mounts/${mount.id}`, { method: 'DELETE' });
+      toast('Drive unmounted');
+      await draw();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
 
   const draw = async () => {
     const mounts = await api('/api/fs/mounts');
-    fill(rows, mounts.length
-      ? h('div.list.s-list', mounts.map((mount) => h('div.list-item.s-list-item',
-          h('div.s-icon-tile', icon('drive')),
-          h('div.grow.s-item-body',
-            h('div.paths.s-mono', mount.path),
-            h('div.muted.small', 'Mounted server location'),
-          ),
-          h('button.btn.small', { type: 'button', 'aria-label': `Unmount ${mount.path}`, async onclick() {
-            const ok = await confirmDialog({
-              title: 'Unmount drive?',
-              text: 'This removes the saved location from Rubicon. Libraries that use this path will keep using it.',
-              confirm: 'Unmount',
-            });
-            if (!ok) return;
-            try {
-              await api(`/api/fs/mounts/${mount.id}`, { method: 'DELETE' });
-              toast('Drive unmounted');
-              await draw();
-            } catch (err) {
-              toast(err.message, 'error');
-            }
-          } }, 'Unmount'),
-        )))
-      : emptyState(
-          'No drives mounted yet',
-          'Mount external drives, network shares or extra folders so they appear quickly in file search and library setup.',
-          h('button.btn.primary', { type: 'button', onclick: openMount }, icon('plus'), 'Mount drive'),
-        ));
+    fill(panel,
+      sectionHeader({
+        title: 'Storage',
+        subtitle: 'Drives and folders on the server to offer first when you search files or set up a library.',
+        scope: 'server',
+      }),
+      settingCard({
+        title: 'Mounted drives',
+        action: mounts.length ? h('button.btn.small', { type: 'button', onclick: openMount }, icon('plus'), 'Mount drive') : null,
+      },
+        mounts.length
+          ? mounts.map((mount) => h('div.list-item',
+              h('div.s-icon-tile', icon('drive')),
+              h('div.grow.s-item-body', h('div.s-path.s-mono', mount.path)),
+              h('div.s-item-actions',
+                h('button.btn.small', { type: 'button', 'aria-label': `Unmount ${mount.path}`, onclick: () => unmount(mount) }, 'Unmount')),
+            ))
+          : emptyState(
+              'No drives mounted yet',
+              'Mount an external drive, network share or folder to find it quickly.',
+              h('button.btn.primary', { type: 'button', onclick: openMount }, icon('plus'), 'Mount drive'),
+            ),
+      ),
+    );
   };
 
   await draw();
-  return {
-    el: h('div.panel.s-stack',
-      sectionHeader({
-        title: 'Storage & drives',
-        subtitle: 'Mount a drive or folder accessible to the server to use it in file search and library setup.',
-        scope: 'server',
-        actions: h('button.btn.primary', { type: 'button', onclick: openMount }, icon('plus'), 'Mount drive'),
-      }),
-      rows,
-    ),
-  };
+  return { el: panel };
 }
 
 // ---------- Devices ----------
 async function devicesTab() {
-  const panel = h('div.panel.s-stack');
+  const panel = h('div.panel');
   const local = state.me.local;
+  const pairButton = (cls) => h(`button.btn.${cls}`, { type: 'button', onclick: () => openPairDialog(draw) }, icon('qr'), 'Pair a device');
 
   const draw = async () => {
     const devices = await api('/api/devices');
@@ -665,41 +676,30 @@ async function devicesTab() {
       sectionHeader({
         title: 'Devices',
         subtitle: local
-          ? 'Pair another computer with a browser link, or use the QR code or pairing code on any device. Devices stay paired until you remove them.'
-          : 'Devices that can watch on this server. New devices are paired from the computer running Rubicon.',
-        scope: 'both',
-        actions: local
-          ? h('button.btn.primary', { type: 'button', onclick: () => openPairDialog(draw) }, icon('qr'), 'Pair a device')
-          : null,
+          ? 'Phones, tablets and computers that can watch on this server. They stay paired until you remove them.'
+          : 'Devices that can watch on this server. Pair new ones from the computer running Rubicon.',
       }),
       settingCard({
+        id: 'set-paired',
         title: 'Paired devices',
-        scope: 'server',
-        badge: devices.length ? h('span.s-tag.subtle', `${devices.length} paired`) : null,
+        action: local && devices.length ? pairButton('small') : null,
       },
         devices.length
-          ? h('div.list.s-list', devices.map((d) =>
-              h('div.list-item.s-list-item',
-                h('div.s-icon-tile', { class: d.current ? 'is-accent' : undefined }, icon(/iPhone|iPad|Android/.test(d.name) ? 'phone' : 'laptop')),
-                h('div.grow.s-item-body',
-                  h('div.s-item-title-row',
-                    h('span.s-item-title', d.name),
-                    d.current ? statusPill('ok', 'This device') : null,
-                  ),
-                  h('div.muted.small', `Paired ${new Date(d.pairedAt * 1000).toLocaleDateString()} · Last used ${ago(d.lastSeen)}`),
-                ),
-                h('div.toolbar.s-item-actions',
-                  h('button.btn.small.danger', { type: 'button', onclick: () => remove(d) }, d.current ? 'Unpair this device' : 'Remove'),
-                ),
-              )))
+          ? devices.map((d) => h('div.list-item',
+              h('div.s-icon-tile', icon(/iPhone|iPad|Android/.test(d.name) ? 'phone' : 'laptop')),
+              h('div.grow.s-item-body',
+                h('div.s-item-title', d.name, d.current ? statusPill('ok', 'This device') : null),
+                h('div.s-row-desc', `Paired ${new Date(d.pairedAt * 1000).toLocaleDateString()} · Last used ${ago(d.lastSeen)}`),
+              ),
+              h('div.s-item-actions',
+                h('button.btn.small.danger', { type: 'button', onclick: () => remove(d) }, d.current ? 'Unpair this device' : 'Remove')),
+            ))
           : emptyState(
               'No paired devices yet',
               local
-                ? 'Pair a phone, tablet or another computer to watch here. Use Pair a device for the QR code or link.'
+                ? 'Pair a phone, tablet or another computer with a QR code or link.'
                 : 'New devices are paired from the computer running Rubicon.',
-              local
-                ? h('button.btn.primary', { type: 'button', onclick: () => openPairDialog(draw) }, icon('qr'), 'Pair a device')
-                : null,
+              local ? pairButton('primary') : null,
             ),
       ),
       thisDevice(),
@@ -711,44 +711,26 @@ async function devicesTab() {
     const touch = matchMedia('(hover: none) and (pointer: coarse)').matches;
     const savedSplash = store.get('splash', null);
     const splashOn = savedSplash !== null ? Boolean(savedSplash) : !(touch && store.get('mobileSplashSeen', false));
-    const savedPill = h('span.s-saved-note', { role: 'status' });
-    let savedTimer;
-    const flashSaved = () => {
-      savedPill.textContent = 'Saved on this device';
-      clearTimeout(savedTimer);
-      savedTimer = setTimeout(() => { savedPill.textContent = ''; }, 2500);
-    };
 
-    const autoplayRow = switchRow({
+    const autoplay = switchRow({
+      id: 'set-autoplay',
       label: 'Autoplay next video',
-      description: 'Automatically play the next episode or video when the current one finishes.',
+      description: 'Play the next episode or video when the current one finishes.',
       checked: store.get('autoplay', true),
-      onchange: (e) => {
-        store.set('autoplay', e.target.checked);
-        flashSaved();
-      },
+      onchange: (e) => store.set('autoplay', e.target.checked),
     });
-
-    const splashRow = switchRow({
-      label: 'Show the privacy screen when Rubicon opens',
-      description: 'Nothing from your library appears until you choose to go in, even in a tab the browser reopens on its own.',
+    const splash = switchRow({
+      id: 'set-splash',
+      label: 'Privacy screen',
+      description: 'Show nothing from your library until you choose to go in, even in a tab the browser reopens on its own.',
       checked: splashOn,
-      onchange: (e) => {
+      onchange(e) {
         store.set('splash', e.target.checked);
         if (touch) store.set('mobileSplashSeen', !e.target.checked);
-        flashSaved();
       },
     });
-
-    return settingCard({
-      title: 'On this device',
-      description: 'These preferences are stored only in this browser and do not affect other devices.',
-      scope: 'device',
-      action: savedPill,
-    },
-      h('div.s-rows', autoplayRow.row, splashRow.row),
-      touch ? h('div.s-card-foot', homeShortcutHelp()) : null,
-    );
+    return settingCard({ title: 'This device', description: 'Saved in this browser only.' },
+      autoplay.row, splash.row, touch ? h('div.s-row', homeShortcutHelp()) : null);
   };
 
   const remove = async (d) => {
@@ -791,20 +773,20 @@ function softwareUpdates(initial, installedCommit) {
   let request;
   let closed = false;
 
-  const badgeSlot = h('span');
-  const versionPill = h('span.s-tag.subtle.s-mono');
-  const details = h('p.s-card-desc', { role: 'status' });
-  const checked = h('p.muted.small', { style: { margin: 0 } });
+  const pill = h('span');
+  const version = h('span.s-mono');
+  const details = h('span', { role: 'status' });
+  const checked = h('span');
   const error = h('p.error-text', { role: 'alert', hidden: true });
-  const refresh = h('button.btn.primary', { type: 'button', hidden: true, onclick: () => location.reload() }, icon('refresh'), 'Reload Rubicon');
-  const check = h('button.btn', { type: 'button', onclick: () => change('POST', '/api/updates/check') }, icon('refresh'), 'Check and install updates');
+  const refresh = h('button.btn.small.primary', { type: 'button', hidden: true, onclick: () => location.reload() }, icon('refresh'), 'Reload Rubicon');
+  const check = h('button.btn.small', { type: 'button', hidden: !status.available, onclick: () => change('POST', '/api/updates/check') }, 'Check and install updates');
 
-  const autoSwitch = switchRow({
+  const auto = switchRow({
     label: 'Install updates automatically',
-    description: 'Checks for new releases and installs them when no one is actively streaming.',
+    description: 'Check for new versions and install them when no one is watching.',
     checked: status.automatic,
     disabled: !status.available,
-    onchange: () => change('PUT', '/api/updates', { automatic: autoSwitch.input.checked }),
+    onchange: () => change('PUT', '/api/updates', { automatic: auto.input.checked }),
   });
 
   function draw() {
@@ -821,31 +803,18 @@ function softwareUpdates(initial, installedCommit) {
       blocked: 'Updates need a clean Git checkout tracking the official Main branch.',
       failed: 'The update could not be checked or installed. Try again.',
     };
-    const pillInfo = updated
-      ? ['ok', 'Update ready · Reload']
-      : !status.available
-        ? ['muted', 'Unavailable']
-        : status.phase === 'current'
-          ? ['ok', 'Up to date']
-          : working.has(status.phase)
-            ? ['accent', status.phase[0].toUpperCase() + status.phase.slice(1) + '…']
-            : status.phase === 'failed'
-              ? ['bad', 'Failed']
-              : status.phase === 'blocked'
-                ? ['warn', 'Blocked']
-                : ['info', status.automatic ? 'Auto on' : 'Manual'];
-
-    fill(badgeSlot, statusPill(pillInfo[0], pillInfo[1]));
-    versionPill.hidden = !commit;
-    versionPill.textContent = commit ? `v ${commit.slice(0, 7)}` : '';
+    const [kind, text] = updated ? ['ok', 'Updated']
+      : !status.available ? ['muted', 'Unavailable']
+        : working.has(status.phase) ? ['accent', 'Updating']
+          : { current: ['ok', 'Up to date'], failed: ['bad', 'Failed'], blocked: ['warn', 'Blocked'] }[status.phase] ?? [];
+    fill(pill, kind ? statusPill(kind, text) : null);
+    version.textContent = commit ? commit.slice(0, 7) : '';
     details.textContent = updated
       ? `Rubicon updated to ${status.commit.slice(0, 7)}. Reload to use the latest interface.`
       : status.available ? messages[status.phase] : 'Updates are unavailable for this server launch.';
-    checked.hidden = !status.checkedAt || updated;
-    checked.textContent = status.checkedAt ? `Last checked ${new Date(status.checkedAt).toLocaleString()}` : '';
-    autoSwitch.input.checked = status.automatic;
-    autoSwitch.input.disabled = !status.available;
-    autoSwitch.row.classList.toggle('is-disabled', !status.available);
+    checked.textContent = status.checkedAt && !updated ? ` Last checked ${new Date(status.checkedAt).toLocaleString()}.` : '';
+    auto.input.checked = status.automatic;
+    auto.input.disabled = !status.available;
     check.disabled = !status.available || working.has(status.phase);
     refresh.hidden = !updated;
   }
@@ -877,7 +846,7 @@ function softwareUpdates(initial, installedCommit) {
     request?.abort();
     request = new AbortController();
     const signal = request.signal;
-    autoSwitch.input.disabled = check.disabled = true;
+    auto.input.disabled = check.disabled = true;
     error.hidden = true;
     try {
       const data = await api(url, { method, body, signal });
@@ -899,15 +868,15 @@ function softwareUpdates(initial, installedCommit) {
   schedule();
 
   return {
-    el: settingCard({
-      title: 'Software updates',
-      badge: h('span.s-inline-badges', badgeSlot, versionPill),
-      action: status.available ? h('div.toolbar', check, refresh) : null,
-    },
-      details,
-      checked,
-      error,
-      status.available ? h('div.s-rows', autoSwitch.row) : null,
+    el: settingCard({ id: 'set-updates', title: 'Software updates' },
+      settingRow({
+        title: 'Version',
+        badge: [version, pill],
+        description: [details, checked],
+        status: error,
+        control: [check, refresh],
+      }).row,
+      auto.row,
     ),
     cleanup() {
       closed = true;
@@ -917,138 +886,93 @@ function softwareUpdates(initial, installedCommit) {
   };
 }
 
-// ---------- Subtitle appearance with live cinema preview ----------
+// ---------- Subtitle appearance ----------
 const DEFAULT_TEXT_STYLE = { size: 100, background: 72, lift: 0 };
 
-function subtitleAppearanceSection() {
+function subtitleAppearance() {
   const settings = { ...DEFAULT_TEXT_STYLE, ...store.get('textStyle', {}) };
-  const saved = h('span.s-saved-note', { role: 'status' });
-  let savedTimer;
-  const flashSaved = (msg = 'Saved on this device') => {
-    saved.textContent = msg;
-    clearTimeout(savedTimer);
-    savedTimer = setTimeout(() => { saved.textContent = ''; }, 2400);
-  };
-
-  const previewCaption = h('span.s-sub-sample', 'I think this is the beginning\nof a beautiful friendship.');
-  const previewStage = h('div.s-sub-preview', { 'aria-hidden': 'true' },
-    h('div.s-sub-preview-label', 'Live preview'),
-    h('div.s-sub-preview-track', previewCaption),
-  );
+  const sample = h('span.s-sub-sample', 'I think this is the beginning\nof a beautiful friendship.');
+  const stage = h('div.s-sub-preview', { 'aria-hidden': 'true' }, h('div.s-sub-preview-track', sample));
 
   const syncPreview = () => {
-    previewCaption.style.fontSize = `${Math.round(16 * (settings.size / 100))}px`;
-    previewCaption.style.background = `rgb(0 0 0 / ${settings.background}%)`;
-    previewStage.style.setProperty('--sub-lift', `${settings.lift}%`);
+    sample.style.fontSize = `${Math.round(16 * (settings.size / 100))}px`;
+    sample.style.background = `rgb(0 0 0 / ${settings.background}%)`;
+    stage.style.setProperty('--sub-lift', `${settings.lift}%`);
   };
-
-  const sliders = [];
-  const slider = (label, key, min, max, step, unit) => {
-    const out = h('output.s-range-val', settings[key] + unit);
-    const input = h('input.s-range', {
-      type: 'range', min, max, step, value: settings[key], 'aria-label': label,
-      oninput() {
-        settings[key] = input.valueAsNumber;
-        out.textContent = settings[key] + unit;
-        store.set('textStyle', settings);
-        syncPreview();
-        flashSaved();
-      },
-    });
-    sliders.push({ key, unit, input, out });
-    return h('label.s-slider-field',
-      h('span.s-slider-head', h('span', label), out),
-      input,
-    );
-  };
-
-  const resetBtn = h('button.btn.small.ghost', {
-    type: 'button',
-    onclick() {
-      Object.assign(settings, DEFAULT_TEXT_STYLE);
-      store.set('textStyle', settings);
-      for (const s of sliders) {
-        s.input.value = String(settings[s.key]);
-        s.out.textContent = settings[s.key] + s.unit;
-      }
-      syncPreview();
-      flashSaved('Reset to defaults');
-    },
-  }, icon('reset'), 'Reset');
-
   syncPreview();
 
-  return settingCard({
-    title: 'Subtitle appearance',
-    description: 'Customize how subtitles look in the video player on this browser.',
-    scope: 'device',
-    action: h('div.toolbar', saved, resetBtn),
-  },
-    previewStage,
-    h('div.s-sliders',
-      slider('Size', 'size', 75, 175, 5, '%'),
-      slider('Background opacity', 'background', 0, 100, 1, '%'),
-      slider('Raise by', 'lift', 0, 40, 1, '%'),
-    ),
+  const slider = (title, description, key, min, max, step) => {
+    const out = h('output.s-range-val', `${settings[key]}%`);
+    const set = (value) => {
+      settings[key] = value;
+      out.textContent = `${value}%`;
+      store.set('textStyle', settings);
+      syncPreview();
+      sync();
+    };
+    const input = h('input.s-range', {
+      type: 'range', min, max, step, value: String(settings[key]), 'aria-label': title,
+      oninput: () => set(input.valueAsNumber),
+    });
+    const { row, sync } = settingRow({
+      title, description,
+      control: [input, out],
+      reset: {
+        isDefault: () => settings[key] === DEFAULT_TEXT_STYLE[key],
+        run() { input.value = String(DEFAULT_TEXT_STYLE[key]); set(DEFAULT_TEXT_STYLE[key]); },
+      },
+    });
+    return row;
+  };
+
+  return settingCard({ id: 'set-subtitles', title: 'Subtitle appearance', scope: 'device' },
+    stage,
+    slider('Size', 'Text size in the player.', 'size', 75, 175, 5),
+    slider('Background opacity', 'How dark the box behind the text is.', 'background', 0, 100, 1),
+    slider('Raise by', 'Lift subtitles clear of the bottom edge.', 'lift', 0, 40, 1),
   );
 }
 
 // ---------- Automatic captions ----------
-function captionSetup(initial, config, local, onDirtyCheck) {
+/** `fields` are the program and model path rows; `reload` reads settings again once setup has filled them in. */
+function captionSetup(initial, config, fields, reload) {
   let status = initial ?? {
     phase: 'idle',
     enabled: Boolean(config.autoCaptions && config.captionModelPath),
     message: null,
-    whisperPath: config.whisperPath,
-    captionModelPath: config.captionModelPath,
   };
   let timer;
   const request = new AbortController();
   const { signal } = request;
-  const whisper = h('input', { type: 'text', value: config.whisperPath, placeholder: 'whisper-cli', disabled: !local });
-  const model = h('input', { type: 'text', value: config.captionModelPath, placeholder: 'Path to ggml-base.bin', disabled: !local });
-  const detail = h('p.s-card-desc', { role: 'status' });
-  const pillSlot = h('span');
-  const toggleBtn = h('button.btn.primary', { type: 'button', onclick: toggle }, 'Enable automatic captions');
-  const progressBar = h('progress.s-indeterminate', { hidden: true });
-  let savedWhisper = config.whisperPath;
-  let savedModel = config.captionModelPath;
+  const detail = h('span', { role: 'status' });
+  const pill = h('span');
+  const toggleBtn = h('button.btn.small', { type: 'button', onclick: toggle });
+  const progress = h('progress', { hidden: true, 'aria-label': 'Installing captions' });
 
   function draw(next) {
+    const wasInstalling = status.phase === 'installing';
     status = next;
-    const installing = status?.phase === 'installing';
-    const enabled = Boolean(status?.enabled);
+    const installing = status.phase === 'installing';
+    const failed = status.phase === 'failed';
     toggleBtn.disabled = installing;
-    if (local) whisper.disabled = model.disabled = installing;
-    toggleBtn.className = enabled ? 'btn' : 'btn primary';
-    toggleBtn.textContent = installing
-      ? 'Installing…'
-      : enabled
-        ? 'Turn off automatic captions'
-        : status?.phase === 'failed'
-          ? 'Retry automatic captions'
-          : 'Enable automatic captions';
-    progressBar.hidden = !installing;
-    fill(pillSlot, installing
-      ? statusPill('accent', 'Installing…')
-      : enabled
-        ? statusPill('ok', 'Enabled')
-        : status?.phase === 'failed'
-          ? statusPill('bad', 'Failed')
-          : status?.phase === 'ready'
-            ? statusPill('info', 'Installed · Off')
-            : statusPill('muted', 'Not installed'));
-    if (local && status?.phase === 'ready') {
-      whisper.value = savedWhisper = status.whisperPath;
-      model.value = savedModel = status.captionModelPath;
-      onDirtyCheck?.();
-    }
-    detail.textContent = status?.message ?? (enabled
-      ? 'Automatic captions are enabled. Movies without English captions are generated in the background.'
-      : status?.phase === 'ready'
-        ? 'Automatic captions are installed and currently off.'
-        : 'One click installs whisper.cpp and the multilingual model on the server and starts generating captions.');
+    for (const field of fields) field.input.disabled = installing;
+    toggleBtn.classList.toggle('primary', !status.enabled);
+    toggleBtn.textContent = installing ? 'Installing…'
+      : status.enabled ? 'Turn off automatic captions'
+        : failed ? 'Retry automatic captions' : 'Enable automatic captions';
+    progress.hidden = !installing;
+    const [kind, text] = installing ? ['accent', 'Installing']
+      : status.enabled ? ['ok', 'On']
+        : failed ? ['bad', 'Failed']
+          : status.phase === 'ready' ? ['muted', 'Off'] : ['muted', 'Not installed'];
+    fill(pill, statusPill(kind, text));
+    detail.textContent = status.message ?? (status.enabled
+      ? 'Movies without English captions get them in the background.'
+      : status.phase === 'ready'
+        ? 'Installed and currently off.'
+        : 'Installs whisper.cpp and its multilingual model on the server, then starts making captions.');
     if (installing) timer = setTimeout(poll, 1000);
+    else if (wasInstalling) reload();
   }
 
   async function poll() {
@@ -1064,73 +988,31 @@ function captionSetup(initial, config, local, onDirtyCheck) {
 
   async function toggle() {
     toggleBtn.disabled = true;
-    if (local) whisper.disabled = model.disabled = true;
-    detail.textContent = '';
     try {
-      if (status?.enabled) {
-        await api('/api/settings', { method: 'PUT', body: { autoCaptions: false }, signal });
-        const next = await api('/api/captions/setup', { signal });
-        if (!signal.aborted) draw(next);
-      } else {
-        const next = await api('/api/captions/setup', { method: 'POST', signal });
-        if (!signal.aborted) draw(next);
-      }
+      if (status.enabled) await api('/api/settings', { method: 'PUT', body: { autoCaptions: false }, signal });
+      else await api('/api/captions/setup', { method: 'POST', signal });
+      const next = await api('/api/captions/setup', { signal });
+      if (!signal.aborted) draw(next);
     } catch (err) {
       if (signal.aborted) return;
       toggleBtn.disabled = false;
-      if (local) whisper.disabled = model.disabled = false;
       detail.textContent = err.message;
     }
   }
 
   draw(status);
 
-  const el = h('div.s-stack',
-    settingCard({
-      title: 'Automatic movie captions',
-      description: 'Rubicon generates English captions for movie dialogue locally on the server computer.',
-      scope: 'server',
-      badge: pillSlot,
-      action: toggleBtn,
-    },
-      detail,
-      progressBar,
-      local
-        ? h('details.advanced.s-details',
-            h('summary', icon('chevron'), 'Advanced caption settings'),
-            h('div.s-details-body',
-              h('p.muted.small', { style: { margin: 0 } }, 'Use a custom whisper.cpp executable or GGML model path on this computer.'),
-              h('div.form-row', h('label.field', 'Whisper executable', whisper), h('label.field', 'Model file', model)),
-            ),
-          )
-        : h('p.muted.small.s-local-note', icon('lock'), 'Custom whisper.cpp executable and model file paths can only be changed on the computer running Rubicon.'),
-    ),
-    subtitleAppearanceSection(),
-  );
-
   return {
-    el,
-    isDirty() {
-      if (!local || model.disabled) return false;
-      return whisper.value.trim() !== savedWhisper || model.value.trim() !== savedModel;
-    },
-    reset() {
-      whisper.value = savedWhisper;
-      model.value = savedModel;
-    },
-    commit() {
-      savedWhisper = whisper.value.trim();
-      savedModel = model.value.trim();
-    },
-    settings() {
-      if (!local || model.disabled) return {};
-      const whisperPath = whisper.value.trim();
-      const captionModelPath = model.value.trim();
-      return {
-        ...(whisperPath === savedWhisper ? {} : { whisperPath }),
-        ...(captionModelPath === savedModel ? {} : { captionModelPath }),
-      };
-    },
+    el: settingCard({ id: 'set-captions', title: 'Automatic captions', scope: 'server' },
+      settingRow({
+        title: 'Movie captions',
+        badge: pill,
+        description: 'Make English captions from the dialogue, on the server computer.',
+        status: [detail, progress],
+        control: toggleBtn,
+      }).row,
+      fields.length ? fields.map((f) => f.row) : localNote('The whisper.cpp program and model can only be changed on the computer running Rubicon.'),
+    ),
     cleanup() {
       clearTimeout(timer);
       request.abort();
@@ -1138,471 +1020,377 @@ function captionSetup(initial, config, local, onDirtyCheck) {
   };
 }
 
-// ---------- Server / Playback / Language / Captions ----------
-const HW_INFO = {
-  none: { title: 'Processor (CPU)', sub: 'Works everywhere' },
-  nvenc: { title: 'NVIDIA NVENC', sub: 'NVIDIA graphics card' },
-  qsv: { title: 'Intel Quick Sync', sub: 'Intel integrated or Arc GPU' },
-  vaapi: { title: 'VAAPI', sub: 'Linux · Intel or AMD GPU' },
-  amf: { title: 'AMD AMF', sub: 'Windows · AMD graphics' },
-  videotoolbox: { title: 'Apple VideoToolbox', sub: 'macOS hardware encoder' },
-};
-
+// ---------- Playback, subtitles, translation and server ----------
 const HW_LABELS = {
   none: 'Processor (works everywhere)',
-  nvenc: 'NVIDIA graphics (NVENC)',
-  qsv: 'Intel graphics (Quick Sync)',
+  nvenc: 'NVIDIA NVENC',
+  qsv: 'Intel Quick Sync',
   vaapi: 'VAAPI (Linux, Intel or AMD)',
-  amf: 'AMD graphics (AMF, Windows)',
+  amf: 'AMD AMF (Windows)',
   videotoolbox: 'Apple VideoToolbox (macOS)',
 };
 
 const SCAN_PRESETS = [
-  { label: 'Never', minutes: 0 },
-  { label: '15 min', minutes: 15 },
-  { label: 'Hourly', minutes: 60 },
-  { label: '6 hours', minutes: 360 },
-  { label: 'Daily', minutes: 1440 },
+  [0, 'Never'],
+  [15, 'Every 15 minutes'],
+  [60, 'Every hour'],
+  [360, 'Every 6 hours'],
+  [1440, 'Every day'],
 ];
 
+/** What a new server starts with (DEFAULTS in src/config.ts). A setting away from this can be reset. */
+const SERVER_DEFAULTS = {
+  hwAccel: 'nvenc',
+  vaapiDevice: '/dev/dri/renderD128',
+  maxTranscodes: 4,
+  upscale: false,
+  translateTitles: false,
+  ollamaUrl: 'http://127.0.0.1:11434',
+  translateModel: 'qwen3:4b-instruct',
+  scanIntervalMinutes: 60,
+  organizeShows: false,
+  ffmpegPath: '',
+  ffprobePath: '',
+  blenderPath: '',
+};
+
+function localNote(text) {
+  return h('p.s-local-note', icon('info'), text);
+}
+
+/**
+ * Server settings as rows that save when changed. `settings` holds the latest answer of GET /api/settings; after
+ * each save, successful or not, the rows for the changed keys show what the server has.
+ */
+function serverSettings(initial) {
+  const rows = new Map();
+  const saving = new Map();
+  const listeners = [];
+  let queue = Promise.resolve();
+  const self = {
+    settings: initial,
+    /** `fn` runs whenever the settings were read again. */
+    onRead: (fn) => listeners.push(fn),
+    show(key, fn) { rows.set(key, fn); },
+    async reload() {
+      self.settings = await api('/api/settings');
+      for (const [key, fn] of rows) if (!saving.get(key)) fn(self.settings.config[key]);
+      listeners.forEach((fn) => fn());
+    },
+    save(key, value) {
+      saving.set(key, (saving.get(key) ?? 0) + 1);
+      queue = queue.then(async () => {
+        try {
+          await api('/api/settings', { method: 'PUT', body: { [key]: value } });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+        saving.set(key, saving.get(key) - 1);
+        // Also after an error, so the control goes back to what the server has.
+        await self.reload().catch(() => { if (!saving.get(key)) rows.get(key)?.(self.settings.config[key]); });
+      });
+      return queue;
+    },
+    reset: (key, disabled = false) => ({
+      isDefault: () => disabled || self.settings.config[key] === SERVER_DEFAULTS[key],
+      run: () => self.save(key, SERVER_DEFAULTS[key]),
+    }),
+    /** An on/off setting. `confirmOn` is asked before turning it on. */
+    toggle(key, { disabled, confirmOn, ...row }) {
+      const s = switchRow({
+        ...row, disabled, checked: initial.config[key], reset: self.reset(key, disabled),
+        async onchange() {
+          const on = s.input.checked;
+          if (on && confirmOn && !(await confirmDialog(confirmOn))) {
+            s.input.checked = false;
+            s.sync();
+            return;
+          }
+          self.save(key, on);
+        },
+      });
+      self.show(key, (v) => { s.input.checked = v; s.sync(); });
+      return s;
+    },
+    /** A typed setting. `extra` goes beside the field. */
+    text(key, { title, description, id, canReset = true, extra, below, ...attrs }) {
+      const field = draftInput({ type: 'text', 'aria-label': title, ...attrs, value: initial.config[key], commit: (v) => self.save(key, v) });
+      const { row, sync } = settingRow({
+        title, description, id, below, control: [field.input, extra],
+        reset: canReset ? self.reset(key, attrs.disabled) : undefined,
+      });
+      row.classList.add('s-row-text');
+      self.show(key, (v) => { field.set(v); sync(); });
+      return { row, input: field.input, set: field.set };
+    },
+  };
+  return self;
+}
+
 async function serverTab(tab) {
-  let [s, update] = await Promise.all([api('/api/settings'), api('/api/updates')]);
-  const updates = tab === 'server' ? softwareUpdates(update, s.commit) : null;
-  let c = { ...s.config };
-  const programs = s.canChangePrograms;
+  const server = serverSettings(await api('/api/settings'));
+  return { playback: playbackTab, captions: captionsTab, language: languageTab, server: systemTab }[tab](server);
+}
 
-  const error = h('p.error-text', { role: 'alert', hidden: true });
-  let bar;
-  const checkDirty = () => {
-    if (!bar) return;
-    bar.setDirty(computeDirty());
+function playbackTab(server) {
+  const { hwAccelOptions, config, upscale } = server.settings;
+  const name = (id) => HW_LABELS[id] ?? id;
+
+  const encoder = selectControl({
+    label: 'Hardware conversion',
+    options: hwAccelOptions.map((id) => [id, name(id)]),
+    value: config.hwAccel,
+    onchange(id) {
+      fill(encoderStatus, 'Testing this encoder…');
+      server.save('hwAccel', id);
+    },
+  });
+  const encoderStatus = h('span', { role: 'status' });
+  const encoderRow = settingRow({
+    id: 'set-encoder',
+    title: 'Hardware conversion',
+    description: 'What converts videos a browser can’t play directly. Graphics hardware keeps the processor free.',
+    status: encoderStatus,
+    control: encoder.el,
+    reset: server.reset('hwAccel'),
+  });
+  const vaapi = server.text('vaapiDevice', {
+    title: 'VAAPI device',
+    description: 'The graphics device to convert with.',
+    placeholder: SERVER_DEFAULTS.vaapiDevice,
+  });
+  const drawEncoder = () => {
+    const { hwAccelActive: active, config: { hwAccel: chosen } } = server.settings;
+    fill(encoderStatus, active === chosen
+      ? `Converting with ${name(active)}.`
+      : [statusPill('warn', 'Not available'), ` Converting with ${name(active)} instead.`]);
+    vaapi.row.hidden = chosen !== 'vaapi';
   };
+  server.show('hwAccel', (id) => { encoder.select.value = id; encoderRow.sync(); });
+  server.onRead(drawEncoder);
+  drawEncoder();
 
-  const captions = tab !== 'captions' ? null : captionSetup(await api('/api/captions/setup').catch(() => null), c, programs, checkDirty);
+  const count = stepper({ min: 1, max: 64, value: config.maxTranscodes, label: 'streams converting at once', onchange: (n) => server.save('maxTranscodes', n) });
+  const inUse = h('span');
+  const countRow = settingRow({
+    id: 'set-transcodes',
+    title: 'Streams converting at once',
+    description: 'A lower limit keeps the server responsive.',
+    status: inUse,
+    control: count.el,
+    reset: server.reset('maxTranscodes'),
+  });
+  server.show('maxTranscodes', (n) => { count.set(n); countRow.sync(); });
+  const drawInUse = () => { inUse.textContent = `${server.settings.activeTranscodes || 'None'} converting now.`; };
+  server.onRead(drawInUse);
+  drawInUse();
 
-  // Playback controls
-  let selectedHw = c.hwAccel;
-  const hwGroupName = uid('hw');
-  const hwRadios = [];
-  const hwGrid = h('div.s-choice-grid', s.hwAccelOptions.map((o) => {
-    const info = HW_INFO[o] ?? { title: HW_LABELS[o] ?? o, sub: '' };
-    const radio = h('input', {
-      type: 'radio',
-      name: hwGroupName,
-      value: o,
-      checked: o === selectedHw,
-      onchange() {
-        selectedHw = o;
-        syncVaapi();
-        checkDirty();
-      },
-    });
-    const activeBadge = h('span');
-    hwRadios.push({ value: o, radio, activeBadge });
-    return h('label.s-choice-card',
-      radio,
-      h('span.s-choice-head',
-        h('strong', info.title),
-        activeBadge,
-      ),
-      info.sub ? h('span.muted.small', info.sub) : null,
-    );
-  }));
-  const syncActiveHwBadges = () => {
-    for (const item of hwRadios) {
-      fill(item.activeBadge, item.value === s.hwAccelActive ? statusPill('ok', 'Active') : null);
-    }
-  };
-  syncActiveHwBadges();
-
-  const vaapi = h('input', { type: 'text', value: c.vaapiDevice, placeholder: '/dev/dri/renderD128', spellcheck: 'false' });
-  const vaapiRow = h('label.field.s-vaapi-row', 'VAAPI render device', vaapi);
-  const syncVaapi = () => { vaapiRow.hidden = selectedHw !== 'vaapi'; };
-  syncVaapi();
-
-  const maxTStepper = stepper({ min: 1, max: 64, value: c.maxTranscodes, label: 'Most streams converting at once', onchange: checkDirty });
-  const upscaleAvail = !!s.upscale?.available;
-  const upscaleRow = switchRow({
-    label: 'Upscale videos below 1080p',
-    description: upscaleAvail
-      ? 'Uses GPU upscaling to sharpen lower-resolution video during playback.'
-      : `Unavailable on this computer (${s.upscale?.reason ?? 'unavailable'}).`,
-    checked: c.upscale,
-    disabled: !upscaleAvail,
-    badge: upscaleAvail ? statusPill('ok', 'Available') : statusPill('muted', 'Unavailable'),
-    onchange: checkDirty,
+  const upscaling = server.toggle('upscale', {
+    id: 'set-upscale',
+    label: 'Upscale low-resolution video',
+    description: 'Sharpen videos below 1080p with the graphics card while they play.',
+    status: upscale.available ? null : `Unavailable on this computer (${upscale.reason ?? 'no supported graphics card'}).`,
+    disabled: !upscale.available,
   });
 
-  // Language controls
-  const englishRow = switchRow({
+  return {
+    el: h('div.panel',
+      sectionHeader({ title: 'Playback', subtitle: 'How the server converts video for each device.', scope: 'server' }),
+      settingCard({ title: 'Conversion' }, encoderRow.row, vaapi.row, countRow.row),
+      settingCard({ title: 'Picture' }, upscaling.row),
+    ),
+    // Leaving the page must not drop a press the stepper is still waiting to report.
+    cleanup: () => count.flush(),
+  };
+}
+
+async function captionsTab(server) {
+  const { canChangePrograms: local, config } = server.settings;
+  const status = await api('/api/captions/setup').catch(() => null);
+  const fields = local ? [
+    server.text('whisperPath', {
+      title: 'Whisper program', description: 'Use your own whisper.cpp build.', placeholder: 'whisper-cli', canReset: false,
+    }),
+    server.text('captionModelPath', {
+      title: 'Whisper model', description: 'Path to a GGML model file.', placeholder: 'Path to ggml-base.bin', canReset: false,
+    }),
+  ] : [];
+  const captions = captionSetup(status, config, fields, () => server.reload().catch(() => {}));
+  return {
+    el: h('div.panel',
+      sectionHeader({ title: 'Subtitles', subtitle: 'How subtitles look, and captions for movies that have none.' }),
+      subtitleAppearance(),
+      captions.el,
+    ),
+    cleanup: captions.cleanup,
+  };
+}
+
+function languageTab(server) {
+  const { canChangePrograms: local } = server.settings;
+  const english = server.toggle('translateTitles', {
+    id: 'set-english',
     label: 'Show titles in English',
-    description: 'Titles in Japanese, Chinese, Korean, Cyrillic and other scripts are translated once locally and saved — nothing leaves your computer.',
-    checked: c.translateTitles,
-    onchange: checkDirty,
+    description: 'Translate titles in Japanese, Chinese, Korean, Cyrillic and other scripts. This happens on the server computer, and nothing is sent elsewhere.',
   });
-  const ollamaUrl = h('input', { type: 'url', value: c.ollamaUrl, placeholder: 'http://127.0.0.1:11434/v1', disabled: !programs, spellcheck: 'false' });
+
   const modelListId = uid('local-models');
   const modelList = h('datalist', { id: modelListId });
-  const translateModel = h('input', { type: 'text', value: c.translateModel, list: modelListId, disabled: !programs, spellcheck: 'false' });
-  const modelStatus = h('p.muted.small', { role: 'status', style: { margin: 0 } });
-  const modelChips = h('div.s-chip-row', { hidden: true });
-  const pullChipHost = h('div');
-  const syncPullChip = () => {
-    const modelName = translateModel.value.trim() || c.translateModel || 'qwen2.5:7b';
-    fill(pullChipHost, copyChip(`ollama pull ${modelName}`, 'Copy ollama pull command'));
-  };
-  syncPullChip();
-  translateModel.addEventListener('input', () => {
-    syncPullChip();
-    syncSelectedModelChip();
+  const found = h('div.s-row-status', { role: 'status' });
+  const choices = h('div.s-models');
+  const detectBtn = h('button.btn.small', { type: 'button', onclick: () => detect(true) }, 'Detect models');
+  const endpoint = server.text('ollamaUrl', {
+    title: 'Endpoint',
+    description: 'Ollama, or another OpenAI-compatible server on this computer.',
+    type: 'url',
+    placeholder: SERVER_DEFAULTS.ollamaUrl,
+    disabled: !local,
+  });
+  const model = server.text('translateModel', {
+    title: 'Model',
+    description: 'The model that translates titles.',
+    list: modelListId,
+    disabled: !local,
+    extra: [modelList, local ? detectBtn : null],
+    below: [found, choices],
   });
 
-  let detectedModels = [];
-  const syncSelectedModelChip = () => {
-    const cur = translateModel.value.trim();
-    for (const btn of modelChips.querySelectorAll('button')) {
-      btn.setAttribute('aria-pressed', String(btn.dataset.model === cur));
-    }
+  const command = h('div');
+  let models = [];
+  const draw = () => {
+    const chosen = server.settings.config.translateModel;
+    fill(command, copyChip(`ollama pull ${chosen}`, 'Copy ollama pull command'));
+    fill(modelList, models.map((m) => h('option', { value: m })));
+    fill(choices, models.slice(0, 12).map((m) => h('button.s-model', {
+      type: 'button', disabled: !local, 'aria-pressed': String(m === chosen), onclick: () => server.save('translateModel', m),
+    }, m)));
   };
-  const renderModelChips = () => {
-    if (!detectedModels.length) {
-      modelChips.hidden = true;
-      fill(modelChips);
-      return;
-    }
-    modelChips.hidden = false;
-    fill(modelChips, detectedModels.slice(0, 12).map((m) =>
-      h('button.s-preset-pill', {
-        type: 'button',
-        'data-model': m,
-        'aria-pressed': String(translateModel.value.trim() === m),
-        disabled: !programs,
-        onclick() {
-          translateModel.value = m;
-          syncPullChip();
-          syncSelectedModelChip();
-          checkDirty();
-        },
-      }, m),
-    ));
-  };
-
-  const detectBtn = h('button.btn', {
-    type: 'button',
-    style: { flex: '0 0 auto' },
-    onclick: () => detectModels(true),
-  }, icon('refresh'), 'Detect models');
-
-  const detectModels = async (announceEmpty = false) => {
+  async function detect(asked) {
     detectBtn.disabled = true;
     try {
-      const q = programs && ollamaUrl.value.trim() ? `?url=${encodeURIComponent(ollamaUrl.value.trim())}` : '';
-      const { models } = await api(`/api/translate/models${q}`);
-      detectedModels = models;
-      fill(modelList, models.map((m) => h('option', { value: m })));
-      renderModelChips();
-      if (models.length) {
-        modelStatus.textContent = `Detected ${models.length} local model${models.length === 1 ? '' : 's'}. Click one to select it.`;
-      } else if (announceEmpty) {
-        modelStatus.textContent = 'No local models detected. Make sure Ollama or your local OpenAI-compatible server is running.';
-      }
+      ({ models } = await api('/api/translate/models'));
+      found.textContent = models.length
+        ? `Found ${models.length} model${models.length === 1 ? '' : 's'} on this computer.`
+        : asked ? 'No models found. Check that Ollama or your local server is running.' : '';
     } catch (err) {
-      if (announceEmpty) modelStatus.textContent = err.message;
+      if (asked) found.textContent = err.message;
     } finally {
       detectBtn.disabled = false;
     }
-  };
-  if (tab === 'language') void detectModels(false);
-
-  // Server controls
-  const interval = h('input', { type: 'number', min: 0, max: 7 * 24 * 60, value: c.scanIntervalMinutes });
-  const presetBtns = SCAN_PRESETS.map((p) =>
-    h('button.s-preset-pill', {
-      type: 'button',
-      'aria-pressed': String(Number(interval.value) === p.minutes),
-      onclick() {
-        interval.value = String(p.minutes);
-        syncScanPresets();
-        checkDirty();
-      },
-    }, p.label),
-  );
-  const syncScanPresets = () => {
-    const val = Number(interval.value);
-    SCAN_PRESETS.forEach((p, i) => presetBtns[i].setAttribute('aria-pressed', String(val === p.minutes)));
-  };
-  interval.addEventListener('input', syncScanPresets);
-
-  const organizeRow = switchRow({
-    label: 'Organize show folders automatically',
-    description: 'Move loose episodes and their subtitle files into show subfolders during scans.',
-    checked: c.organizeShows,
-    onchange: checkDirty,
+    draw();
+  }
+  let url = server.settings.config.ollamaUrl;
+  server.onRead(() => {
+    draw();
+    if (server.settings.config.ollamaUrl === url) return;
+    url = server.settings.config.ollamaUrl;
+    detect(true);
   });
-  const ffmpegPath = h('input', { type: 'text', value: c.ffmpegPath, placeholder: s.ffmpegResolved.ffmpeg, disabled: !programs, spellcheck: 'false' });
-  const ffprobePath = h('input', { type: 'text', value: c.ffprobePath, placeholder: s.ffmpegResolved.ffprobe, disabled: !programs, spellcheck: 'false' });
-  const blenderPath = h('input', { type: 'text', value: c.blenderPath, placeholder: 'blender', disabled: !programs, spellcheck: 'false' });
+  draw();
+  void detect(false);
 
-  function computeDirty() {
-    if (tab === 'playback') {
-      return selectedHw !== c.hwAccel
-        || vaapi.value.trim() !== c.vaapiDevice
-        || Number(maxTStepper.input.value) !== c.maxTranscodes
-        || upscaleRow.input.checked !== c.upscale;
-    }
-    if (tab === 'language') {
-      return englishRow.input.checked !== c.translateTitles
-        || (programs && (ollamaUrl.value.trim() !== c.ollamaUrl || translateModel.value.trim() !== c.translateModel));
-    }
-    if (tab === 'captions') {
-      return captions ? captions.isDirty() : false;
-    }
-    return Number(interval.value) !== c.scanIntervalMinutes
-      || organizeRow.input.checked !== c.organizeShows
-      || (programs && (
-        ffmpegPath.value.trim() !== c.ffmpegPath
-        || ffprobePath.value.trim() !== c.ffprobePath
-        || blenderPath.value.trim() !== c.blenderPath
-      ));
-  }
-
-  function discardChanges() {
-    error.hidden = true;
-    error.textContent = '';
-    if (tab === 'playback') {
-      selectedHw = c.hwAccel;
-      for (const r of hwRadios) r.radio.checked = r.value === selectedHw;
-      vaapi.value = c.vaapiDevice;
-      syncVaapi();
-      maxTStepper.input.value = String(c.maxTranscodes);
-      maxTStepper.sync();
-      upscaleRow.input.checked = c.upscale;
-    } else if (tab === 'language') {
-      englishRow.input.checked = c.translateTitles;
-      ollamaUrl.value = c.ollamaUrl;
-      translateModel.value = c.translateModel;
-      syncPullChip();
-      syncSelectedModelChip();
-    } else if (tab === 'captions') {
-      captions?.reset();
-    } else {
-      interval.value = String(c.scanIntervalMinutes);
-      syncScanPresets();
-      organizeRow.input.checked = c.organizeShows;
-      ffmpegPath.value = c.ffmpegPath;
-      ffprobePath.value = c.ffprobePath;
-      blenderPath.value = c.blenderPath;
-    }
-    checkDirty();
-  }
-
-  bar = saveBar({ onDiscard: discardChanges, submitLabel: 'Save changes' });
-
-  // Live playback status summary strip
-  const playbackSummary = h('div.s-stats-strip');
-  const drawPlaybackSummary = () => {
-    const hwOk = s.hwAccelActive === c.hwAccel;
-    fill(playbackSummary,
-      h('div.s-stat',
-        h('span.s-stat-label', 'Active encoder'),
-        h('div.s-stat-val',
-          statusPill(hwOk ? 'ok' : 'warn', HW_INFO[s.hwAccelActive]?.title ?? s.hwAccelActive),
-          !hwOk ? h('span.muted.small', `Fallback from ${HW_INFO[c.hwAccel]?.title ?? c.hwAccel}`) : null,
-        ),
+  return {
+    el: h('div.panel',
+      sectionHeader({ title: 'Translation', subtitle: 'English titles for your library, made by a model on your own computer.', scope: 'server' }),
+      settingCard({ title: 'Titles' }, english.row),
+      settingCard({ id: 'set-model', title: 'Local model' },
+        local ? null : localNote('The endpoint and model can only be changed on the computer running Rubicon.'),
+        endpoint.row,
+        model.row,
+        settingRow({ title: 'Install in Ollama', description: 'Run this on the server computer if the model is missing.', control: command }).row,
       ),
-      h('div.s-stat',
-        h('span.s-stat-label', 'GPU upscaling'),
-        h('div.s-stat-val', statusPill(s.upscale?.available ? 'ok' : 'muted', s.upscale?.available ? 'Available' : (s.upscale?.reason ?? 'Unavailable'))),
-      ),
-      h('div.s-stat',
-        h('span.s-stat-label', 'Streams converting'),
-        h('div.s-stat-val', h('strong.s-stat-num', `${s.activeTranscodes} / ${c.maxTranscodes}`)),
-      ),
-    );
+    ),
   };
-  if (tab === 'playback') drawPlaybackSummary();
-
-  // Live server health grid
-  const serverHealthCard = h('div');
-  const drawServerHealth = () => {
-    const hwOk = s.hwAccelActive === c.hwAccel;
-    fill(serverHealthCard,
-      settingCard({
-        title: 'System health',
-        description: 'Live runtime diagnostics for media decoding, hardware acceleration and storage.',
-      },
-        h('div.s-health-grid',
-          healthTile('ffmpeg', s.versions.ffmpeg ? 'ok' : 'bad', s.versions.ffmpeg || `Not found at “${s.ffmpegResolved.ffmpeg}”`),
-          healthTile('ffprobe', s.versions.ffprobe ? 'ok' : 'bad', s.versions.ffprobe || `Not found at “${s.ffmpegResolved.ffprobe}”`),
-          healthTile('Converting with', hwOk ? 'ok' : 'warn', hwOk
-            ? (HW_LABELS[s.hwAccelActive] ?? s.hwAccelActive)
-            : `${HW_LABELS[s.hwAccelActive] ?? s.hwAccelActive} (fallback)`),
-          healthTile('Upscaling', s.upscale?.available ? 'ok' : 'muted', s.upscale?.available ? 'Available' : (s.upscale?.reason ?? 'Unavailable')),
-          healthTile('Streams converting now', s.activeTranscodes > 0 ? 'accent' : 'info', `${s.activeTranscodes} of ${c.maxTranscodes} slots in use`),
-          healthTile('Platform', 'info', `${s.platform} · Node ${s.node}`),
-        ),
-        h('div.s-meta-rows',
-          h('div.s-meta-row',
-            h('span.muted.small', 'Server address'),
-            h('div.s-meta-val', h('code', `${c.host}:${c.port}`), h('span.muted.small', `Change in ${s.configFile}, then restart`)),
-          ),
-          h('div.s-meta-row',
-            h('span.muted.small', 'Data folder'),
-            copyChip(s.dataDir, 'Copy data folder path'),
-          ),
-        ),
-      ),
-    );
-  };
-  if (tab === 'server') drawServerHealth();
-
-  const headerMap = {
-    playback: { title: 'Playback & quality', subtitle: 'Control hardware-accelerated video conversion, concurrency limits and GPU upscaling.', scope: 'server' },
-    captions: { title: 'Subtitles & captions', subtitle: 'Set up local automatic English captions and tailor subtitle appearance for this device.', scope: 'both' },
-    language: { title: 'Language & translation', subtitle: 'Translate non-English library titles privately on this computer using a local model.', scope: 'server' },
-    server: { title: 'Server & updates', subtitle: 'Monitor system health, manage automatic updates and tune background scanning.', scope: 'server' },
-  };
-
-  const form = h('form.s-stack', {
-    oninput: checkDirty,
-    oninvalid(e) {
-      error.textContent = e.target.validationMessage;
-      error.hidden = false;
-    },
-    async onsubmit(e) {
-      e.preventDefault();
-      error.hidden = true;
-      error.textContent = '';
-      bar.setSaving(true);
-      try {
-        const body = tab === 'playback' ? {
-          hwAccel: selectedHw,
-          vaapiDevice: vaapi.value.trim(),
-          maxTranscodes: Number(maxTStepper.input.value),
-          upscale: upscaleRow.input.checked,
-        } : tab === 'language' ? {
-          translateTitles: englishRow.input.checked,
-          ...(programs ? { ollamaUrl: ollamaUrl.value.trim(), translateModel: translateModel.value.trim() } : {}),
-        } : tab === 'captions' ? captions.settings() : {
-          scanIntervalMinutes: Number(interval.value),
-          organizeShows: organizeRow.input.checked,
-          ...(programs ? { ffmpegPath: ffmpegPath.value.trim(), ffprobePath: ffprobePath.value.trim(), blenderPath: blenderPath.value.trim() } : {}),
-        };
-        await api('/api/settings', { method: 'PUT', body });
-        s = await api('/api/settings');
-        c = { ...s.config };
-        captions?.commit();
-        if (tab === 'playback') {
-          drawPlaybackSummary();
-          syncActiveHwBadges();
-        }
-        if (tab === 'server') drawServerHealth();
-        checkDirty();
-        toast('Settings saved');
-      } catch (err) {
-        error.textContent = err.message;
-        error.hidden = false;
-      } finally {
-        bar.setSaving(false);
-      }
-    },
-  },
-    tab === 'playback' ? [
-      playbackSummary,
-      settingCard({
-        title: 'Hardware conversion',
-        description: 'Videos the browser cannot play directly are converted on the fly. A graphics card keeps CPU usage low; if the chosen encoder is unavailable, Rubicon falls back to the processor.',
-      },
-        hwGrid,
-        vaapiRow,
-        h('div.s-row',
-          h('div.s-row-copy',
-            h('span.s-row-title', 'Most streams converting at once'),
-            h('span.s-row-desc', 'Caps simultaneous video transcodes so the server stays responsive.'),
-          ),
-          maxTStepper.el,
-        ),
-      ),
-      settingCard({
-        title: 'Video upscaling',
-      }, h('div.s-rows', upscaleRow.row)),
-    ] : tab === 'language' ? [
-      settingCard({
-        title: 'English titles',
-      },
-        h('div.s-rows', englishRow.row),
-        h('div.s-helper-box',
-          h('span.muted.small', 'Pull the configured model in Ollama:'),
-          pullChipHost,
-        ),
-      ),
-      settingCard({
-        title: 'Local model server',
-        description: 'Connect to Ollama or any local OpenAI-compatible /v1 endpoint running on this computer.',
-        scope: !programs ? 'local' : undefined,
-        action: programs ? detectBtn : null,
-      },
-        h('div.form-row',
-          h('label.field', 'Local endpoint (Ollama or /v1)', ollamaUrl),
-          h('label.field', 'Translation model', translateModel, modelList),
-        ),
-        modelChips,
-        modelStatus,
-        !programs ? h('p.muted.small.s-local-note', icon('lock'), 'Local endpoint and model settings can only be changed on the computer running Rubicon.') : null,
-      ),
-    ] : tab === 'captions' ? [
-      captions.el,
-    ] : [
-      serverHealthCard,
-      updates?.el,
-      settingCard({
-        title: 'Scanning & organization',
-        description: 'Control how often Rubicon checks library folders for new or removed files.',
-      },
-        h('div.s-field-block',
-          h('div.s-field-head',
-            h('span.s-row-title', 'Automatic rescan interval'),
-            h('span.s-row-desc', 'Set to 0 to scan only when you click Scan.'),
-          ),
-          h('div.s-chip-row', presetBtns),
-          h('label.field.s-inline-number', 'Custom interval (minutes)', interval),
-        ),
-        h('div.s-rows', organizeRow.row),
-      ),
-      settingCard({
-        title: 'Advanced program paths',
-        scope: !programs ? 'local' : undefined,
-      },
-        h('details.advanced.s-details',
-          h('summary', icon('chevron'), 'Configure custom ffmpeg, ffprobe & Blender paths'),
-          h('div.s-details-body',
-            h('p.muted.small', { style: { margin: 0 } }, programs
-              ? 'Leave empty to use the copy in the app’s bin folder or the one on PATH. Blender, if installed, opens .blend files in the 3D viewer.'
-              : 'These can only be changed on the computer running Rubicon.'),
-            h('div.form-row', h('label.field', 'ffmpeg', ffmpegPath), h('label.field', 'ffprobe', ffprobePath)),
-            h('div.form-row', h('label.field', 'Blender', blenderPath)),
-          ),
-        ),
-      ),
-    ],
-    error,
-    (tab !== 'captions' || programs) ? bar.el : null,
-  );
-
-  const el = h('div.panel.s-stack',
-    sectionHeader(headerMap[tab]),
-    form,
-  );
-
-  return { el, cleanup() { updates?.cleanup(); captions?.cleanup(); } };
 }
 
-function healthTile(label, kind, value) {
-  return h('div.s-health-tile',
-    h('div.s-health-head',
-      h('span.s-health-label', label),
-      h(`span.s-dot.${kind}`, { 'aria-hidden': 'true' }),
+async function systemTab(server) {
+  const { canChangePrograms: local, commit, config, ffmpegResolved } = server.settings;
+  const updates = softwareUpdates(await api('/api/updates'), commit);
+
+  // A custom number of minutes shows its own field beside the list of usual ones.
+  const isPreset = (n) => SCAN_PRESETS.some(([minutes]) => minutes === n);
+  let custom = !isPreset(config.scanIntervalMinutes);
+  const every = selectControl({
+    label: 'Rescan libraries',
+    options: [...SCAN_PRESETS, ['custom', 'Custom']],
+    value: custom ? 'custom' : config.scanIntervalMinutes,
+    onchange(value) {
+      custom = value === 'custom';
+      minutesField.hidden = !custom;
+      if (custom) minutes.input.focus();
+      else server.save('scanIntervalMinutes', Number(value));
+    },
+  });
+  const minutes = draftInput({
+    type: 'number', min: 0, max: 7 * 24 * 60, required: true, 'aria-label': 'Minutes between scans',
+    value: config.scanIntervalMinutes, commit: (v) => server.save('scanIntervalMinutes', Number(v)),
+  });
+  const minutesField = h('span.s-unit', { hidden: !custom }, minutes.input, 'minutes');
+  const resetScan = server.reset('scanIntervalMinutes');
+  const scanRow = settingRow({
+    id: 'set-scan',
+    title: 'Rescan libraries',
+    description: 'How often to look for new and removed files. Scan in Libraries always works.',
+    control: [minutesField, every.el],
+    reset: { ...resetScan, run() { custom = false; resetScan.run(); } },
+  });
+  server.show('scanIntervalMinutes', (n) => {
+    custom ||= !isPreset(n);
+    every.select.value = custom ? 'custom' : String(n);
+    minutesField.hidden = !custom;
+    minutes.set(n);
+    scanRow.sync();
+  });
+
+  const organize = server.toggle('organizeShows', {
+    id: 'set-organize',
+    label: 'Organize show folders',
+    description: 'Move loose episodes and their subtitles into a folder per show during scans.',
+    confirmOn: {
+      title: 'Organize show folders?',
+      text: 'Rubicon scans your libraries now and moves loose episodes on disk into show folders. Turning this off later does not move them back.',
+      confirm: 'Organize folders',
+    },
+  });
+
+  const program = (key, title, description, placeholder) =>
+    server.text(key, { title, description, placeholder, disabled: !local }).row;
+
+  let system = systemCard(server.settings);
+  server.onRead(() => {
+    const next = systemCard(server.settings);
+    system.replaceWith(next);
+    system = next;
+  });
+
+  return {
+    el: h('div.panel',
+      sectionHeader({ title: 'Server', subtitle: 'Updates, scanning and the programs Rubicon runs.', scope: 'server' }),
+      updates.el,
+      settingCard({ title: 'Scanning' }, scanRow.row, organize.row),
+      settingCard({ id: 'set-programs', title: 'Program paths' },
+        local ? null : localNote('Program paths can only be changed on the computer running Rubicon.'),
+        program('ffmpegPath', 'ffmpeg', 'Leave empty to use Rubicon’s own copy, or the one on PATH.', ffmpegResolved.ffmpeg),
+        program('ffprobePath', 'ffprobe', 'Leave empty to use Rubicon’s own copy, or the one on PATH.', ffmpegResolved.ffprobe),
+        program('blenderPath', 'Blender', 'Opens .blend files in the 3D viewer, if installed.', 'blender'),
+      ),
+      system,
     ),
-    h('div.s-health-val', { class: kind === 'bad' ? 'bad' : kind === 'ok' ? 'ok' : undefined }, value),
+    cleanup: updates.cleanup,
+  };
+}
+
+/** What the server is running on, and whether its programs were found. */
+function systemCard(s) {
+  const row = (title, description, control) => settingRow({ title, description, control }).row;
+  const program = (id) => s.versions[id]
+    ? row(id, s.versions[id], statusPill('ok', 'Found'))
+    : row(id, `Not found at “${s.ffmpegResolved[id]}”.`, statusPill('bad', 'Missing'));
+  return settingCard({ id: 'set-system', title: 'System' },
+    program('ffmpeg'),
+    program('ffprobe'),
+    row('Address', `Change it in ${s.configFile}, then restart.`, h('span.s-value.s-mono', `${s.config.host}:${s.config.port}`)),
+    row('Data folder', 'Settings, watch history and thumbnails.', copyChip(s.dataDir, 'Copy data folder path')),
+    row('Platform', null, h('span.s-value', `${s.platform} · Node ${s.node}`)),
   );
 }

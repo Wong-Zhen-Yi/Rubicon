@@ -189,6 +189,10 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
   const sun = new T.DirectionalLight(0xffffff, 1.4);
   sun.position.set(1, 2, 1.5);
   scene.add(sun);
+  // Soft fill from the opposite side so the back of a model stays readable as a turntable orbits behind it.
+  const fill = new T.DirectionalLight(0xdce6ff, 0.55);
+  fill.position.set(-1.2, 0.8, -1.5);
+  scene.add(fill);
   const camera = new T.PerspectiveCamera(40, 1, 0.01, 1000);
   const controls = interactive ? new T.OrbitControls(camera, canvas) : null;
   if (controls) {
@@ -219,32 +223,69 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
   };
   controls?.addEventListener('change', request);
 
-  /** Puts the camera where it sees the whole model, from the front and a little above. */
-  const fit = () => {
+  const computeOrbit = (aspect, { tight = false } = {}) => {
     if (!model) return null;
     const box = new T.Box3().setFromObject(model);
     if (box.isEmpty()) return null;
-    const sphere = box.getBoundingSphere(new T.Sphere());
-    const r = Math.max(sphere.radius, 1e-6);
+    const center = box.getCenter(new T.Vector3());
+    let r = 0;
+    if (tight) {
+      model.updateMatrixWorld(true);
+      const v = new T.Vector3();
+      let exact = true;
+      let total = 0;
+      model.traverse((o) => {
+        if (!exact) return;
+        const pos = o.geometry?.attributes?.position;
+        if (!pos) return;
+        if (o.isSkinnedMesh || o.morphTargetInfluences?.length || total + pos.count > 200_000) {
+          exact = false;
+          return;
+        }
+        total += pos.count;
+        for (let i = 0; i < pos.count; i++) {
+          v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld);
+          const d = v.distanceToSquared(center);
+          if (d > r) r = d;
+        }
+      });
+      r = exact ? Math.sqrt(r) : 0;
+    }
+    if (!r) r = box.getBoundingSphere(new T.Sphere()).radius;
+    r = Math.max(r, 1e-6);
     const fov = (camera.fov * Math.PI) / 180;
     const fitHeight = r / Math.sin(fov / 2);
-    const fitWidth = fitHeight / Math.min(1, camera.aspect);
-    const distance = Math.max(fitHeight, fitWidth) * 1.05;
+    const fitWidth = fitHeight / Math.min(1, aspect || 1);
+    const distance = Math.max(fitHeight, fitWidth) * (tight ? 1.04 : 1.08);
     const dir = new T.Vector3(0.9, 0.55, 1.2).normalize();
-    camera.position.copy(sphere.center).addScaledVector(dir, distance);
-    camera.near = distance / 200;
-    camera.far = distance * 50;
+    return { center, radius: r, distance, dir };
+  };
+
+  /** Puts the camera where it sees the whole model, from the front and a little above. */
+  const fit = () => {
+    const orbit = computeOrbit(camera.aspect);
+    if (!orbit) return null;
+    camera.position.copy(orbit.center).addScaledVector(orbit.dir, orbit.distance);
+    camera.near = orbit.distance / 200;
+    camera.far = orbit.distance * 50;
     camera.updateProjectionMatrix();
-    camera.lookAt(sphere.center);
+    camera.lookAt(orbit.center);
     if (controls) {
-      controls.target.copy(sphere.center);
-      controls.minDistance = r / 50;
-      controls.maxDistance = distance * 10;
+      controls.target.copy(orbit.center);
+      controls.minDistance = orbit.radius / 50;
+      controls.maxDistance = orbit.distance * 10;
       controls.update();
     }
-    home = { position: camera.position.clone(), target: sphere.center.clone() };
+    home = { position: camera.position.clone(), target: orbit.center.clone() };
     request();
-    return { center: sphere.center.clone(), distance, dir };
+    return orbit;
+  };
+
+  const applyWireframe = (on) => {
+    model?.traverse((o) => {
+      if (!o.isMesh) return;
+      for (const m of [o.material].flat()) if (m && 'wireframe' in m) m.wireframe = on;
+    });
   };
 
   return {
@@ -309,10 +350,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     },
     setWireframe(on) {
       wire = on;
-      model?.traverse((o) => {
-        if (!o.isMesh) return;
-        for (const m of [o.material].flat()) if (m && 'wireframe' in m) m.wireframe = on;
-      });
+      applyWireframe(on);
       request();
     },
     setGrid(on) {
@@ -340,70 +378,112 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     async snapshot(side = 512) {
       const size = renderer.getSize(new T.Vector2());
       const ratio = renderer.getPixelRatio();
-      const saved = { position: camera.position.clone(), target: controls?.target.clone(), aspect: camera.aspect, grid: grid?.visible };
-      renderer.setPixelRatio(1);
-      renderer.setSize(side, side, false);
-      camera.aspect = 1;
-      if (grid) grid.visible = true;
-      fit();
-      renderer.render(scene, camera);
-      // Read straight after drawing, before the browser clears the canvas.
-      const url = renderer.domElement.toDataURL('image/jpeg', 0.85);
-      renderer.setPixelRatio(ratio);
-      renderer.setSize(size.x || side, size.y || side, false);
-      camera.aspect = saved.aspect;
-      camera.position.copy(saved.position);
-      if (controls && saved.target) controls.target.copy(saved.target);
-      if (grid && saved.grid !== undefined) grid.visible = saved.grid;
-      camera.updateProjectionMatrix();
-      controls?.update();
-      request();
-      return (await fetch(url)).blob();
+      const saved = {
+        position: camera.position.clone(), target: controls?.target.clone(),
+        aspect: camera.aspect, near: camera.near, far: camera.far, grid: grid?.visible, wire,
+      };
+      let bytes;
+      try {
+        renderer.setPixelRatio(1);
+        renderer.setSize(side, side, false);
+        camera.aspect = 1;
+        if (grid) grid.visible = false;
+        if (saved.wire) applyWireframe(false);
+        const orbit = computeOrbit(1, { tight: true });
+        if (orbit) {
+          camera.position.copy(orbit.center).addScaledVector(orbit.dir, orbit.distance);
+          camera.near = orbit.distance / 200;
+          camera.far = orbit.distance * 50;
+          camera.lookAt(orbit.center);
+        }
+        camera.updateProjectionMatrix();
+        renderer.render(scene, camera);
+        // Read straight after drawing, before the browser clears the canvas.
+        bytes = dataUrlBytes(renderer.domElement.toDataURL('image/jpeg', 0.85));
+      } finally {
+        renderer.setPixelRatio(ratio);
+        renderer.setSize(size.x || side, size.y || side, false);
+        camera.aspect = saved.aspect;
+        camera.near = saved.near;
+        camera.far = saved.far;
+        camera.position.copy(saved.position);
+        if (controls && saved.target) controls.target.copy(saved.target);
+        if (grid && saved.grid !== undefined) grid.visible = saved.grid;
+        if (saved.wire) applyWireframe(true);
+        camera.updateProjectionMatrix();
+        controls?.update();
+        if (interactive) renderer.render(scene, camera);
+        else request();
+      }
+      return new Blob([bytes], { type: 'image/jpeg' });
     },
     /**
      * A 360-degree turntable of the model as concatenated JPEG frames (`video/x-motion-jpeg`), so the server can
-     * encode a looping GIF poster. Frame 0 matches the starting view; the stage goes back to how it was afterwards.
+     * encode a looping GIF poster. Frame 0 matches the starting view; the floor grid and wireframe are hidden for a
+     * clean, shimmer-free poster, and the stage is restored afterwards.
      */
-    turntable({ side = 320, frames = 24 } = {}) {
+    async turntable({ side = 320, frames = 30, yieldMs = 0, shouldStop = null } = {}) {
       const size = renderer.getSize(new T.Vector2());
       const ratio = renderer.getPixelRatio();
       const saved = {
         position: camera.position.clone(), target: controls?.target.clone(),
-        aspect: camera.aspect, near: camera.near, far: camera.far, grid: grid?.visible,
+        aspect: camera.aspect, near: camera.near, far: camera.far, grid: grid?.visible, wire,
         mixerTime: mixer?.time ?? 0,
       };
-      renderer.setPixelRatio(1);
-      renderer.setSize(side, side, false);
-      camera.aspect = 1;
-      if (grid) grid.visible = true;
-      const orbit = fit();
-      const count = orbit ? frames : 1;
       const parts = [];
-      for (let i = 0; i < count; i++) {
+      let aborted = false;
+      try {
+        renderer.setPixelRatio(1);
+        renderer.setSize(side, side, false);
+        camera.aspect = 1;
+        if (grid) grid.visible = false;
+        if (saved.wire) applyWireframe(false);
+        const orbit = computeOrbit(1, { tight: true });
         if (orbit) {
-          const angle = (i / count) * Math.PI * 2;
-          const cos = Math.cos(angle);
-          const sin = Math.sin(angle);
-          const dir = new T.Vector3(orbit.dir.x * cos + orbit.dir.z * sin, orbit.dir.y, -orbit.dir.x * sin + orbit.dir.z * cos);
-          camera.position.copy(orbit.center).addScaledVector(dir, orbit.distance);
-          camera.lookAt(orbit.center);
+          camera.near = orbit.distance / 200;
+          camera.far = orbit.distance * 50;
         }
-        if (mixer && clipDuration > 0) mixer.setTime((i / count) * clipDuration);
-        renderer.render(scene, camera);
-        parts.push(dataUrlBytes(renderer.domElement.toDataURL('image/jpeg', 0.85)));
+        camera.updateProjectionMatrix();
+        const count = orbit ? frames : 1;
+        let slice = performance.now();
+        for (let i = 0; i < count; i++) {
+          if (shouldStop?.()) {
+            aborted = true;
+            break;
+          }
+          if (orbit) {
+            const angle = (i / count) * Math.PI * 2;
+            const cos = Math.cos(angle);
+            const sin = Math.sin(angle);
+            const dir = new T.Vector3(orbit.dir.x * cos + orbit.dir.z * sin, orbit.dir.y, -orbit.dir.x * sin + orbit.dir.z * cos);
+            camera.position.copy(orbit.center).addScaledVector(dir, orbit.distance);
+            camera.lookAt(orbit.center);
+          }
+          if (mixer && clipDuration > 0) mixer.setTime((i / count) * clipDuration);
+          renderer.render(scene, camera);
+          parts.push(dataUrlBytes(renderer.domElement.toDataURL('image/jpeg', 0.85)));
+          if (yieldMs > 0 && i + 1 < count && performance.now() - slice >= yieldMs) {
+            await new Promise((r) => setTimeout(r, 0));
+            slice = performance.now();
+          }
+        }
+      } finally {
+        renderer.setPixelRatio(ratio);
+        renderer.setSize(size.x || side, size.y || side, false);
+        camera.aspect = saved.aspect;
+        camera.near = saved.near;
+        camera.far = saved.far;
+        camera.position.copy(saved.position);
+        if (controls && saved.target) controls.target.copy(saved.target);
+        if (grid && saved.grid !== undefined) grid.visible = saved.grid;
+        if (saved.wire) applyWireframe(true);
+        if (mixer) mixer.setTime(saved.mixerTime);
+        camera.updateProjectionMatrix();
+        controls?.update();
+        if (interactive) renderer.render(scene, camera);
+        else request();
       }
-      renderer.setPixelRatio(ratio);
-      renderer.setSize(size.x || side, size.y || side, false);
-      camera.aspect = saved.aspect;
-      camera.near = saved.near;
-      camera.far = saved.far;
-      camera.position.copy(saved.position);
-      if (controls && saved.target) controls.target.copy(saved.target);
-      if (grid && saved.grid !== undefined) grid.visible = saved.grid;
-      if (mixer) mixer.setTime(saved.mixerTime);
-      camera.updateProjectionMatrix();
-      controls?.update();
-      request();
+      if (aborted) return null;
       return new Blob(parts, { type: 'video/x-motion-jpeg' });
     },
     dispose() {
@@ -422,10 +502,15 @@ let thumbStage = null;
 
 /**
  * Draws a model's 360-degree turntable off screen and returns concatenated JPEG frames (`video/x-motion-jpeg`) for
- * the server to turn into a looping GIF poster.
+ * the server to turn into a looping GIF poster. Yields periodically so scrolling stays smooth, and returns null if
+ * `shouldStop` becomes true before it finishes.
  */
-export async function drawTurntable(model, { side = 320, frames = 24 } = {}) {
+export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 12, shouldStop = null } = {}) {
   const { object, animations } = await loadModel(model);
+  if (shouldStop?.()) {
+    dispose(object);
+    return null;
+  }
   if (!thumbStage) {
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = side;
@@ -434,7 +519,7 @@ export async function drawTurntable(model, { side = 320, frames = 24 } = {}) {
   try {
     thumbStage.resize(side, side);
     thumbStage.show(object, animations);
-    return thumbStage.turntable({ side, frames });
+    return await thumbStage.turntable({ side, frames, yieldMs, shouldStop });
   } finally {
     thumbStage.clear();
   }

@@ -14,6 +14,8 @@ const THUMB_SIDE = 512;
 const ANIMATED_THUMB_SIDE = 320;
 /** Frame rate of turntable GIFs made from browser-rendered frames. */
 const TURNTABLE_FPS = 10;
+/** Cap on frames accepted in one turntable upload, so a malformed stream can't tie up ffmpeg. */
+const MAX_TURNTABLE_FRAMES = 60;
 /** The biggest static thumbnail a browser may send. Its own renders are about 40 KB. */
 export const MAX_THUMB_BYTES = 1024 * 1024;
 /** The biggest animated thumbnail (GIF or MJPEG frame sequence) a browser may send. */
@@ -170,7 +172,7 @@ export class ModelArt {
           '-hide_banner', '-loglevel', 'error', '-y', '-filter_complex_threads', '1',
           '-f', 'mjpeg', '-framerate', String(TURNTABLE_FPS), '-i', input,
           '-filter_complex', filter,
-          '-map', '[out]', '-loop', '0', tmpGif,
+          '-map', '[out]', '-frames:v', String(MAX_TURNTABLE_FRAMES), '-loop', '0', tmpGif,
           ...(needJpg ? ['-map', '0:v', '-frames:v', '1', '-c:v', 'copy', tmpJpg] : []),
         ];
         const r = await run(this.ff.ffmpeg, args, { timeoutMs: 60000, lowPriority: true });

@@ -3,7 +3,7 @@
 // move it, the wheel or a pinch zooms.
 import { api, bytes, h, icon } from './lib.js';
 import { canGoBack, go } from './app.js';
-import { formatName, modelFacts } from './models.js';
+import { formatName, modelFacts, refreshModelThumb, resumeModelThumbs, thumbUrl, wantsAnimated } from './models.js';
 
 const IDLE_MS = 3000;
 /** On a phone or tablet, models bigger than this are loaded only when asked. */
@@ -129,13 +129,28 @@ async function load(s, seq) {
     drawInfo(s);
     s.el.dataset.loaded = String(model.id);
     // This model has been drawn: keep its turntable GIF (and first-frame JPEG) so every device sees it.
-    if (!model.hasThumb) {
+    const animated = wantsAnimated();
+    let needsPoster = !model.hasThumb;
+    if (!needsPoster && animated) {
       try {
-        const blob = s.view.turntable();
-        await fetch(`/api/models/${model.id}/thumb`, {
-          method: 'PUT', body: blob, headers: { 'Content-Type': 'video/x-motion-jpeg', 'X-Requested-With': 'rubicon' }, credentials: 'same-origin',
-        });
-        model.hasThumb = true;
+        const check = await fetch(thumbUrl(model.thumb, true), { method: 'HEAD', credentials: 'same-origin' });
+        needsPoster = !check.ok;
+      } catch {
+        needsPoster = false;
+      }
+    }
+    if (needsPoster && seq === s.seq && v === s) {
+      try {
+        const blob = await s.view.turntable();
+        if (blob) {
+          const res = await fetch(`/api/models/${model.id}/thumb`, {
+            method: 'PUT', body: blob, headers: { 'Content-Type': 'video/x-motion-jpeg', 'X-Requested-With': 'rubicon' }, credentials: 'same-origin',
+          });
+          if (res.ok) {
+            model.hasThumb = true;
+            refreshModelThumb(model, animated);
+          }
+        }
       } catch {
         // A thumbnail is a nicety; the model is shown either way.
       }
@@ -158,6 +173,7 @@ export function closeModelViewer() {
   s.view?.dispose();
   s.el.remove();
   document.documentElement.classList.remove('photo-open');
+  resumeModelThumbs();
   const tile = s.model && document.querySelector(`[data-model="${s.model.id}"]`);
   const target = tile ?? (s.returnFocus?.isConnected ? s.returnFocus : null);
   target?.focus({ preventScroll: !tile });

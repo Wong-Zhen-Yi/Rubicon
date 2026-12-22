@@ -75,6 +75,8 @@ test('3D model pages, thumbnails and the viewer work on a desktop and a phone', 
         await wait(() => [...document.querySelectorAll('.shelf h2')].some((x) => x.textContent.includes('Models')), 'the Home models shelf');
         location.hash = '#/library/${lib.id}';
         await wait(() => document.querySelectorAll('.album-card').length === 4, 'folder cards');
+        // Folder cards auto-render their cover posters too (GIFs for renderable models, static fallback for synthetic .blend).
+        await wait(() => document.querySelectorAll('.album-card img.loaded').length === 4, 'folder cover posters', 60000);
         const albums = [...document.querySelectorAll('.album-card .card-title')].map((x) => x.textContent);
 
         // All Models: every model gets a thumbnail, drawn here for those without one of their own.
@@ -161,6 +163,9 @@ test('3D model pages, thumbnails and the viewer work on a desktop and a phone', 
   assert.ok(cached.some((f) => f.startsWith(`${id('scene.blend')}-`) && f.endsWith('.jpg')), 'scene.blend falls back to its embedded preview');
   const boatGif = path.join(cache, cached.find((f) => f.startsWith(`${id('boat.glb')}-`) && f.endsWith('.gif'))!);
   assert.equal(fs.readFileSync(boatGif).subarray(0, 6).toString('latin1'), 'GIF89a', 'boat.glb poster is a GIF');
+  const probed = spawnSync('ffprobe', ['-v', 'error', '-count_frames', '-select_streams', 'v:0', '-show_entries', 'stream=nb_read_frames', '-of', 'default=noprint_wrappers=1:nokey=1', boatGif]);
+  assert.equal(probed.status, 0, probed.stderr.toString());
+  assert.equal(Number(probed.stdout.toString().trim()), 30, 'turntable GIF has 30 smooth orbit frames');
   const boatJpg = path.join(cache, cached.find((f) => f.startsWith(`${id('boat.glb')}-`) && f.endsWith('.jpg'))!);
   assert.ok(redPixels(boatJpg) > 100, 'the drawn thumbnail shows the red triangle');
 });

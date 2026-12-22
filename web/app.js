@@ -452,6 +452,7 @@ async function render() {
     setBusy(false);
     if (out?.el) await show(out.el);
     if (seq !== renderSeq) return;
+    out?.onShown?.();
     document.title = 'Rubicon';
   } catch (err) {
     if (seq !== renderSeq) return;

@@ -1,4 +1,4 @@
-// Browser verification for the redesigned Settings UI on desktop and mobile viewports (synthetic scratch data only).
+// Settings in a real browser, on desktop and phone sizes (synthetic scratch data only).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,147 +7,173 @@ import { test } from 'node:test';
 import { startServer } from '../src/main.ts';
 import { chrome, openChrome, PRELUDE } from './chrome.ts';
 
-test('Settings UI: search, visual appearance pickers, subtitle live preview, save/discard bar and mobile layout', { skip: !chrome && 'needs Chrome' }, async (t) => {
+const TABS = ['devices', 'appearance', 'locks', 'libraries', 'drives', 'playback', 'captions', 'language', 'server'];
+
+const HELPERS = `${PRELUDE}
+  const open = async (tab) => {
+    location.hash = '#/settings/' + tab;
+    await wait(() => document.querySelector('.s-nav-item[aria-current="page"]')?.dataset.tab === tab, tab + ' section');
+  };
+  const row = (id) => wait(() => document.getElementById(id), id);
+  const arrow = (el) => { const b = el.querySelector('.s-reset'); return !!b && !b.hidden; };
+  const config = async () => (await (await fetch('/api/settings')).json()).config;
+  const saved = async (key, value) => {
+    for (let i = 0; i < 100; i++) {
+      if ((await config())[key] === value) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error(key + ' was not saved as ' + value + ', it is ' + (await config())[key]);
+  };
+  const type = (input, value) => { input.focus(); input.value = value; input.dispatchEvent(new Event('change', { bubbles: true })); input.blur(); };
+`;
+
+async function scratch(t: any) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-settings-ui-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true });
   t.after(() => app.close());
-  const base = `http://127.0.0.1:${app.port}`;
+  return { root, base: `http://127.0.0.1:${app.port}/#/settings/devices` };
+}
 
-  // Desktop viewport: exercise search, every tab, appearance pickers, subtitle preview, and dirty save/discard bar.
-  const desktop = await openChrome(`${base}/#/settings/devices`, '1280,820', path.join(root, 'profile-desktop'));
-  try {
-    const out = await desktop.run(`${PRELUDE}
-      location.hash = '#/settings/devices';
-      await wait(() => document.querySelector('.settings-shell .s-nav-item[aria-current="page"]')?.dataset.tab === 'devices', 'devices tab');
+test('Settings on a computer: search, and controls that save as they change', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const { root, base } = await scratch(t);
+  const page = await openChrome(base, '1280,820', path.join(root, 'profile'));
+  t.after(() => page.close());
 
-      // Toggle switch on Devices saves immediately to localStorage.
-      const switches = [...document.querySelectorAll('.s-switch-input')];
-      if (switches.length < 2) throw new Error('Expected device toggle switches');
-      switches[0].click();
-      const autoplayAfter = JSON.parse(localStorage.getItem('rubicon.autoplay'));
+  // The arrows compare with a copy of the server's defaults, so on a new server there must be none.
+  assert.deepEqual(await page.run(`${HELPERS}
+    const arrows = [];
+    for (const tab of ${JSON.stringify(TABS)}) {
+      await open(tab);
+      arrows.push(...[...document.querySelectorAll('.s-reset:not([hidden])')].map((b) => tab + ': ' + b.getAttribute('aria-label')));
+    }
+    return arrows;
+  `), [], 'a new server has nothing to reset');
 
-      // Instant Settings Search jumps directly to Appearance.
-      const search = document.querySelector('.s-search input');
-      search.value = 'oled';
-      search.dispatchEvent(new Event('input', { bubbles: true }));
-      const hit = await wait(() => document.querySelector('.s-search-hit'), 'search result');
-      hit.click();
-      await wait(() => location.hash === '#/settings/appearance' && document.querySelector('.s-theme-grid'), 'appearance tab from search');
+  const device = await page.run(`${HELPERS}
+    await open('devices');
+    (await row('set-autoplay')).querySelector('label').click();
+    const autoplay = JSON.parse(localStorage.getItem('rubicon.autoplay'));
 
-      // Visual Theme, Accent and Layout cards update documentElement datasets immediately.
-      const oledBtn = [...document.querySelectorAll('.s-theme-card')].find((b) => b.textContent.includes('OLED black'));
-      oledBtn.click();
-      const mintBtn = [...document.querySelectorAll('.s-accent-pill')].find((b) => b.textContent.includes('Mint'));
-      mintBtn.click();
-      const compactBtn = [...document.querySelectorAll('.s-density-card')].find((b) => b.textContent.includes('Compact'));
-      compactBtn.click();
-      const themeState = {
-        theme: document.documentElement.dataset.theme,
-        accent: document.documentElement.dataset.accent,
-        density: document.documentElement.dataset.density,
-      };
+    // "/" goes to the search box, and a result opens its page at that setting.
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+    const search = document.querySelector('.s-search input');
+    const slash = document.activeElement === search;
+    search.value = 'mint';
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+    const hits = [...document.querySelectorAll('.s-search-hit-title')].map((x) => x.textContent);
+    search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await wait(() => document.activeElement?.id === 'set-accent', 'the setting that was searched for');
 
-      // Reset appearance returns defaults.
-      [...document.querySelectorAll('.s-head-actions button')].find((b) => b.textContent.includes('Reset')).click();
-      const resetTheme = document.documentElement.dataset.theme;
+    const root = document.documentElement.dataset;
+    const press = (text) => [...document.querySelectorAll('.s-content button')].find((b) => (b.getAttribute('aria-label') ?? b.textContent) === text).click();
+    press('OLED black');
+    press('Mint');
+    press('Compact');
+    const chosen = [root.theme, root.accent, root.density];
+    const accent = await row('set-accent');
+    const before = arrow(accent);
+    accent.querySelector('.s-reset').click();
+    const reset = [root.accent, before, arrow(accent)];
+    press('Restore defaults');
+    const restored = [root.theme, root.accent, root.density];
 
-      // Subtitles & captions: live preview updates font size as slider moves.
-      location.hash = '#/settings/captions';
-      await wait(() => document.querySelector('.s-sub-sample'), 'subtitle live preview');
-      const sizeSlider = document.querySelector('input[type="range"][aria-label="Size"]');
-      const beforeSize = document.querySelector('.s-sub-sample').style.fontSize;
-      sizeSlider.value = '150';
-      sizeSlider.dispatchEvent(new Event('input', { bubbles: true }));
-      const afterSize = document.querySelector('.s-sub-sample').style.fontSize;
+    await open('captions');
+    const size = await wait(() => document.querySelector('input[type="range"][aria-label="Size"]'), 'size slider');
+    const sample = document.querySelector('.s-sub-sample');
+    const small = sample.style.fontSize;
+    size.value = '150';
+    size.dispatchEvent(new Event('input', { bubbles: true }));
+    return { autoplay, slash, hits, chosen, reset, restored, small, large: sample.style.fontSize };
+  `);
+  assert.deepEqual(device, {
+    autoplay: false,
+    slash: true,
+    hits: ['Accent color'],
+    chosen: ['OLED black', 'Mint', 'Compact'],
+    reset: ['Amber', true, false],
+    restored: ['Dark', 'Amber', 'Comfortable'],
+    small: '16px',
+    large: '24px',
+  });
 
-      // Playback & quality: changing stepper reveals sticky save bar; Discard hides it; Save persists it.
-      location.hash = '#/settings/playback';
-      await wait(() => document.querySelector('.s-stepper'), 'playback stepper');
-      const saveBar = document.querySelector('.s-savebar');
-      const initiallyHidden = saveBar.hidden;
-      const incBtn = document.querySelector('button[aria-label^="Increase"]');
-      incBtn.click();
-      const dirtyVisible = !saveBar.hidden;
-      const discardBtn = [...saveBar.querySelectorAll('button')].find((b) => b.textContent === 'Discard');
-      discardBtn.click();
-      const hiddenAfterDiscard = saveBar.hidden;
+  const server = await page.run(`${HELPERS}
+    await open('playback');
+    const streams = await row('set-transcodes');
+    const more = streams.querySelector('button[aria-label^="Increase"]');
+    more.click();
+    more.click();
+    await saved('maxTranscodes', 6);
+    await wait(() => arrow(streams), 'reset arrow');
+    streams.querySelector('.s-reset').click();
+    await saved('maxTranscodes', 4);
+    await wait(() => streams.querySelector('input').value === '4' && !arrow(streams), 'default shown again');
+    // A press still waiting to be sent is not lost by leaving the page.
+    more.click();
+    await open('server');
+    await saved('maxTranscodes', 5);
 
-      // Server & updates: preset pill updates interval and persists on Save.
-      location.hash = '#/settings/server';
-      await wait(() => document.querySelector('.s-health-grid'), 'server health grid');
-      const sixHours = [...document.querySelectorAll('.s-preset-pill')].find((b) => b.textContent === '6 hours');
-      sixHours.click();
-      const serverBar = document.querySelector('.s-savebar');
-      const serverDirty = !serverBar.hidden;
-      serverBar.querySelector('button[type="submit"]').click();
-      await wait(() => serverBar.hidden, 'savebar hidden after save');
-      const savedConfig = (await (await fetch('/api/settings')).json()).config;
+    const scan = await row('set-scan');
+    const every = scan.querySelector('select');
+    every.value = '360';
+    every.dispatchEvent(new Event('change', { bubbles: true }));
+    await saved('scanIntervalMinutes', 360);
+    every.value = 'custom';
+    every.dispatchEvent(new Event('change', { bubbles: true }));
+    type(scan.querySelector('input'), '45');
+    await saved('scanIntervalMinutes', 45);
 
-      // Libraries dialog uses visual 4-card type picker.
-      location.hash = '#/settings/libraries';
-      await wait(() => document.querySelector('.empty button'), 'add library button');
-      document.querySelector('.empty button').click();
-      const typeCards = await wait(() => {
-        const c = document.querySelectorAll('dialog[open] .s-type-card');
-        return c.length === 4 && c.length;
-      }, '4 library type cards');
-      document.querySelector('dialog[open] button.ghost').click();
+    // Organizing moves files on disk, so it asks first.
+    const organize = (await row('set-organize')).querySelector('input');
+    organize.click();
+    const ask = await wait(() => document.querySelector('dialog[open]'), 'the question');
+    [...ask.querySelectorAll('button')].find((b) => b.textContent === 'Cancel').click();
+    await wait(() => !organize.checked, 'the switch back off');
+    const cancelled = (await config()).organizeShows;
+    organize.click();
+    [...(await wait(() => document.querySelector('dialog[open]'), 'the question again')).querySelectorAll('button')].find((b) => b.textContent === 'Organize folders').click();
+    await saved('organizeShows', true);
 
-      return {
-        autoplayAfter,
-        themeState,
-        resetTheme,
-        beforeSize,
-        afterSize,
-        initiallyHidden,
-        dirtyVisible,
-        hiddenAfterDiscard,
-        serverDirty,
-        savedInterval: savedConfig.scanIntervalMinutes,
-        typeCards,
-        noOverflowDesktop: document.documentElement.scrollWidth <= innerWidth,
-      };
-    `);
+    // What the server refuses goes back to what it has.
+    await open('language');
+    const endpoint = await wait(() => document.querySelector('input[aria-label="Endpoint"]'), 'endpoint');
+    const was = endpoint.value;
+    type(endpoint, 'http://example.com:11434');
+    await wait(() => endpoint.value === was, 'the refused address put back');
+    return { cancelled, endpoint: (await config()).ollamaUrl === was };
+  `);
+  assert.deepEqual(server, { cancelled: false, endpoint: true });
 
-    assert.equal(out.autoplayAfter, false);
-    assert.deepEqual(out.themeState, { theme: 'OLED black', accent: 'Mint', density: 'Compact' });
-    assert.equal(out.resetTheme, 'Dark');
-    assert.notEqual(out.beforeSize, out.afterSize);
-    assert.equal(out.initiallyHidden, true);
-    assert.equal(out.dirtyVisible, true);
-    assert.equal(out.hiddenAfterDiscard, true);
-    assert.equal(out.serverDirty, true);
-    assert.equal(out.savedInterval, 360);
-    assert.equal(out.typeCards, 4);
-    assert.equal(out.noOverflowDesktop, true);
-  } finally {
-    await desktop.close();
-  }
+  assert.equal(await page.run(`${HELPERS}
+    await open('libraries');
+    (await wait(() => document.querySelector('.empty button'), 'Add library')).click();
+    await wait(() => document.querySelector('dialog[open] .s-type-card'), 'the library dialog');
+    const types = document.querySelectorAll('dialog[open] .s-type-card').length;
+    document.querySelector('dialog[open] button.ghost:not(.small)').click();
+    return types;
+  `), 4);
+});
 
-  // Narrow mobile viewport (320px): all 9 tabs render cleanly with zero horizontal page overflow.
-  const phone = await openChrome(`${base}/#/settings/devices`, '320,740', path.join(root, 'profile-phone'));
-  try {
-    const out = await phone.run(`${PRELUDE}
-      const tabs = ['devices', 'appearance', 'locks', 'libraries', 'drives', 'playback', 'captions', 'language', 'server'];
-      const overflows = [];
-      for (const tab of tabs) {
-        location.hash = '#/settings/' + tab;
-        await wait(() => document.querySelector('.s-mobile-tab[aria-current="page"]')?.getAttribute('href') === '#/settings/' + tab, 'mobile tab ' + tab);
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        if (document.documentElement.scrollWidth > innerWidth) {
-          overflows.push({ tab, scrollWidth: document.documentElement.scrollWidth, innerWidth });
-        }
+test('Settings on a phone: every section fits a 320px screen', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const { root, base } = await scratch(t);
+  const page = await openChrome(base, '320,740', path.join(root, 'profile'));
+  t.after(() => page.close());
+  assert.deepEqual(await page.run(`${HELPERS}
+    const problems = [];
+    // Headless Chrome does not go below 500px wide, so narrow the page itself.
+    document.body.style.width = '320px';
+    for (const tab of ${JSON.stringify(TABS)}) {
+      await open(tab);
+      await settle();
+      const nav = document.querySelector('.s-nav');
+      const current = nav.querySelector('[aria-current="page"]').getBoundingClientRect();
+      const box = nav.getBoundingClientRect();
+      if (current.left < box.left - 1 || current.right > box.right + 1) problems.push(tab + ': current section is out of view');
+      for (const el of document.querySelectorAll('.s-content *')) {
+        const r = el.getBoundingClientRect();
+        if (r.width && r.right > 321 && !el.closest('.visually-hidden')) { problems.push(tab + ': ' + el.className + ' reaches ' + Math.round(r.right)); break; }
       }
-      const mobileTabsVisible = getComputedStyle(document.querySelector('.s-mobile-tabs')).display !== 'none';
-      const desktopAsideHidden = getComputedStyle(document.querySelector('.settings-aside')).display === 'none';
-      return { overflows, mobileTabsVisible, desktopAsideHidden };
-    `);
-
-    assert.deepEqual(out.overflows, [], 'no settings tab should overflow horizontally at 320px');
-    assert.equal(out.mobileTabsVisible, true);
-    assert.equal(out.desktopAsideHidden, true);
-  } finally {
-    await phone.close();
-  }
+    }
+    return problems;
+  `), []);
 });

@@ -138,7 +138,12 @@ test('models are served with the files beside them, and nothing else from the di
   const frameA = jpegBytes(tmp, 64, 64, 'red');
   const frameB = jpegBytes(tmp, 64, 64, 'blue');
   const mjpeg = Buffer.concat([frameA, frameB, frameA, frameB]);
+  assert.equal((await request(base, `${stl.thumb}&animated=1`, { method: 'HEAD' })).status, 404);
   assert.equal((await put(mjpeg, 'video/x-motion-jpeg')).status, 200);
+  const gifHead = await request(base, `${stl.thumb}&animated=1`, { method: 'HEAD' });
+  assert.equal(gifHead.status, 200);
+  assert.equal(gifHead.headers['content-type'], 'image/gif');
+  assert.equal(gifHead.body.length, 0);
   const gif = await request(base, `${stl.thumb}&animated=1`);
   assert.equal(gif.status, 200);
   assert.equal(gif.headers['content-type'], 'image/gif');

@@ -1,5 +1,5 @@
 import { api, fill, h, icon, store, toast } from './lib.js';
-import { sectionHeader, settingCard, switchRow } from './settings-ui.js';
+import { sectionHeader, segmented, settingCard, settingRow, switchRow } from './settings-ui.js';
 
 export function applyAppearance() {
   const root = document.documentElement;
@@ -10,9 +10,9 @@ export function applyAppearance() {
 }
 
 const THEMES = [
-  { id: 'Dark', desc: 'Cinema slate', booth: '#141823', wall: '#1b2030', line: '#333a50', ink: '#ebe6da' },
-  { id: 'OLED black', desc: 'True black', booth: '#000000', wall: '#0d0d10', line: '#383840', ink: '#ebe6da' },
-  { id: 'Light', desc: 'Daylight paper', booth: '#f6f7fa', wall: '#ffffff', line: '#cdd4df', ink: '#162238' },
+  { id: 'Dark', booth: '#141823', wall: '#1b2030', line: '#333a50', ink: '#ebe6da' },
+  { id: 'OLED black', booth: '#000000', wall: '#0d0d10', line: '#383840', ink: '#ebe6da' },
+  { id: 'Light', booth: '#f6f7fa', wall: '#ffffff', line: '#cdd4df', ink: '#162238' },
 ];
 
 const ACCENTS = [
@@ -22,177 +22,105 @@ const ACCENTS = [
   { id: 'Rose', dark: '#ffa6bc', light: '#aa2957' },
 ];
 
-const DENSITIES = [
-  { id: 'Compact', desc: 'More titles on screen', cols: 4 },
-  { id: 'Comfortable', desc: 'Balanced poster grid', cols: 3 },
-  { id: 'Large posters', desc: 'Big artwork focus', cols: 2 },
-];
+const DENSITIES = ['Compact', 'Comfortable', 'Large posters'];
+
+const APPEARANCE_DEFAULTS = { theme: 'Dark', accent: 'Amber', density: 'Comfortable', badges: true, previews: true, reduceMotion: false };
 
 export function appearanceTab() {
-  const message = h('span.s-saved-note', { role: 'status' });
-  let msgTimer;
-  const announceSaved = (text = 'Saved on this device') => {
-    message.textContent = text;
-    clearTimeout(msgTimer);
-    msgTimer = setTimeout(() => { message.textContent = ''; }, 2400);
-  };
-
-  let theme = store.get('theme', 'Dark');
-  let accent = store.get('accent', 'Amber');
-  let density = store.get('density', 'Comfortable');
-
-  const themeBtns = [];
-  const accentBtns = [];
-  const densityBtns = [];
-
-  function save(key, value) {
+  const get = (key) => store.get(key, APPEARANCE_DEFAULTS[key]);
+  const isDefault = (key) => get(key) === APPEARANCE_DEFAULTS[key];
+  /** How each control shows its saved value again, for resets. */
+  const draw = {};
+  const save = (key, value) => {
     store.set(key, value);
     applyAppearance();
-    announceSaved();
-  }
+    draw[key]();
+    restore.disabled = Object.keys(APPEARANCE_DEFAULTS).every(isDefault);
+  };
+  const reset = (key) => ({ isDefault: () => isDefault(key), run: () => save(key, APPEARANCE_DEFAULTS[key]) });
 
-  function syncChoices() {
-    for (const [id, btn] of themeBtns) btn.setAttribute('aria-pressed', String(id === theme));
-    for (const [id, btn] of accentBtns) btn.setAttribute('aria-pressed', String(id === accent));
-    for (const [id, btn] of densityBtns) btn.setAttribute('aria-pressed', String(id === density));
-  }
-
-  const themeGrid = h('div.s-theme-grid', THEMES.map((t) => {
-    const btn = h('button.s-theme-card', {
-      type: 'button',
-      'aria-pressed': String(t.id === theme),
-      onclick() {
-        theme = t.id;
-        save('theme', t.id);
-        syncChoices();
-      },
-    },
-      h('span.s-theme-preview', {
-        'aria-hidden': 'true',
-        style: { background: t.booth, borderColor: t.line },
-      },
-        h('span.s-theme-rail', { style: { background: t.wall, borderColor: t.line } },
-          h('span.s-theme-bar.is-accent'),
-          h('span.s-theme-bar', { style: { background: t.line } }),
-          h('span.s-theme-bar', { style: { background: t.line } }),
-        ),
-        h('span.s-theme-stage',
-          h('span.s-theme-hero', { style: { background: t.wall, borderColor: t.line } },
-            h('span.s-theme-dot.is-accent'),
-            h('span.s-theme-line', { style: { background: t.ink } }),
-          ),
-          h('span.s-theme-posters',
-            h('span', { style: { background: t.wall, borderColor: t.line } }),
-            h('span', { style: { background: t.wall, borderColor: t.line } }),
-            h('span', { style: { background: t.wall, borderColor: t.line } }),
-          ),
-        ),
-      ),
-      h('span.s-theme-meta',
-        h('strong', t.id),
-        h('span.muted.small', t.desc),
-      ),
-    );
-    themeBtns.push([t.id, btn]);
-    return btn;
-  }));
-
-  const accentGrid = h('div.s-accent-grid', ACCENTS.map((a) => {
-    const btn = h('button.s-accent-pill', {
-      type: 'button',
-      'aria-pressed': String(a.id === accent),
-      onclick() {
-        accent = a.id;
-        save('accent', a.id);
-        syncChoices();
-      },
-    },
-      h('span.s-swatch', {
-        'aria-hidden': 'true',
-        style: { '--swatch-dark': a.dark, '--swatch-light': a.light },
-      }, icon('check')),
-      h('span', a.id),
-    );
-    accentBtns.push([a.id, btn]);
-    return btn;
-  }));
-
-  const densityGrid = h('div.s-density-grid', DENSITIES.map((d) => {
-    const btn = h('button.s-density-card', {
-      type: 'button',
-      'aria-pressed': String(d.id === density),
-      onclick() {
-        density = d.id;
-        save('density', d.id);
-        syncChoices();
-      },
-    },
-      h('span.s-density-preview', {
-        'aria-hidden': 'true',
-        style: { gridTemplateColumns: `repeat(${d.cols}, 1fr)` },
-      }, Array.from({ length: d.cols }, () => h('span.s-density-poster'))),
-      h('span.s-theme-meta',
-        h('strong', d.id),
-        h('span.muted.small', d.desc),
-      ),
-    );
-    densityBtns.push([d.id, btn]);
-    return btn;
-  }));
-
-  const badgesSwitch = switchRow({
-    label: 'Show resolution, HDR and subtitle badges',
-    description: 'Display 4K, HDR and caption tags on movie and episode artwork.',
-    checked: store.get('badges', true),
-    onchange: (e) => save('badges', e.target.checked),
-  });
-  const previewsSwitch = switchRow({
-    label: 'Play animated previews',
-    description: 'Preview video clips automatically when hovering or focusing cards.',
-    checked: store.get('previews', true),
-    onchange: (e) => save('previews', e.target.checked),
-  });
-  const motionSwitch = switchRow({
-    label: 'Reduce motion and disable animated previews',
-    description: 'Turns off page transitions, hover lifts and animated previews across Rubicon.',
-    checked: store.get('reduceMotion', false),
-    onchange: (e) => save('reduceMotion', e.target.checked),
-  });
-
-  const resetBtn = h('button.btn.small.ghost', {
+  const restore = h('button.btn.small.ghost', {
     type: 'button',
-    onclick() {
-      theme = 'Dark';
-      accent = 'Amber';
-      density = 'Comfortable';
-      store.set('theme', theme);
-      store.set('accent', accent);
-      store.set('density', density);
-      store.set('badges', true);
-      store.set('previews', true);
-      store.set('reduceMotion', false);
-      badgesSwitch.input.checked = true;
-      previewsSwitch.input.checked = true;
-      motionSwitch.input.checked = false;
-      applyAppearance();
-      syncChoices();
-      announceSaved('Reset to defaults');
-    },
-  }, icon('reset'), 'Reset');
+    disabled: Object.keys(APPEARANCE_DEFAULTS).every(isDefault),
+    onclick() { for (const [key, value] of Object.entries(APPEARANCE_DEFAULTS)) save(key, value); },
+  }, icon('reset'), 'Restore defaults');
+
+  const themes = THEMES.map((t) => {
+    const surface = { background: t.wall, borderColor: t.line };
+    return h('button.s-theme-card', { type: 'button', onclick: () => save('theme', t.id) },
+      h('span.s-theme-preview', { 'aria-hidden': 'true', style: { background: t.booth, color: t.ink } },
+        h('span.s-theme-rail', { style: surface }, h('i.is-accent'), h('i'), h('i')),
+        h('span.s-theme-stage',
+          h('i.is-accent'), h('i'),
+          h('span.s-theme-posters', Array.from({ length: 4 }, () => h('span', { style: surface }))),
+        ),
+      ),
+      h('span.s-theme-name', t.id, icon('check')),
+    );
+  });
+  draw.theme = () => themes.forEach((b, i) => b.setAttribute('aria-pressed', String(THEMES[i].id === get('theme'))));
+  draw.theme();
+
+  const swatches = ACCENTS.map((a) => h('button.s-swatch', {
+    type: 'button',
+    title: a.id,
+    'aria-label': a.id,
+    onclick: () => save('accent', a.id),
+  }, icon('check')));
+  swatches.forEach((b, i) => {
+    b.style.setProperty('--swatch-dark', ACCENTS[i].dark);
+    b.style.setProperty('--swatch-light', ACCENTS[i].light);
+  });
+  const accent = settingRow({
+    id: 'set-accent',
+    title: 'Accent color',
+    description: 'Used for active controls, progress bars and highlights.',
+    reset: reset('accent'),
+    control: h('div.s-swatches', { role: 'group', 'aria-label': 'Accent color' }, swatches),
+  });
+  draw.accent = () => {
+    swatches.forEach((b, i) => b.setAttribute('aria-pressed', String(ACCENTS[i].id === get('accent'))));
+    accent.sync();
+  };
+  draw.accent();
+
+  const sizes = segmented({ options: DENSITIES, value: get('density'), label: 'Poster size', onchange: (v) => save('density', v) });
+  const density = settingRow({
+    id: 'set-density',
+    title: 'Poster size',
+    description: 'How large artwork is in library grids.',
+    reset: reset('density'),
+    control: sizes.el,
+  });
+  draw.density = () => { sizes.set(get('density')); density.sync(); };
+
+  const toggle = (key, label, description) => {
+    const s = switchRow({
+      id: `set-${key}`, label, description, checked: get(key),
+      reset: { isDefault: () => isDefault(key), run: reset(key).run },
+      onchange: (e) => save(key, e.target.checked),
+    });
+    draw[key] = () => { s.input.checked = get(key); s.sync(); };
+    return s.row;
+  };
 
   return {
-    el: h('div.panel.s-stack',
+    el: h('div.panel',
       sectionHeader({
         title: 'Appearance',
-        subtitle: 'Tailor colors, poster sizing and motion. Changes apply immediately on this browser.',
+        subtitle: 'How Rubicon looks in this browser.',
         scope: 'device',
-        actions: h('div.toolbar', message, resetBtn),
+        actions: restore,
       }),
-      settingCard({ title: 'Theme', description: 'Pick a color mode suited to your screen and room lighting.' }, themeGrid),
-      settingCard({ title: 'Accent color', description: 'Used for active controls, progress bars and highlights.' }, accentGrid),
-      settingCard({ title: 'Library layout', description: 'Default poster card size across library grids.' }, densityGrid),
-      settingCard({ title: 'Display & motion' },
-        h('div.s-rows', badgesSwitch.row, previewsSwitch.row, motionSwitch.row),
+      h('section.s-card', { id: 'set-theme', tabIndex: -1 },
+        h('div.s-card-head', h('div.s-card-title-row', h('h2', 'Theme'))),
+        h('div.s-theme-grid', { role: 'group', 'aria-label': 'Theme' }, themes),
+      ),
+      settingCard({ title: 'Interface' }, accent.row, density.row),
+      settingCard({ title: 'Artwork and motion' },
+        toggle('badges', 'Quality badges', 'Show 4K, HDR and subtitle tags on movie and episode artwork.'),
+        toggle('previews', 'Animated previews', 'Play a short clip when you point at or focus a card.'),
+        toggle('reduceMotion', 'Reduce motion', 'Turn off page transitions, hover effects and animated previews.'),
       ),
     ),
   };

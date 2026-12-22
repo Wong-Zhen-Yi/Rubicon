@@ -78,7 +78,7 @@ The viewer draws models in the browser with WebGL, on the device's own graphics 
 
 Thumbnails come from the picture a file carries when it has one (Blender and 3MF files usually do). Otherwise the first browser that shows the model draws one and sends it to the server, so every device sees it; models over 50 MB keep a tile with their format until someone opens them. They are kept in the data folder's `cache/models`.
 
-Blender (`.blend`) files are opened by converting them to glTF once with Blender, at low priority, with any scripts in the file turned off. Install Blender on the server computer; Rubicon finds it on PATH or where its installer puts it, or set its path in **Settings → Server → Advanced program settings** or with `RUBICON_BLENDER`. Without Blender, Blender files still show their thumbnail.
+Blender (`.blend`) files are opened by converting them to glTF once with Blender, at low priority, with any scripts in the file turned off. Install Blender on the server computer; Rubicon finds it on PATH or where its installer puts it, or set its path in **Settings → Server → Program paths** or with `RUBICON_BLENDER`. Without Blender, Blender files still show their thumbnail.
 
 The 3D viewer uses [three.js](https://threejs.org), kept in `web/vendor/` so it works offline; `scripts/three/README.md` says how to update it.
 
@@ -103,7 +103,7 @@ It uses the server's data folder, or `RUBICON_DATA_DIR` when that's set: for the
 
 Open **Search → Files & folders** on desktop or a paired phone. Choose a server location or enter a full folder path, then search that folder and its subfolders by name. File results open their containing folder. The same search is available under **Browse** when adding or editing a library.
 
-Use **Settings → Storage & drives → Mount drive** to save a drive, share, or folder as a location in Rubicon. It appears in **Locations** for file search and library setup. To index videos on the drive for playback, add a folder from it under **Settings → Libraries**. **Unmount** removes the saved location. Existing libraries keep their configured paths.
+Use **Settings → Storage → Mount drive** to save a drive, share, or folder as a location in Rubicon. It appears in **Locations** for file search and library setup. To index videos on the drive for playback, add a folder from it under **Settings → Libraries**. **Unmount** removes the saved location. Existing libraries keep their configured paths.
 
 On Windows, choose a drive letter, enter a path such as `D:\Media`, or use a UNC share such as `\\NAS\Media`. Shares use the Windows account running Rubicon. When running Rubicon as a service, use a UNC path with an account that has access to the share. Mapped drive letters are tied to the Windows sign-in session. On Linux and macOS, mount the device or share on the server first, then enter its mounted path. See [Microsoft’s guidance on Windows services and mapped drives](https://learn.microsoft.com/en-us/windows/win32/services/services-and-redirected-drives).
 

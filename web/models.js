@@ -23,28 +23,120 @@ export function formatName(format) {
 // ---- Thumbnails drawn here ---------------------------------------------------------------------
 
 const queue = [];
+const pending = new Set();
 const failed = new Set();
 let drawing = false;
+let activeId = null;
+let resumeWake = null;
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
-function wantsAnimated() {
+export function wantsAnimated() {
   return store.get('previews', true) && !store.get('reduceMotion', false) && !reducedMotion.matches;
 }
 
-function thumbUrl(src, animated) {
+export function thumbUrl(src, animated) {
   if (!animated) return src;
   return `${src}${src.includes('?') ? '&' : '?'}animated=1`;
 }
 
-function swapThumbs(model, opts) {
-  for (const el of document.querySelectorAll(`[data-model-thumb="${model.id}"]`)) {
-    el.replaceWith(thumbImage(model, opts));
+function viewerOpen() {
+  return document.documentElement.classList.contains('photo-open');
+}
+
+function thumbTargets(id) {
+  return [...document.querySelectorAll(`[data-model-thumb="${id}"], [data-model-cover="${id}"]`)];
+}
+
+function setRendering(id, on) {
+  for (const el of thumbTargets(id)) {
+    if (el.classList.contains('model-format')) el.classList.toggle('is-rendering', on);
   }
+}
+
+function swapThumbs(model, { animated }) {
+  for (const el of document.querySelectorAll(`[data-model-thumb="${model.id}"]`)) {
+    el.replaceWith(thumbImage(model, { retry: false, animated }));
+  }
+  const src = thumbUrl(model.thumb, animated);
+  for (const el of document.querySelectorAll(`[data-model-cover="${model.id}"]`)) {
+    // Keep an already-loaded static cover in place on animated failure instead of flashing it.
+    if (!animated && el.tagName === 'IMG') {
+      delete el.dataset.modelCover;
+      continue;
+    }
+    el.replaceWith(loadedCoverImage(src, model.id));
+  }
+}
+
+/** Updates any visible tile or folder cover of `model` after the viewer saves a fresh poster for it. */
+export function refreshModelThumb(model, animated = wantsAnimated()) {
+  failed.delete(model.id);
+  swapThumbs(model, { animated });
+  if (!animated) return;
+  const src = thumbUrl(model.thumb, true);
+  for (const el of document.querySelectorAll(`[data-model-static="${model.id}"]`)) {
+    el.replaceWith(el.closest('.album-art') ? loadedCoverImage(src, model.id) : thumbImage(model, { retry: false, animated: true }));
+  }
+}
+
+/** Wakes the background poster queue immediately when the full-screen viewer closes. */
+export function resumeModelThumbs() {
+  resumeWake?.();
+  resumeWake = null;
+  if (queue.length) void drain();
+}
+
+function viewportScore(id) {
+  let best = Infinity;
+  const mid = innerHeight / 2;
+  for (const el of thumbTargets(id)) {
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) continue;
+    if (r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth) return 0;
+    const dist = Math.abs((r.top + r.bottom) / 2 - mid);
+    if (dist < best) best = dist;
+  }
+  return best;
+}
+
+/** Picks the next connected job, preferring tiles currently on screen over ones scrolled out of view. */
+function pickNextJob() {
+  for (let i = queue.length - 1; i >= 0; i--) {
+    if (!thumbTargets(queue[i].id).length) {
+      pending.delete(queue[i].id);
+      queue.splice(i, 1);
+    }
+  }
+  if (!queue.length) return null;
+  let bestIdx = 0;
+  let bestScore = viewportScore(queue[0].id);
+  for (let i = 1; i < queue.length && bestScore > 0; i++) {
+    const score = viewportScore(queue[i].id);
+    if (score < bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  return queue.splice(bestIdx, 1)[0];
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    const t = setTimeout(() => {
+      if (resumeWake === wake) resumeWake = null;
+      resolve();
+    }, ms);
+    const wake = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    resumeWake = wake;
+  });
 }
 
 /**
  * Asks for a thumbnail (or rotating turntable GIF) of `model` to be drawn, to replace `holder`'s format tile. Drawn
- * in the order asked, while the page is visible and the tile is still on it; models that couldn't be drawn aren't
+ * visible tiles first, while the page is visible and the viewer is closed; models that couldn't be drawn aren't
  * tried again this visit, and fall back to any static preview the server has.
  */
 function wantThumbnail(model, holder, animated) {
@@ -52,7 +144,16 @@ function wantThumbnail(model, holder, animated) {
     if (animated) holder.replaceWith(thumbImage(model, { retry: false, animated: false }));
     return;
   }
-  queue.push({ model, holder, animated });
+  if (pending.has(model.id)) return;
+  pending.add(model.id);
+  queue.push({ id: model.id, model, animated });
+  void drain();
+}
+
+function wantCoverThumbnail(id, thumb, animated) {
+  if (failed.has(id) || pending.has(id) || !globalThis.WebGLRenderingContext) return;
+  pending.add(id);
+  queue.push({ id, model: null, thumb, animated });
   void drain();
 }
 
@@ -61,29 +162,57 @@ async function drain() {
   drawing = true;
   try {
     let three = null;
-    for (let job = queue.shift(); job; job = queue.shift()) {
-      if (!job.holder.isConnected) continue;
-      if (failed.has(job.model.id)) {
-        if (job.animated) swapThumbs(job.model, { retry: false, animated: false });
+    for (let job = pickNextJob(); job; job = pickNextJob()) {
+      while (document.hidden || viewerOpen()) {
+        await sleep(400);
+        if (!thumbTargets(job.id).length) break;
+      }
+      if (!thumbTargets(job.id).length) {
+        pending.delete(job.id);
         continue;
       }
-      while (document.hidden) await new Promise((r) => setTimeout(r, 1000));
+      let model = job.model;
+      let requeued = false;
+      activeId = job.id;
+      setRendering(job.id, true);
       try {
+        if (!model) {
+          model = await api(`/api/models/${job.id}`);
+          if (!model.canView || model.size > THUMB_MAX_BYTES) throw new Error('skip');
+        }
+        if (failed.has(model.id)) {
+          if (job.animated) swapThumbs(model, { animated: false });
+          continue;
+        }
         three ??= await import('./model-3d.js');
-        const blob = job.animated ? await three.drawTurntable(job.model) : await three.drawThumbnail(job.model);
+        const shouldStop = () => !thumbTargets(job.id).length || viewerOpen();
+        const blob = job.animated
+          ? await three.drawTurntable(model, { shouldStop })
+          : await three.drawThumbnail(model);
+        if (!blob) {
+          if (viewerOpen() && thumbTargets(job.id).length) {
+            queue.unshift(job);
+            requeued = true;
+          }
+          continue;
+        }
         const type = job.animated ? 'video/x-motion-jpeg' : 'image/jpeg';
-        const res = await fetch(`/api/models/${job.model.id}/thumb`, {
+        const res = await fetch(`/api/models/${model.id}/thumb`, {
           method: 'PUT', body: blob, headers: { 'Content-Type': type, 'X-Requested-With': 'rubicon' }, credentials: 'same-origin',
         });
         if (!res.ok) throw new Error(String(res.status));
-        // Every tile of this model on the page shows the new picture.
-        swapThumbs(job.model, { retry: false, animated: job.animated });
+        // Every tile and folder cover of this model on the page shows the new picture.
+        swapThumbs(model, { animated: job.animated });
       } catch {
-        failed.add(job.model.id);
-        if (job.animated) swapThumbs(job.model, { retry: false, animated: false });
+        failed.add(job.id);
+        if (job.animated && model) swapThumbs(model, { animated: false });
+      } finally {
+        activeId = null;
+        setRendering(job.id, false);
+        if (!requeued) pending.delete(job.id);
       }
       // A breath between models, so scrolling stays smooth.
-      await new Promise((r) => setTimeout(r, 50));
+      await new Promise((r) => setTimeout(r, 40));
     }
   } finally {
     drawing = false;
@@ -92,10 +221,13 @@ async function drain() {
 
 /** The model's thumbnail (animated turntable GIF when previews are enabled), or its format until one has been drawn. */
 function thumbImage(model, { retry = true, animated = wantsAnimated() } = {}) {
-  const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', src: thumbUrl(model.thumb, animated) });
+  const attrs = { alt: '', loading: 'lazy', decoding: 'async', src: thumbUrl(model.thumb, animated) };
+  if (!animated) attrs['data-model-static'] = model.id;
+  const img = h('img', attrs);
   img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
   img.addEventListener('error', () => {
     const tile = h('span.model-format', { 'data-model-thumb': model.id }, icon('cube'), h('span', formatName(model.format)));
+    if (activeId === model.id) tile.classList.add('is-rendering');
     img.replaceWith(tile);
     if (retry) wantThumbnail(model, tile, animated);
   }, { once: true });
@@ -115,19 +247,38 @@ function albumCard({ href, name, crumbs = [], count, cover, all = false }) {
   );
 }
 
-/** An album cover: the newest model's GIF or static thumbnail, or a cube until it has one. */
+function loadedCoverImage(src, id = null) {
+  const attrs = { alt: '', loading: 'lazy', decoding: 'async', src };
+  if (id !== null && !src.includes('animated=1')) attrs['data-model-static'] = id;
+  const img = h('img', attrs);
+  img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
+  img.addEventListener('error', () => img.replaceWith(h('span.model-format', icon('cube'))), { once: true });
+  return img;
+}
+
+/** An album cover: the newest model's GIF or static thumbnail, rendered automatically if missing. */
 function coverImage(src) {
   const animated = wantsAnimated();
+  const idMatch = /^\/api\/models\/(\d+)\/thumb\b/.exec(src);
+  const id = idMatch ? Number(idMatch[1]) : null;
   const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', src: thumbUrl(src, animated) });
   img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
   let triedStatic = !animated;
   img.addEventListener('error', () => {
     if (!triedStatic) {
       triedStatic = true;
+      if (id !== null) {
+        img.dataset.modelCover = String(id);
+        img.dataset.modelStatic = String(id);
+        wantCoverThumbnail(id, src, true);
+      }
       img.src = src;
       return;
     }
-    img.replaceWith(h('span.model-format', icon('cube')));
+    const tile = h('span.model-format', id !== null ? { 'data-model-cover': id } : {}, icon('cube'));
+    if (id !== null && activeId === id) tile.classList.add('is-rendering');
+    img.replaceWith(tile);
+    if (id !== null && !animated) wantCoverThumbnail(id, src, false);
   });
   return img;
 }
