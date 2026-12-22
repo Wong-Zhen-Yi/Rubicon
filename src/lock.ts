@@ -14,7 +14,16 @@ export const UNLOCK_COOKIE = 'rubicon_unlock';
 /** Clients without cookies (the CLI) send the unlock token in this header instead. */
 export const UNLOCK_HEADER = 'x-rubicon-unlock';
 export const IDLE_MS = 15 * 60_000;
+const LIBRARY_PREFIX = 'library:';
 const PIN = /^\d{6}$/;
+
+export function libraryLockKey(libraryId: number) {
+  return `${LIBRARY_PREFIX}${libraryId}`;
+}
+
+export function isLibraryLockPath(value: string) {
+  return value.startsWith(LIBRARY_PREFIX);
+}
 /** Wrong PINs a device may enter before it has to wait. */
 const FREE_GUESSES = 5;
 const FIRST_PAUSE_MS = 30_000;
@@ -36,6 +45,7 @@ export interface LockedFolder {
 interface Folder extends LockedFolder {
   key: string;
   hash: string;
+  libraryId?: number;
 }
 
 interface Unlocked {
@@ -161,6 +171,7 @@ export class Locks {
   readonly filter: RowFilter = {
     active: () => this.folders.length > 0 && !!this.scope(),
     hidden: (file) => this.hidden(file),
+    hiddenLibrary: (libraryId) => this.hiddenLibrary(libraryId),
   };
 
   constructor(db: DatabaseSync, opts: LockOptions = {}) {
@@ -183,9 +194,31 @@ export class Locks {
   private load() {
     const rows = this.db.prepare('SELECT id, path, path_key, pin_hash, added_at FROM locked_folders ORDER BY id').all() as
       { id: number; path: string; path_key: string; pin_hash: string; added_at: number }[];
-    this.folders = rows.map((r) => ({
-      id: r.id, path: r.path, key: r.path_key, hash: r.pin_hash, addedAt: r.added_at, name: folderName(r.path, this.platform),
-    }));
+    const libraryNames = new Map<number, string>();
+    if (rows.some((r) => isLibraryLockPath(r.path))) {
+      try {
+        for (const lib of this.db.prepare('SELECT id, name FROM libraries').all() as { id: number; name: string }[]) {
+          libraryNames.set(lib.id, lib.name);
+        }
+      } catch {}
+    }
+    this.folders = rows.map((r) => {
+      if (isLibraryLockPath(r.path)) {
+        const libraryId = Number(r.path.slice(LIBRARY_PREFIX.length));
+        return {
+          id: r.id,
+          path: r.path,
+          key: r.path_key,
+          hash: r.pin_hash,
+          addedAt: r.added_at,
+          libraryId,
+          name: libraryNames.get(libraryId) ?? 'Locked library',
+        };
+      }
+      return {
+        id: r.id, path: r.path, key: r.path_key, hash: r.pin_hash, addedAt: r.added_at, name: folderName(r.path, this.platform),
+      };
+    });
   }
 
   private scope() {
@@ -224,6 +257,7 @@ export class Locks {
     const key = folderKey(file, this.platform);
     let hidden = false;
     for (const f of this.folders) {
+      if (f.libraryId !== undefined) continue;
       if (!insideFolder(key, f.key, this.platform)) continue;
       if (scope.unlocked.has(f.id)) scope.sawLocked = true;
       else hidden = true;
@@ -231,12 +265,30 @@ export class Locks {
     return hidden;
   }
 
-  /** Whether a device may see `file`, outside its own requests (for the events it's sent). */
-  visibleTo(token: string | undefined, owner: string, file: string): boolean {
+  /** Whether the current request is kept from seeing a library locked as a whole (e.g. a whole-computer library). */
+  hiddenLibrary(libraryId: number): boolean {
+    const scope = this.scope();
+    if (!scope || !this.folders.length) return false;
+    let hidden = false;
+    for (const f of this.folders) {
+      if (f.libraryId !== libraryId) continue;
+      if (scope.unlocked.has(f.id)) scope.sawLocked = true;
+      else hidden = true;
+    }
+    return hidden;
+  }
+
+  /** Whether a device may see `file` (and optionally its library), outside its own requests (for events). */
+  visibleTo(token: string | undefined, owner: string, file: string, libraryId?: number): boolean {
     if (!this.folders.length) return true;
     const unlocked = this.record(token, owner)?.folders;
     const key = folderKey(file, this.platform);
-    return this.folders.every((f) => !insideFolder(key, f.key, this.platform) || !!unlocked?.has(f.id));
+    return this.folders.every((f) => {
+      const covered = f.libraryId !== undefined
+        ? (libraryId !== undefined && f.libraryId === libraryId)
+        : insideFolder(key, f.key, this.platform);
+      return !covered || !!unlocked?.has(f.id);
+    });
   }
 
     private record(token: string | undefined, owner: string): Unlocked | null {
@@ -349,6 +401,11 @@ export class Locks {
 
   // ---- Locked folders -----------------------------------------------------------------------
 
+  isRootFolder(folder: string): boolean {
+    const format = this.platform === 'win32' ? path.win32 : path.posix;
+    return !format.isAbsolute(folder) || format.parse(folder).root === folder;
+  }
+
   /** Locks a folder (or a single file) with its own PIN. Nothing on disk changes. */
   async add(folder: string, pin: unknown): Promise<LockedFolder> {
     const value = checkPin(pin);
@@ -363,6 +420,73 @@ export class Locks {
     this.load();
     const added = this.folders.find((f) => f.id === Number(res.lastInsertRowid))!;
     return { id: added.id, path: added.path, name: added.name, addedAt: added.addedAt };
+  }
+
+  /** Locks several folders at once with the same PIN (for a multi-folder library). */
+  async addMany(folders: string[], pin: unknown): Promise<LockedFolder[]> {
+    const value = checkPin(pin);
+    const format = this.platform === 'win32' ? path.win32 : path.posix;
+    const unique: { folder: string; key: string }[] = [];
+    const seen = new Set<string>();
+    for (const folder of folders) {
+      if (!format.isAbsolute(folder)) throw new HttpError(400, 'Choose a folder in a library.');
+      if (format.parse(folder).root === folder) throw new HttpError(400, 'A whole drive can’t be locked. Choose a folder on it.');
+      const key = folderKey(folder, this.platform);
+      if (seen.has(key) || this.folders.some((f) => f.key === key)) continue;
+      seen.add(key);
+      unique.push({ folder, key });
+    }
+    if (!unique.length) throw new HttpError(409, 'That library is already locked.');
+    const hashes = await Promise.all(unique.map(() => hashPin(value)));
+    const addedIds: number[] = [];
+    const at = this.now();
+    const insert = this.db.prepare('INSERT INTO locked_folders (path, path_key, pin_hash, added_at) VALUES (?, ?, ?, ?)');
+    for (let i = 0; i < unique.length; i++) {
+      const res = insert.run(unique[i].folder, unique[i].key, hashes[i], at);
+      addedIds.push(Number(res.lastInsertRowid));
+    }
+    this.load();
+    return addedIds.map((id) => {
+      const f = this.folders.find((row) => row.id === id)!;
+      return { id: f.id, path: f.path, name: f.name, addedAt: f.addedAt };
+    });
+  }
+
+  /** Locks a library as a whole (for whole-computer libraries that have no specific folders). */
+  async addLibrary(libraryId: number, pin: unknown): Promise<LockedFolder> {
+    const value = checkPin(pin);
+    const key = libraryLockKey(libraryId);
+    if (this.folders.some((f) => f.key === key)) throw new HttpError(409, 'That library is already locked.');
+    const hash = await hashPin(value);
+    const res = this.db.prepare('INSERT INTO locked_folders (path, path_key, pin_hash, added_at) VALUES (?, ?, ?, ?)')
+      .run(key, key, hash, this.now());
+    this.load();
+    const added = this.folders.find((f) => f.id === Number(res.lastInsertRowid))!;
+    return { id: added.id, path: added.path, name: added.name, addedAt: added.addedAt };
+  }
+
+  removeLibrary(libraryId: number) {
+    const key = libraryLockKey(libraryId);
+    const found = this.folders.find((f) => f.key === key);
+    if (found) this.remove(found.id);
+  }
+
+  /** Lock IDs covering a library (either its whole-library lock or all of its folder paths). */
+  libraryLockIds(libraryId: number, paths: string[]): number[] {
+    const ids: number[] = [];
+    for (const f of this.folders) {
+      if (f.libraryId === libraryId) ids.push(f.id);
+    }
+    if (paths.length) {
+      const folderLocks = paths.map((p) => {
+        const key = folderKey(p, this.platform);
+        return this.folders.find((f) => f.libraryId === undefined && insideFolder(key, f.key, this.platform));
+      });
+      if (folderLocks.every(Boolean)) {
+        for (const f of folderLocks) if (f && !ids.includes(f.id)) ids.push(f.id);
+      }
+    }
+    return ids;
   }
 
   async changePin(id: number, pin: unknown) {

@@ -164,6 +164,13 @@ function dispose(object) {
   });
 }
 
+function dataUrlBytes(url) {
+  const bin = atob(url.slice(url.indexOf(',') + 1));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
 /**
  * A canvas with lights, a floor grid and orbit controls. The model stands on the grid, centred, with the camera
  * fitted to it. It draws only when something changes, so a still model costs nothing.
@@ -193,6 +200,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
   let model = null;
   let grid = null;
   let mixer = null;
+  let clipDuration = 0;
   let playing = false;
   let wire = false;
   let frame = 0;
@@ -213,9 +221,9 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
 
   /** Puts the camera where it sees the whole model, from the front and a little above. */
   const fit = () => {
-    if (!model) return;
+    if (!model) return null;
     const box = new T.Box3().setFromObject(model);
-    if (box.isEmpty()) return;
+    if (box.isEmpty()) return null;
     const sphere = box.getBoundingSphere(new T.Sphere());
     const r = Math.max(sphere.radius, 1e-6);
     const fov = (camera.fov * Math.PI) / 180;
@@ -236,6 +244,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     }
     home = { position: camera.position.clone(), target: sphere.center.clone() };
     request();
+    return { center: sphere.center.clone(), distance, dir };
   };
 
   return {
@@ -262,6 +271,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       if (animations.length) {
         mixer = new T.AnimationMixer(object);
         mixer.clipAction(animations[0]).play();
+        clipDuration = animations[0].duration || 0;
         playing = true;
         clock.getDelta();
       }
@@ -279,6 +289,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         grid.material.dispose();
       }
       model = grid = mixer = null;
+      clipDuration = 0;
       playing = false;
     },
     resize(width, height) {
@@ -349,6 +360,52 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       request();
       return (await fetch(url)).blob();
     },
+    /**
+     * A 360-degree turntable of the model as concatenated JPEG frames (`video/x-motion-jpeg`), so the server can
+     * encode a looping GIF poster. Frame 0 matches the starting view; the stage goes back to how it was afterwards.
+     */
+    turntable({ side = 320, frames = 24 } = {}) {
+      const size = renderer.getSize(new T.Vector2());
+      const ratio = renderer.getPixelRatio();
+      const saved = {
+        position: camera.position.clone(), target: controls?.target.clone(),
+        aspect: camera.aspect, near: camera.near, far: camera.far, grid: grid?.visible,
+        mixerTime: mixer?.time ?? 0,
+      };
+      renderer.setPixelRatio(1);
+      renderer.setSize(side, side, false);
+      camera.aspect = 1;
+      if (grid) grid.visible = true;
+      const orbit = fit();
+      const count = orbit ? frames : 1;
+      const parts = [];
+      for (let i = 0; i < count; i++) {
+        if (orbit) {
+          const angle = (i / count) * Math.PI * 2;
+          const cos = Math.cos(angle);
+          const sin = Math.sin(angle);
+          const dir = new T.Vector3(orbit.dir.x * cos + orbit.dir.z * sin, orbit.dir.y, -orbit.dir.x * sin + orbit.dir.z * cos);
+          camera.position.copy(orbit.center).addScaledVector(dir, orbit.distance);
+          camera.lookAt(orbit.center);
+        }
+        if (mixer && clipDuration > 0) mixer.setTime((i / count) * clipDuration);
+        renderer.render(scene, camera);
+        parts.push(dataUrlBytes(renderer.domElement.toDataURL('image/jpeg', 0.85)));
+      }
+      renderer.setPixelRatio(ratio);
+      renderer.setSize(size.x || side, size.y || side, false);
+      camera.aspect = saved.aspect;
+      camera.near = saved.near;
+      camera.far = saved.far;
+      camera.position.copy(saved.position);
+      if (controls && saved.target) controls.target.copy(saved.target);
+      if (grid && saved.grid !== undefined) grid.visible = saved.grid;
+      if (mixer) mixer.setTime(saved.mixerTime);
+      camera.updateProjectionMatrix();
+      controls?.update();
+      request();
+      return new Blob(parts, { type: 'video/x-motion-jpeg' });
+    },
     dispose() {
       cancelAnimationFrame(frame);
       this.clear();
@@ -362,6 +419,26 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
 }
 
 let thumbStage = null;
+
+/**
+ * Draws a model's 360-degree turntable off screen and returns concatenated JPEG frames (`video/x-motion-jpeg`) for
+ * the server to turn into a looping GIF poster.
+ */
+export async function drawTurntable(model, { side = 320, frames = 24 } = {}) {
+  const { object, animations } = await loadModel(model);
+  if (!thumbStage) {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = side;
+    thumbStage = createStage(canvas, { interactive: false, keepPixels: true });
+  }
+  try {
+    thumbStage.resize(side, side);
+    thumbStage.show(object, animations);
+    return thumbStage.turntable({ side, frames });
+  } finally {
+    thumbStage.clear();
+  }
+}
 
 /**
  * Draws a model's thumbnail off screen and returns it as a JPEG blob. One drawing surface is kept for all of them,

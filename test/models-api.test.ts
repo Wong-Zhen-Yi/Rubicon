@@ -114,13 +114,16 @@ test('models are served with the files beside them, and nothing else from the di
   assert.equal(mfThumb.body[0], 0xff);
   assert.equal((await json(`/api/models/${byName['clip.3mf'].id}`)).hasThumb, true);
 
-  // Others are drawn by a browser, which sends the picture back.
+  // Others are drawn by a browser, which sends either a static JPEG or a turntable frame sequence for a GIF.
   const stl = byName['bracket.stl'];
   assert.equal((await request(base, stl.thumb)).status, 404);
+  assert.equal((await request(base, `${stl.thumb}&animated=1`)).status, 404);
   assert.equal((await json(`/api/models/${stl.id}`)).hasThumb, false);
   const picture = jpegBytes(tmp, 64, 64, 'green');
   const put = (body: Buffer, type = 'image/jpeg') => request(base, `/api/models/${stl.id}/thumb`, { method: 'PUT', body, headers: { 'Content-Type': type } });
   assert.equal((await put(Buffer.from('<svg onload=alert(1)>'))).status, 400, 'only a JPEG');
+  assert.equal((await put(Buffer.from('not a gif'), 'image/gif')).status, 400, 'only a GIF');
+  assert.equal((await put(Buffer.from('not frames'), 'video/x-motion-jpeg')).status, 400, 'only JPEG frames');
   assert.equal((await put(picture, 'image/svg+xml')).status, 415);
   assert.equal((await put(Buffer.concat([picture, Buffer.alloc(1024 * 1024)]))).status, 413, 'at most 1 MB');
   assert.equal((await request(base, `/api/models/999/thumb`, { method: 'PUT', body: picture, headers: { 'Content-Type': 'image/jpeg' } })).status, 404);
@@ -131,15 +134,31 @@ test('models are served with the files beside them, and nothing else from the di
   assert.equal(drawn.headers['cache-control'], 'private, max-age=604800');
   assert.equal((await json(`/api/models/${stl.id}`)).hasThumb, true);
 
-  // A model that changes or goes away takes its cached thumbnail with it.
+  // Turntable frames (concatenated JPEGs) produce a looping GIF served on ?animated=1, and also populate the static JPEG.
+  const frameA = jpegBytes(tmp, 64, 64, 'red');
+  const frameB = jpegBytes(tmp, 64, 64, 'blue');
+  const mjpeg = Buffer.concat([frameA, frameB, frameA, frameB]);
+  assert.equal((await put(mjpeg, 'video/x-motion-jpeg')).status, 200);
+  const gif = await request(base, `${stl.thumb}&animated=1`);
+  assert.equal(gif.status, 200);
+  assert.equal(gif.headers['content-type'], 'image/gif');
+  assert.equal(gif.body.subarray(0, 6).toString('latin1'), 'GIF89a');
+  assert.equal(gif.headers['cache-control'], 'private, max-age=604800');
+  // A model without a static JPEG yet also gets frame 0 as its static thumbnail from the turntable upload.
+  assert.equal((await request(base, `/api/models/${raft.id}/thumb`, { method: 'PUT', body: mjpeg, headers: { 'Content-Type': 'video/x-motion-jpeg' } })).status, 200);
+  assert.equal((await request(base, `${raft.thumb}&animated=1`)).headers['content-type'], 'image/gif');
+  assert.equal((await request(base, raft.thumb)).headers['content-type'], 'image/jpeg');
+
+  // A model that changes or goes away takes its cached thumbnails (JPEG and GIF) with it.
   const cache = path.join(tmp, 'data', 'cache', 'models');
-  assert.equal(fs.readdirSync(cache).filter((n) => n.startsWith(`${stl.id}-`)).length, 1);
+  assert.equal(fs.readdirSync(cache).filter((n) => n.startsWith(`${stl.id}-`)).length, 2);
   fs.rmSync(path.join(root, 'Prints', 'bracket.stl'));
   await json(`/api/libraries/${lib.id}/scan`, { method: 'POST', body: {} });
   await app.scanner.idle();
   for (let i = 0; i < 50 && fs.readdirSync(cache).some((n) => n.startsWith(`${stl.id}-`)); i++) await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(fs.readdirSync(cache).filter((n) => n.startsWith(`${stl.id}-`)), []);
   assert.equal((await request(base, stl.thumb)).status, 404);
+  assert.equal((await request(base, `${stl.thumb}&animated=1`)).status, 404);
 
   assert.equal((await request(base, `/api/libraries/${lib.id}`, { method: 'DELETE' })).status, 200);
   assert.equal((await request(base, `/api/models/${raft.id}`)).status, 404);

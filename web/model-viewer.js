@@ -128,12 +128,12 @@ async function load(s, seq) {
     syncPlay(s);
     drawInfo(s);
     s.el.dataset.loaded = String(model.id);
-    // This model has been drawn: keep its first view as the thumbnail every device sees.
+    // This model has been drawn: keep its turntable GIF (and first-frame JPEG) so every device sees it.
     if (!model.hasThumb) {
       try {
-        const blob = await s.view.snapshot();
+        const blob = s.view.turntable();
         await fetch(`/api/models/${model.id}/thumb`, {
-          method: 'PUT', body: blob, headers: { 'Content-Type': 'image/jpeg', 'X-Requested-With': 'rubicon' }, credentials: 'same-origin',
+          method: 'PUT', body: blob, headers: { 'Content-Type': 'video/x-motion-jpeg', 'X-Requested-With': 'rubicon' }, credentials: 'same-origin',
         });
         model.hasThumb = true;
       } catch {

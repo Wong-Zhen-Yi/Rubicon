@@ -10,8 +10,14 @@ import { JobPool } from './artwork.ts';
 
 /** Thumbnails are kept within this many pixels on their long side. */
 const THUMB_SIDE = 512;
-/** The biggest thumbnail a browser may send. Its own renders are about 40 KB. */
+/** Animated turntable GIFs are kept within this many pixels on their long side. */
+const ANIMATED_THUMB_SIDE = 320;
+/** Frame rate of turntable GIFs made from browser-rendered frames. */
+const TURNTABLE_FPS = 10;
+/** The biggest static thumbnail a browser may send. Its own renders are about 40 KB. */
 export const MAX_THUMB_BYTES = 1024 * 1024;
+/** The biggest animated thumbnail (GIF or MJPEG frame sequence) a browser may send. */
+export const MAX_ANIMATED_THUMB_BYTES = 4 * 1024 * 1024;
 /** Background behind models with a transparent preview, the colour of the app's tiles. */
 const BACKDROP = '0x1d2027';
 
@@ -69,12 +75,26 @@ export class ModelArt {
     return this.jobs.count + this.conversions.count;
   }
 
-  private cached(model: ModelRow, ext: 'jpg' | 'glb') {
+  private cached(model: ModelRow, ext: 'jpg' | 'gif' | 'glb') {
     return this.store.path('cache', 'models', `${model.id}-${model.mtime}.${ext}`);
   }
 
-  /** The cached thumbnail, or one made from the preview inside the file. 404 when there is neither yet. */
-  async thumb(req: IncomingMessage, res: ServerResponse, model: ModelRow, versioned = true) {
+  /**
+   * The cached thumbnail, or one made from the preview inside the file. When `animated` is asked for, serves the
+   * cached turntable GIF if present; falls back to the static preview only for Blender files when Blender is absent.
+   */
+  async thumb(req: IncomingMessage, res: ServerResponse, model: ModelRow, versioned = true, animated = false) {
+    const cache = versioned ? 'private, max-age=604800' : 'private, no-cache';
+    if (animated) {
+      const gif = this.cached(model, 'gif');
+      if (fs.existsSync(gif)) {
+        if (!res.destroyed) sendFile(req, res, gif, { type: 'image/gif', cache });
+        return;
+      }
+      if (!BLENDER_MODEL_FORMATS.has(model.format) || (await this.canConvert())) {
+        throw new HttpError(404, 'This model has no animated thumbnail yet.');
+      }
+    }
     const out = this.cached(model, 'jpg');
     if (!fs.existsSync(out) && this.noPreview.get(model.id) !== model.mtime) {
       try {
@@ -87,12 +107,12 @@ export class ModelArt {
       if (!fs.existsSync(out)) this.noPreview.set(model.id, model.mtime);
     }
     if (!fs.existsSync(out)) throw new HttpError(404, 'This model has no thumbnail yet.');
-    if (!res.destroyed) sendFile(req, res, out, { type: 'image/jpeg', cache: versioned ? 'private, max-age=604800' : 'private, no-cache' });
+    if (!res.destroyed) sendFile(req, res, out, { type: 'image/jpeg', cache });
   }
 
   /** Whether a thumbnail is already there, so a browser knows not to draw one. */
   hasThumb(model: ModelRow) {
-    return fs.existsSync(this.cached(model, 'jpg'));
+    return fs.existsSync(this.cached(model, 'jpg')) || fs.existsSync(this.cached(model, 'gif'));
   }
 
   /** Keeps a thumbnail a browser drew. It must be a JPEG; the server never decodes it, the browser only shows it. */
@@ -106,6 +126,68 @@ export class ModelArt {
     await fs.promises.writeFile(tmp, body);
     await fs.promises.rename(tmp, out);
     this.noPreview.delete(model.id);
+  }
+
+  /** Keeps an animated GIF thumbnail a browser drew. */
+  async saveGifThumb(model: ModelRow, body: Buffer) {
+    const head = body.subarray(0, 6).toString('latin1');
+    if (body.length < 14 || body.length > MAX_ANIMATED_THUMB_BYTES || (head !== 'GIF87a' && head !== 'GIF89a')) {
+      throw new HttpError(400, 'Send the thumbnail as a GIF of at most 4 MB.');
+    }
+    const out = this.cached(model, 'gif');
+    await fs.promises.mkdir(path.dirname(out), { recursive: true });
+    const tmp = `${out}.${process.pid}-${Date.now()}.tmp`;
+    await fs.promises.writeFile(tmp, body);
+    await fs.promises.rename(tmp, out);
+    this.noPreview.delete(model.id);
+  }
+
+  /**
+   * Turns a concatenated JPEG frame sequence drawn by a browser into a looping turntable GIF (and keeps the first
+   * frame as the static JPEG thumbnail if there isn't one yet).
+   */
+  async saveTurntable(model: ModelRow, body: Buffer) {
+    if (body.length < 4 || body.length > MAX_ANIMATED_THUMB_BYTES || body[0] !== 0xff || body[1] !== 0xd8 || body[2] !== 0xff) {
+      throw new HttpError(400, 'Send the turntable as a JPEG frame sequence of at most 4 MB.');
+    }
+    const gifOut = this.cached(model, 'gif');
+    const jpgOut = this.cached(model, 'jpg');
+    await this.jobs.run(gifOut, async () => {
+      await fs.promises.mkdir(path.dirname(gifOut), { recursive: true });
+      const stamp = `${process.pid}-${Date.now()}`;
+      const input = `${gifOut}.${stamp}.mjpeg`;
+      const tmpGif = `${gifOut}.${stamp}.tmp.gif`;
+      const tmpJpg = `${jpgOut}.${stamp}.tmp.jpg`;
+      const needJpg = !fs.existsSync(jpgOut);
+      const filter = [
+        `[0:v]scale=w='min(iw,${ANIMATED_THUMB_SIDE})':h='min(ih,${ANIMATED_THUMB_SIDE})':force_original_aspect_ratio=decrease:flags=lanczos,split[frames][colors]`,
+        '[colors]palettegen=max_colors=256[palette]',
+        '[frames][palette]paletteuse=dither=sierra2_4a:diff_mode=rectangle[out]',
+      ].join(';');
+      try {
+        await fs.promises.writeFile(input, body);
+        const args = [
+          '-hide_banner', '-loglevel', 'error', '-y', '-filter_complex_threads', '1',
+          '-f', 'mjpeg', '-framerate', String(TURNTABLE_FPS), '-i', input,
+          '-filter_complex', filter,
+          '-map', '[out]', '-loop', '0', tmpGif,
+          ...(needJpg ? ['-map', '0:v', '-frames:v', '1', '-c:v', 'copy', tmpJpg] : []),
+        ];
+        const r = await run(this.ff.ffmpeg, args, { timeoutMs: 60000, lowPriority: true });
+        if (r.code !== 0 || !fs.existsSync(tmpGif) || fs.statSync(tmpGif).size === 0) {
+          throw new HttpError(400, 'Could not build an animated thumbnail from those frames.');
+        }
+        await fs.promises.rename(tmpGif, gifOut);
+        if (needJpg && fs.existsSync(tmpJpg) && fs.statSync(tmpJpg).size > 0) {
+          await fs.promises.rename(tmpJpg, jpgOut);
+        }
+        this.noPreview.delete(model.id);
+      } finally {
+        await fs.promises.rm(input, { force: true }).catch(() => {});
+        await fs.promises.rm(tmpGif, { force: true }).catch(() => {});
+        await fs.promises.rm(tmpJpg, { force: true }).catch(() => {});
+      }
+    });
   }
 
   /**
@@ -163,7 +245,7 @@ export class ModelArt {
     const dir = this.store.path('cache', 'models');
     const names = await fs.promises.readdir(dir).catch(() => [] as string[]);
     for (const name of names) {
-      const m = name.match(/^(\d+)-(\d+)\.(jpg|glb)$/);
+      const m = name.match(/^(\d+)-(\d+)\.(jpg|gif|glb)$/);
       if (m && current.get(Number(m[1])) === Number(m[2])) continue;
       await fs.promises.rm(path.join(dir, name), { force: true }).catch(() => {});
     }

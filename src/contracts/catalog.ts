@@ -19,6 +19,8 @@ export const libraryListItem = object({
   wholeComputer: boolean,
   /** Movies, shows, photos or 3D models. */
   count: number,
+  /** Present and true only when this library is PIN-locked and currently unlocked on this device. */
+  locked: optional(boolean),
 });
 
 export const libraries = array(libraryListItem);

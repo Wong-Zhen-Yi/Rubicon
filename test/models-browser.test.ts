@@ -151,11 +151,16 @@ test('3D model pages, thumbnails and the viewer work on a desktop and a phone', 
     }
   }
 
-  // The thumbnails drawn in the browser were kept by the server, and show the model.
+  // The animated turntable GIFs (and static JPEGs) drawn in the browser were kept by the server, and show the model.
   const cache = path.join(root, 'data', 'cache', 'models');
-  for (const name of ['boat.glb', 'raft.gltf', 'bracket.stl', 'square.obj', 'clip.3mf', 'scene.blend']) {
-    assert.ok(fs.readdirSync(cache).some((f) => f.startsWith(`${id(name)}-`) && f.endsWith('.jpg')), `${name} has a thumbnail`);
+  const cached = fs.readdirSync(cache);
+  for (const name of ['boat.glb', 'raft.gltf', 'bracket.stl', 'square.obj', 'clip.3mf']) {
+    assert.ok(cached.some((f) => f.startsWith(`${id(name)}-`) && f.endsWith('.gif')), `${name} has an animated GIF poster`);
+    assert.ok(cached.some((f) => f.startsWith(`${id(name)}-`) && f.endsWith('.jpg')), `${name} has a static thumbnail`);
   }
-  const boat = fs.readdirSync(cache).find((f) => f.startsWith(`${id('boat.glb')}-`))!;
-  assert.ok(redPixels(path.join(cache, boat)) > 100, 'the drawn thumbnail shows the red triangle');
+  assert.ok(cached.some((f) => f.startsWith(`${id('scene.blend')}-`) && f.endsWith('.jpg')), 'scene.blend falls back to its embedded preview');
+  const boatGif = path.join(cache, cached.find((f) => f.startsWith(`${id('boat.glb')}-`) && f.endsWith('.gif'))!);
+  assert.equal(fs.readFileSync(boatGif).subarray(0, 6).toString('latin1'), 'GIF89a', 'boat.glb poster is a GIF');
+  const boatJpg = path.join(cache, cached.find((f) => f.startsWith(`${id('boat.glb')}-`) && f.endsWith('.jpg'))!);
+  assert.ok(redPixels(boatJpg) > 100, 'the drawn thumbnail shows the red triangle');
 });

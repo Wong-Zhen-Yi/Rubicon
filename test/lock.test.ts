@@ -436,8 +436,50 @@ test('locked folders are hidden from every route until a device enters the PIN',
     const unlocked = await phone('/api/lock/unlock', { method: 'POST', body: { pin: '918273' } });
     assert.equal(unlocked.status, 200);
     phoneUnlock = unlockCookie(unlocked);
-    assert.equal((await phone(`/api/libraries/${libs.Photos}`)).json.albums.some((a: any) => a.name === 'Trips'), true);
+    assert.equal((await phone('/api/libraries/' + libs.Photos)).json.albums.some((a: any) => a.name === 'Trips'), true);
     assert.equal((await phone('/api/lock/reset', { method: 'POST', body: { path: tripsPath } })).status, 403, 'resetting a forgotten PIN stays local-only');
+  });
+
+  await t.test('locking an entire library (multi-folder or whole-computer) hides it until unlocked and supports one-tap re-lock', async () => {
+    const dirA = path.join(tmp, 'LibA');
+    const dirB = path.join(tmp, 'LibB');
+    fs.mkdirSync(path.join(dirA, 'Alpha'), { recursive: true });
+    fs.mkdirSync(path.join(dirB, 'Beta'), { recursive: true });
+    fs.writeFileSync(path.join(dirA, 'Alpha', 'a.glb'), glbTriangle());
+    fs.writeFileSync(path.join(dirB, 'Beta', 'b.glb'), glbTriangle());
+
+    const multi = (await desktop('/api/libraries', { method: 'POST', body: { name: 'Multi Models', type: 'models', paths: [dirA, dirB] } })).json;
+    await app.scanner.idle();
+    // Pause scanning before creating a whole-computer library so the test never walks the host disk.
+    app.scanner.setPaused(true);
+    const whole = (await desktop('/api/libraries', { method: 'POST', body: { name: 'Whole Models', type: 'models', paths: [], wholeComputer: true } })).json;
+
+    assert.equal((await phone('/api/lock/folders', { method: 'POST', body: { library: multi.id, pin: '314159' } })).status, 200);
+    assert.equal((await phone('/api/lock/folders', { method: 'POST', body: { library: whole.id, pin: '271828' } })).status, 200);
+
+    const hiddenList = (await phone('/api/libraries')).json;
+    assert.equal(hiddenList.some((l: any) => l.id === multi.id), false, 'multi-folder library is hidden');
+    assert.equal(hiddenList.some((l: any) => l.id === whole.id), false, 'whole-computer library is hidden');
+    assert.equal((await desktop(`/api/libraries/${whole.id}`)).status, 404);
+
+    // Unlock both libraries on the phone and verify `locked: true` + one-tap re-lock by library id.
+    let res = await phone('/api/lock/unlock', { method: 'POST', body: { pin: '314159' } });
+    assert.equal(res.status, 200);
+    phoneUnlock = unlockCookie(res);
+    res = await phone('/api/lock/unlock', { method: 'POST', body: { pin: '271828' } });
+    assert.equal(res.status, 200);
+    phoneUnlock = unlockCookie(res);
+
+    const unlockedList = (await phone('/api/libraries')).json;
+    assert.equal(unlockedList.find((l: any) => l.id === multi.id)?.locked, true);
+    assert.equal(unlockedList.find((l: any) => l.id === whole.id)?.locked, true);
+    assert.equal((await phone('/api/lock')).json.unlocked.some((f: any) => f.name === 'Whole Models' && f.path === undefined), true);
+
+    assert.equal((await phone('/api/lock/lock', { method: 'POST', body: { library: whole.id } })).status, 200);
+    assert.equal((await phone('/api/lock/lock', { method: 'POST', body: { library: multi.id } })).status, 200);
+    const relockedList = (await phone('/api/libraries')).json;
+    assert.equal(relockedList.some((l: any) => l.id === multi.id), false);
+    assert.equal(relockedList.some((l: any) => l.id === whole.id), false);
   });
 });
 

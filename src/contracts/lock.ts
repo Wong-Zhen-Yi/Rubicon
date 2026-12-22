@@ -21,18 +21,19 @@ export const lockStatus = object({
 export const unlockRequest = body({ pin: anything });
 export const unlocked = object({ opened: number });
 
-/** Leave out `id` to lock everything this device unlocked. */
-export const lockRequest = body({ id: maybe(numeric) });
+/** Leave out `id` and `library` to lock everything this device unlocked. */
+export const lockRequest = body({ id: maybe(numeric), library: maybe(numeric) });
 
 /**
  * What to lock, with its new PIN: a movie or episode (its folder, or the file when the folder is a library's own),
- * a show, an album, or any server folder by path.
+ * a show, an album, an entire library, or any server folder by path.
  */
 export const addLockRequest = body({
   pin: anything,
   item: maybe(numeric),
   series: maybe(numeric),
   album: maybe(numeric),
+  library: maybe(numeric),
   path: maybe(string),
 });
 

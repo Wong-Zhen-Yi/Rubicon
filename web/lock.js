@@ -185,6 +185,30 @@ export async function lockThis(what, noun = 'folder') {
   changed('locked');
 }
 
+/** Lock a whole library from Settings → Libraries, or re-lock it immediately if it is already PIN-locked and currently unlocked. */
+export async function lockLibrary(lib) {
+  if (lib.locked) {
+    try {
+      await api('/api/lock/lock', { method: 'POST', body: { library: lib.id } });
+    } catch (err) {
+      return toast(err.message, 'error');
+    }
+    toast(`Locked ${lib.name}.`);
+    await refreshLock();
+    changed('locked');
+    return;
+  }
+  const done = await newPin({
+    title: `Lock ${lib.name}`,
+    text: 'Choose a 6-digit PIN. This library is hidden on every device until someone enters it. The files on disk don’t change.',
+    save: (pin) => api('/api/lock/folders', { method: 'POST', body: { library: lib.id, pin } }),
+  });
+  if (!done) return;
+  toast(`Locked ${lib.name}. Enter its PIN from Unlock to see it again.`);
+  await refreshLock();
+  changed('locked');
+}
+
 /** The button for a page's actions. */
 export function lockButton(what, noun) {
   return h('button.btn', { type: 'button', onclick: () => lockThis(what, noun) }, icon('lock'), `Lock this ${noun}`);

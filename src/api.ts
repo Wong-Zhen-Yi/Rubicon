@@ -8,9 +8,9 @@ import { now } from './db.ts';
 import { WatchEvents } from './events.ts';
 import type { FFmpeg } from './ffmpeg.ts';
 import { HttpError, parseCookies, readBody, type Ctx, type Router } from './http.ts';
-import { folderKey, insideFolder, lockOwner, unlockToken, UNLOCK_COOKIE, type LockedFolder, type Locks } from './lock.ts';
+import { folderKey, insideFolder, isLibraryLockPath, lockOwner, unlockToken, UNLOCK_COOKIE, type LockedFolder, type Locks } from './lock.ts';
 import type { MediaService } from './media.ts';
-import { MAX_THUMB_BYTES } from './media/models.ts';
+import { MAX_ANIMATED_THUMB_BYTES, MAX_THUMB_BYTES } from './media/models.ts';
 import { isLoopbackHost, isPairingAddress, networkAddresses } from './network.ts';
 import { formatCode, type Pairing, type PairingCode } from './pairing.ts';
 import { qrRows, qrSvg } from './qr.ts';
@@ -87,8 +87,8 @@ export function registerRoutes(r: Router, d: Deps) {
     const token = unlockToken(ctx.req);
     const owner = lockOwner(ctx);
     return items.filter((i) => {
-      const file = catalog.itemPath(i.itemId);
-      return !file || locks.visibleTo(token, owner, file);
+      const loc = catalog.itemLocation(i.itemId);
+      return !loc || locks.visibleTo(token, owner, loc.path, loc.libraryId);
     });
   });
   catalog.onWatchChange = (changes, cursor) => events.publish(changes, cursor);
@@ -241,7 +241,9 @@ export function registerRoutes(r: Router, d: Deps) {
   }
 
   // ---- Browsing ---------------------------------------------------------------------------
-  route('GET /api/libraries', () => catalog.listLibraries());
+  route('GET /api/libraries', () => catalog.listLibraries().map((l) => (
+    locks.libraryLockIds(l.id, l.paths).length ? { ...l, locked: true } : l
+  )));
 
   route('GET /api/libraries/:id', (ctx) => {
     const out = catalog.browseLibrary(ctx.user!.id, intParam(ctx, 'id'), ctx.query.get('sort'), ctx.query.get('order'));
@@ -397,12 +399,20 @@ export function registerRoutes(r: Router, d: Deps) {
     return media.photoThumb(ctx.req, ctx.res, intParam(ctx, 'id'), size, ctx.query.has('v'));
   });
   r.get('/api/photos/:id/full', (ctx) => media.photoFull(ctx.req, ctx.res, intParam(ctx, 'id'), ctx.query.get('download') === '1'));
-  r.get('/api/models/:id/thumb', (ctx) => media.models.thumb(ctx.req, ctx.res, media.model(intParam(ctx, 'id')), ctx.query.has('v')));
-  // A browser that drew a model sends its picture, so every device gets the thumbnail.
+  r.get('/api/models/:id/thumb', (ctx) => media.models.thumb(ctx.req, ctx.res, media.model(intParam(ctx, 'id')), ctx.query.has('v'), ctx.query.get('animated') === '1'));
+  // A browser that drew a model sends its picture or turntable frames, so every device gets the thumbnail.
   r.put('/api/models/:id/thumb', async (ctx) => {
     const model = media.model(intParam(ctx, 'id'));
-    if (ctx.req.headers['content-type'] !== 'image/jpeg') throw new HttpError(415, 'Send the thumbnail as image/jpeg.');
-    await media.models.saveThumb(model, await readBody(ctx.req, MAX_THUMB_BYTES + 1));
+    const type = (ctx.req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+    if (type === 'image/jpeg') {
+      await media.models.saveThumb(model, await readBody(ctx.req, MAX_THUMB_BYTES + 1));
+    } else if (type === 'image/gif') {
+      await media.models.saveGifThumb(model, await readBody(ctx.req, MAX_ANIMATED_THUMB_BYTES + 1));
+    } else if (type === 'video/x-motion-jpeg') {
+      await media.models.saveTurntable(model, await readBody(ctx.req, MAX_ANIMATED_THUMB_BYTES + 1));
+    } else {
+      throw new HttpError(415, 'Send the thumbnail as image/jpeg, image/gif, or video/x-motion-jpeg.');
+    }
     return { ok: true };
   });
   r.get('/api/models/:id/files/*', (ctx) => media.models.file(ctx.req, ctx.res, media.model(intParam(ctx, 'id')), ctx.params['*']));
@@ -417,7 +427,12 @@ export function registerRoutes(r: Router, d: Deps) {
     const secure = ctx.req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
     return `${UNLOCK_COOKIE}=${clear ? '' : encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict${clear ? '; Max-Age=0' : ''}${secure}`;
   }
-  const folderOut = (ctx: Ctx, f: LockedFolder) => ({ id: f.id, name: f.name, ...(ctx.local ? { path: f.path } : {}), addedAt: f.addedAt });
+  const folderOut = (ctx: Ctx, f: LockedFolder) => ({
+    id: f.id,
+    name: f.name,
+    ...(ctx.local && !isLibraryLockPath(f.path) ? { path: f.path } : {}),
+    addedAt: f.addedAt,
+  });
   /** A folder this device unlocked, or 404: one it hasn't unlocked might as well not exist. */
   function unlockedFolder(ctx: Ctx) {
     const id = intParam(ctx, 'id');
@@ -454,14 +469,32 @@ export function registerRoutes(r: Router, d: Deps) {
   });
 
   route('POST /api/lock/lock', async (ctx, body) => {
-    const { id } = await body();
-    locks.lock(unlockToken(ctx.req), lockOwner(ctx), id);
+    const { id, library } = await body();
+    const token = unlockToken(ctx.req);
+    const owner = lockOwner(ctx);
+    if (library !== undefined) {
+      const lib = catalog.getLibrary(library);
+      if (lib) {
+        for (const lockId of locks.libraryLockIds(lib.id, lib.paths)) locks.lock(token, owner, lockId);
+      }
+      return { ok: true };
+    }
+    locks.lock(token, owner, id);
     if (id === undefined) ctx.res.setHeader('Set-Cookie', unlockCookie(ctx, '', true));
     return { ok: true };
   });
 
   route('POST /api/lock/folders', async (ctx, body) => {
-    const { pin, item, series, album, path: chosen } = await body();
+    const { pin, item, series, album, library, path: chosen } = await body();
+    if (library !== undefined) {
+      const lib = catalog.getLibrary(library);
+      if (!lib) throw new HttpError(404, 'Library not found.');
+      if (lib.wholeComputer || !lib.paths.length || lib.paths.some((p) => locks.isRootFolder(p))) {
+        return folderOut(ctx, await locks.addLibrary(lib.id, pin));
+      }
+      const added = await locks.addMany(lib.paths, pin);
+      return folderOut(ctx, added[0]);
+    }
     let folder: string;
     if (item !== undefined) {
       const row = catalog.findItem(item);
@@ -524,14 +557,17 @@ export function registerRoutes(r: Router, d: Deps) {
     const id = intParam(ctx, 'id');
     if (scanner.status.running && scanner.status.libraryId === id) throw new HttpError(409, 'This library is being scanned. Delete it when the scan finishes.');
     catalog.deleteLibrary(id);
+    locks.removeLibrary(id);
     return { ok: true };
   });
 
   function scanStatusFor(ctx: Ctx) {
     const s = scanner.status;
-    const roots = catalog.listRootScans().filter((r) => !locks.hidden(r.root));
+    const hideLib = s.libraryId != null && !catalog.getLibrary(s.libraryId);
+    const roots = catalog.listRootScans().filter((r) => !locks.hidden(r.root) && !locks.hiddenLibrary(r.libraryId));
     return {
       ...s,
+      ...(hideLib ? { libraryId: null, libraryName: null } : {}),
       roots: ctx.local ? roots : roots.map((r) => ({ ...r, root: path.basename(r.root) || 'Folder' })),
     };
   }

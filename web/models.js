@@ -25,15 +25,34 @@ export function formatName(format) {
 const queue = [];
 const failed = new Set();
 let drawing = false;
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+
+function wantsAnimated() {
+  return store.get('previews', true) && !store.get('reduceMotion', false) && !reducedMotion.matches;
+}
+
+function thumbUrl(src, animated) {
+  if (!animated) return src;
+  return `${src}${src.includes('?') ? '&' : '?'}animated=1`;
+}
+
+function swapThumbs(model, opts) {
+  for (const el of document.querySelectorAll(`[data-model-thumb="${model.id}"]`)) {
+    el.replaceWith(thumbImage(model, opts));
+  }
+}
 
 /**
- * Asks for a thumbnail of `model` to be drawn, to replace `holder`'s format tile. Drawn in the order asked, while
- * the page is visible and the tile is still on it; models that couldn't be drawn aren't tried again this visit.
+ * Asks for a thumbnail (or rotating turntable GIF) of `model` to be drawn, to replace `holder`'s format tile. Drawn
+ * in the order asked, while the page is visible and the tile is still on it; models that couldn't be drawn aren't
+ * tried again this visit, and fall back to any static preview the server has.
  */
-function wantThumbnail(model, holder) {
-  if (failed.has(model.id) || model.size > THUMB_MAX_BYTES) return;
-  if (!globalThis.WebGLRenderingContext) return;
-  queue.push({ model, holder });
+function wantThumbnail(model, holder, animated) {
+  if (failed.has(model.id) || model.size > THUMB_MAX_BYTES || !globalThis.WebGLRenderingContext) {
+    if (animated) holder.replaceWith(thumbImage(model, { retry: false, animated: false }));
+    return;
+  }
+  queue.push({ model, holder, animated });
   void drain();
 }
 
@@ -43,21 +62,25 @@ async function drain() {
   try {
     let three = null;
     for (let job = queue.shift(); job; job = queue.shift()) {
-      if (!job.holder.isConnected || failed.has(job.model.id)) continue;
+      if (!job.holder.isConnected) continue;
+      if (failed.has(job.model.id)) {
+        if (job.animated) swapThumbs(job.model, { retry: false, animated: false });
+        continue;
+      }
       while (document.hidden) await new Promise((r) => setTimeout(r, 1000));
       try {
         three ??= await import('./model-3d.js');
-        const blob = await three.drawThumbnail(job.model);
+        const blob = job.animated ? await three.drawTurntable(job.model) : await three.drawThumbnail(job.model);
+        const type = job.animated ? 'video/x-motion-jpeg' : 'image/jpeg';
         const res = await fetch(`/api/models/${job.model.id}/thumb`, {
-          method: 'PUT', body: blob, headers: { 'Content-Type': 'image/jpeg', 'X-Requested-With': 'rubicon' }, credentials: 'same-origin',
+          method: 'PUT', body: blob, headers: { 'Content-Type': type, 'X-Requested-With': 'rubicon' }, credentials: 'same-origin',
         });
         if (!res.ok) throw new Error(String(res.status));
         // Every tile of this model on the page shows the new picture.
-        for (const el of document.querySelectorAll(`[data-model-thumb="${job.model.id}"]`)) {
-          el.replaceWith(thumbImage(job.model, { retry: false }));
-        }
+        swapThumbs(job.model, { retry: false, animated: job.animated });
       } catch {
         failed.add(job.model.id);
+        if (job.animated) swapThumbs(job.model, { retry: false, animated: false });
       }
       // A breath between models, so scrolling stays smooth.
       await new Promise((r) => setTimeout(r, 50));
@@ -67,14 +90,14 @@ async function drain() {
   }
 }
 
-/** The model's thumbnail, or its format until one has been drawn. */
-function thumbImage(model, { retry = true } = {}) {
-  const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', src: model.thumb });
+/** The model's thumbnail (animated turntable GIF when previews are enabled), or its format until one has been drawn. */
+function thumbImage(model, { retry = true, animated = wantsAnimated() } = {}) {
+  const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', src: thumbUrl(model.thumb, animated) });
   img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
   img.addEventListener('error', () => {
     const tile = h('span.model-format', { 'data-model-thumb': model.id }, icon('cube'), h('span', formatName(model.format)));
     img.replaceWith(tile);
-    if (retry) wantThumbnail(model, tile);
+    if (retry) wantThumbnail(model, tile, animated);
   }, { once: true });
   return img;
 }
@@ -92,11 +115,20 @@ function albumCard({ href, name, crumbs = [], count, cover, all = false }) {
   );
 }
 
-/** An album cover: the newest model's thumbnail, or a cube until it has one. */
+/** An album cover: the newest model's GIF or static thumbnail, or a cube until it has one. */
 function coverImage(src) {
-  const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', src });
+  const animated = wantsAnimated();
+  const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', src: thumbUrl(src, animated) });
   img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
-  img.addEventListener('error', () => img.replaceWith(h('span.model-format', icon('cube'))), { once: true });
+  let triedStatic = !animated;
+  img.addEventListener('error', () => {
+    if (!triedStatic) {
+      triedStatic = true;
+      img.src = src;
+      return;
+    }
+    img.replaceWith(h('span.model-format', icon('cube')));
+  });
   return img;
 }
 

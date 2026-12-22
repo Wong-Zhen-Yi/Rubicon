@@ -3,7 +3,7 @@ import { emptyState, go, refreshLibraries, state } from './app.js';
 import { homeShortcutHelp, openPairDialog } from './pair.js';
 import { appearanceTab } from './preferences.js';
 import { chooseStorage } from './storage.js';
-import { lockedFoldersTab, lockState } from './lock.js';
+import { lockedFoldersTab, lockLibrary, lockState, onLockChange } from './lock.js';
 import { copyChip, saveBar, scopeBadge, sectionHeader, settingCard, statusPill, stepper, switchRow } from './settings-ui.js';
 
 // Devices comes first, and is where Settings opens, so paired devices are easy to check.
@@ -264,6 +264,7 @@ async function librariesTab() {
                   h('span.s-item-title', l.name),
                   h('span.s-tag', LIBRARY_TYPE_LABELS[l.type] ?? l.type),
                   h('span.s-tag.subtle', libraryCount(l)),
+                  l.locked ? statusPill('accent', 'Unlocked') : null,
                 ),
                 l.wholeComputer
                   ? h('div.s-path-chips', h('span.s-path-chip.is-whole', 'This whole computer'))
@@ -273,6 +274,7 @@ async function librariesTab() {
               h('div.toolbar.s-item-actions',
                 h('button.btn.small', { type: 'button', 'aria-label': `Scan ${l.name}`, onclick: () => scanOne(l) }, 'Scan'),
                 h('button.btn.small', { type: 'button', 'aria-label': `Edit ${l.name}`, onclick: () => editLibrary(l, draw) }, 'Edit'),
+                h('button.btn.small', { type: 'button', 'aria-label': l.locked ? `Lock ${l.name} again` : `Lock ${l.name}`, onclick: () => lockLibrary(l) }, icon('lock'), 'Lock'),
                 h('button.btn.small.danger', { type: 'button', 'aria-label': `Remove ${l.name}`, onclick: () => removeLibrary(l) }, 'Remove'),
               ),
             )))
@@ -372,10 +374,11 @@ async function librariesTab() {
     }
   };
 
+  const unsubLock = onLockChange(() => draw());
   await draw();
   poll();
   pollTranslate();
-  return { el: panel, cleanup: () => { scanClosed = true; clearTimeout(timer); clearTimeout(translateTimer); } };
+  return { el: panel, cleanup: () => { scanClosed = true; clearTimeout(timer); clearTimeout(translateTimer); unsubLock(); } };
 }
 
 const LIBRARY_TYPE_LABELS = {

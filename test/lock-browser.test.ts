@@ -214,11 +214,39 @@ test('a paired phone can set up a folder PIN from Settings → Locked folders', 
       await wait(() => folderNames().length === 2, 'Okapi Parts unlocked');
       const shown = folderNames();
 
-      return { hasForgot, hidden, shown };
+      // Lock Okapi Parts again so the rail returns to Unlock before testing library-level lock.
+      document.querySelector('.rail details:last-of-type summary').click();
+      const lockAllEntry = await wait(() => document.querySelector('.rail a[data-lock="open"]'), 'Lock now entry');
+      lockAllEntry.click();
+      await wait(() => folderNames().length === 1, 'Okapi Parts locked again');
+
+      // Lock an entire library directly from Settings → Libraries using the Lock button on its card.
+      location.hash = '#/settings/libraries';
+      const lockLibBtn = await wait(() => document.querySelector('.panel .list-item button[aria-label="Lock Models"]'), 'Lock button on library card');
+      lockLibBtn.click();
+      await typePin('654321');
+      await wait(() => document.querySelector('dialog[open] h1')?.textContent.includes('again'), 'library PIN confirmation');
+      await typePin('654321');
+      await wait(() => !document.querySelector('.panel .list-item'), 'library hidden after locking');
+      const hiddenInSettings = !document.querySelector('.panel .list-item');
+
+      // Unlock the library again, verify it reappears with Unlocked status, then re-lock in one tap.
+      document.querySelector('.rail details:last-of-type summary').click();
+      const unlockAgain = await wait(() => document.querySelector('.rail a[data-lock="closed"]'), 'Unlock entry');
+      unlockAgain.click();
+      await typePin('654321');
+      const relockBtn = await wait(() => document.querySelector('.panel .list-item button[aria-label="Lock Models again"]'), 're-lock button on unlocked library');
+      const hasUnlockedBadge = document.querySelector('.panel .list-item').textContent.includes('Unlocked');
+      relockBtn.click();
+      await wait(() => !document.querySelector('.panel .list-item'), 'library re-locked in one tap');
+
+      return { hasForgot, hidden, shown, hiddenInSettings, hasUnlockedBadge };
     `);
     assert.equal(out.hasForgot, false, 'Forgot a PIN recovery stays local-only');
     assert.deepEqual(out.hidden, ['Ships']);
     assert.deepEqual(out.shown.sort(), ['Okapi Parts', 'Ships']);
+    assert.equal(out.hiddenInSettings, true);
+    assert.equal(out.hasUnlockedBadge, true);
   } finally {
     await phone.close();
   }

@@ -279,7 +279,7 @@ type SeriesListRow = Pick<SeriesRow, 'id' | 'library_id' | 'title' | 'year'> & {
  * when no folder is locked. Outside a request (scans, background work) every row is visible.
  */
 const visible = (table: string, column = 'path') =>
-  `(SELECT * FROM ${table} WHERE CASE WHEN (SELECT lock_active()) THEN NOT locked(${column}) ELSE 1 END)`;
+  `(SELECT * FROM ${table} WHERE CASE WHEN (SELECT lock_active()) THEN NOT locked(${column}) AND NOT locked_library(library_id) ELSE 1 END)`;
 const ITEMS = visible('items');
 const SERIES = visible('series', "COALESCE(folder, '')");
 const ALBUMS = visible('albums');
@@ -622,6 +622,8 @@ export interface RowFilter {
   active(): boolean;
   /** Whether a file or folder path is in a folder this request hasn't unlocked. */
   hidden(path: string): boolean;
+  /** Whether an entire library (e.g. a whole-computer library) is locked and hasn't been unlocked. */
+  hiddenLibrary?(libraryId: number): boolean;
 }
 
 export class Catalog implements CatalogStore {
@@ -640,6 +642,7 @@ export class Catalog implements CatalogStore {
     // Used by `visible()`. Neither is deterministic: the answer depends on the request asking.
     db.function('lock_active', { deterministic: false }, () => (this.rowFilter?.active() ? 1 : 0));
     db.function('locked', { deterministic: false }, (p) => (this.rowFilter?.hidden(String(p ?? '')) ? 1 : 0));
+    db.function('locked_library', { deterministic: false }, (id) => (this.rowFilter?.hiddenLibrary?.(Number(id)) ? 1 : 0));
   }
 
   /** Whether the current request is kept from seeing some rows, so an empty answer may be a locked one. */
@@ -651,6 +654,7 @@ export class Catalog implements CatalogStore {
   private visibleLibrary(l: LibraryRow): LibraryInfo | null {
     const out = libraryOut(l);
     if (!this.hidesAnything()) return out;
+    if (this.rowFilter!.hiddenLibrary?.(l.id)) return null;
     const paths = out.paths.filter((p) => !this.rowFilter!.hidden(p));
     if (out.paths.length && !paths.length) return null;
     return { ...out, paths };
@@ -949,9 +953,14 @@ export class Catalog implements CatalogStore {
     return (this.db.prepare(`SELECT * FROM ${ITEMS} WHERE id = ?`).get(id) as ItemRow | undefined) ?? null;
   }
 
-  /** An item's file, locked or not, for deciding who may hear about it. */
+  /** An item's file and library, locked or not, for deciding who may hear about it. */
   itemPath(id: number): string | null {
     return (this.db.prepare('SELECT path FROM items WHERE id = ?').get(id) as { path: string } | undefined)?.path ?? null;
+  }
+
+  itemLocation(id: number): { path: string; libraryId: number } | null {
+    const row = this.db.prepare('SELECT path, library_id FROM items WHERE id = ?').get(id) as { path: string; library_id: number } | undefined;
+    return row ? { path: row.path, libraryId: row.library_id } : null;
   }
 
     movieCount() {
