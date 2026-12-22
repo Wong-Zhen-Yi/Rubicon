@@ -7,6 +7,14 @@ import { lockButton } from './lock.js';
 const PAGE = 200;
 /** Thumbnails are drawn only for models up to this size: a bigger one could stall a phone. */
 const THUMB_MAX_BYTES = 50 * 1024 * 1024;
+/** A computer draws bigger GLB and Blender files too, since the server sends them with smaller textures. */
+const LIGHT_THUMB_MAX_BYTES = 300 * 1024 * 1024;
+const coarsePointer = matchMedia('(pointer: coarse)');
+
+function tooBigToDraw(model) {
+  const light = (model.format === 'glb' || model.format === 'blend') && !coarsePointer.matches;
+  return model.size > (light ? LIGHT_THUMB_MAX_BYTES : THUMB_MAX_BYTES);
+}
 
 const dayFormat = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 
@@ -139,7 +147,7 @@ function sleep(ms) {
  * tried again this visit, and fall back to any static preview the server has.
  */
 function wantThumbnail(model, holder, animated) {
-  if (failed.has(model.id) || model.size > THUMB_MAX_BYTES || !globalThis.WebGLRenderingContext) {
+  if (failed.has(model.id) || tooBigToDraw(model) || !globalThis.WebGLRenderingContext) {
     if (animated) holder.replaceWith(thumbImage(model, { retry: false, animated: false }));
     return;
   }
@@ -177,7 +185,7 @@ async function drain() {
       try {
         if (!model) {
           model = await api(`/api/models/${job.id}`);
-          if (!model.canView || model.size > THUMB_MAX_BYTES) throw new Error('skip');
+          if (!model.canView || tooBigToDraw(model)) throw new Error('skip');
         }
         if (failed.has(model.id)) {
           if (job.animated) swapThumbs(model, { animated: false });

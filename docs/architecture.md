@@ -126,7 +126,8 @@ Only a local caller is sent an item's, photo's, or model's full server path.
 | `captions.ts` | Background `whisper.cpp` English movie caption generation (skips locked folders and locked libraries) |
 | `caption-setup.ts` | One-click download and installation of `whisper-cli` and the multilingual base GGML model |
 | `photos.ts` | `PhotoArt`: on-demand EXIF-oriented thumbnails (`s`/`m`) and full conversions with ffmpeg or ImageMagick fallback |
-| `models.ts` | `ModelArt`: 3D model sidecar asset serving (blocking locked subfolders), Blender-to-glTF conversion, and static/turntable thumbnails |
+| `glb-light.ts` | Copies of large GLB files with textures shrunk to 2048 px, for the viewer and thumbnails (`view.glb?light=1`) |
+| `models.ts` | `ModelArt`: exported-GLB lookup for Blender files, 3D model sidecar asset serving (blocking locked subfolders), Blender-to-glTF conversion, and static/turntable thumbnails |
 
 ### Server-side GPU upscaling & HDR tone mapping
 

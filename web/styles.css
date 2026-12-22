@@ -1141,6 +1141,10 @@ html.photo-open { overflow: hidden; }
 .mv-canvas:active { cursor: grabbing; }
 .mv-status { display: grid; gap: 10px; justify-items: center; text-align: center; width: max-content; max-width: min(420px, 90vw); }
 .mv-status p { margin: 0; }
+.mv-clips { position: absolute; left: 50%; bottom: calc(16px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 2; max-width: calc(100vw - 32px); transition: opacity .2s; }
+.mv-clips select { max-width: 100%; }
+@media (max-width: 480px) { .model-viewer .pv-btn[aria-label="Full-size textures"] { display: none; } }
+.pv-idle .mv-clips:not(:focus-within) { opacity: 0; }
 .mv-preview { max-width: 240px; border-radius: 6px; }
 @media (max-width: 760px) {
   /* Dragging turns the model, so stepping is by buttons, low in the corners where thumbs reach. */

@@ -8,6 +8,8 @@ import { formatName, modelFacts, refreshModelThumb, resumeModelThumbs, thumbUrl,
 const IDLE_MS = 3000;
 /** On a phone or tablet, models bigger than this are loaded only when asked. */
 const ASK_FIRST_BYTES = 100 * 1024 * 1024;
+/** The same for GLB and Blender files, which arrive with smaller textures. */
+const ASK_FIRST_LIGHT_BYTES = 300 * 1024 * 1024;
 
 let v = null;
 
@@ -22,6 +24,9 @@ function build() {
   const wireBtn = btn('Wireframe', 'Wireframe (W)', 'wire', { 'aria-pressed': 'false' });
   const resetBtn = btn('Reset view', 'Reset view (R)', 'recenter');
   const playBtn = btn('Pause animation', 'Play or pause (Space)', 'pause', { hidden: true });
+  const fullBtn = btn('Full-size textures', 'Full-size textures (T)', 'image', { 'aria-pressed': 'false', hidden: true });
+  const clips = h('select', { 'aria-label': 'Animation', onchange: () => pickClip(s, Number(clips.value)) });
+  const clipBar = h('div.mv-clips', { hidden: true }, clips);
   const download = h('a.pv-btn', { 'aria-label': 'Download model', title: 'Download model', download: '' }, icon('download'));
   const prev = h('button.pv-btn.pv-side.pv-prev', { type: 'button', 'aria-label': 'Previous model', title: 'Previous (←)' }, icon('left'));
   const next = h('button.pv-btn.pv-side.pv-next', { type: 'button', 'aria-label': 'Next model', title: 'Next (→)' }, icon('right'));
@@ -29,12 +34,12 @@ function build() {
   const status = h('div.pv-status.mv-status', { role: 'status' });
   const el = h('div.photo-viewer.model-viewer', { role: 'dialog', 'aria-modal': 'true', 'aria-label': '3D model viewer', tabIndex: -1 },
     stage,
-    h('div.pv-top', close, h('div.pv-title', name, position), h('div.pv-actions', playBtn, wireBtn, resetBtn, infoBtn, download)),
-    prev, next, info, status,
+    h('div.pv-top', close, h('div.pv-title', name, position), h('div.pv-actions', playBtn, fullBtn, wireBtn, resetBtn, infoBtn, download)),
+    clipBar, prev, next, info, status,
   );
   const s = {
-    el, stage, canvas, name, position, close, infoBtn, wireBtn, resetBtn, playBtn, download, prev, next, info, status,
-    model: null, stats: null, scope: 'album', seq: 0, returnFocus: null, idleTimer: 0, three: null, view: null, wire: false,
+    el, stage, canvas, name, position, close, infoBtn, wireBtn, resetBtn, playBtn, fullBtn, clips, clipBar, download, prev, next, info, status,
+    model: null, stats: null, scope: 'album', seq: 0, returnFocus: null, idleTimer: 0, three: null, view: null, wire: false, full: false, loading: false,
     resize: null,
   };
   close.addEventListener('click', () => leave(s));
@@ -44,6 +49,7 @@ function build() {
   wireBtn.addEventListener('click', () => toggleWire(s));
   resetBtn.addEventListener('click', () => s.view?.resetView());
   playBtn.addEventListener('click', () => togglePlay(s));
+  fullBtn.addEventListener('click', () => void toggleFull(s));
   el.addEventListener('keydown', (e) => onKey(s, e));
   el.addEventListener('pointermove', () => wake(s));
   el.addEventListener('pointerdown', () => wake(s));
@@ -68,7 +74,8 @@ export async function showModel(id, query) {
   wake(s);
   s.view?.clear();
   s.stats = null;
-  s.playBtn.hidden = true;
+  s.playBtn.hidden = s.fullBtn.hidden = s.clipBar.hidden = true;
+  s.full = false;
   let model;
   try {
     model = await api(`/api/models/${id}?in=${scope}`);
@@ -91,7 +98,8 @@ export async function showModel(id, query) {
     return;
   }
   const coarse = matchMedia('(pointer: coarse)').matches;
-  if (coarse && model.size > ASK_FIRST_BYTES) {
+  const askFirst = model.format === 'glb' || model.format === 'blend' ? ASK_FIRST_LIGHT_BYTES : ASK_FIRST_BYTES;
+  if (coarse && model.size > askFirst) {
     await new Promise((resolve) => {
       s.status.replaceChildren(
         h('p', `This model is ${bytes(model.size)}. Loading it may take a while and use a lot of memory.`),
@@ -102,15 +110,18 @@ export async function showModel(id, query) {
   await load(s, seq);
 }
 
-async function load(s, seq) {
+async function load(s, seq, from = null) {
   const model = s.model;
-  s.status.textContent = model.format === 'blend' ? 'Converting the Blender file…' : 'Loading…';
+  s.status.textContent = model.format === 'blend' && !from ? 'Opening the Blender file…' : 'Loading…';
+  s.loading = true;
+  s.clipBar.hidden = true;
   try {
     s.three ??= await import('./model-3d.js');
     if (seq !== s.seq || v !== s) return;
     s.view ??= s.three.createStage(s.canvas);
     s.view.resize(s.stage.clientWidth, s.stage.clientHeight);
-    const { object, animations } = await s.three.loadModel(model, {
+    const { object, animations, light } = await s.three.loadModel(model, {
+      full: s.full,
       onProgress(fraction) {
         if (seq === s.seq && fraction !== null) s.status.textContent = `Loading… ${Math.round(fraction * 100)}%`;
       },
@@ -121,10 +132,22 @@ async function load(s, seq) {
       return;
     }
     s.view.show(object, animations);
+    if (from) {
+      s.view.setClip(from.clip);
+      s.view.setPlaying(from.playing);
+      s.view.lookFrom(from.viewpoint);
+    }
     if (s.wire) s.view.setWireframe(true);
     s.stats = s.three.modelStats(object);
+    s.loading = false;
     s.status.textContent = '';
     s.playBtn.hidden = !s.view.hasAnimation;
+    s.fullBtn.hidden = !light && !s.full;
+    s.fullBtn.setAttribute('aria-pressed', String(s.full));
+    const names = s.view.clipNames;
+    s.clipBar.hidden = names.length < 2;
+    s.clips.replaceChildren(...names.map((name, i) => h('option', { value: String(i) }, name)));
+    s.clips.value = String(s.view.clip);
     syncPlay(s);
     drawInfo(s);
     s.el.dataset.loaded = String(model.id);
@@ -157,6 +180,7 @@ async function load(s, seq) {
     }
   } catch (err) {
     if (seq !== s.seq) return;
+    s.loading = false;
     s.status.textContent = err?.message && !/^[A-Z]+Loader/.test(err.message) && err.message.length < 200
       ? err.message
       : `This ${formatName(model.format)} file couldn’t be shown.`;
@@ -211,6 +235,19 @@ function togglePlay(s) {
   syncPlay(s);
 }
 
+function pickClip(s, index) {
+  s.view?.setClip(index);
+  syncPlay(s);
+}
+
+/** Swaps between the server's copy with smaller textures and the file's own, keeping the view. */
+async function toggleFull(s) {
+  if (!s.view || s.fullBtn.hidden || s.loading) return;
+  s.full = !s.full;
+  const from = { viewpoint: s.view.viewpoint(), clip: s.view.clip, playing: s.view.playing };
+  await load(s, ++s.seq, from);
+}
+
 function syncPlay(s) {
   const playing = !!s.view?.playing;
   s.playBtn.replaceChildren(icon(playing ? 'pause' : 'play'));
@@ -225,6 +262,8 @@ function drawInfo(s) {
 function onKey(s, e) {
   wake(s);
   if (e.ctrlKey || e.metaKey || e.altKey) return;
+  // The animation list uses the arrows and letters itself.
+  if (e.target === s.clips && e.key !== 'Escape' && e.key !== 'Tab') return;
   const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
   if (key === 'Escape') {
     e.preventDefault();
@@ -239,13 +278,15 @@ function onKey(s, e) {
     toggleInfo(s);
   } else if (key === 'w') {
     toggleWire(s);
+  } else if (key === 't') {
+    void toggleFull(s);
   } else if (key === 'r' || key === '0') {
     s.view?.resetView();
   } else if (key === ' ' && e.target === s.el || key === ' ' && e.target === s.canvas) {
     e.preventDefault();
     togglePlay(s);
   } else if (key === 'Tab') {
-    const items = [...s.el.querySelectorAll('button:not([hidden]), a[href]')].filter((x) => !x.closest('[hidden]'));
+    const items = [...s.el.querySelectorAll('button:not([hidden]), a[href], select')].filter((x) => !x.closest('[hidden]'));
     if (!items.length) return;
     const i = items.indexOf(document.activeElement);
     if (e.shiftKey && i <= 0) {

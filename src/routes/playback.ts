@@ -68,6 +68,8 @@ export function registerPlaybackRoutes(r: Router, d: Deps) {
     return { ok: true };
   });
   r.get('/api/models/:id/files/*', (ctx) => media.models.file(ctx.req, ctx.res, media.model(intParam(ctx, 'id')), ctx.params['*']));
-  r.get('/api/models/:id/view.glb', (ctx) => media.models.view(ctx.req, ctx.res, media.model(intParam(ctx, 'id'))));
+  r.get('/api/models/:id/view.glb', (ctx) => media.models.view(ctx.req, ctx.res, media.model(intParam(ctx, 'id')), {
+    light: ctx.query.get('light') === '1', quick: ctx.query.get('quick') === '1',
+  }));
   r.get('/api/models/:id/download', (ctx) => media.models.download(ctx.req, ctx.res, media.model(intParam(ctx, 'id'))));
 }

@@ -28,17 +28,29 @@ function plainMaterial(geometry) {
   });
 }
 
+/** GLBs bigger than this are first shown from the server's copy with smaller textures. */
+const LIGHT_OVER_BYTES = 8 * 1024 * 1024;
+
+function viewUrl(model, { full, quick }) {
+  const light = !full && (model.format === 'blend' || (model.format === 'glb' && model.size > LIGHT_OVER_BYTES));
+  if (!light) return model.view;
+  const version = model.view.split('?')[1];
+  return `/api/models/${model.id}/view.glb?${version}&light=1${quick ? '&quick=1' : ''}`;
+}
+
 /**
  * Loads a model (a summary from the API) as a three.js object. `onProgress(fraction)` follows the download when
- * the server says how big it is. Textures and buffers a model names are fetched from beside it by the loaders.
+ * the server says how big it is. Big GLBs come with smaller textures unless `full` is asked for; `light` in the result
+ * says when they did. `quick` is for thumbnails: the server then refuses long conversions. Textures and buffers a model names are fetched from beside it by the loaders.
  */
-export async function loadModel(model, { onProgress } = {}) {
-  const url = model.view;
+export async function loadModel(model, { onProgress, full = false, quick = false } = {}) {
+  const url = viewUrl(model, { full, quick });
   const format = model.format === 'blend' ? 'glb' : model.format;
   const progress = (e) => onProgress?.(e.lengthComputable && e.total ? e.loaded / e.total : null);
   const manager = new T.LoadingManager();
   let object;
   let animations = [];
+  let light = false;
   switch (format) {
     case 'glb':
     case 'gltf': {
@@ -46,6 +58,7 @@ export async function loadModel(model, { onProgress } = {}) {
       const gltf = await loader.loadAsync(url, progress);
       object = gltf.scene ?? gltf.scenes?.[0];
       animations = gltf.animations ?? [];
+      light = !!gltf.asset?.extras?.rubiconLight;
       break;
     }
     case 'obj': {
@@ -128,7 +141,7 @@ export async function loadModel(model, { onProgress } = {}) {
   const root = new T.Group();
   if (Z_UP.has(format)) object.rotation.x = -Math.PI / 2;
   root.add(object);
-  return { object: root, animations };
+  return { object: root, animations, light };
 }
 
 /** Triangles, points, meshes and materials in an object, for the details panel. */
@@ -206,6 +219,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
   let model = null;
   let grid = null;
   let mixer = null;
+  let clips = [];
+  let clip = 0;
   let clipDuration = 0;
   let playing = false;
   let wire = false;
@@ -313,8 +328,10 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       scene.add(object);
       if (animations.length) {
         mixer = new T.AnimationMixer(object);
-        mixer.clipAction(animations[0]).play();
-        clipDuration = animations[0].duration || 0;
+        clips = animations;
+        clip = 0;
+        mixer.clipAction(clips[0]).play();
+        clipDuration = clips[0].duration || 0;
         playing = true;
         clock.getDelta();
       }
@@ -332,6 +349,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         grid.material.dispose();
       }
       model = grid = mixer = null;
+      clips = [];
+      clip = 0;
       clipDuration = 0;
       playing = false;
     },
@@ -361,6 +380,32 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     },
     get hasAnimation() {
       return !!mixer;
+    },
+    /** The names of the model's animations, in file order. */
+    get clipNames() {
+      return clips.map((c, i) => c.name || `Animation ${i + 1}`);
+    },
+    get clip() {
+      return clip;
+    },
+    /** Plays another of the model's animations, from its start. */
+    setClip(index) {
+      if (!mixer || !clips[index]) return;
+      mixer.stopAllAction();
+      clip = index;
+      clipDuration = clips[index].duration || 0;
+      mixer.clipAction(clips[index]).reset().play();
+      this.setPlaying(true);
+    },
+    /** Where the camera is, to come back to with `lookFrom` after the same model is loaded again. */
+    viewpoint() {
+      return { position: camera.position.clone(), target: controls?.target.clone() };
+    },
+    lookFrom({ position, target }) {
+      camera.position.copy(position);
+      if (target) controls?.target.copy(target);
+      controls?.update();
+      request();
     },
     get playing() {
       return playing;
@@ -539,7 +584,7 @@ function releaseThumbStage() {
  * `shouldStop` becomes true before it finishes.
  */
 export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 12, shouldStop = null } = {}) {
-  const { object, animations } = await loadModel(model);
+  const { object, animations } = await loadModel(model, { quick: true });
   if (shouldStop?.()) {
     dispose(object);
     return null;
@@ -559,7 +604,7 @@ export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 
  * since a browser allows only a few at a time, and is disposed after 30 seconds of idle.
  */
 export async function drawThumbnail(model, side = 512) {
-  const { object } = await loadModel(model);
+  const { object } = await loadModel(model, { quick: true });
   const stage = acquireThumbStage(side);
   try {
     stage.resize(side, side);

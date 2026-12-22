@@ -46,7 +46,7 @@ export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents) {
     const model = media.model(found.id);
     const out = {
       ...found,
-      canView: model.format !== 'blend' || (await media.models.canConvert()),
+      canView: await media.models.canView(model),
       hasThumb: media.models.hasThumb(model),
     };
     // Paired phones see the file name; the folder path stays on this computer.

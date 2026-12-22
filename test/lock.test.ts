@@ -302,7 +302,7 @@ test('locked folders are hidden from every route until a device enters the PIN',
     ...[`/api/albums/${narwhalAlbum}`, `/api/photos/${narwhal}`, `/api/photos/${narwhal}/thumb`, `/api/photos/${narwhal}/full`]
       .map((u): [string, string] => ['Narwhal', u]),
     ...[`/api/albums/${okapiAlbum}`, `/api/models/${okapi}`, `/api/models/${okapi}/thumb`, `/api/models/${okapi}/files/okapi.stl`,
-      `/api/models/${okapi}/view.glb`, `/api/models/${okapi}/download`].map((u): [string, string] => ['Okapi', u]),
+      `/api/models/${okapi}/view.glb`, `/api/models/${okapi}/view.glb?light=1`, `/api/models/${okapi}/download`].map((u): [string, string] => ['Okapi', u]),
   ];
   const normalizeSwept = (u: string) => u
     .split('?')[0]
