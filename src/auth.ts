@@ -19,14 +19,33 @@ export interface Device {
   lastSeen: number;
 }
 
+const LAST_SEEN_THROTTLE_SECS = 60;
+
+function tokenKey(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
 export class Auth {
   private db: DatabaseSync;
   /** The shared profile that owns watch history. Stored as a row in `users` so progress keeps its foreign key. */
   readonly household: User;
+  /** Paired devices cached by SHA-256 hash of their session token. */
+  private cache = new Map<string, Device>();
+  /** SQLite's cross-connection change counter, so external DB edits invalidate the cache. */
+  private dataVersion = -1;
 
   constructor(db: DatabaseSync) {
     this.db = db;
     this.household = this.ensureHousehold();
+    this.syncDataVersion();
+  }
+
+  private syncDataVersion() {
+    const { data_version: version } = this.db.prepare('PRAGMA data_version').get() as { data_version: number };
+    if (version !== this.dataVersion) {
+      this.dataVersion = version;
+      this.cache.clear();
+    }
   }
 
   private ensureHousehold(): User {
@@ -52,24 +71,39 @@ export class Auth {
     const r = this.db
       .prepare('INSERT INTO sessions (token, user_id, created_at, last_seen, device) VALUES (?, ?, ?, ?, ?)')
       .run(token, this.household.id, t, t, name);
-    return { token, device: { id: Number(r.lastInsertRowid), name, pairedAt: t, lastSeen: t } };
+    const device: Device = { id: Number(r.lastInsertRowid), name, pairedAt: t, lastSeen: t };
+    this.cache.set(tokenKey(token), { ...device });
+    return { token, device };
   }
 
   /** The paired device holding this token, if it is still paired. */
   deviceForToken(token: string | undefined): Device | null {
     if (!token) return null;
-    const row = this.db
-      .prepare('SELECT rowid AS id, device, created_at, last_seen FROM sessions WHERE token = ?')
-      .get(token) as { id: number; device: string | null; created_at: number; last_seen: number } | undefined;
-    if (!row) return null;
+    this.syncDataVersion();
+    const key = tokenKey(token);
+    let cached = this.cache.get(key);
+    if (!cached) {
+      const row = this.db
+        .prepare('SELECT rowid AS id, device, created_at, last_seen FROM sessions WHERE token = ?')
+        .get(token) as { id: number; device: string | null; created_at: number; last_seen: number } | undefined;
+      if (!row) return null;
+      cached = { id: row.id, name: row.device ?? 'A device', pairedAt: row.created_at, lastSeen: row.last_seen };
+      this.cache.set(key, cached);
+    }
     // A paired device stays paired until it is removed in Settings → Devices, however long it goes unused.
     const t = now();
-    if (t - row.last_seen > 300) this.db.prepare('UPDATE sessions SET last_seen = ? WHERE token = ?').run(t, token);
-    return { id: row.id, name: row.device ?? 'A device', pairedAt: row.created_at, lastSeen: Math.max(row.last_seen, t) };
+    if (t - cached.lastSeen >= LAST_SEEN_THROTTLE_SECS) {
+      this.db.prepare('UPDATE sessions SET last_seen = ? WHERE token = ?').run(t, token);
+      cached.lastSeen = t;
+    }
+    return { ...cached, lastSeen: Math.max(cached.lastSeen, t) };
   }
 
   /** Displaying an open session must not update a device's last-seen time. */
   deviceName(token: string) {
+    this.syncDataVersion();
+    const cached = this.cache.get(tokenKey(token));
+    if (cached) return cached.name;
     const row = this.db.prepare('SELECT device FROM sessions WHERE token = ?').get(token);
     return typeof row?.device === 'string' ? row.device : 'Paired device';
   }
@@ -85,10 +119,12 @@ export class Auth {
     const row = this.db.prepare('SELECT token FROM sessions WHERE rowid = ?').get(id) as { token: string } | undefined;
     if (!row) return null;
     this.db.prepare('DELETE FROM sessions WHERE rowid = ?').run(id);
+    this.cache.delete(tokenKey(row.token));
     return row.token;
   }
 
   forget(token: string) {
     this.db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    this.cache.delete(tokenKey(token));
   }
 }

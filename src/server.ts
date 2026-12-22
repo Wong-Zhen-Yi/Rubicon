@@ -8,7 +8,7 @@ import { Auth } from './auth.ts';
 import { ConfigStore } from './config.ts';
 import { openDb } from './db.ts';
 import { HttpError, Router, createStaticHandler, parseCookies, readJson, sendJson, type Ctx } from './http.ts';
-import { Locks, lockOwner, unlockToken } from './lock.ts';
+import { isAgentRequest, Locks, lockOwner, unlockToken } from './lock.ts';
 import { isOwnAddress, isTailnetPeer, networkAddresses, tailscaleAddresses } from './network.ts';
 import { Pairing } from './pairing.ts';
 import { watchForUpdates, type Updater } from './update.ts';
@@ -59,15 +59,16 @@ async function loadLibrary(core: { db: DatabaseSync; store: ConfigStore; auth: A
       store.dataDir,
       ...catalog.listLibraries().filter((l) => l.type === 'movies' || l.type === 'shows').flatMap((l) => l.paths),
     ]),
-  });
-  const media = new MediaService(catalog, ff, store);
-  const translator = new TitleTranslator(db, () => store.config);
+  }, locks);
+  const media = new MediaService(catalog, ff, store, locks);
+  const translator = new TitleTranslator(db, () => store.config, fetch, locks);
   catalog.englishTitles = store.config.translateTitles;
   scanner.onIdle = () => {
     translator.schedule();
     media.captions.schedule();
     void media.photos.prune(catalog.photoVersions());
     void media.models.prune(catalog.modelVersions());
+    void media.pruneCaches().catch(() => {});
   };
   let scanTimer: NodeJS.Timeout | undefined;
   let connectionTimer: NodeJS.Timeout | undefined;
@@ -239,8 +240,15 @@ export async function startServer(opts: StartOptions = {}) {
       // Each request sees only the locked folders its device has unlocked (src/lock.ts). Status polling and the
       // event stream don't count as using the device, so an open page alone doesn't keep folders unlocked.
       const renew = !polling && routeKey !== 'GET /api/lock' && url.pathname !== '/api/events';
-      const result = await lib.locks.run(res, unlockToken(req), lockOwner(ctx), renew, () => match.handler(ctx));
-      if (!res.headersSent && !res.writableEnded) sendJson(res, 200, result ?? { ok: true });
+      const result = await lib.locks.run(
+        res,
+        unlockToken(req),
+        lockOwner(ctx),
+        renew,
+        () => match.handler(ctx),
+        { denyUnlock: isAgentRequest(req) },
+      );
+      if (!res.headersSent && !res.writableEnded) await sendJson(res, 200, result ?? { ok: true });
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
       if (status === 500) console.error(`[http] ${method} ${url.pathname}:`, err);

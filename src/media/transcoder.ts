@@ -161,6 +161,15 @@ export class Transcoder {
     });
 
     let activeReq = request;
+    if (activeReq.upscaleTo) {
+      const shadersAvailable = activeReq.shadersAvailable ?? (await this.ff.upscaleWorks()).shaders;
+      activeReq = {
+        ...activeReq,
+        upscalePreset: activeReq.upscalePreset ?? this.store.config.upscalePreset,
+        shaderCacheDir: activeReq.shaderCacheDir === undefined ? this.store.path('cache', 'placebo') : activeReq.shaderCacheDir,
+        shadersAvailable,
+      };
+    }
     let result = await runAttempt(encodeCfg, activeReq);
     if (
       !result.ok &&
@@ -170,7 +179,12 @@ export class Transcoder {
     ) {
       console.error(`[transcode] upscaling failed for item ${itemId}; retrying without it.`);
       if (sess) sess.upscaleFallback = true;
-      activeReq = { ...activeReq, upscaleTo: null };
+      activeReq = {
+        ...activeReq,
+        upscaleTo: null,
+        videoKbps: activeReq.baseVideoKbps ?? activeReq.videoKbps,
+        needs: activeReq.needs ? { ...activeReq.needs, upscale: false } : undefined,
+      };
       if (sess) sess.request = activeReq;
       result = await runAttempt(encodeCfg, activeReq);
     }

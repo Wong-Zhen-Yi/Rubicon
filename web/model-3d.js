@@ -164,11 +164,13 @@ function dispose(object) {
   });
 }
 
-function dataUrlBytes(url) {
-  const bin = atob(url.slice(url.indexOf(',') + 1));
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
+function canvasJpegBlob(canvas, quality = 0.85) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error('Could not encode thumbnail.'));
+    }, 'image/jpeg', quality);
+  });
 }
 
 /**
@@ -382,7 +384,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         position: camera.position.clone(), target: controls?.target.clone(),
         aspect: camera.aspect, near: camera.near, far: camera.far, grid: grid?.visible, wire,
       };
-      let bytes;
+      let blob;
       try {
         renderer.setPixelRatio(1);
         renderer.setSize(side, side, false);
@@ -398,8 +400,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         }
         camera.updateProjectionMatrix();
         renderer.render(scene, camera);
-        // Read straight after drawing, before the browser clears the canvas.
-        bytes = dataUrlBytes(renderer.domElement.toDataURL('image/jpeg', 0.85));
+        // Snapshot straight after drawing, before restoring the stage.
+        blob = await canvasJpegBlob(renderer.domElement, 0.85);
       } finally {
         renderer.setPixelRatio(ratio);
         renderer.setSize(size.x || side, size.y || side, false);
@@ -415,7 +417,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         if (interactive) renderer.render(scene, camera);
         else request();
       }
-      return new Blob([bytes], { type: 'image/jpeg' });
+      return blob;
     },
     /**
      * A 360-degree turntable of the model as concatenated JPEG frames (`video/x-motion-jpeg`), so the server can
@@ -461,7 +463,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
           }
           if (mixer && clipDuration > 0) mixer.setTime((i / count) * clipDuration);
           renderer.render(scene, camera);
-          parts.push(dataUrlBytes(renderer.domElement.toDataURL('image/jpeg', 0.85)));
+          const frameBlob = await canvasJpegBlob(renderer.domElement, 0.85);
+          parts.push(new Uint8Array(await frameBlob.arrayBuffer()));
           if (yieldMs > 0 && i + 1 < count && performance.now() - slice >= yieldMs) {
             await new Promise((r) => setTimeout(r, 0));
             slice = performance.now();
@@ -498,7 +501,37 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
   };
 }
 
+const THUMB_IDLE_MS = 30_000;
 let thumbStage = null;
+let thumbStageIdleTimer = 0;
+let thumbStageBusy = 0;
+
+function acquireThumbStage(side) {
+  clearTimeout(thumbStageIdleTimer);
+  thumbStageIdleTimer = 0;
+  thumbStageBusy++;
+  if (!thumbStage) {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = side;
+    thumbStage = createStage(canvas, { interactive: false, keepPixels: true });
+  }
+  return thumbStage;
+}
+
+function releaseThumbStage() {
+  thumbStage?.clear();
+  thumbStageBusy = Math.max(0, thumbStageBusy - 1);
+  if (thumbStageBusy === 0 && thumbStage) {
+    clearTimeout(thumbStageIdleTimer);
+    thumbStageIdleTimer = setTimeout(() => {
+      thumbStageIdleTimer = 0;
+      if (thumbStageBusy === 0 && thumbStage) {
+        thumbStage.dispose();
+        thumbStage = null;
+      }
+    }, THUMB_IDLE_MS);
+  }
+}
 
 /**
  * Draws a model's 360-degree turntable off screen and returns concatenated JPEG frames (`video/x-motion-jpeg`) for
@@ -511,36 +544,28 @@ export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 
     dispose(object);
     return null;
   }
-  if (!thumbStage) {
-    const canvas = document.createElement('canvas');
-    canvas.width = canvas.height = side;
-    thumbStage = createStage(canvas, { interactive: false, keepPixels: true });
-  }
+  const stage = acquireThumbStage(side);
   try {
-    thumbStage.resize(side, side);
-    thumbStage.show(object, animations);
-    return await thumbStage.turntable({ side, frames, yieldMs, shouldStop });
+    stage.resize(side, side);
+    stage.show(object, animations);
+    return await stage.turntable({ side, frames, yieldMs, shouldStop });
   } finally {
-    thumbStage.clear();
+    releaseThumbStage();
   }
 }
 
 /**
  * Draws a model's thumbnail off screen and returns it as a JPEG blob. One drawing surface is kept for all of them,
- * since a browser allows only a few at a time.
+ * since a browser allows only a few at a time, and is disposed after 30 seconds of idle.
  */
 export async function drawThumbnail(model, side = 512) {
   const { object } = await loadModel(model);
-  if (!thumbStage) {
-    const canvas = document.createElement('canvas');
-    canvas.width = canvas.height = side;
-    thumbStage = createStage(canvas, { interactive: false, keepPixels: true });
-  }
+  const stage = acquireThumbStage(side);
   try {
-    thumbStage.resize(side, side);
-    thumbStage.show(object);
-    return await thumbStage.snapshot(side);
+    stage.resize(side, side);
+    stage.show(object);
+    return await stage.snapshot(side);
   } finally {
-    thumbStage.clear();
+    releaseThumbStage();
   }
 }

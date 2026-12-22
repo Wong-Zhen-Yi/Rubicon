@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { opendir, readdir, stat } from 'node:fs/promises';
+import { opendir, readdir, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { HttpError } from './http.ts';
@@ -31,6 +31,16 @@ export function storagePath(value: unknown, platform = process.platform): string
 
 export function storageKey(folder: string, platform = process.platform) {
   return platform === 'win32' ? folder.toLowerCase() : folder;
+}
+
+/** Resolves symlinks for a validated storage path, falling back to `storagePath(p)` if `realpath` fails. */
+export async function resolveRealPath(p: string): Promise<string> {
+  const normalized = storagePath(p);
+  try {
+    return await realpath(normalized);
+  } catch {
+    return normalized;
+  }
 }
 
 export async function systemLocations() {
@@ -84,11 +94,23 @@ const MAX_RESULTS = 100;
 const MAX_ENTRIES = 25_000;
 const SEARCH_MS = 4000;
 
-export async function searchFolder(folder: string, query: string, filter: string, signal: AbortSignal) {
+export async function searchFolder(
+  folder: string,
+  query: string,
+  filter: string,
+  signal: AbortSignal,
+  enter?: (dirPath: string) => boolean,
+) {
   const root = storagePath(folder);
   const term = query.trim().normalize('NFC').toLowerCase();
   if (!term || term.length > 200) throw new HttpError(400, 'Enter a name between 1 and 200 characters.');
   if (!['all', 'folder', 'file'].includes(filter)) throw new HttpError(400, 'Choose files, folders, or both.');
+  if (enter) {
+    const realRoot = await realpath(root).catch(() => root);
+    if (!enter(root) || (realRoot !== root && !enter(realRoot))) {
+      return { matches: [], limited: false, skipped: false };
+    }
+  }
   const matches: { name: string; path: string; parent: string; relative: string; kind: 'file' | 'folder' }[] = [];
   const queue = [root];
   const deadline = Date.now() + SEARCH_MS;
@@ -106,7 +128,16 @@ export async function searchFolder(folder: string, query: string, filter: string
         if (!visible(entry.name) || (!entry.isDirectory() && !entry.isFile())) continue;
         const location = path.join(parent, entry.name);
         const kind = entry.isDirectory() ? 'folder' : 'file';
-        if (kind === 'folder') queue.push(location);
+        if (kind === 'folder') {
+          if (enter) {
+            if (!enter(location)) continue;
+            const realDir = await realpath(location).catch(() => location);
+            if (realDir !== location && !enter(realDir)) continue;
+          }
+          queue.push(location);
+        } else if (enter && !enter(location)) {
+          continue;
+        }
         if ((filter === 'all' || filter === kind) && entry.name.normalize('NFC').toLowerCase().includes(term)) {
           if (matches.length === MAX_RESULTS) return { matches, limited: true, skipped };
           matches.push({ name: entry.name, path: location, parent, relative: path.relative(root, location), kind });

@@ -1,4 +1,5 @@
 import { mediaInfo } from '../catalog.ts';
+import type { UpscalePreset, UpscaleTarget } from '../config.ts';
 import type { ItemRow } from '../db.ts';
 import type { EncoderNeeds } from '../encoders.ts';
 import type { TranscodeRequest } from '../ffmpeg.ts';
@@ -39,6 +40,12 @@ const BITRATE_BY_HEIGHT: [number, number][] = [
   [2160, 20000], [1440, 12000], [1080, 8000], [720, 4000], [480, 1800], [360, 1000], [0, 700],
 ];
 
+export interface UpscaleDecisionOptions {
+  enabled: boolean;
+  preset?: UpscalePreset;
+  target?: UpscaleTarget;
+}
+
 /**
  * Decide how a client should play an item. The client describes what it can decode:
  *   format        conversion output, MP4 by default
@@ -46,13 +53,24 @@ const BITRATE_BY_HEIGHT: [number, number][] = [
  *   containers    containers it plays directly (e.g. "mp4,webm")
  *   audio / burn  chosen audio stream index / picture subtitle to burn in
  *   maxHeight, start, forceTranscode
- * `upscale` says that upscaling is turned on and this computer can do it.
+ * `upscale` says that upscaling is turned on and this computer can do it (or passes preset/target).
  * The same inputs always give the same decision, so /plan and /transcode agree.
  */
-export function decide(item: ItemRow, q: URLSearchParams, hlsMode: 'native' | 'mse', upscale: boolean) {
+export function decide(
+  item: ItemRow,
+  q: URLSearchParams,
+  hlsMode: 'native' | 'mse',
+  upscale: boolean | UpscaleDecisionOptions,
+) {
+  const upscaleEnabled = typeof upscale === 'boolean' ? upscale : upscale.enabled;
+  const upscalePreset: UpscalePreset = typeof upscale === 'boolean' ? 'balanced' : (upscale.preset ?? 'balanced');
+  const upscaleTarget: UpscaleTarget = typeof upscale === 'boolean' ? 1080 : (upscale.target ?? 1080);
+
   const info = mediaInfo(item);
   const start = clamp(Number(q.get('start')) || 0, 0, Math.max(0, (item.duration ?? 0) - 1));
-  const maxHeight = clamp(Math.round(Number(q.get('maxHeight')) || 1080), 144, 4320);
+  const rawMaxHeight = Number(q.get('maxHeight'));
+  const defaultMaxHeight = upscaleEnabled ? Math.max(1080, upscaleTarget) : 1080;
+  const maxHeight = clamp(Math.round(rawMaxHeight || defaultMaxHeight), 144, 4320);
   const list = (k: string, dflt: string) => new Set((q.get(k) ?? dflt).split(',').map((s) => s.trim()).filter(Boolean));
   const videoCodecs = list('vc', 'h264');
   const audioCodecs = list('ac', 'aac,mp3');
@@ -78,10 +96,10 @@ export function decide(item: ItemRow, q: URLSearchParams, hlsMode: 'native' | 'm
   const videoOk = !!v.codec && videoCodecs.has(v.codec) && (v.height ?? 0) <= maxHeight && !h264UnsupportedPixFmt;
   const audioOk = !audio || (!!audio.codec && audioCodecs.has(audio.codec));
 
-  const boxH = Math.min(1080, maxHeight);
+  const boxH = Math.min(upscaleTarget, maxHeight);
   const boxW = Math.round((boxH * 16) / 9);
   const upscaleTo =
-    upscale &&
+    upscaleEnabled &&
     v.width &&
     v.height &&
     v.width < boxW &&
@@ -111,8 +129,11 @@ export function decide(item: ItemRow, q: URLSearchParams, hlsMode: 'native' | 'm
   const copyAudio = !force && audioOk && (!audio || !start || copyVideo)
     && (format !== 'webm' || !audio || WEBM_AUDIO.has(audio.codec ?? ''))
     && (format !== 'hls' || !audio || hlsAudioAllowed.has(audio.codec ?? ''));
-  const target = upscaleTo ? boxH : Math.min(maxHeight, v.height ?? maxHeight);
-  const videoKbps = BITRATE_BY_HEIGHT.find(([h]) => target >= h)![1];
+  const baseTarget = Math.min(maxHeight, v.height ?? maxHeight);
+  const baseVideoKbps = BITRATE_BY_HEIGHT.find(([h]) => baseTarget >= h)![1];
+  const target = upscaleTo ? boxH : baseTarget;
+  const targetKbps = BITRATE_BY_HEIGHT.find(([h]) => target >= h)![1];
+  const videoKbps = upscaleTo ? Math.round(targetKbps * 1.15) : targetKbps;
   const hdrTonemap = !copyVideo && !!v.hdr;
   const work: PlayWork = direct ? 'direct' : copyVideo && copyAudio ? 'remux' : copyVideo ? 'audioConvert' : 'videoConvert';
   const reasons: PlayReason[] = [];
@@ -144,7 +165,8 @@ export function decide(item: ItemRow, q: URLSearchParams, hlsMode: 'native' | 'm
     upscale: !!upscaleTo,
   };
   return {
-    needs, direct, work, reasons, format, start, copyVideo, copyAudio, maxHeight, videoKbps, upscaleTo, hdrTonemap,
+    needs, direct, work, reasons, format, start, copyVideo, copyAudio, maxHeight, videoKbps, baseVideoKbps,
+    upscaleTo, upscalePreset, hdrTonemap,
     videoStream: v.index,
     audioStream: audio?.index ?? null,
     burnSubtitle: burn ? Number(burn.key.slice(1)) : null,
@@ -159,8 +181,19 @@ export function decide(item: ItemRow, q: URLSearchParams, hlsMode: 'native' | 'm
 
 export type Decision = ReturnType<typeof decide>;
 
+export interface TranscodeRequestExtra {
+  shaderCacheDir?: string | null;
+  shadersAvailable?: boolean;
+}
+
 /** The conversion a decision calls for, starting at `start` seconds. */
-export function transcodeRequest(item: ItemRow, d: Decision, start: number, hlsDir?: string): TranscodeRequest {
+export function transcodeRequest(
+  item: ItemRow,
+  d: Decision,
+  start: number,
+  hlsDir?: string,
+  extra?: TranscodeRequestExtra,
+): TranscodeRequest {
   return {
     input: item.path,
     format: d.format,
@@ -173,9 +206,13 @@ export function transcodeRequest(item: ItemRow, d: Decision, start: number, hlsD
     copyAudio: d.copyAudio,
     maxHeight: d.maxHeight,
     videoKbps: d.videoKbps,
+    baseVideoKbps: d.baseVideoKbps,
     hevcTag: d.hevcTag,
     aacAdtsToAsc: d.aacAdtsToAsc,
     upscaleTo: d.upscaleTo,
+    upscalePreset: d.upscalePreset,
+    shaderCacheDir: extra?.shaderCacheDir,
+    shadersAvailable: extra?.shadersAvailable,
     hdrTonemap: d.hdrTonemap,
     needs: d.needs,
   };

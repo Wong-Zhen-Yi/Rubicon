@@ -1,46 +1,22 @@
 # Test plan
 
-- `test_core.py` covers port validation, fixture identity checks, dry runs,
-  JSON error handling, redirects, export cleanup, local write failures, Windows
-  REPL tokenization, and REPL dispatch using Click and simulated HTTP responses.
-- `test_full_e2e.py` starts Rubicon on an OS-assigned loopback port with an
-  isolated data directory. FFmpeg generates a short H.264 fixture. The installed
-  command adds and scans the fixture library, searches and inspects a movie,
-  checks its playback plan, records watch state, and exports the original.
-  The test verifies byte identity and probes the exported codec and dimensions.
-- The installed workflow first checks that a mismatched `--fixture-dir` is
-  refused. It also verifies dry runs and removal. It checks that
-  the backend serves the web entry point using the same instance.
+- `test_core.py` covers:
+  - Port and timeout validation, required `--port`/`--fixture-dir`, and environment variable defaults (`RUBICON_CLI_PORT`, `RUBICON_FIXTURE_DIR`, `RUBICON_CLI_JSON`, `RUBICON_CLI_TIMEOUT`).
+  - Agent identification headers (`X-Rubicon-Agent` and `X-Requested-With`), absence of `X-Rubicon-Unlock`, and removal of `lock unlock`.
+  - Fixture directory verification without echoing server `dataDir` (`FIXTURE_MISMATCH`), and single-check caching across REPL commands.
+  - Structured JSON error parsing (`error`, `status`, `code`) for server errors and Click `UsageError`/`BadParameter` errors in `--json` mode.
+  - Non-interactive piped REPL exit codes and `--fail-fast` behavior, plus Windows REPL tokenization.
+  - Complete command coverage: `library`, `scan`, `item` (`chapters`, `plan`, `progress --duration`, `watched`, `export`), `series` (`--season`), `album`, `photo`, `model`, `play`, `activity`, `settings`, `upscale`, `translate`, `devices`, and `lock`.
+  - Atomic export cleanup, partial stream detection, and local write error reporting.
+  - Human-readable formatter output in non-`--json` mode.
+- `test_full_e2e.py` starts an isolated synthetic Rubicon server on an OS-assigned loopback port with an `mkdtemp` data directory and generated synthetic media (MP4 video, PNG photo, OBJ model):
+  - Verifies fixture guard rejection, settings/upscale/activity/translate/devices, movies/shows/photos/models workflows, playback session lifecycle, and atomic media/photo/model exports.
+  - Verifies locked-folder protection: `lock unlock` is absent from the CLI, `POST /api/lock/unlock` with `X-Rubicon-Agent` returns `403 AGENT_FORBIDDEN`, presenting a human unlock token with `X-Rubicon-Agent` still returns `404` on locked items, and piped REPL exits non-zero on error.
 
-## Test results
+## Running tests
 
-Linux, Node.js 26.13.1, Python 3.14.4. All 16 tests passed using the installed console script.
+From the checkout root inside the harness virtual environment:
 
-```text
-============================= test session starts ==============================
-platform linux -- Python 3.14.4, pytest-9.2.0, pluggy-1.7.0
-rootdir: agent-harness
-configfile: pyproject.toml
-collecting ... collected 16 items
-
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_reject_port[0] PASSED [  6%]
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_reject_port[8420] PASSED [ 12%]
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_reject_port[65536] PASSED [ 19%]
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_port_required PASSED [ 25%]
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_dry_run_has_no_request PASSED [ 31%]
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_backend_response_errors[302-HTTP 302] PASSED [ 38%]
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_backend_response_errors[200-invalid JSON] PASSED [ 44%]
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_partial_export_cleans_up PASSED [ 50%]
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_repl_dispatches_commands_and_retains_options PASSED [ 56%]
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_refuses_server_with_other_data_dir PASSED [ 62%]
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_accepts_server_with_fixture_data_dir PASSED [ 69%]
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_fixture_dir_required PASSED [ 75%]
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_windows_repl_keeps_backslashes PASSED [ 81%]
-agent-harness/cli_anything/rubicon/tests/test_core.py::test_export_write_failure_names_destination_and_reason PASSED [ 88%]
-agent-harness/cli_anything/rubicon/tests/test_full_e2e.py::TestCLISubprocess::test_help PASSED [ 94%]
-agent-harness/cli_anything/rubicon/tests/test_full_e2e.py::TestCLISubprocess::test_movie_and_series_workflow PASSED [100%]
-
-============================== 16 passed in 4.97s ==============================
+```sh
+CLI_ANYTHING_FORCE_INSTALLED=1 python -m pytest agent-harness/cli_anything/rubicon/tests -v
 ```
-
-The tests cover the movie and series flows and check the web entry point over HTTP. Interactive browser playback, transcoding, and native Windows and macOS were outside this run. Windows REPL tokenization is unit-tested on Linux.

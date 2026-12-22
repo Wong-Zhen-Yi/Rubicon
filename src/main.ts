@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
@@ -9,6 +10,126 @@ export type { StartOptions } from './server.ts';
 export async function startServer(opts: StartOptions = {}) {
   const server = await import('./server.ts');
   return server.startServer(opts);
+}
+
+interface CliFlags {
+  help: boolean;
+  version: boolean;
+  headless: boolean;
+  liveWeb: boolean;
+  noUpdate: boolean;
+  port?: number;
+  host?: string;
+  dataDir?: string;
+}
+
+const HELP_TEXT = `Usage: node src/main.ts [options]
+
+Start the Rubicon media server.
+
+Options:
+  -h, --help             Show this help message and exit
+  -V, --version          Print Rubicon version (and git commit) and exit
+      --port <1-65535>   Override listen port (overrides RUBICON_PORT)
+      --host <addr>      Override bind address (overrides RUBICON_HOST)
+      --data-dir <path>  Override data directory (overrides RUBICON_DATA_DIR)
+      --headless         Start with only pairing ready until a trusted client connects
+      --live-web         Serve web/ files directly from disk without caching
+      --no-update        Disable automatic GitHub updates for this launch
+
+Environment variables:
+  RUBICON_DATA_DIR                 Data directory (config.json, library.db, cache/)
+  RUBICON_HOST                     Bind address (default: 0.0.0.0)
+  RUBICON_PORT                     Listen port (default: 8420)
+  RUBICON_FFMPEG / RUBICON_FFPROBE Explicit ffmpeg/ffprobe binary paths
+  RUBICON_BLENDER                  Explicit Blender binary path
+  RUBICON_AUTO_UPDATE              Set to 0 to disable automatic updates
+  RUBICON_UPDATE_INTERVAL_SECONDS  Update check interval in seconds (1-86400)
+  RUBICON_TRUST_TAILNET            Set to 1 to trust Tailscale peers without pairing
+`;
+
+function parsePort(raw: string): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid value for --port: "${raw}". Expected an integer between 1 and 65535.`);
+  }
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid value for --port: "${raw}". Expected an integer between 1 and 65535.`);
+  }
+  return port;
+}
+
+function takeValue(argv: string[], index: number, flag: string, inline?: string): { value: string; nextIndex: number } {
+  const value = inline !== undefined ? inline : argv[index + 1];
+  if (value === undefined || value === '' || (inline === undefined && value.startsWith('-'))) {
+    throw new Error(`Option ${flag} requires a value.`);
+  }
+  return { value, nextIndex: inline !== undefined ? index : index + 1 };
+}
+
+function parseCliArgs(argv: string[]): CliFlags {
+  const flags: CliFlags = {
+    help: false,
+    version: false,
+    headless: false,
+    liveWeb: false,
+    noUpdate: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '-h' || arg === '--help') {
+      flags.help = true;
+      continue;
+    }
+    if (arg === '-V' || arg === '--version') {
+      flags.version = true;
+      continue;
+    }
+    if (arg === '--headless') {
+      flags.headless = true;
+      continue;
+    }
+    if (arg === '--live-web') {
+      flags.liveWeb = true;
+      continue;
+    }
+    if (arg === '--no-update') {
+      flags.noUpdate = true;
+      continue;
+    }
+    if (arg === '--port' || arg.startsWith('--port=')) {
+      const inline = arg.startsWith('--port=') ? arg.slice('--port='.length) : undefined;
+      const { value, nextIndex } = takeValue(argv, i, '--port', inline);
+      flags.port = parsePort(value);
+      i = nextIndex;
+      continue;
+    }
+    if (arg === '--host' || arg.startsWith('--host=')) {
+      const inline = arg.startsWith('--host=') ? arg.slice('--host='.length) : undefined;
+      const { value, nextIndex } = takeValue(argv, i, '--host', inline);
+      flags.host = value;
+      i = nextIndex;
+      continue;
+    }
+    if (arg === '--data-dir' || arg.startsWith('--data-dir=')) {
+      const inline = arg.startsWith('--data-dir=') ? arg.slice('--data-dir='.length) : undefined;
+      const { value, nextIndex } = takeValue(argv, i, '--data-dir', inline);
+      flags.dataDir = path.resolve(value);
+      i = nextIndex;
+      continue;
+    }
+    throw new Error(arg.startsWith('-') ? `Unknown option: ${arg}` : `Unexpected argument: ${arg}`);
+  }
+  return flags;
+}
+
+function readPackageVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown };
+    return typeof pkg.version === 'string' && pkg.version ? pkg.version : 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }
 
 const UPDATE_EXIT = 75;
@@ -75,7 +196,7 @@ async function startedBySystemd() {
   return process.ppid === 1 || parent.trim() === 'systemd';
 }
 
-async function serve({ background, port }: WorkerSettings) {
+async function serve({ background, port }: WorkerSettings, flags: CliFlags) {
   const commit = isMainThread ? undefined : await installedCommit();
   const logs: string[] = [];
   const reportStartup = async (report: Omit<StartupReport, 'logs'>) => {
@@ -84,8 +205,13 @@ async function serve({ background, port }: WorkerSettings) {
   };
 
   // --headless: start at sign-in with only pairing ready; the library loads when a trusted client connects.
-  const headless = process.argv.includes('--headless');
-  const options: StartOptions = { port, liveWeb: process.argv.includes('--live-web'), lazy: headless };
+  const options: StartOptions = {
+    port: flags.port ?? port,
+    host: flags.host,
+    dataDir: flags.dataDir,
+    liveWeb: flags.liveWeb,
+    lazy: flags.headless,
+  };
   if (commit) options.updates = { commit, restart: () => void shutdown(UPDATE_EXIT) };
   if (background) options.log = (line) => logs.push(line);
   const app = await startServer(options).catch(async (err) => {
@@ -148,7 +274,34 @@ async function serve({ background, port }: WorkerSettings) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (!isMainThread) await serve(workerData as WorkerSettings);
+  let flags: CliFlags;
+  try {
+    flags = parseCliArgs(process.argv.slice(2));
+  } catch (err) {
+    const message = `${(err as Error).message}\nRun with --help for usage.`;
+    if (process.send && process.connected) {
+      await reportToLauncher({ logs: [], error: message });
+    } else {
+      console.error(message);
+    }
+    process.exit(2);
+  }
+  if (isMainThread) {
+    if (flags.help) {
+      process.stdout.write(HELP_TEXT);
+      process.exit(0);
+    }
+    if (flags.version) {
+      const version = readPackageVersion();
+      const commit = await installedCommit();
+      console.log(commit ? `Rubicon ${version} (${commit.slice(0, 7)})` : `Rubicon ${version}`);
+      process.exit(0);
+    }
+    if (flags.port !== undefined) process.env.RUBICON_PORT = String(flags.port);
+    if (flags.host !== undefined) process.env.RUBICON_HOST = flags.host;
+    if (flags.dataDir !== undefined) process.env.RUBICON_DATA_DIR = flags.dataDir;
+  }
+  if (!isMainThread) await serve(workerData as WorkerSettings, flags);
   else if (autoUpdatesEnabled()) await supervise(Boolean(process.send));
-  else await serve({ background: Boolean(process.send) });
+  else await serve({ background: Boolean(process.send) }, flags);
 }

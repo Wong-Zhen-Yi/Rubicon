@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { now, tx, type AlbumRow, type ItemRow, type LibraryRow, type LibraryType, type ModelRow, type PhotoRow, type SeriesRow } from './db.ts';
+import { now, summarizeItemColumns, type AlbumRow, type ItemRow, type LibraryRow, type LibraryType, type ModelRow, type PhotoRow, type SeriesRow } from './db.ts';
 import type { WatchState } from './contracts/index.ts';
 import { BITMAP_SUB_CODECS, TEXT_SUB_CODECS, type ProbeStream } from './ffmpeg.ts';
 
@@ -234,15 +234,19 @@ export interface RootScanRecord {
   reason: string | null;
 }
 
+export type LibraryFileEntry = Pick<ItemRow, 'id' | 'size' | 'mtime'>
+  & Partial<Pick<ItemRow, 'external_subs' | 'poster_path' | 'title' | 'year' | 'season' | 'episode' | 'series_id'>>;
+
 /** What the scanner needs from the catalog. Tests can hand the scanner a fake. */
 export interface CatalogStore {
   getLibrary(id: number): LibraryInfo | null;
   listLibraryIds(): number[];
-  listLibraryFiles(libraryId: number): Map<string, Pick<ItemRow, 'id' | 'size' | 'mtime'>>;
+  listLibraryFiles(libraryId: number): Map<string, LibraryFileEntry>;
   ensureSeries(libraryId: number, title: string, sortKey: string, year: number | null, folder: string | null, poster: string | null): number;
   upsertScannedItem(input: ScannedItemInput, existingId?: number): void;
   refreshItemSidecars(id: number, input: SidecarRefreshInput): void;
   finalizeLibraryScan(libraryId: number, removeIds: number[]): void;
+  transaction?<T>(fn: () => T): T;
   saveRootScans?(libraryId: number, roots: RootScanRecord[]): void;
   listRootScans?(libraryId?: number): RootScanRecord[];
   rootMounts?(libraryId: number): Map<string, string>;
@@ -262,7 +266,7 @@ type ProgressCols = {
   /** English versions from the translations table, when there are any. */
   title_en?: string | null; series_title_en?: string | null;
 };
-type SummaryRow = Pick<ItemRow, 'id' | 'kind' | 'library_id' | 'series_id' | 'title' | 'year' | 'season' | 'episode' | 'duration' | 'height' | 'size' | 'added_at' | 'probe_json' | 'external_subs'> & ProgressCols;
+type SummaryRow = Pick<ItemRow, 'id' | 'kind' | 'library_id' | 'series_id' | 'title' | 'year' | 'season' | 'episode' | 'duration' | 'height' | 'size' | 'added_at' | 'audio_languages' | 'hdr' | 'has_subs'> & ProgressCols;
 type ItemWithProgress = ItemRow & ProgressCols;
 type SeriesListRow = Pick<SeriesRow, 'id' | 'library_id' | 'title' | 'year'> & {
   title_en?: string | null;
@@ -275,16 +279,11 @@ type SeriesListRow = Pick<SeriesRow, 'id' | 'library_id' | 'title' | 'year'> & {
 
 /**
  * The rows of `table` the current request may see: rows in a folder locked with a PIN (src/lock.ts) are left out
- * until this device unlocks it. `lock_active()` is asked once per statement, so nothing is checked row by row
- * when no folder is locked. Outside a request (scans, background work) every row is visible.
+ * until this device unlocks it. When nothing is locked for this request, queries target the bare table directly
+ * so SQLite can use covering indexes.
  */
-const visible = (table: string, column = 'path') =>
-  `(SELECT * FROM ${table} WHERE CASE WHEN (SELECT lock_active()) THEN NOT locked(${column}) AND NOT locked_library(library_id) ELSE 1 END)`;
-const ITEMS = visible('items');
-const SERIES = visible('series', "COALESCE(folder, '')");
-const ALBUMS = visible('albums');
-const PHOTOS = visible('photos');
-const MODELS = visible('models');
+const filteredTable = (table: string, column = 'path') =>
+  `(SELECT * FROM ${table} WHERE NOT locked(${column}) AND NOT locked_library(library_id))`;
 
 const PROGRESS_JOIN = `
   LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?
@@ -292,29 +291,10 @@ const PROGRESS_JOIN = `
   LEFT JOIN translations ti ON ti.source = i.title
   LEFT JOIN translations ts ON ts.source = s.title`;
 
-const ITEM_SELECT = `
-  SELECT i.*, p.position AS p_position, p.watched AS p_watched, p.updated_at AS p_updated, s.title AS series_title,
-         ti.english AS title_en, ts.english AS series_title_en
-  FROM ${ITEMS} i ${PROGRESS_JOIN}`;
-
-const SUMMARY_SELECT = `
-  SELECT i.id, i.kind, i.library_id, i.series_id, i.title, i.year, i.season, i.episode, i.duration, i.height, i.size, i.added_at, i.probe_json, i.external_subs,
-         p.position AS p_position, p.watched AS p_watched, p.updated_at AS p_updated, s.title AS series_title,
-         ti.english AS title_en, ts.english AS series_title_en
-  FROM ${ITEMS} i ${PROGRESS_JOIN}`;
-
 /** Episode order everywhere: by season, then episode, unnumbered ones last, then by file name. */
-const EPISODE_ORDER = 'ORDER BY i.season IS NULL, i.season, i.episode IS NULL, i.episode, i.sort_title';
+const EPISODE_ORDER = 'ORDER BY i.season IS NULL, i.season, i.episode IS NULL, i.episode, i.sort_title, i.id';
 const ITEM_LAST_WATCHED = 'CASE WHEN p.watched = 1 OR p.position > 0 THEN p.updated_at END';
 const WATCHED_COUNT = 'SUM(CASE WHEN p.watched = 1 THEN 1 ELSE 0 END)';
-const SERIES_SELECT = `
-  SELECT s.id, s.library_id, s.title, s.year, COUNT(i.id) AS episodes, ${WATCHED_COUNT} AS watched,
-         COUNT(i.id) - ${WATCHED_COUNT} AS unwatched_count,
-         MAX(i.added_at) AS last_added, COUNT(DISTINCT i.season) AS seasons, MAX(${ITEM_LAST_WATCHED}) AS last_watched,
-         ts.english AS title_en
-  FROM ${SERIES} s JOIN ${ITEMS} i ON i.series_id = s.id
-  LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?
-  LEFT JOIN translations ts ON ts.source = s.title`;
 
 /**
  * Tables for English titles and view choices. They live here rather than in db.ts because a headless server
@@ -356,6 +336,30 @@ export function ensureCatalogTables(db: DatabaseSync) {
   if (!progressCols.some((c) => c.name === 'change_seq')) {
     db.exec('ALTER TABLE progress ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0');
     db.exec('CREATE INDEX IF NOT EXISTS progress_seq ON progress(user_id, change_seq)');
+  }
+  const itemCols = new Set((db.prepare('PRAGMA table_info(items)').all() as { name: string }[]).map((c) => c.name));
+  let backfillSummary = false;
+  if (!itemCols.has('audio_languages')) {
+    db.exec("ALTER TABLE items ADD COLUMN audio_languages TEXT NOT NULL DEFAULT '[]'");
+    backfillSummary = true;
+  }
+  if (!itemCols.has('hdr')) {
+    db.exec('ALTER TABLE items ADD COLUMN hdr INTEGER NOT NULL DEFAULT 0');
+    backfillSummary = true;
+  }
+  if (!itemCols.has('has_subs')) {
+    db.exec('ALTER TABLE items ADD COLUMN has_subs INTEGER NOT NULL DEFAULT 0');
+    backfillSummary = true;
+  }
+  if (backfillSummary) {
+    const rows = db.prepare('SELECT id, probe_json, external_subs FROM items').all() as {
+      id: number; probe_json: string | null; external_subs: string;
+    }[];
+    const upd = db.prepare('UPDATE items SET audio_languages = ?, hdr = ?, has_subs = ? WHERE id = ?');
+    for (const r of rows) {
+      const s = summarizeItemColumns(r.probe_json, r.external_subs);
+      upd.run(s.audio_languages, s.hdr, s.has_subs, r.id);
+    }
   }
 }
 
@@ -517,10 +521,9 @@ function albumSummary(a: AlbumListRow, kind: Gallery = 'photos'): AlbumSummary {
 /** Libraries whose folders are albums: photos, and 3D models. */
 export type Gallery = 'photos' | 'models';
 /** Each one's table, and the date its albums are dated and sorted by. */
-/** `table` is for writes; reads use `rows`, which leaves out locked folders. */
-const GALLERY: Record<Gallery, { table: string; rows: string; date: string }> = {
-  photos: { table: 'photos', rows: PHOTOS, date: 'shot_at' },
-  models: { table: 'models', rows: MODELS, date: 'changed_at' },
+const GALLERY: Record<Gallery, { table: string; date: string }> = {
+  photos: { table: 'photos', date: 'shot_at' },
+  models: { table: 'models', date: 'changed_at' },
 };
 
 type ModelListRow = Pick<ModelRow, 'id' | 'album_id' | 'name' | 'format' | 'size' | 'mtime' | 'changed_at'>;
@@ -550,8 +553,7 @@ function albumName(folder: string) {
 }
 
 function itemSummary(r: SummaryRow, english = false): ItemSummary {
-  const streams: ProbeStream[] = r.probe_json ? JSON.parse(r.probe_json).streams ?? [] : [];
-  const languages = streams.flatMap(s => s.codec_type === 'audio' && s.tags?.language ? [s.tags.language] : []);
+  const languages = r.audio_languages && r.audio_languages !== '[]' ? (JSON.parse(r.audio_languages) as string[]) : [];
   const title = (english && r.title_en) || r.title;
   return {
     id: r.id,
@@ -566,9 +568,9 @@ function itemSummary(r: SummaryRow, english = false): ItemSummary {
     episode: r.episode,
     duration: r.duration,
     height: r.height,
-    languages: [...new Set(languages)],
-    hdr: isHdrTransfer(primaryVideoStream(streams)?.color_transfer),
-    hasSubs: streams.some(s => s.codec_type === 'subtitle') || parseExternalSubs(r.external_subs).length > 0,
+    languages,
+    hdr: !!r.hdr,
+    hasSubs: !!r.has_subs,
     size: r.size,
     addedAt: r.added_at,
     image: `/api/items/${r.id}/image`,
@@ -628,6 +630,7 @@ export interface RowFilter {
 
 export class Catalog implements CatalogStore {
   private db: DatabaseSync;
+  private txDepth = 0;
   /** Show English titles from the translations table in place of the originals (config translateTitles). */
   englishTitles = false;
   /** Called after watch state changes, whichever device changed it. */
@@ -639,15 +642,101 @@ export class Catalog implements CatalogStore {
   constructor(db: DatabaseSync) {
     this.db = db;
     ensureCatalogTables(db);
-    // Used by `visible()`. Neither is deterministic: the answer depends on the request asking.
+    // Used by filtered queries when locks are active. Neither is deterministic: the answer depends on the request asking.
     db.function('lock_active', { deterministic: false }, () => (this.rowFilter?.active() ? 1 : 0));
     db.function('locked', { deterministic: false }, (p) => (this.rowFilter?.hidden(String(p ?? '')) ? 1 : 0));
     db.function('locked_library', { deterministic: false }, (id) => (this.rowFilter?.hiddenLibrary?.(Number(id)) ? 1 : 0));
   }
 
+  /** Run `fn` inside a write transaction (`BEGIN IMMEDIATE`), using savepoints when nested. */
+  transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      const sp = `rubicon_sp_${this.txDepth}`;
+      this.db.exec(`SAVEPOINT ${sp}`);
+      this.txDepth++;
+      try {
+        const out = fn();
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return out;
+      } catch (err) {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+        } catch {}
+        throw err;
+      } finally {
+        this.txDepth--;
+      }
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    this.txDepth++;
+    try {
+      const out = fn();
+      this.db.exec('COMMIT');
+      return out;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    } finally {
+      this.txDepth--;
+    }
+  }
+
   /** Whether the current request is kept from seeing some rows, so an empty answer may be a locked one. */
   private hidesAnything() {
     return !!this.rowFilter?.active();
+  }
+
+  private itemsTable() {
+    return this.hidesAnything() ? filteredTable('items') : 'items';
+  }
+
+  private seriesTable() {
+    return this.hidesAnything() ? filteredTable('series', "COALESCE(folder, '')") : 'series';
+  }
+
+  private albumsTable() {
+    return this.hidesAnything() ? filteredTable('albums') : 'albums';
+  }
+
+  private photosTable() {
+    return this.hidesAnything() ? filteredTable('photos') : 'photos';
+  }
+
+  private modelsTable() {
+    return this.hidesAnything() ? filteredTable('models') : 'models';
+  }
+
+  private galleryRows(kind: Gallery) {
+    return kind === 'photos' ? this.photosTable() : this.modelsTable();
+  }
+
+  private itemSelect() {
+    return `
+      SELECT i.*, p.position AS p_position, p.watched AS p_watched, p.updated_at AS p_updated, s.title AS series_title,
+             ti.english AS title_en, ts.english AS series_title_en
+      FROM ${this.itemsTable()} i ${PROGRESS_JOIN}`;
+  }
+
+  private summarySelect() {
+    return `
+      SELECT i.id, i.kind, i.library_id, i.series_id, i.title, i.year, i.season, i.episode, i.duration, i.height, i.size, i.added_at,
+             i.audio_languages, i.hdr, i.has_subs,
+             p.position AS p_position, p.watched AS p_watched, p.updated_at AS p_updated, s.title AS series_title,
+             ti.english AS title_en, ts.english AS series_title_en
+      FROM ${this.itemsTable()} i ${PROGRESS_JOIN}`;
+  }
+
+  private seriesSelect() {
+    return `
+      SELECT s.id, s.library_id, s.title, s.year, COUNT(i.id) AS episodes, ${WATCHED_COUNT} AS watched,
+             COUNT(i.id) - ${WATCHED_COUNT} AS unwatched_count,
+             MAX(i.added_at) AS last_added, COUNT(DISTINCT i.season) AS seasons, MAX(${ITEM_LAST_WATCHED}) AS last_watched,
+             ts.english AS title_en
+      FROM ${this.seriesTable()} s JOIN ${this.itemsTable()} i ON i.series_id = s.id
+      LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?
+      LEFT JOIN translations ts ON ts.source = s.title`;
   }
 
   /** A library as the current request may see it: without its locked folders, or null when every one is locked. */
@@ -701,16 +790,18 @@ export class Catalog implements CatalogStore {
 
   listLibraries(): LibraryListItem[] {
     const rows = this.db.prepare('SELECT * FROM libraries ORDER BY name COLLATE NOCASE').all() as unknown as LibraryRow[];
-    const tally = (sql: string) => new Map((this.db.prepare(sql).all() as { id: number; n: number }[]).map((r) => [r.id, r.n]));
-    const items = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${ITEMS} GROUP BY library_id`);
-    const series = tally(`SELECT s.library_id AS id, COUNT(DISTINCT s.id) AS n FROM ${SERIES} s JOIN ${ITEMS} i ON i.series_id = s.id GROUP BY s.library_id`);
-    const photos = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${PHOTOS} GROUP BY library_id`);
-    const models = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${MODELS} GROUP BY library_id`);
-    const counts = { movies: items, shows: series, photos, models };
-    return rows.flatMap((l) => {
+    const visibleLibs = rows.flatMap((l) => {
       const lib = this.visibleLibrary(l);
-      return lib ? [{ ...lib, count: counts[l.type].get(l.id) ?? 0 }] : [];
+      return lib ? [lib] : [];
     });
+    const types = new Set(visibleLibs.map((l) => l.type));
+    const tally = (sql: string) => new Map((this.db.prepare(sql).all() as { id: number; n: number }[]).map((r) => [r.id, r.n]));
+    const counts: Partial<Record<LibraryType, Map<number, number>>> = {};
+    if (types.has('movies')) counts.movies = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${this.itemsTable()} GROUP BY library_id`);
+    if (types.has('shows')) counts.shows = tally(`SELECT s.library_id AS id, COUNT(DISTINCT s.id) AS n FROM ${this.seriesTable()} s JOIN ${this.itemsTable()} i ON i.series_id = s.id GROUP BY s.library_id`);
+    if (types.has('photos')) counts.photos = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${this.photosTable()} GROUP BY library_id`);
+    if (types.has('models')) counts.models = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${this.modelsTable()} GROUP BY library_id`);
+    return visibleLibs.map((lib) => ({ ...lib, count: counts[lib.type]?.get(lib.id) ?? 0 }));
   }
 
   listLibraryIds(): number[] {
@@ -755,33 +846,26 @@ export class Catalog implements CatalogStore {
     if (lib.type === 'models') return { library, allModels: this.allModelsSummary(lib.id), albums: this.albums(lib.id, 'models') };
     if (lib.type === 'movies') {
       const items = this.db
-        .prepare(`${SUMMARY_SELECT} WHERE i.library_id = ? ${orderBy(this.englishTitles ? MOVIE_SORTS_EN : MOVIE_SORTS, sort, order, 'i.sort_title, i.id')}`)
+        .prepare(`${this.summarySelect()} WHERE i.library_id = ? ${orderBy(this.englishTitles ? MOVIE_SORTS_EN : MOVIE_SORTS, sort, order, 'i.sort_title, i.id')}`)
         .all(userId, lib.id) as unknown as SummaryRow[];
       return { library, items: items.map(this.item) };
     }
     const series = this.db
-      .prepare(`${SERIES_SELECT} WHERE s.library_id = ? GROUP BY s.id ${orderBy(this.englishTitles ? SERIES_SORTS_EN : SERIES_SORTS, sort, order, 's.sort_title')}`)
+      .prepare(`${this.seriesSelect()} WHERE s.library_id = ? GROUP BY s.id ${orderBy(this.englishTitles ? SERIES_SORTS_EN : SERIES_SORTS, sort, order, 's.sort_title')}`)
       .all(userId, lib.id) as unknown as SeriesListRow[];
     return { library, series: series.map(this.series) };
   }
 
   episodesOf(userId: number, seriesId: number): ItemSummary[] {
     const rows = this.db
-      .prepare(`${SUMMARY_SELECT} WHERE i.series_id = ? ${EPISODE_ORDER}`)
+      .prepare(`${this.summarySelect()} WHERE i.series_id = ? ${EPISODE_ORDER}`)
       .all(userId, seriesId) as unknown as SummaryRow[];
-    return rows.map(this.item);
-  }
-
-  private libraryMovies(userId: number, libraryId: number): ItemSummary[] {
-    const rows = this.db
-      .prepare(`${SUMMARY_SELECT} WHERE i.library_id = ? AND i.series_id IS NULL ORDER BY i.sort_title, i.id`)
-      .all(userId, libraryId) as unknown as SummaryRow[];
     return rows.map(this.item);
   }
 
   getSeriesDetail(userId: number, seriesId: number) {
     const s = this.db
-      .prepare(`SELECT s.*, ts.english AS title_en FROM ${SERIES} s LEFT JOIN translations ts ON ts.source = s.title WHERE s.id = ?`)
+      .prepare(`SELECT s.*, ts.english AS title_en FROM ${this.seriesTable()} s LEFT JOIN translations ts ON ts.source = s.title WHERE s.id = ?`)
       .get(seriesId) as (SeriesRow & { title_en: string | null }) | undefined;
     if (!s) return null;
     const episodes = this.episodesOf(userId, seriesId);
@@ -800,20 +884,31 @@ export class Catalog implements CatalogStore {
   }
 
   getItemDetail(userId: number, itemId: number) {
-    const row = this.db.prepare(`${ITEM_SELECT} WHERE i.id = ?`).get(userId, itemId) as ItemWithProgress | undefined;
+    const row = this.db.prepare(`${this.itemSelect()} WHERE i.id = ?`).get(userId, itemId) as ItemWithProgress | undefined;
     if (!row) return null;
-    let next: ItemSummary | null = null;
-    let previous: ItemSummary | null = null;
+    const summarySql = this.summarySelect();
+    let nextRow: SummaryRow | undefined;
+    let prevRow: SummaryRow | undefined;
     if (row.series_id) {
-      const eps = this.episodesOf(userId, row.series_id);
-      const i = eps.findIndex((e) => e.id === itemId);
-      next = i >= 0 ? eps[i + 1] ?? null : null;
-      previous = i > 0 ? eps[i - 1] : null;
+      const tuple = '(i.season IS NULL, COALESCE(i.season, 0), i.episode IS NULL, COALESCE(i.episode, 0), i.sort_title, i.id)';
+      const at = [
+        row.season === null ? 1 : 0, row.season ?? 0,
+        row.episode === null ? 1 : 0, row.episode ?? 0,
+        row.sort_title, row.id,
+      ];
+      prevRow = this.db
+        .prepare(`${summarySql} WHERE i.series_id = ? AND ${tuple} < (?, ?, ?, ?, ?, ?) ORDER BY i.season IS NULL DESC, i.season DESC, i.episode IS NULL DESC, i.episode DESC, i.sort_title DESC, i.id DESC LIMIT 1`)
+        .get(userId, row.series_id, ...at) as SummaryRow | undefined;
+      nextRow = this.db
+        .prepare(`${summarySql} WHERE i.series_id = ? AND ${tuple} > (?, ?, ?, ?, ?, ?) ORDER BY i.season IS NULL ASC, i.season ASC, i.episode IS NULL ASC, i.episode ASC, i.sort_title ASC, i.id ASC LIMIT 1`)
+        .get(userId, row.series_id, ...at) as SummaryRow | undefined;
     } else {
-      const siblings = this.libraryMovies(userId, row.library_id);
-      const i = siblings.findIndex((m) => m.id === itemId);
-      next = i >= 0 ? siblings[i + 1] ?? null : null;
-      previous = i > 0 ? siblings[i - 1] : null;
+      prevRow = this.db
+        .prepare(`${summarySql} WHERE i.library_id = ? AND i.series_id IS NULL AND (i.sort_title, i.id) < (?, ?) ORDER BY i.sort_title DESC, i.id DESC LIMIT 1`)
+        .get(userId, row.library_id, row.sort_title, row.id) as SummaryRow | undefined;
+      nextRow = this.db
+        .prepare(`${summarySql} WHERE i.library_id = ? AND i.series_id IS NULL AND (i.sort_title, i.id) > (?, ?) ORDER BY i.sort_title ASC, i.id ASC LIMIT 1`)
+        .get(userId, row.library_id, row.sort_title, row.id) as SummaryRow | undefined;
     }
     return {
       ...this.item(row),
@@ -821,20 +916,20 @@ export class Catalog implements CatalogStore {
       fileName: path.basename(row.path),
       path: row.path,
       media: mediaInfo(row),
-      next,
-      previous,
+      next: nextRow ? this.item(nextRow) : null,
+      previous: prevRow ? this.item(prevRow) : null,
     };
   }
 
   surprise(userId: number) {
-    const row = this.db.prepare(`${SUMMARY_SELECT} WHERE i.id = (SELECT id FROM ${ITEMS} ORDER BY random() LIMIT 1)`)
+    const row = this.db.prepare(`${this.summarySelect()} WHERE i.id = (SELECT id FROM ${this.itemsTable()} ORDER BY random() LIMIT 1)`)
       .get(userId) as SummaryRow | undefined;
     return row ? this.item(row) : null;
   }
 
   savedTitles(userId: number, keys: string[]) {
-    const item = this.db.prepare(`${SUMMARY_SELECT} WHERE i.id = ?`);
-    const series = this.db.prepare(`${SERIES_SELECT} WHERE s.id = ? GROUP BY s.id`);
+    const item = this.db.prepare(`${this.summarySelect()} WHERE i.id = ?`);
+    const series = this.db.prepare(`${this.seriesSelect()} WHERE s.id = ? GROUP BY s.id`);
     const titles: (SeriesSummary | ItemSummary)[] = [];
     for (const key of keys) {
       const id = Number(key.slice(1));
@@ -850,15 +945,21 @@ export class Catalog implements CatalogStore {
   }
 
   getHome(userId: number) {
+    const summarySql = this.summarySelect();
+    const seriesSql = this.seriesSelect();
+    const itemsTbl = this.itemsTable();
+    const photosTbl = this.photosTable();
+    const modelsTbl = this.modelsTable();
+
     const continueRows = this.db
-      .prepare(`${SUMMARY_SELECT} WHERE p.watched = 0 AND p.position > 0 ORDER BY p.updated_at DESC LIMIT 20`)
+      .prepare(`${summarySql} WHERE p.watched = 0 AND p.position > 0 ORDER BY p.updated_at DESC LIMIT 20`)
       .all(userId) as unknown as SummaryRow[];
     const continueIds = new Set(continueRows.map((r) => r.id));
 
     const recentSeries = this.db
       .prepare(
         `SELECT i.series_id AS id, MAX(${ITEM_LAST_WATCHED}) AS last_watched
-         FROM progress p JOIN ${ITEMS} i ON i.id = p.item_id
+         FROM progress p JOIN ${itemsTbl} i ON i.id = p.item_id
          WHERE p.user_id = ? AND i.series_id IS NOT NULL
          GROUP BY i.series_id HAVING last_watched IS NOT NULL ORDER BY last_watched DESC LIMIT 20`,
       )
@@ -867,19 +968,41 @@ export class Catalog implements CatalogStore {
     const nextUp: ItemSummary[] = [];
     if (recentSeries.length) {
       const placeholders = recentSeries.map(() => '?').join(', ');
-      const allEpisodes = this.db
-        .prepare(`${SUMMARY_SELECT} WHERE i.series_id IN (${placeholders}) ${EPISODE_ORDER}`)
-        .all(userId, ...recentSeries.map((s) => s.id)) as unknown as SummaryRow[];
-      const bySeries = new Map<number, ItemSummary[]>();
-      for (const row of allEpisodes) {
-        const list = bySeries.get(row.series_id!) ?? [];
-        list.push(this.item(row));
-        bySeries.set(row.series_id!, list);
+      const slimEpisodes = this.db
+        .prepare(
+          `SELECT i.id, i.series_id, COALESCE(p.watched, 0) AS watched, COALESCE(p.position, 0) AS position
+           FROM ${itemsTbl} i
+           LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?
+           WHERE i.series_id IN (${placeholders}) ${EPISODE_ORDER}`,
+        )
+        .all(userId, ...recentSeries.map((s) => s.id)) as {
+          id: number; series_id: number; watched: number; position: number;
+        }[];
+      const bySeries = new Map<number, { id: number; watched: boolean; position: number }[]>();
+      for (const row of slimEpisodes) {
+        let list = bySeries.get(row.series_id);
+        if (!list) {
+          list = [];
+          bySeries.set(row.series_id, list);
+        }
+        list.push({ id: row.id, watched: !!row.watched, position: row.position });
       }
+      const selectedIds: number[] = [];
       for (const s of recentSeries) {
         const eps = bySeries.get(s.id) ?? [];
         const n = nextEpisode(eps);
-        if (n && !continueIds.has(n.id) && eps.some((e) => e.watched)) nextUp.push(n);
+        if (n && !continueIds.has(n.id) && eps.some((e) => e.watched)) selectedIds.push(n.id);
+      }
+      if (selectedIds.length) {
+        const idMarks = selectedIds.map(() => '?').join(', ');
+        const rows = this.db
+          .prepare(`${summarySql} WHERE i.id IN (${idMarks})`)
+          .all(userId, ...selectedIds) as unknown as SummaryRow[];
+        const byId = new Map(rows.map((r) => [r.id, this.item(r)]));
+        for (const id of selectedIds) {
+          const summary = byId.get(id);
+          if (summary) nextUp.push(summary);
+        }
       }
     }
 
@@ -891,24 +1014,24 @@ export class Catalog implements CatalogStore {
     const recent = libs.map((l) => {
       if (l.type === 'photos') {
         const photos = this.db
-          .prepare(`SELECT ${PHOTO_COLS} FROM ${PHOTOS} p WHERE p.library_id = ? ORDER BY p.added_at DESC, p.shot_at DESC, p.id DESC LIMIT 20`)
+          .prepare(`SELECT ${PHOTO_COLS} FROM ${photosTbl} p WHERE p.library_id = ? ORDER BY p.added_at DESC, p.shot_at DESC, p.id DESC LIMIT 20`)
           .all(l.id) as unknown as PhotoListRow[];
         return { library: l.library, photos: photos.map(photoSummary) };
       }
       if (l.type === 'models') {
         const models = this.db
-          .prepare(`SELECT ${MODEL_COLS} FROM ${MODELS} m WHERE m.library_id = ? ORDER BY m.added_at DESC, m.changed_at DESC, m.id DESC LIMIT 20`)
+          .prepare(`SELECT ${MODEL_COLS} FROM ${modelsTbl} m WHERE m.library_id = ? ORDER BY m.added_at DESC, m.changed_at DESC, m.id DESC LIMIT 20`)
           .all(l.id) as unknown as ModelListRow[];
         return { library: l.library, models: models.map(modelSummary) };
       }
       if (l.type === 'movies') {
         const items = this.db
-          .prepare(`${SUMMARY_SELECT} WHERE i.library_id = ? ORDER BY i.added_at DESC, i.id DESC LIMIT 20`)
+          .prepare(`${summarySql} WHERE i.library_id = ? ORDER BY i.added_at DESC, i.id DESC LIMIT 20`)
           .all(userId, l.id) as unknown as SummaryRow[];
         return { library: l.library, items: items.map(this.item) };
       }
       const series = this.db
-        .prepare(`${SERIES_SELECT} WHERE s.library_id = ? GROUP BY s.id ORDER BY last_added DESC LIMIT 20`)
+        .prepare(`${seriesSql} WHERE s.library_id = ? GROUP BY s.id ORDER BY last_added DESC LIMIT 20`)
         .all(userId, l.id) as unknown as SeriesListRow[];
       return { library: l.library, series: series.map(this.series) };
     });
@@ -921,14 +1044,15 @@ export class Catalog implements CatalogStore {
     const like = `%${q.replace(/[\\%_]/g, (c) => '\\' + c)}%`;
     // English titles are searchable only while they're shown, so a match never looks unrelated.
     const en = this.englishTitles ? like : null;
+    const summarySql = this.summarySelect();
     const movies = this.db
-      .prepare(`${SUMMARY_SELECT} WHERE i.kind = 'movie' AND (i.title LIKE ? ESCAPE '\\' OR ti.english LIKE ? ESCAPE '\\') ORDER BY i.sort_title LIMIT 40`)
+      .prepare(`${summarySql} WHERE i.kind = 'movie' AND (i.title LIKE ? ESCAPE '\\' OR ti.english LIKE ? ESCAPE '\\') ORDER BY i.sort_title LIMIT 40`)
       .all(userId, like, en) as unknown as SummaryRow[];
     const episodes = this.db
-      .prepare(`${SUMMARY_SELECT} WHERE i.kind = 'episode' AND (i.title LIKE ? ESCAPE '\\' OR ti.english LIKE ? ESCAPE '\\') ORDER BY s.sort_title, i.season, i.episode LIMIT 40`)
+      .prepare(`${summarySql} WHERE i.kind = 'episode' AND (i.title LIKE ? ESCAPE '\\' OR ti.english LIKE ? ESCAPE '\\') ORDER BY s.sort_title, i.season, i.episode LIMIT 40`)
       .all(userId, like, en) as unknown as SummaryRow[];
     const series = this.db
-      .prepare(`${SERIES_SELECT} WHERE (s.title LIKE ? ESCAPE '\\' OR ts.english LIKE ? ESCAPE '\\') GROUP BY s.id ORDER BY s.sort_title LIMIT 40`)
+      .prepare(`${this.seriesSelect()} WHERE (s.title LIKE ? ESCAPE '\\' OR ts.english LIKE ? ESCAPE '\\') GROUP BY s.id ORDER BY s.sort_title LIMIT 40`)
       .all(userId, like, en) as unknown as SeriesListRow[];
     return { movies: movies.map(this.item), series: series.map(this.series), episodes: episodes.map(this.item) };
   }
@@ -936,7 +1060,7 @@ export class Catalog implements CatalogStore {
   // ---- Folders to lock ----------------------------------------------------------------------
   /** A show's folder and its library's folders, or null when the request can't see the show. */
   seriesFolder(id: number): { folder: string | null; roots: string[] } | null {
-    const s = this.db.prepare(`SELECT s.folder, s.library_id FROM ${SERIES} s WHERE s.id = ? AND EXISTS (SELECT 1 FROM ${ITEMS} i WHERE i.series_id = s.id)`)
+    const s = this.db.prepare(`SELECT s.folder, s.library_id FROM ${this.seriesTable()} s WHERE s.id = ? AND EXISTS (SELECT 1 FROM ${this.itemsTable()} i WHERE i.series_id = s.id)`)
       .get(id) as { folder: string | null; library_id: number } | undefined;
     return s ? { folder: s.folder, roots: this.libraryPaths(s.library_id) } : null;
   }
@@ -950,7 +1074,7 @@ export class Catalog implements CatalogStore {
 
   // ---- Media & Artwork Lookups ------------------------------------------------------------
   findItem(id: number): ItemRow | null {
-    return (this.db.prepare(`SELECT * FROM ${ITEMS} WHERE id = ?`).get(id) as ItemRow | undefined) ?? null;
+    return (this.db.prepare(`SELECT * FROM ${this.itemsTable()} WHERE id = ?`).get(id) as ItemRow | undefined) ?? null;
   }
 
   /** An item's file and library, locked or not, for deciding who may hear about it. */
@@ -973,15 +1097,15 @@ export class Catalog implements CatalogStore {
   }
 
   findImageSource(id: number): ImageSource | null {
-    return (this.db.prepare(`SELECT ${IMAGE_COLS} FROM ${ITEMS} WHERE id = ?`).get(id) as ImageSource | undefined) ?? null;
+    return (this.db.prepare(`SELECT ${IMAGE_COLS} FROM ${this.itemsTable()} WHERE id = ?`).get(id) as ImageSource | undefined) ?? null;
   }
 
   /** A series' own poster, and its first episode for a thumbnail when there is none. Null when the series is gone. */
   findSeriesImageSource(seriesId: number): { posterPath: string | null; firstEpisode: ImageSource | null } | null {
-    const s = this.db.prepare(`SELECT poster_path FROM ${SERIES} s WHERE id = ?`).get(seriesId) as { poster_path: string | null } | undefined;
+    const s = this.db.prepare(`SELECT poster_path FROM ${this.seriesTable()} s WHERE id = ?`).get(seriesId) as { poster_path: string | null } | undefined;
     if (!s) return null;
     const first = this.db
-      .prepare(`SELECT ${IMAGE_COLS.split(', ').map((c) => `i.${c}`).join(', ')} FROM ${ITEMS} i WHERE i.series_id = ? ${EPISODE_ORDER} LIMIT 1`)
+      .prepare(`SELECT ${IMAGE_COLS.split(', ').map((c) => `i.${c}`).join(', ')} FROM ${this.itemsTable()} i WHERE i.series_id = ? ${EPISODE_ORDER} LIMIT 1`)
       .get(seriesId) as ImageSource | undefined;
     if (!first && this.hidesAnything()) return null;
     return { posterPath: s.poster_path, firstEpisode: first ?? null };
@@ -1039,9 +1163,10 @@ export class Catalog implements CatalogStore {
   }
 
   setSeriesWatched(userId: number, seriesId: number, watched: boolean, season?: number | null) {
+    const itemsTbl = this.itemsTable();
     const ids = (season === undefined
-      ? this.db.prepare(`SELECT id FROM ${ITEMS} WHERE series_id = ?`).all(seriesId)
-      : this.db.prepare(`SELECT id FROM ${ITEMS} WHERE series_id = ? AND season IS ?`).all(seriesId, season)) as { id: number }[];
+      ? this.db.prepare(`SELECT id FROM ${itemsTbl} WHERE series_id = ?`).all(seriesId)
+      : this.db.prepare(`SELECT id FROM ${itemsTbl} WHERE series_id = ? AND season IS ?`).all(seriesId, season)) as { id: number }[];
     this.setWatchedIds(userId, ids.map((r) => r.id), watched);
     return { watched, count: ids.length };
   }
@@ -1050,7 +1175,7 @@ export class Catalog implements CatalogStore {
   watchStateSince(userId: number, since: number): WatchState[] {
     const rows = this.db
       .prepare(`SELECT item_id, position, watched, updated_at FROM progress WHERE user_id = ? AND change_seq > ?
-        AND item_id IN (SELECT id FROM ${ITEMS}) ORDER BY change_seq ASC`)
+        AND item_id IN (SELECT id FROM ${this.itemsTable()}) ORDER BY change_seq ASC`)
       .all(userId, since) as { item_id: number; position: number; watched: number; updated_at: number }[];
     return rows.map((r) => ({ itemId: r.item_id, position: r.position, resume: r.position, watched: r.watched ? 1 : 0, updatedAt: r.updated_at }));
   }
@@ -1059,7 +1184,7 @@ export class Catalog implements CatalogStore {
     if (!ids.length) return;
     const t = now();
     let seq = 0;
-    tx(this.db, () => {
+    this.transaction(() => {
       seq = this.watchCursor(userId) + 1;
       const stmt = this.db.prepare(
         `INSERT INTO progress (user_id, item_id, position, watched, updated_at, change_seq) VALUES (?, ?, 0, ?, ?, ?)
@@ -1076,22 +1201,37 @@ export class Catalog implements CatalogStore {
 
   // ---- Photos -----------------------------------------------------------------------------
   private albums(libraryId: number, kind: Gallery = 'photos'): AlbumSummary[] {
-    const { rows: table, date } = GALLERY[kind];
-    const newest = `ORDER BY c.${date} DESC, c.sort_name DESC, c.id DESC LIMIT 1`;
+    const { date } = GALLERY[kind];
+    const table = this.galleryRows(kind);
     const rows = this.db.prepare(
-      `SELECT a.*, COUNT(p.id) AS n, MIN(p.${date}) AS first, MAX(p.${date}) AS last,
-         (SELECT c.id FROM ${table} c WHERE c.album_id = a.id ${newest}) AS cover,
-         (SELECT c.mtime FROM ${table} c WHERE c.album_id = a.id ${newest}) AS cover_mtime
-       FROM ${ALBUMS} a JOIN ${table} p ON p.album_id = a.id WHERE a.library_id = ? GROUP BY a.id ORDER BY a.sort_name, a.id`,
-    ).all(libraryId) as unknown as AlbumListRow[];
+      `WITH ranked AS (
+         SELECT album_id, id, mtime, ${date} AS d,
+                ROW_NUMBER() OVER (PARTITION BY album_id ORDER BY ${date} DESC, sort_name DESC, id DESC) AS rn
+         FROM ${table}
+         WHERE library_id = ?
+       ),
+       stats AS (
+         SELECT album_id, COUNT(*) AS n, MIN(d) AS first, MAX(d) AS last,
+                MAX(CASE WHEN rn = 1 THEN id END) AS cover,
+                MAX(CASE WHEN rn = 1 THEN mtime END) AS cover_mtime
+         FROM ranked
+         GROUP BY album_id
+       )
+       SELECT a.*, s.n, s.first, s.last, s.cover, s.cover_mtime
+       FROM ${this.albumsTable()} a
+       JOIN stats s ON s.album_id = a.id
+       WHERE a.library_id = ?
+       ORDER BY a.sort_name, a.id`,
+    ).all(libraryId, libraryId) as unknown as AlbumListRow[];
     return rows.map((r) => albumSummary(r, kind));
   }
 
   private allPhotosSummary(libraryId: number) {
+    const photosTbl = this.photosTable();
     const totals = this.db
-      .prepare(`SELECT COUNT(*) AS n, MIN(shot_at) AS first, MAX(shot_at) AS last FROM ${PHOTOS} WHERE library_id = ?`)
+      .prepare(`SELECT COUNT(*) AS n, MIN(shot_at) AS first, MAX(shot_at) AS last FROM ${photosTbl} WHERE library_id = ?`)
       .get(libraryId) as { n: number; first: number | null; last: number | null };
-    const cover = this.db.prepare(`SELECT p.id, p.mtime FROM ${PHOTOS} p WHERE p.library_id = ? ${ALL_ORDER} LIMIT 1`)
+    const cover = this.db.prepare(`SELECT p.id, p.mtime FROM ${photosTbl} p WHERE p.library_id = ? ${ALL_ORDER} LIMIT 1`)
       .get(libraryId) as { id: number; mtime: number } | undefined;
     return {
       count: totals.n, cover: cover ? `/api/photos/${cover.id}/thumb?v=${cover.mtime}` : null,
@@ -1101,7 +1241,7 @@ export class Catalog implements CatalogStore {
 
   /** Whether an album holds photos or 3D models, or null when there's no such album. */
   albumKind(albumId: number): Gallery | null {
-    const row = this.db.prepare(`SELECT l.type FROM ${ALBUMS} a JOIN libraries l ON l.id = a.library_id WHERE a.id = ?`).get(albumId) as
+    const row = this.db.prepare(`SELECT l.type FROM ${this.albumsTable()} a JOIN libraries l ON l.id = a.library_id WHERE a.id = ?`).get(albumId) as
       { type: LibraryType } | undefined;
     return row && isGallery(row.type) ? row.type : null;
   }
@@ -1109,10 +1249,11 @@ export class Catalog implements CatalogStore {
   album(albumId: number): AlbumSummary | null {
     const kind = this.albumKind(albumId);
     if (!kind) return null;
-    const { rows: table, date } = GALLERY[kind];
+    const { date } = GALLERY[kind];
+    const table = this.galleryRows(kind);
     const row = this.db.prepare(
       `SELECT a.*, COUNT(p.id) AS n, MIN(p.${date}) AS first, MAX(p.${date}) AS last, NULL AS cover, NULL AS cover_mtime
-       FROM ${ALBUMS} a LEFT JOIN ${table} p ON p.album_id = a.id WHERE a.id = ? GROUP BY a.id`,
+       FROM ${this.albumsTable()} a LEFT JOIN ${table} p ON p.album_id = a.id WHERE a.id = ? GROUP BY a.id`,
     ).get(albumId) as AlbumListRow | undefined;
     if (row && !row.n && this.hidesAnything()) return null;
     return row ? albumSummary(row, kind) : null;
@@ -1120,38 +1261,40 @@ export class Catalog implements CatalogStore {
 
   /** A page of photos: an album oldest first, or a whole library newest first. */
   photoPage(scope: PhotoScope, offset: number, limit: number) {
+    const photosTbl = this.photosTable();
     const [where, id, order] = 'albumId' in scope
       ? ['p.album_id = ?', scope.albumId, ALBUM_ORDER]
       : ['p.library_id = ?', scope.libraryId, ALL_ORDER];
-    const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${PHOTOS} p WHERE ${where}`).get(id) as { n: number }).n;
-    const rows = this.db.prepare(`SELECT ${PHOTO_COLS} FROM ${PHOTOS} p WHERE ${where} ${order} LIMIT ? OFFSET ?`)
+    const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${photosTbl} p WHERE ${where}`).get(id) as { n: number }).n;
+    const rows = this.db.prepare(`SELECT ${PHOTO_COLS} FROM ${photosTbl} p WHERE ${where} ${order} LIMIT ? OFFSET ?`)
       .all(id, limit, offset) as unknown as PhotoListRow[];
     return { total, offset, photos: rows.map(photoSummary) };
   }
 
   findPhoto(id: number): PhotoRow | null {
-    return (this.db.prepare(`SELECT * FROM ${PHOTOS} WHERE id = ?`).get(id) as PhotoRow | undefined) ?? null;
+    return (this.db.prepare(`SELECT * FROM ${this.photosTable()} WHERE id = ?`).get(id) as PhotoRow | undefined) ?? null;
   }
 
   /** One photo with its neighbours in `scope`, so the viewer can step through without loading the whole list. */
   photoDetail(id: number, scope: 'album' | 'all') {
     const p = this.findPhoto(id);
     if (!p) return null;
+    const photosTbl = this.photosTable();
     const [where, key] = scope === 'album' ? ['album_id = ?', p.album_id] : ['library_id = ?', p.library_id];
     const before = '(shot_at, sort_name, id) < (?, ?, ?)';
     const after = '(shot_at, sort_name, id) > (?, ?, ?)';
     const at = [p.shot_at, p.sort_name, p.id];
-    const neighbour = (cmp: string, dir: string) => (this.db
-      .prepare(`SELECT id FROM ${PHOTOS} WHERE ${where} AND ${cmp} ORDER BY shot_at ${dir}, sort_name ${dir}, id ${dir} LIMIT 1`)
-      .get(key, ...at) as { id: number } | undefined)?.id ?? null;
-    const countWhere = (cmp: string) => (this.db.prepare(`SELECT COUNT(*) AS n FROM ${PHOTOS} WHERE ${where} AND ${cmp}`)
+    const neighbour = (cmp: string, dir: string) => this.db
+      .prepare(`SELECT id, mtime FROM ${photosTbl} WHERE ${where} AND ${cmp} ORDER BY shot_at ${dir}, sort_name ${dir}, id ${dir} LIMIT 1`)
+      .get(key, ...at) as { id: number; mtime: number } | undefined;
+    const countWhere = (cmp: string) => (this.db.prepare(`SELECT COUNT(*) AS n FROM ${photosTbl} WHERE ${where} AND ${cmp}`)
       .get(key, ...at) as { n: number }).n;
     // Albums run oldest first and All Photos newest first, so "previous" means the opposite comparison in each.
     const ascending = scope === 'album';
-    const previous = ascending ? neighbour(before, 'DESC') : neighbour(after, 'ASC');
-    const next = ascending ? neighbour(after, 'ASC') : neighbour(before, 'DESC');
+    const prevRow = ascending ? neighbour(before, 'DESC') : neighbour(after, 'ASC');
+    const nextRow = ascending ? neighbour(after, 'ASC') : neighbour(before, 'DESC');
     const index = countWhere(ascending ? before : after);
-    const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${PHOTOS} WHERE ${where}`).get(key) as { n: number }).n;
+    const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${photosTbl} WHERE ${where}`).get(key) as { n: number }).n;
     const album = this.db.prepare('SELECT * FROM albums WHERE id = ?').get(p.album_id) as unknown as AlbumRow;
     return {
       ...photoSummary(p),
@@ -1159,7 +1302,12 @@ export class Catalog implements CatalogStore {
       albumName: album.name,
       camera: p.camera,
       path: p.path,
-      previous, next, index, total,
+      previous: prevRow?.id ?? null,
+      next: nextRow?.id ?? null,
+      previousMtime: prevRow?.mtime ?? null,
+      nextMtime: nextRow?.mtime ?? null,
+      index,
+      total,
     };
   }
 
@@ -1224,7 +1372,7 @@ export class Catalog implements CatalogStore {
 
   private finalizeGalleryScan(kind: Gallery, libraryId: number, removeIds: number[]) {
     const { table } = GALLERY[kind];
-    tx(this.db, () => {
+    this.transaction(() => {
       const del = this.db.prepare(`DELETE FROM ${table} WHERE id = ?`);
       for (const id of removeIds) del.run(id);
       this.db.prepare(`DELETE FROM albums WHERE library_id = ? AND id NOT IN (SELECT DISTINCT album_id FROM ${table} WHERE library_id = ?)`)
@@ -1235,31 +1383,34 @@ export class Catalog implements CatalogStore {
 
   // ---- 3D models --------------------------------------------------------------------------
   private allModelsSummary(libraryId: number) {
-    const n = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${MODELS} WHERE library_id = ?`).get(libraryId) as { n: number }).n;
-    const cover = this.db.prepare(`SELECT m.id, m.mtime FROM ${MODELS} m WHERE m.library_id = ? ${MODEL_ALL_ORDER} LIMIT 1`)
+    const modelsTbl = this.modelsTable();
+    const n = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${modelsTbl} WHERE library_id = ?`).get(libraryId) as { n: number }).n;
+    const cover = this.db.prepare(`SELECT m.id, m.mtime FROM ${modelsTbl} m WHERE m.library_id = ? ${MODEL_ALL_ORDER} LIMIT 1`)
       .get(libraryId) as { id: number; mtime: number } | undefined;
     return { count: n, cover: cover ? `/api/models/${cover.id}/thumb?v=${cover.mtime}` : null };
   }
 
   /** A page of models: an album by name, or a whole library newest change first. */
   modelPage(scope: PhotoScope, offset: number, limit: number) {
+    const modelsTbl = this.modelsTable();
     const [where, id, order] = 'albumId' in scope
       ? ['m.album_id = ?', scope.albumId, MODEL_ALBUM_ORDER]
       : ['m.library_id = ?', scope.libraryId, MODEL_ALL_ORDER];
-    const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${MODELS} m WHERE ${where}`).get(id) as { n: number }).n;
-    const rows = this.db.prepare(`SELECT ${MODEL_COLS} FROM ${MODELS} m WHERE ${where} ${order} LIMIT ? OFFSET ?`)
+    const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${modelsTbl} m WHERE ${where}`).get(id) as { n: number }).n;
+    const rows = this.db.prepare(`SELECT ${MODEL_COLS} FROM ${modelsTbl} m WHERE ${where} ${order} LIMIT ? OFFSET ?`)
       .all(id, limit, offset) as unknown as ModelListRow[];
     return { total, offset, models: rows.map(modelSummary) };
   }
 
   findModel(id: number): ModelRow | null {
-    return (this.db.prepare(`SELECT * FROM ${MODELS} WHERE id = ?`).get(id) as ModelRow | undefined) ?? null;
+    return (this.db.prepare(`SELECT * FROM ${this.modelsTable()} WHERE id = ?`).get(id) as ModelRow | undefined) ?? null;
   }
 
   /** One model with its neighbours in `scope`, so the viewer can step through. */
   modelDetail(id: number, scope: 'album' | 'all') {
     const m = this.findModel(id);
     if (!m) return null;
+    const modelsTbl = this.modelsTable();
     // Albums run by name, All Models newest first: "next" is a later name, or an older change.
     const [where, key, cols, at, ascending] = scope === 'album'
       ? ['album_id = ?', m.album_id, '(sort_name, id)', [m.sort_name, m.id], true]
@@ -1267,14 +1418,14 @@ export class Catalog implements CatalogStore {
     const order = (dir: string) => cols.slice(1, -1).split(', ').map((c) => `${c} ${dir}`).join(', ');
     const marks = at.map(() => '?').join(', ');
     const neighbour = (cmp: string, dir: string) => (this.db
-      .prepare(`SELECT id FROM ${MODELS} WHERE ${where} AND ${cols} ${cmp} (${marks}) ORDER BY ${order(dir)} LIMIT 1`)
+      .prepare(`SELECT id FROM ${modelsTbl} WHERE ${where} AND ${cols} ${cmp} (${marks}) ORDER BY ${order(dir)} LIMIT 1`)
       .get(key, ...at) as { id: number } | undefined)?.id ?? null;
-    const count = (cmp: string) => (this.db.prepare(`SELECT COUNT(*) AS n FROM ${MODELS} WHERE ${where} AND ${cols} ${cmp} (${marks})`)
+    const count = (cmp: string) => (this.db.prepare(`SELECT COUNT(*) AS n FROM ${modelsTbl} WHERE ${where} AND ${cols} ${cmp} (${marks})`)
       .get(key, ...at) as { n: number }).n;
     const previous = ascending ? neighbour('<', 'DESC') : neighbour('>', 'ASC');
     const next = ascending ? neighbour('>', 'ASC') : neighbour('<', 'DESC');
     const index = count(ascending ? '<' : '>');
-    const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${MODELS} WHERE ${where}`).get(key) as { n: number }).n;
+    const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${modelsTbl} WHERE ${where}`).get(key) as { n: number }).n;
     const album = this.db.prepare('SELECT name FROM albums WHERE id = ?').get(m.album_id) as { name: string };
     return {
       ...modelSummary(m),
@@ -1325,10 +1476,11 @@ export class Catalog implements CatalogStore {
   }
 
   // ---- Scanner Persistence ----------------------------------------------------------------
-  listLibraryFiles(libraryId: number): Map<string, Pick<ItemRow, 'id' | 'size' | 'mtime'>> {
-    const existing = new Map<string, Pick<ItemRow, 'id' | 'size' | 'mtime'>>();
-    const rows = this.db.prepare('SELECT id, path, size, mtime FROM items WHERE library_id = ?').all(libraryId) as unknown as
-      Pick<ItemRow, 'id' | 'path' | 'size' | 'mtime'>[];
+  listLibraryFiles(libraryId: number): Map<string, LibraryFileEntry> {
+    const existing = new Map<string, LibraryFileEntry>();
+    const rows = this.db.prepare(
+      'SELECT id, path, size, mtime, external_subs, poster_path, title, year, season, episode, series_id FROM items WHERE library_id = ?',
+    ).all(libraryId) as unknown as (LibraryFileEntry & { path: string })[];
     for (const { path: file, ...row } of rows) existing.set(file, row);
     return existing;
   }
@@ -1348,6 +1500,9 @@ export class Catalog implements CatalogStore {
   }
 
   upsertScannedItem(input: ScannedItemInput, existingId?: number) {
+    const probeJson = JSON.stringify({ streams: input.probeStreams.map(slimStream), format: { format_name: input.formatName } });
+    const externalSubsJson = JSON.stringify(input.externalSubs);
+    const summary = summarizeItemColumns(probeJson, externalSubsJson);
     const values = {
       library_id: input.libraryId,
       series_id: input.seriesId,
@@ -1367,9 +1522,12 @@ export class Catalog implements CatalogStore {
       width: input.width,
       height: input.height,
       bitrate: input.bitrate,
-      probe_json: JSON.stringify({ streams: input.probeStreams.map(slimStream), format: { format_name: input.formatName } }),
-      external_subs: JSON.stringify(input.externalSubs),
+      probe_json: probeJson,
+      external_subs: externalSubsJson,
       poster_path: input.posterPath,
+      audio_languages: summary.audio_languages,
+      hdr: summary.hdr,
+      has_subs: summary.has_subs,
     };
     const cols = Object.keys(values);
     if (existingId) {
@@ -1384,14 +1542,20 @@ export class Catalog implements CatalogStore {
   }
 
   refreshItemSidecars(id: number, input: SidecarRefreshInput) {
+    const externalSubsJson = JSON.stringify(input.externalSubs);
+    let hasSubs = input.externalSubs.length > 0 ? 1 : 0;
+    if (!hasSubs) {
+      const row = this.db.prepare('SELECT probe_json FROM items WHERE id = ?').get(id) as { probe_json: string | null } | undefined;
+      hasSubs = summarizeItemColumns(row?.probe_json, externalSubsJson).has_subs;
+    }
     this.db
       .prepare(
         `UPDATE items SET external_subs = ?, poster_path = ?, title = ?, year = ?, season = ?, episode = ?, series_id = ?,
-           sort_title = ? WHERE id = ?`,
+           sort_title = ?, has_subs = ? WHERE id = ?`,
       )
       .run(
-        JSON.stringify(input.externalSubs), input.posterPath, input.title, input.year, input.season, input.episode,
-        input.seriesId, input.sortTitle, id,
+        externalSubsJson, input.posterPath, input.title, input.year, input.season, input.episode,
+        input.seriesId, input.sortTitle, hasSubs, id,
       );
   }
 
@@ -1409,7 +1573,7 @@ export class Catalog implements CatalogStore {
   }
 
   finalizeLibraryScan(libraryId: number, removeIds: number[]) {
-    tx(this.db, () => {
+    this.transaction(() => {
       const del = this.db.prepare('DELETE FROM items WHERE id = ?');
       for (const id of removeIds) del.run(id);
       this.db.exec('DELETE FROM series WHERE id NOT IN (SELECT DISTINCT series_id FROM items WHERE series_id IS NOT NULL)');
@@ -1418,7 +1582,7 @@ export class Catalog implements CatalogStore {
   }
 
   saveRootScans(libraryId: number, roots: RootScanRecord[]) {
-    tx(this.db, () => {
+    this.transaction(() => {
       const keep = new Set(roots.map((r) => r.root));
       const prev = this.db
         .prepare('SELECT root, last_success_at FROM root_scans WHERE library_id = ?')

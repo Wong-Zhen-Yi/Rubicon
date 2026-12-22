@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import type { Device, User } from './auth.ts';
 
@@ -47,6 +48,7 @@ export type Handler = (ctx: Ctx) => unknown | Promise<unknown>;
 
 interface Route {
   method: string;
+  pattern: string;
   re: RegExp;
   keys: string[];
   handler: Handler;
@@ -54,6 +56,10 @@ interface Route {
 
 export class Router {
   private routes: Route[] = [];
+  private staticByMethod = new Map<string, Map<string, Route>>();
+  private staticPaths = new Set<string>();
+  private dynamicByMethod = new Map<string, Route[]>();
+  private dynamicRoutes: Route[] = [];
 
   /** `:name` matches one part of the path; a `*` at the end matches the rest of it, slashes too, as `params['*']`. */
   add(method: string, pattern: string, handler: Handler) {
@@ -67,7 +73,25 @@ export class Router {
       source = `${source.slice(0, -2)}(.+)`;
     }
     const re = new RegExp(`^${source}$`);
-    this.routes.push({ method, re, keys, handler });
+    const route: Route = { method, pattern, re, keys, handler };
+    this.routes.push(route);
+    if (keys.length === 0) {
+      let bucket = this.staticByMethod.get(method);
+      if (!bucket) {
+        bucket = new Map();
+        this.staticByMethod.set(method, bucket);
+      }
+      if (!bucket.has(pattern)) bucket.set(pattern, route);
+      this.staticPaths.add(pattern);
+    } else {
+      let list = this.dynamicByMethod.get(method);
+      if (!list) {
+        list = [];
+        this.dynamicByMethod.set(method, list);
+      }
+      list.push(route);
+      this.dynamicRoutes.push(route);
+    }
   }
 
   get(p: string, h: Handler) { this.add('GET', p, h); }
@@ -75,18 +99,38 @@ export class Router {
   put(p: string, h: Handler) { this.add('PUT', p, h); }
   delete(p: string, h: Handler) { this.add('DELETE', p, h); }
 
+  /** Registered routes in registration order, for introspection. */
+  list(): Array<{ method: string; pattern: string }> {
+    return this.routes.map(({ method, pattern }) => ({ method, pattern }));
+  }
+
   match(method: string, pathname: string): { handler: Handler; params: Record<string, string> } | 'method' | null {
-    let pathMatched = false;
-    for (const r of this.routes) {
-      const m = r.re.exec(pathname);
-      if (!m) continue;
-      pathMatched = true;
-      if (r.method !== method && !(method === 'HEAD' && r.method === 'GET')) continue;
-      const params: Record<string, string> = {};
-      r.keys.forEach((k, i) => (params[k] = decodePath(m[i + 1])));
-      return { handler: r.handler, params };
+    const exact = this.staticByMethod.get(method)?.get(pathname)
+      ?? (method === 'HEAD' ? this.staticByMethod.get('GET')?.get(pathname) : undefined);
+    if (exact) return { handler: exact.handler, params: {} };
+
+    const checkList = (list: Route[] | undefined) => {
+      if (!list) return null;
+      for (const r of list) {
+        const m = r.re.exec(pathname);
+        if (!m) continue;
+        const params: Record<string, string> = {};
+        for (let i = 0; i < r.keys.length; i++) params[r.keys[i]] = decodePath(m[i + 1]);
+        return { handler: r.handler, params };
+      }
+      return null;
+    };
+
+    const matched = checkList(this.dynamicByMethod.get(method))
+      ?? (method === 'HEAD' ? checkList(this.dynamicByMethod.get('GET')) : null);
+    if (matched) return matched;
+
+    if (this.staticPaths.has(pathname)) return 'method';
+    for (const r of this.dynamicRoutes) {
+      if (r.method === method || (method === 'HEAD' && r.method === 'GET')) continue;
+      if (r.re.test(pathname)) return 'method';
     }
-    return pathMatched ? 'method' : null;
+    return null;
   }
 }
 
@@ -141,6 +185,12 @@ export function readJson(req: IncomingMessage, limit = 1 << 20): Promise<any> {
 
 type Encoding = 'br' | 'gzip';
 
+const brotliCompressAsync = promisify(zlib.brotliCompress);
+const gzipAsync = promisify(zlib.gzip);
+
+/** Responses already claimed by an async writer (sendFile / sendJson / static handler). */
+const claimedResponses = new WeakSet<ServerResponse>();
+
 /** The best compression the client accepts, if any. */
 function pickEncoding(req: IncomingMessage): Encoding | null {
   const accepted = new Set<string>();
@@ -151,33 +201,53 @@ function pickEncoding(req: IncomingMessage): Encoding | null {
   return accepted.has('br') ? 'br' : accepted.has('gzip') ? 'gzip' : null;
 }
 
-function compress(body: Buffer, enc: Encoding, brotliQuality: number): Buffer {
+function compressAsync(body: Buffer, enc: Encoding, brotliQuality: number): Promise<Buffer> {
   return enc === 'br'
-    ? zlib.brotliCompressSync(body, {
+    ? brotliCompressAsync(body, {
         params: { [zlib.constants.BROTLI_PARAM_QUALITY]: brotliQuality, [zlib.constants.BROTLI_PARAM_SIZE_HINT]: body.length },
       })
-    : zlib.gzipSync(body, { level: 6 });
+    : gzipAsync(body, { level: 6 });
 }
 
 /** Smaller than this, compressing saves less than it costs. */
 const COMPRESS_MIN_BYTES = 1024;
 
-export function sendJson(res: ServerResponse, status: number, data: unknown) {
-  let body: Buffer = Buffer.from(JSON.stringify(data));
+function writeJson(res: ServerResponse, status: number, data: unknown): Promise<void> {
+  const raw = Buffer.from(JSON.stringify(data));
   const headers: Record<string, string | number> = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     Vary: 'Accept-Encoding',
   };
   // Library listings run to hundreds of kilobytes; compressed they are a fraction of that.
-  const enc = body.length >= COMPRESS_MIN_BYTES ? pickEncoding(res.req) : null;
-  if (enc) {
-    body = compress(body, enc, 5);
-    headers['Content-Encoding'] = enc;
+  const enc = raw.length >= COMPRESS_MIN_BYTES ? pickEncoding(res.req) : null;
+  if (!enc) {
+    headers['Content-Length'] = raw.length;
+    res.writeHead(status, headers);
+    res.end(res.req.method === 'HEAD' ? undefined : raw);
+    return Promise.resolve();
   }
-  headers['Content-Length'] = body.length;
-  res.writeHead(status, headers);
-  res.end(res.req.method === 'HEAD' ? undefined : body);
+  claimedResponses.add(res);
+  return compressAsync(raw, enc, 4).then(
+    (body) => {
+      if (res.destroyed || res.writableEnded || res.headersSent) return;
+      headers['Content-Encoding'] = enc;
+      headers['Content-Length'] = body.length;
+      res.writeHead(status, headers);
+      res.end(res.req.method === 'HEAD' ? undefined : body);
+    },
+    () => {
+      if (res.destroyed || res.writableEnded || res.headersSent) return;
+      headers['Content-Length'] = raw.length;
+      res.writeHead(status, headers);
+      res.end(res.req.method === 'HEAD' ? undefined : raw);
+    },
+  );
+}
+
+export function sendJson(res: ServerResponse, status: number, data: unknown): Promise<void> {
+  if (claimedResponses.has(res)) return Promise.resolve();
+  return writeJson(res, status, data);
 }
 
 export function parseCookies(header: string | undefined): Record<string, string> {
@@ -218,6 +288,7 @@ const MIME: Record<string, string> = {
   '.ico': 'image/x-icon',
   '.json': 'application/json',
   '.webmanifest': 'application/manifest+json',
+  '.wasm': 'application/wasm',
   '.vtt': 'text/vtt; charset=utf-8',
   '.mp4': 'video/mp4',
   '.m4v': 'video/mp4',
@@ -231,30 +302,38 @@ export function mimeFor(file: string) {
 }
 
 /** Serve a file with HTTP range support (needed for seeking in direct play). */
-export function sendFile(req: IncomingMessage, res: ServerResponse, file: string, opts: { cache?: string; type?: string } = {}) {
-  let st: fs.Stats;
-  try {
-    st = fs.statSync(file);
-    if (!st.isFile()) throw new Error();
-  } catch {
-    throw new HttpError(404, 'File not found on disk.');
-  }
-  const type = opts.type ?? mimeFor(file);
-  const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
-  const headers: Record<string, string | number> = {
-    'Content-Type': type,
-    'Accept-Ranges': 'bytes',
-    'Last-Modified': st.mtime.toUTCString(),
-    ETag: etag,
-    'Cache-Control': opts.cache ?? 'no-cache',
-  };
-  const bytes = writeFileHeaders(req, res, st.size, headers);
-  if (!bytes) return;
-  const [start, end] = bytes;
-  const stream = fs.createReadStream(file, { start, end, highWaterMark: 256 * 1024 });
-  stream.on('error', () => res.destroy());
-  res.on('close', () => stream.destroy());
-  stream.pipe(res);
+export function sendFile(req: IncomingMessage, res: ServerResponse, file: string, opts: { cache?: string; type?: string } = {}): Promise<void> {
+  claimedResponses.add(res);
+  return fs.promises.stat(file).then(
+    (st) => {
+      if (res.destroyed || res.writableEnded || res.headersSent) return;
+      if (!st.isFile()) {
+        res.removeHeader('Content-Disposition');
+        return writeJson(res, 404, { error: 'File not found on disk.' });
+      }
+      const type = opts.type ?? mimeFor(file);
+      const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+      const headers: Record<string, string | number> = {
+        'Content-Type': type,
+        'Accept-Ranges': 'bytes',
+        'Last-Modified': st.mtime.toUTCString(),
+        ETag: etag,
+        'Cache-Control': opts.cache ?? 'no-cache',
+      };
+      const bytes = writeFileHeaders(req, res, st.size, headers);
+      if (!bytes) return;
+      const [start, end] = bytes;
+      const stream = fs.createReadStream(file, { start, end, highWaterMark: 256 * 1024 });
+      stream.on('error', () => res.destroy());
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
+    },
+    () => {
+      if (res.destroyed || res.writableEnded || res.headersSent) return;
+      res.removeHeader('Content-Disposition');
+      return writeJson(res, 404, { error: 'File not found on disk.' });
+    },
+  );
 }
 
 /** Return the byte bounds to send, or end the response for HEAD, cached or invalid requests. */
@@ -312,6 +391,7 @@ interface StaticAsset {
 /** Keep the web assets that ship with this server's routes, even if an update replaces them on disk. */
 export function createStaticHandler(root: string, live = false) {
   const assets = new Map<string, StaticAsset>();
+  const inFlight = new Map<string, Promise<Buffer>>();
 
   const readAsset = (name: string) => {
     const file = path.join(root, name);
@@ -335,6 +415,21 @@ export function createStaticHandler(root: string, live = false) {
     }
   }
 
+  const compressAsset = (asset: StaticAsset, enc: Encoding): Promise<Buffer> => {
+    const key = `${asset.digest}:${enc}`;
+    let pending = inFlight.get(key);
+    if (!pending) {
+      pending = compressAsync(asset.body, enc, 6).then((buf) => {
+        asset[enc] = buf;
+        return buf;
+      }).finally(() => {
+        inFlight.delete(key);
+      });
+      inFlight.set(key, pending);
+    }
+    return pending;
+  };
+
   const getAsset = live ? readAsset : (name: string) => assets.get(name);
   return (req: IncomingMessage, res: ServerResponse, pathname: string) => {
     const name = path.normalize(decodePath(pathname)).replace(/^([/\\])+/, '');
@@ -343,21 +438,51 @@ export function createStaticHandler(root: string, live = false) {
     if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
       throw new HttpError(404, 'Not found.');
     }
-    const asset = getAsset(relative) ?? (path.extname(relative) ? undefined : getAsset('index.html'));
+    const matched = getAsset(relative);
+    const asset = matched ?? (path.extname(relative) ? undefined : getAsset('index.html'));
     if (!asset) throw new HttpError(404, 'Not found.');
 
-    const enc = /^(text\/|application\/(json|manifest\+json)|image\/svg\+xml)/.test(asset.type) ? pickEncoding(req) : null;
+    const enc = /^(text\/|application\/(json|manifest\+json|wasm)|image\/svg\+xml)/.test(asset.type) ? pickEncoding(req) : null;
+    const isVendor = !live && !!matched && (relative.startsWith('vendor/') || relative.startsWith('vendor\\'));
     const headers: Record<string, string | number> = {
       'Content-Type': asset.type,
       ETag: `"${asset.digest}${enc ? `-${enc}` : ''}"`,
       'Last-Modified': asset.modified,
-      'Cache-Control': 'no-cache',
+      'Cache-Control': isVendor ? 'public, max-age=604800' : 'no-cache',
       Vary: 'Accept-Encoding',
     };
     if (enc) headers['Content-Encoding'] = enc;
     else headers['Accept-Ranges'] = 'bytes';
-    const body = enc ? (asset[enc] ??= compress(asset.body, enc, 11)) : asset.body;
-    const bytes = writeFileHeaders(req, res, body.length, headers);
-    if (bytes) res.end(body.subarray(bytes[0], bytes[1] + 1));
+
+    // 304 check before compressing: the ETag depends only on content digest and encoding.
+    if (req.headers['if-none-match'] === headers.ETag) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+
+    if (!enc || asset[enc]) {
+      const body = enc ? asset[enc]! : asset.body;
+      const bytes = writeFileHeaders(req, res, body.length, headers);
+      if (bytes) res.end(body.subarray(bytes[0], bytes[1] + 1));
+      return;
+    }
+
+    claimedResponses.add(res);
+    return compressAsset(asset, enc).then(
+      (body) => {
+        if (res.destroyed || res.writableEnded || res.headersSent) return;
+        const bytes = writeFileHeaders(req, res, body.length, headers);
+        if (bytes) res.end(body.subarray(bytes[0], bytes[1] + 1));
+      },
+      () => {
+        if (res.destroyed || res.writableEnded || res.headersSent) return;
+        delete headers['Content-Encoding'];
+        headers.ETag = `"${asset.digest}"`;
+        headers['Accept-Ranges'] = 'bytes';
+        const bytes = writeFileHeaders(req, res, asset.body.length, headers);
+        if (bytes) res.end(asset.body.subarray(bytes[0], bytes[1] + 1));
+      },
+    );
   };
 }

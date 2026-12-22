@@ -1,0 +1,178 @@
+import type { WatchEvents } from '../events.ts';
+import { HttpError, type Router } from '../http.ts';
+import { intParam, pageParams, route, scanStatusFor, validateLibrary, type Deps } from './helpers.ts';
+
+export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents) {
+  const { catalog, scanner, media, locks } = d;
+
+  // ---- Browsing ---------------------------------------------------------------------------
+  route(r, 'GET /api/libraries', () => catalog.listLibraries().map((l) => (
+    locks.libraryLockIds(l.id, l.paths).length ? { ...l, locked: true } : l
+  )));
+
+  route(r, 'GET /api/libraries/:id', (ctx) => {
+    const out = catalog.browseLibrary(ctx.user!.id, intParam(ctx, 'id'), ctx.query.get('sort'), ctx.query.get('order'));
+    if (!out) throw new HttpError(404, 'Library not found.');
+    return out;
+  });
+
+  route(r, 'GET /api/libraries/:id/photos', (ctx) => {
+    const library = catalog.getLibrary(intParam(ctx, 'id'));
+    if (!library || library.type !== 'photos') throw new HttpError(404, 'Photos library not found.');
+    const { offset, limit } = pageParams(ctx);
+    return { library, ...catalog.photoPage({ libraryId: library.id }, offset, limit) };
+  });
+
+  route(r, 'GET /api/albums/:id', (ctx) => {
+    const id = intParam(ctx, 'id');
+    const album = catalog.album(id);
+    if (!album) throw new HttpError(404, 'That album is no longer in the library.');
+    const { offset, limit } = pageParams(ctx);
+    if (catalog.albumKind(id) === 'models') return { album, ...catalog.modelPage({ albumId: album.id }, offset, limit) };
+    return { album, ...catalog.photoPage({ albumId: album.id }, offset, limit) };
+  });
+
+  route(r, 'GET /api/libraries/:id/models', (ctx) => {
+    const library = catalog.getLibrary(intParam(ctx, 'id'));
+    if (!library || library.type !== 'models') throw new HttpError(404, '3D models library not found.');
+    const { offset, limit } = pageParams(ctx);
+    return { library, ...catalog.modelPage({ libraryId: library.id }, offset, limit) };
+  });
+
+  route(r, 'GET /api/models/:id', async (ctx) => {
+    const scope = ctx.query.get('in') === 'all' ? 'all' : 'album';
+    const found = catalog.modelDetail(intParam(ctx, 'id'), scope);
+    if (!found) throw new HttpError(404, 'That model is no longer in the library.');
+    const model = media.model(found.id);
+    const out = {
+      ...found,
+      canView: model.format !== 'blend' || (await media.models.canConvert()),
+      hasThumb: media.models.hasThumb(model),
+    };
+    // Paired phones see the file name; the folder path stays on this computer.
+    if (!ctx.local) {
+      const { path: _path, ...rest } = out;
+      return rest;
+    }
+    return out;
+  });
+
+  route(r, 'GET /api/photos/:id', (ctx) => {
+    const scope = ctx.query.get('in') === 'all' ? 'all' : 'album';
+    const out = catalog.photoDetail(intParam(ctx, 'id'), scope);
+    if (!out) throw new HttpError(404, 'That photo is no longer in the library.');
+    // Paired phones see the file name; the folder path stays on this computer.
+    if (!ctx.local) {
+      const { path: _path, ...rest } = out;
+      return rest;
+    }
+    return out;
+  });
+
+  route(r, 'GET /api/series/:id', (ctx) => {
+    const out = catalog.getSeriesDetail(ctx.user!.id, intParam(ctx, 'id'));
+    if (!out) throw new HttpError(404, 'Series not found.');
+    return out;
+  });
+
+  route(r, 'GET /api/items/:id', (ctx) => {
+    const id = intParam(ctx, 'id');
+    const out = catalog.getItemDetail(ctx.user!.id, id);
+    if (!out) throw new HttpError(404, 'That item is no longer in the library.');
+    const autoCaptions = out.kind === 'movie' ? media.captions.addTrack(media.item(id), out.media) : undefined;
+    // Paired phones only need the file name; the server folder path stays on this computer.
+    if (!ctx.local) {
+      const { path: _path, ...rest } = out;
+      return { ...rest, autoCaptions };
+    }
+    return { ...out, autoCaptions };
+  });
+
+  route(r, 'GET /api/home', (ctx) => catalog.getHome(ctx.user!.id));
+
+  route(r, 'GET /api/search', (ctx) => catalog.search(ctx.user!.id, ctx.query.get('q') ?? ''));
+
+  r.get('/api/surprise', (ctx) => catalog.surprise(ctx.user!.id));
+  r.get('/api/saved', (ctx) => {
+    const keys = (ctx.query.get('keys') ?? '').split(',');
+    if (keys.length > 100 || keys.some((key) => !/^[si]\d{1,12}$/.test(key))) throw new HttpError(400, 'Invalid selection.');
+    return catalog.savedTitles(ctx.user!.id, keys);
+  });
+
+  // ---- Watch state ------------------------------------------------------------------------
+  route(r, 'POST /api/items/:id/progress', async (ctx, body) => {
+    const id = intParam(ctx, 'id');
+    const { position = 0, duration } = await body();
+    const out = catalog.recordProgress(ctx.user!.id, id, position, duration);
+    if (!out) throw new HttpError(404, 'That item is no longer in the library.');
+    return out;
+  });
+
+  route(r, 'POST /api/items/:id/watched', async (ctx, body) => {
+    const id = intParam(ctx, 'id');
+    const out = catalog.setItemWatched(ctx.user!.id, id, (await body()).watched);
+    if (!out) throw new HttpError(404, 'That item is no longer in the library.');
+    return out;
+  });
+
+  route(r, 'POST /api/series/:id/watched', async (ctx, body) => {
+    const id = intParam(ctx, 'id');
+    const { watched, season } = await body();
+    return catalog.setSeriesWatched(ctx.user!.id, id, watched, season);
+  });
+
+  /** Watch-state changes as they happen, as server-sent events (src/contracts/events.ts). */
+  r.get('/api/events', (ctx) => {
+    const last = ctx.req.headers['last-event-id'] ?? ctx.query.get('since');
+    const since = typeof last === 'string' && /^\d{1,12}$/.test(last) ? Number(last) : null;
+    events.open(ctx, catalog.watchCursor(ctx.user!.id), since === null ? [] : catalog.watchStateSince(ctx.user!.id, since));
+  });
+
+  // ---- Library administration & scans -----------------------------------------------------
+  r.post('/api/libraries', async (ctx) => {
+    const { name, type, paths, wholeComputer } = await validateLibrary(await ctx.body(), [], locks);
+    const lib = catalog.createLibrary(name, type, paths, wholeComputer);
+    scanner.enqueue([lib.id]);
+    return lib;
+  });
+
+  r.put('/api/libraries/:id', async (ctx) => {
+    const id = intParam(ctx, 'id');
+    const lib = catalog.getLibrary(id);
+    if (!lib) throw new HttpError(404, 'Library not found.');
+    const saved = catalog.libraryPaths(id);
+    const { name, paths, wholeComputer } = await validateLibrary({ ...(await ctx.body()), type: lib.type }, saved, locks);
+    // Keep the locked folders this device can't see: it couldn't have meant to remove them.
+    const locked = saved.filter((p) => locks.hidden(p) && !paths.includes(p));
+    const out = catalog.updateLibrary(id, name, [...paths, ...locked], wholeComputer);
+    if (!out) throw new HttpError(404, 'Library not found.');
+    scanner.enqueue([id]);
+    return out;
+  });
+
+  r.delete('/api/libraries/:id', (ctx) => {
+    const id = intParam(ctx, 'id');
+    if (!catalog.getLibrary(id)) throw new HttpError(404, 'Library not found.');
+    if (scanner.status.running && scanner.status.libraryId === id) {
+      throw new HttpError(409, 'This library is being scanned. Delete it when the scan finishes.');
+    }
+    catalog.deleteLibrary(id);
+    locks.removeLibrary(id);
+    return { ok: true };
+  });
+
+  route(r, 'POST /api/libraries/:id/scan', async (ctx) => {
+    const id = intParam(ctx, 'id');
+    if (!catalog.getLibrary(id)) throw new HttpError(404, 'Library not found.');
+    const body = await ctx.body();
+    scanner.enqueue([id], { confirmEmpty: Boolean(body?.confirmEmpty) });
+    return scanStatusFor(d, ctx);
+  });
+
+  route(r, 'POST /api/scan', (ctx) => {
+    scanner.enqueueAll();
+    return scanStatusFor(d, ctx);
+  });
+
+  route(r, 'GET /api/scan', (ctx) => scanStatusFor(d, ctx));
+}

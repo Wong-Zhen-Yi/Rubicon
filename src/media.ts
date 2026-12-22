@@ -1,47 +1,60 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Auth } from './auth.ts';
 import type { Catalog, ImageSource } from './catalog.ts';
-import type { ConfigStore } from './config.ts';
+import type { ConfigStore, UpscalePreset, UpscaleTarget } from './config.ts';
 import type { PlayRequest } from './contracts/index.ts';
 import type { ItemRow, ModelRow } from './db.ts';
 import type { FFmpeg, TranscodeRequest } from './ffmpeg.ts';
 import { HttpError, sendFile } from './http.ts';
-import { Artwork } from './media/artwork.ts';
+import type { Locks } from './lock.ts';
+import { Artwork, JobPool } from './media/artwork.ts';
 import { CaptionSetup } from './media/caption-setup.ts';
 import { Captions } from './media/captions.ts';
 import { decide, DIRECT_TYPES, sessionMimeType, transcodeRequest, type PlayTransport } from './media/decision.ts';
 import { ModelArt } from './media/models.ts';
 import { PhotoArt } from './media/photos.ts';
 import { MediaProbe } from './media/probe.ts';
-import { PlaySessions, sendDirectFile } from './media/sessions.ts';
+import { PlaySessions, sendDirectFile, type SessionLockContext } from './media/sessions.ts';
 import { Transcoder } from './media/transcoder.ts';
 
 export { formatHlsPlaylist } from './media/playlist.ts';
 export { isHlsMediaFile, isPlayMediaFile } from './media/sessions.ts';
 
+const MAX_CHAPTER_CACHE = 500;
+
+export interface UpscaleOverrides {
+  upscale?: boolean;
+  upscalePreset?: UpscalePreset;
+  upscaleTarget?: UpscaleTarget;
+}
+
 /** What the API routes call to play things. The work is done by the parts in src/media/. */
 export class MediaService {
   private catalog: Catalog;
   private ff: FFmpeg;
+  private locks?: Locks;
   private probe: MediaProbe;
   private transcoder: Transcoder;
   private sessions: PlaySessions;
   private artwork: Artwork;
+  private chapterJobs = new JobPool(2);
+  private chapterCache = new Map<string, { start: number; title: string | null }[]>();
   readonly photos: PhotoArt;
   readonly models: ModelArt;
   readonly captions: Captions;
   readonly captionSetup: CaptionSetup;
 
-  constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore) {
+  constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore, locks?: Locks) {
     this.catalog = catalog;
     this.ff = ff;
+    this.locks = locks;
     this.probe = new MediaProbe(catalog, ff, store);
     this.transcoder = new Transcoder(ff, store);
-    this.sessions = new PlaySessions(ff, store, this.transcoder);
-    this.artwork = new Artwork(catalog, ff, store);
+    this.sessions = new PlaySessions(ff, store, this.transcoder, locks);
+    this.artwork = new Artwork(catalog, ff, store, locks);
     this.photos = new PhotoArt(ff, store);
-    this.models = new ModelArt(ff, store);
-    this.captions = new Captions(catalog, ff, store);
+    this.models = new ModelArt(ff, store, locks);
+    this.captions = new Captions(catalog, ff, store, locks);
     this.captionSetup = new CaptionSetup(store, () => this.captions.schedule());
     void this.refreshUpscale();
   }
@@ -109,13 +122,31 @@ export class MediaService {
     return this.artwork.frame(req, res, this.imageSource(id), slot);
   }
 
-  chapters(id: number) {
-    return this.ff.chapters(this.item(id).path);
+  async chapters(id: number) {
+    const item = this.item(id);
+    const key = `${item.id}:${item.mtime}`;
+    const cached = this.chapterCache.get(key);
+    if (cached) {
+      this.chapterCache.delete(key);
+      this.chapterCache.set(key, cached);
+      return cached;
+    }
+    await this.chapterJobs.run(key, async () => {
+      if (this.chapterCache.has(key)) return;
+      const result = await this.ff.chapters(item.path);
+      if (this.chapterCache.size >= MAX_CHAPTER_CACHE) {
+        const oldest = this.chapterCache.keys().next().value;
+        if (oldest !== undefined) this.chapterCache.delete(oldest);
+      }
+      this.chapterCache.set(key, result);
+    });
+    return this.chapterCache.get(key) ?? [];
   }
 
-  direct(req: IncomingMessage, res: ServerResponse, item: ItemRow) {
-    this.probe.ensureReadableFile(item);
-    sendDirectFile(req, res, item.path, item.container);
+  async direct(req: IncomingMessage, res: ServerResponse, item: ItemRow) {
+    await this.probe.ensureReadableFileAsync(item);
+    const cache = this.locks?.isLocked(item.path, item.library_id) ? 'no-store' : undefined;
+    return sendDirectFile(req, res, item.path, item.container, cache);
   }
 
   authorizePlaySession(sid: string, auth: Auth) {
@@ -126,8 +157,59 @@ export class MediaService {
     return this.sessions.revokeOwner(ownerToken);
   }
 
-  decide(item: ItemRow, q: URLSearchParams, hlsMode: 'native' | 'mse' = 'native') {
-    return decide(item, q, hlsMode, this.probe.upscale);
+  stopHiddenSessions(owner: string, token?: string) {
+    return this.sessions.stopHiddenSessions(owner, token);
+  }
+
+  pruneCaches() {
+    const collectIds = () => {
+      const ids = new Set<number>();
+      for (const libId of this.catalog.listLibraryIds()) {
+        const lib = this.catalog.getLibrary(libId);
+        if (!lib || lib.type === 'photos' || lib.type === 'models') continue;
+        for (const row of this.catalog.listLibraryFiles(libId).values()) ids.add(row.id);
+      }
+      return ids;
+    };
+    const validItemIds = this.locks ? this.locks.unscoped(collectIds) : collectIds();
+    return this.artwork.pruneCache(validItemIds);
+  }
+
+  private upscaleDecisionOptions(overrides?: UpscaleOverrides) {
+    const available = this.probe.upscaleStatus().available;
+    const enabled = overrides?.upscale !== undefined
+      ? Boolean(overrides.upscale && available)
+      : this.probe.upscale;
+    return {
+      enabled,
+      preset: overrides?.upscalePreset ?? this.probe.upscalePreset,
+      target: overrides?.upscaleTarget ?? this.probe.upscaleTarget,
+    };
+  }
+
+  private upscaleOverridesFromQuery(q: URLSearchParams): UpscaleOverrides {
+    const rawUpscale = q.get('upscale');
+    const upscale = rawUpscale === '1' || rawUpscale === 'true' ? true
+      : rawUpscale === '0' || rawUpscale === 'false' ? false
+        : undefined;
+    const rawPreset = q.get('upscalePreset');
+    const upscalePreset = rawPreset === 'balanced' || rawPreset === 'sharp' || rawPreset === 'cinematic' || rawPreset === 'anime'
+      ? rawPreset
+      : undefined;
+    const rawTarget = Number(q.get('upscaleTarget'));
+    const upscaleTarget = rawTarget === 1080 || rawTarget === 1440 || rawTarget === 2160 ? rawTarget : undefined;
+    return { upscale, upscalePreset, upscaleTarget };
+  }
+
+  private transcodeExtra() {
+    return {
+      shaderCacheDir: this.probe.placeboCacheDir,
+      shadersAvailable: this.probe.upscaleShaders,
+    };
+  }
+
+  decide(item: ItemRow, q: URLSearchParams, hlsMode: 'native' | 'mse' = 'native', overrides?: UpscaleOverrides) {
+    return decide(item, q, hlsMode, this.upscaleDecisionOptions(overrides));
   }
 
   /**
@@ -135,8 +217,13 @@ export class MediaService {
    * Media URLs carry an unguessable 192-bit session ID so OS media engines (iOS AVPlayer,
    * WKWebView, Android WebView) never fail with 401 when they omit browser cookies.
    */
-  async createPlaySession(item: ItemRow, opts: Partial<PlayRequest>, ownerToken: string | null) {
-    this.probe.ensureReadableFile(item);
+  async createPlaySession(
+    item: ItemRow,
+    opts: Partial<PlayRequest>,
+    ownerToken: string | null,
+    lockCtx?: SessionLockContext,
+  ) {
+    await this.probe.ensureReadableFileAsync(item);
     const transportPref = opts.transport ?? (opts.format === 'hls' ? 'hls-native' : 'progressive');
     const format: TranscodeRequest['format'] =
       opts.format ?? (transportPref === 'hls-native' || transportPref === 'hls-mse' ? 'hls' : 'mp4');
@@ -153,11 +240,15 @@ export class MediaService {
     if (opts.burn) q.set('burn', opts.burn);
     if (opts.forceTranscode) q.set('forceTranscode', '1');
 
-    const d = this.decide(item, q, hlsMode);
+    const d = this.decide(item, q, hlsMode, {
+      upscale: opts.upscale,
+      upscalePreset: opts.upscalePreset,
+      upscaleTarget: opts.upscaleTarget,
+    });
     const id = this.sessions.newId();
 
     if (d.direct) {
-      this.sessions.add(id, item, d, ownerToken, 'direct', null);
+      this.sessions.add(id, item, d, ownerToken, 'direct', null, lockCtx);
       return {
         sessionId: id,
         mode: 'direct' as const,
@@ -178,7 +269,15 @@ export class MediaService {
     const start = d.copyVideo ? await this.ff.keyframeAtOrBefore(item.path, d.start, d.videoStream) : d.start;
     const isHls = d.format === 'hls';
     const transport: Exclude<PlayTransport, 'direct'> = isHls ? (transportPref === 'hls-mse' ? 'hls-mse' : 'hls-native') : 'progressive';
-    this.sessions.add(id, item, d, ownerToken, transport, transcodeRequest(item, d, start, isHls ? this.sessions.hlsDir(id) : undefined));
+    this.sessions.add(
+      id,
+      item,
+      d,
+      ownerToken,
+      transport,
+      transcodeRequest(item, d, start, isHls ? this.sessions.hlsDir(id) : undefined, this.transcodeExtra()),
+      lockCtx,
+    );
 
     const url = transport === 'hls-native'
       ? `/api/play/${id}/master.m3u8`
@@ -205,9 +304,9 @@ export class MediaService {
   }
 
   /** Legacy GET /api/items/:id/plan endpoint, kept for existing clients and CLI tools. */
-  async plan(item: ItemRow, q: URLSearchParams, ownerToken: string | null = null) {
-    this.probe.ensureReadableFile(item);
-    const d = this.decide(item, q);
+  async plan(item: ItemRow, q: URLSearchParams, ownerToken: string | null = null, lockCtx?: SessionLockContext) {
+    await this.probe.ensureReadableFileAsync(item);
+    const d = this.decide(item, q, 'native', this.upscaleOverridesFromQuery(q));
     if (d.direct) {
       return { mode: 'direct' as const, work: d.work, reasons: d.reasons, url: `/api/items/${item.id}/direct`, start: 0, copyVideo: true, copyAudio: true };
     }
@@ -215,7 +314,15 @@ export class MediaService {
     const start = d.copyVideo ? await this.ff.keyframeAtOrBefore(item.path, d.start, d.videoStream) : d.start;
     if (d.format === 'hls') {
       const id = this.sessions.newId();
-      this.sessions.add(id, item, d, ownerToken, 'hls-native', transcodeRequest(item, d, start, this.sessions.hlsDir(id)));
+      this.sessions.add(
+        id,
+        item,
+        d,
+        ownerToken,
+        'hls-native',
+        transcodeRequest(item, d, start, this.sessions.hlsDir(id), this.transcodeExtra()),
+        lockCtx,
+      );
       return { mode: 'transcode' as const, work: d.work, reasons: d.reasons, url: `/api/hls/${id}/index.m3u8`, start, copyVideo: d.copyVideo, copyAudio: d.copyAudio };
     }
     const params = new URLSearchParams(q);
@@ -233,9 +340,9 @@ export class MediaService {
 
   async transcode(req: IncomingMessage, res: ServerResponse, item: ItemRow, q: URLSearchParams) {
     if (q.get('format') === 'hls') throw new HttpError(400, 'Request HLS through the playback plan.');
-    this.probe.ensureReadableFile(item);
-    const d = this.decide(item, q);
-    await this.transcoder.streamProgressive(req, res, item.id, transcodeRequest(item, d, d.start), null);
+    await this.probe.ensureReadableFileAsync(item);
+    const d = this.decide(item, q, 'native', this.upscaleOverridesFromQuery(q));
+    await this.transcoder.streamProgressive(req, res, item.id, transcodeRequest(item, d, d.start, undefined, this.transcodeExtra()), null);
   }
 
   playFile(req: IncomingMessage, res: ServerResponse, id: string, file: string) {
@@ -246,8 +353,8 @@ export class MediaService {
     return this.sessions.hlsFile(req, res, id, file);
   }
 
-  playStatus(id: string) {
-    return this.sessions.playStatus(id);
+  playStatus(id: string, req?: IncomingMessage) {
+    return this.sessions.playStatus(id, req);
   }
 
   stopSession(id: string) {

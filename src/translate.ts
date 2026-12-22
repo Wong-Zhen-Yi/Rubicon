@@ -1,15 +1,26 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { ensureCatalogTables } from './catalog.ts';
 import { now } from './db.ts';
+import type { Locks } from './lock.ts';
 import { sortTitle } from './parse.ts';
 
-// English titles for videos named in other scripts. Each title is translated once by a model running in
-// Ollama on this computer, then kept in library.db, keyed by the original text, so rescans, renamed
-// folders and duplicate titles never translate the same text twice. Nothing goes to an online service:
-// the Ollama address must be this computer (see isLocalOllama).
+// English titles for videos named in other scripts. Each title is translated once by a local llama.cpp
+// (`llama-server`) OpenAI-compatible model server on this computer (matching Hermes Agent's local runtime),
+// then kept in library.db keyed by the original text, so rescans, renamed folders and duplicate titles never
+// translate the same text twice. Nothing goes to an online service (see isLocalModelUrl), and titles from
+// locked folders or locked libraries are never sent to any model.
+
+export const DEFAULT_LOCAL_MODEL_URL = 'http://127.0.0.1:18434/v1';
+export const DEFAULT_LOCAL_MODEL = 'gemma-4-E4B-it-Q4_K_M';
+
+export type TranslateLocks = Pick<Locks, 'isLocked' | 'unscoped'>;
 
 export interface TranslateSettings {
   translateTitles: boolean;
+  /** Base URL of the local llama-server endpoint (kept as `ollamaUrl` in config.json for compatibility). */
   ollamaUrl: string;
   translateModel: string;
 }
@@ -27,6 +38,18 @@ export interface TranslateStatus {
   finishedAt: number | null;
 }
 
+export interface LocalModelEndpoint {
+  baseUrl: string;
+  apiKey: string;
+}
+
+export interface LocalModelDiscoveryOptions {
+  /** Override Hermes home directory (`null` disables reading `~/.hermes`). */
+  hermesHome?: string | null;
+  /** Whether to merge local `.gguf` files from `${hermesHome}/models/`. Defaults to true. */
+  discoverDiskModels?: boolean;
+}
+
 /** Letters outside the Latin script, such as Japanese, Chinese, Korean, Cyrillic, Greek, Arabic or Thai. */
 const FOREIGN_LETTER = /(?!\p{Script=Latin})\p{L}/u;
 
@@ -35,8 +58,8 @@ export function needsTranslation(title: string): boolean {
   return FOREIGN_LETTER.test(title);
 }
 
-/** The Ollama address must be this computer, so titles never leave it. */
-export function isLocalOllama(url: string): boolean {
+/** The local model server address must be on this computer, so titles never leave it. */
+export function isLocalModelUrl(url: string): boolean {
   try {
     const u = new URL(url);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
@@ -47,40 +70,158 @@ export function isLocalOllama(url: string): boolean {
   }
 }
 
-/** Discover models available on a local OpenAI-compatible (/v1/models) or Ollama (/api/tags) server. */
-export async function listLocalModels(baseUrl: string, fetchImpl: typeof fetch = fetch): Promise<string[]> {
-  if (!isLocalOllama(baseUrl)) return [];
-  const trimmed = baseUrl.replace(/\/+$/, '');
-  const root = trimmed.replace(/\/v1$/i, '');
-  const urls = [`${root}/v1/models`, `${root}/api/tags`];
-  for (const url of urls) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2500);
-    try {
-      const res = await fetchImpl(url, { signal: controller.signal });
-      if (!res.ok) continue;
-      const body = await res.json() as { data?: { id?: string }[]; models?: { name?: string; model?: string }[] };
-      const names = [
-        ...(Array.isArray(body.data) ? body.data.map((m) => m?.id) : []),
-        ...(Array.isArray(body.models) ? body.models.map((m) => m?.name ?? m?.model) : []),
-      ].filter((m): m is string => typeof m === 'string' && m.trim().length > 0);
-      if (names.length) return [...new Set(names)];
-    } catch {
-      // Try next endpoint or fall back to empty list.
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  return [];
+function normalizeV1BaseUrl(url: string): string {
+  const trimmed = url.trim().replace(/\/+$/, '');
+  return /\/v1$/i.test(trimmed) ? trimmed : `${trimmed}/v1`;
 }
 
-/** True when the configured local endpoint targets an OpenAI-compatible /v1 base URL (Hermes Agent style). */
-function isOpenAiCompatUrl(url: string): boolean {
+function defaultHermesHome(override?: string | null): string | null {
+  if (override === null) return null;
+  if (typeof override === 'string') return override;
+  return process.env.HERMES_HOME || path.join(os.homedir(), '.hermes');
+}
+
+function isPidAlive(pid: unknown): boolean {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
   try {
-    return /\/v1\/?$/i.test(new URL(url).pathname);
-  } catch {
-    return false;
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
   }
+}
+
+function readHermesServerState(hermesHome: string): LocalModelEndpoint | null {
+  const statePath = path.join(hermesHome, 'runtimes', 'llamacpp', 'server.json');
+  try {
+    const raw = fs.readFileSync(statePath, 'utf8');
+    const state = JSON.parse(raw) as { base_url?: unknown; pid?: unknown; api_key?: unknown };
+    if (typeof state.base_url !== 'string' || !isLocalModelUrl(state.base_url)) return null;
+    if (!isPidAlive(state.pid)) return null;
+    return {
+      baseUrl: normalizeV1BaseUrl(state.base_url),
+      apiKey: typeof state.api_key === 'string' ? state.api_key : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function discoverHermesDiskModels(hermesHome: string): string[] {
+  const modelsDir = path.join(hermesHome, 'models');
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(modelsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const models: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+    const lower = entry.name.toLowerCase();
+    if (!lower.endsWith('.gguf') || lower.startsWith('mmproj-')) continue;
+    const id = entry.name.slice(0, -5);
+    if (id) models.push(id);
+  }
+  return models.sort();
+}
+
+/**
+ * Resolves the local llama-server OpenAI-compatible `/v1` endpoint and optional Bearer API key.
+ * Always enforces loopback-only addresses and checks Hermes's managed `server.json` state file.
+ */
+export function resolveLocalModelEndpoint(
+  configuredUrl: string,
+  opts: { hermesHome?: string | null; fetchImpl?: typeof fetch } = {},
+): LocalModelEndpoint {
+  const trimmed = configuredUrl.trim();
+  if (trimmed && !isLocalModelUrl(trimmed)) {
+    throw new Error('The local model server address must be on this computer (localhost or 127.0.0.1).');
+  }
+  const target = trimmed ? normalizeV1BaseUrl(trimmed) : DEFAULT_LOCAL_MODEL_URL;
+  const hermesHome = defaultHermesHome(opts.hermesHome);
+  const managed = hermesHome ? readHermesServerState(hermesHome) : null;
+  const isDefault = !trimmed || target === DEFAULT_LOCAL_MODEL_URL || target === 'http://localhost:18434/v1';
+  if (managed) {
+    if (isDefault) return managed;
+    try {
+      if (new URL(managed.baseUrl).origin === new URL(target).origin) {
+        return { baseUrl: target, apiKey: managed.apiKey };
+      }
+    } catch {}
+  }
+  return { baseUrl: target, apiKey: '' };
+}
+
+async function fetchV1Models(v1Url: string, apiKey: string, fetchImpl: typeof fetch): Promise<string[] | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const headers: Record<string, string> = {};
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const res = await fetchImpl(`${v1Url}/models`, { headers, signal: controller.signal });
+    if (!res.ok) return null;
+    const body = await res.json() as { data?: { id?: string }[] };
+    return (Array.isArray(body.data) ? body.data.map((m) => m?.id) : [])
+      .filter((m): m is string => typeof m === 'string' && m.trim().length > 0);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeLlamaServerModels(rootUrl: string, apiKey: string, fetchImpl: typeof fetch): Promise<string[] | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const headers: Record<string, string> = {};
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const props = await fetchImpl(`${rootUrl}/props`, { headers, signal: controller.signal });
+    if (!props.ok) return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+  return fetchV1Models(`${rootUrl}/v1`, apiKey, fetchImpl);
+}
+
+/**
+ * Discover models available on a local llama-server (`/v1/models` with `/props` fallback probing on
+ * standard Hermes/llama.cpp ports) and local `.gguf` files under `${HERMES_HOME}/models/`.
+ */
+export async function listLocalModels(
+  baseUrl: string,
+  fetchImpl: typeof fetch = fetch,
+  opts: LocalModelDiscoveryOptions = {},
+): Promise<string[]> {
+  if (baseUrl.trim() && !isLocalModelUrl(baseUrl)) return [];
+  let endpoint: LocalModelEndpoint;
+  try {
+    endpoint = resolveLocalModelEndpoint(baseUrl, { hermesHome: opts.hermesHome });
+  } catch {
+    return [];
+  }
+
+  let serverModels = await fetchV1Models(endpoint.baseUrl, endpoint.apiKey, fetchImpl);
+  const isDefault = !baseUrl.trim() || endpoint.baseUrl === DEFAULT_LOCAL_MODEL_URL || endpoint.baseUrl === 'http://localhost:18434/v1';
+  if (serverModels === null && isDefault) {
+    for (const root of ['http://127.0.0.1:18434', 'http://127.0.0.1:8080']) {
+      const probed = await probeLlamaServerModels(root, endpoint.apiKey, fetchImpl);
+      if (probed !== null) {
+        serverModels = probed;
+        break;
+      }
+    }
+  }
+
+  const hermesHome = defaultHermesHome(opts.hermesHome);
+  const diskModels = opts.discoverDiskModels !== false && hermesHome
+    ? discoverHermesDiskModels(hermesHome)
+    : [];
+
+  return [...new Set([...(serverModels ?? []), ...diskModels])];
 }
 
 const PROMPT = 'Translate the video title the user sends into natural English. Translate the meaning into English words; '
@@ -101,24 +242,60 @@ export class TitleTranslator {
   private db: DatabaseSync;
   private settings: () => TranslateSettings;
   private fetchImpl: typeof fetch;
+  private locks?: TranslateLocks;
+  private hermesHome?: string | null;
   private stopped = false;
   private again = false;
   private abort: AbortController | null = null;
   status: TranslateStatus = { running: false, done: 0, total: 0, pending: 0, translated: 0, error: null, finishedAt: null };
 
-  constructor(db: DatabaseSync, settings: () => TranslateSettings, fetchImpl: typeof fetch = fetch) {
+  constructor(
+    db: DatabaseSync,
+    settings: () => TranslateSettings,
+    fetchImpl: typeof fetch = fetch,
+    locks?: TranslateLocks,
+    opts?: { hermesHome?: string | null },
+  ) {
     this.db = db;
     this.settings = settings;
     this.fetchImpl = fetchImpl;
+    this.locks = locks;
+    this.hermesHome = opts?.hermesHome;
     ensureCatalogTables(db);
   }
 
-  /** Library titles that still need an English version. */
+  /** Library titles that still need an English version, excluding locked folders and locked libraries. */
   pendingTitles(): string[] {
-    const rows = this.db.prepare(`
-      SELECT title FROM items WHERE title NOT IN (SELECT source FROM translations)
-      UNION SELECT title FROM series WHERE title NOT IN (SELECT source FROM translations)`).all() as { title: string }[];
-    return rows.map((r) => r.title).filter(needsTranslation);
+    const titles = new Set<string>();
+    const itemRows = this.db.prepare(`
+      SELECT title, path, library_id FROM items WHERE title NOT IN (SELECT source FROM translations)
+    `).all() as { title: string; path: string; library_id: number }[];
+    for (const row of itemRows) {
+      if (!needsTranslation(row.title)) continue;
+      if (this.locks?.isLocked(row.path, row.library_id)) continue;
+      titles.add(row.title);
+    }
+
+    const seriesRows = this.db.prepare(`
+      SELECT id, title, folder, library_id FROM series WHERE title NOT IN (SELECT source FROM translations)
+    `).all() as { id: number; title: string; folder: string | null; library_id: number }[];
+    const seriesItemsStmt = this.locks
+      ? this.db.prepare('SELECT path, library_id FROM items WHERE series_id = ?')
+      : null;
+    for (const s of seriesRows) {
+      if (!needsTranslation(s.title)) continue;
+      if (this.locks) {
+        if (this.locks.isLocked(s.folder ?? '', s.library_id)) continue;
+        const eps = seriesItemsStmt!.all(s.id) as { path: string; library_id: number }[];
+        if (!s.folder) {
+          if (!eps.some((ep) => !this.locks!.isLocked(ep.path, ep.library_id))) continue;
+        } else if (eps.length > 0 && !eps.some((ep) => !this.locks!.isLocked(ep.path, ep.library_id))) {
+          continue;
+        }
+      }
+      titles.add(s.title);
+    }
+    return [...titles];
   }
 
   currentStatus(): TranslateStatus {
@@ -136,7 +313,9 @@ export class TitleTranslator {
       this.again = true;
       return;
     }
-    void this.run();
+    const start = () => { void this.run(); };
+    if (this.locks) this.locks.unscoped(start);
+    else start();
   }
 
   stop() {
@@ -151,6 +330,10 @@ export class TitleTranslator {
     try {
       for (const title of titles) {
         if (this.paused || this.stopped || !this.settings().translateTitles) break;
+        if (this.locks && !this.pendingTitles().includes(title)) {
+          this.status.total = Math.max(this.status.done, this.status.total - 1);
+          continue;
+        }
         const english = await this.translate(title);
         if (english) save.run(title, english, sortTitle(english), now());
         this.status.done++;
@@ -170,49 +353,42 @@ export class TitleTranslator {
 
   private async translate(title: string): Promise<string | null> {
     const { ollamaUrl, translateModel } = this.settings();
-    if (!isLocalOllama(ollamaUrl)) throw new Error('The Ollama address must be on this computer (localhost or 127.0.0.1).');
+    const endpoint = resolveLocalModelEndpoint(ollamaUrl, { hermesHome: this.hermesHome });
+    let model = translateModel.trim();
+    if (!model) {
+      const models = await fetchV1Models(endpoint.baseUrl, endpoint.apiKey, this.fetchImpl);
+      model = models?.[0] ?? DEFAULT_LOCAL_MODEL;
+    }
     this.abort = new AbortController();
     const timer = setTimeout(() => this.abort?.abort(), 120_000);
-    const openAi = isOpenAiCompatUrl(ollamaUrl);
-    const endpoint = openAi
-      ? new URL(`${ollamaUrl.replace(/\/+$/, '')}/chat/completions`)
-      : new URL('/api/chat', ollamaUrl);
-    const payload = openAi
-      ? {
-          model: translateModel,
-          stream: false,
-          temperature: 0,
-          messages: [{ role: 'system', content: PROMPT }, { role: 'user', content: title }],
-        }
-      : {
-          model: translateModel,
-          stream: false,
-          think: false,
-          keep_alive: '15s', // Free the model's memory soon after the last title.
-          options: { temperature: 0 },
-          messages: [{ role: 'system', content: PROMPT }, { role: 'user', content: title }],
-        };
+    const url = new URL(`${endpoint.baseUrl}/chat/completions`);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (endpoint.apiKey) headers.Authorization = `Bearer ${endpoint.apiKey}`;
+    const payload = {
+      model,
+      stream: false,
+      temperature: 0,
+      messages: [{ role: 'system', content: PROMPT }, { role: 'user', content: title }],
+    };
     let res: Response;
     try {
-      res = await this.fetchImpl(endpoint, {
+      res = await this.fetchImpl(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         signal: this.abort.signal,
         body: JSON.stringify(payload),
       });
     } catch {
-      throw new Error(openAi
-        ? `Local model server isn’t answering at ${ollamaUrl}. Make sure your local OpenAI-compatible server is running.`
-        : `Ollama isn’t answering at ${ollamaUrl}. Install it from ollama.com and make sure it’s running.`);
+      throw new Error(`Local llama-server isn’t answering at ${endpoint.baseUrl}. Make sure llama-server is running on this computer.`);
     } finally {
       clearTimeout(timer);
     }
     if (res.status === 404) {
-      throw new Error(`Local model server doesn’t have the model “${translateModel}”. Run: ollama pull ${translateModel}`);
+      throw new Error(`Local llama-server doesn’t have the model “${model}”. Load or download that GGUF model in llama-server.`);
     }
-    if (!res.ok) throw new Error(`Local model server returned an error (${res.status}).`);
-    const body = await res.json() as { message?: { content?: string }; choices?: { message?: { content?: string } }[] };
-    const content = body.choices?.[0]?.message?.content ?? body.message?.content ?? '';
+    if (!res.ok) throw new Error(`Local llama-server returned an error (${res.status}).`);
+    const body = await res.json() as { choices?: { message?: { content?: string } }[] };
+    const content = body.choices?.[0]?.message?.content ?? '';
     return cleanReply(content);
   }
 }

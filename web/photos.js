@@ -1,7 +1,6 @@
 // Photos libraries: the album list (All Photos first), an album's or the whole library's photo grid, and photo cards
 // for Home. The full-screen viewer is in photo-viewer.js.
-import { api, bytes, fill, h, icon, store } from './lib.js';
-import { emptyState } from './app.js';
+import { api, bytes, emptyState, fill, h, icon, store } from './lib.js';
 import { lockButton } from './lock.js';
 import { modelGridView } from './models.js';
 
@@ -69,31 +68,47 @@ export function photosLibraryView(data) {
   }
   const sortKey = `albumSort.${lib.id}`;
   let sort = ALBUM_SORTS[store.get(sortKey, 'name')] ? store.get(sortKey, 'name') : 'name';
+  let filterTimer = 0;
   const select = h('select', { 'aria-label': 'Sort albums', onchange() {
     sort = select.value;
     store.set(sortKey, sort);
     draw();
   } }, Object.entries(ALBUM_SORTS).map(([key, s]) => h('option', { value: key, selected: key === sort }, s.label)));
-  const filter = h('input', { type: 'search', placeholder: `Filter albums`, 'aria-label': `Filter albums in ${lib.name}`, enterKeyHint: 'search', oninput: () => draw() });
+  const filter = h('input', {
+    type: 'search',
+    placeholder: 'Filter albums',
+    'aria-label': `Filter albums in ${lib.name}`,
+    enterKeyHint: 'search',
+    oninput() {
+      clearTimeout(filterTimer);
+      filterTimer = setTimeout(draw, 120);
+    },
+  });
   const grid = h('div.grid.album-grid');
   const count = h('div.sub');
+  const allCard = albumCard({ href: `#/photos/${lib.id}`, name: 'All Photos', all: true, ...allPhotos });
+  const albumEntries = albums.map((a) => ({
+    a,
+    search: [a.name, ...a.crumbs].join(' ').toLowerCase(),
+    node: albumCard({ href: `#/album/${a.id}`, ...a }),
+  }));
+  const noMatches = h('p.muted', 'No albums match.');
   const draw = () => {
     const term = filter.value.trim().toLowerCase();
-    const shown = albums
-      .filter((a) => !term || [a.name, ...a.crumbs].join(' ').toLowerCase().includes(term))
-      .sort(ALBUM_SORTS[sort].compare);
-    fill(grid,
-      term ? null : albumCard({ href: `#/photos/${lib.id}`, name: 'All Photos', all: true, ...allPhotos }),
-      shown.map((a) => albumCard({ href: `#/album/${a.id}`, ...a })));
+    const shown = albumEntries
+      .filter((e) => !term || e.search.includes(term))
+      .sort((x, y) => ALBUM_SORTS[sort].compare(x.a, y.a));
+    const nodes = term ? shown.map((e) => e.node) : [allCard, ...shown.map((e) => e.node)];
+    if (term && !shown.length) nodes.push(noMatches);
+    grid.replaceChildren(...nodes);
     count.textContent = `${photoCount(allPhotos.count)} in ${albums.length.toLocaleString()} album${albums.length === 1 ? '' : 's'}`;
-    if (term && !shown.length) grid.append(h('p.muted', 'No albums match.'));
   };
   draw();
   fill(el,
     h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', h('label.search-field.compact', icon('search'), filter), select)),
     grid,
   );
-  return { el };
+  return { el, cleanup: () => clearTimeout(filterTimer) };
 }
 
 /**

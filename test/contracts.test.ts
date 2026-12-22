@@ -229,7 +229,8 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     assert.ok(post && post !== 'method');
     assert.deepEqual(await post.handler({ local: true } as Ctx), installing);
     seen.add('POST /api/captions/setup');
-    await expect({ models: [] }, 'GET /api/translate/models');
+    const { json: modelsRes } = await call('GET /api/translate/models?url=http%3A%2F%2F127.0.0.1%3A1%2Fv1');
+    assert.ok(Array.isArray(modelsRes.models) && modelsRes.models.every((m: unknown) => typeof m === 'string'));
   });
 
   await t.test('photos libraries, albums and photos', async () => {
@@ -258,7 +259,7 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     await call('GET /api/albums/:id?limit=501', { id: browse.albums[0].id }, { status: 400 });
     const detail = {
       ...photo, libraryId: 'number', albumName: 'string', camera: 'string', path: 'string',
-      previous: 'null', next: 'number', index: 'number', total: 'number',
+      previous: 'null', next: 'number', previousMtime: 'null', nextMtime: 'number', index: 'number', total: 'number',
     };
     await expect(detail, 'GET /api/photos/:id', { id: albumPage.photos[0].id });
     await call('GET /api/photos/:id', { id: 999 }, { status: 404 });
@@ -272,7 +273,7 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     try {
       const { path: _path, ...remote } = detail;
       // All Photos runs newest first, so the oldest photo comes last.
-      await expect({ ...remote, previous: 'number', next: 'null' }, 'GET /api/photos/:id?in=all', { id: albumPage.photos[0].id }, { cookie });
+      await expect({ ...remote, previous: 'number', next: 'null', previousMtime: 'number', nextMtime: 'null' }, 'GET /api/photos/:id?in=all', { id: albumPage.photos[0].id }, { cookie });
     } finally {
       app.store.update({ trustLocal: true });
     }

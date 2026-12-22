@@ -1,7 +1,7 @@
 // The full-screen photo viewer. It opens over the album page, like the player, so Back returns to the same place
 // in the grid. Moving to another photo replaces the history entry, so Back always closes the viewer.
 import { api, h, icon } from './lib.js';
-import { canGoBack, go } from './app.js';
+import { canGoBack, go } from './nav.js';
 import { photoFacts } from './photos.js';
 
 /** Controls fade after this long without a pointer moving or a key being pressed. */
@@ -86,8 +86,9 @@ export async function showPhoto(id, query) {
   resetZoom(s);
 
   // The medium thumbnail first, which is quick; then the full picture when it has arrived.
-  // Unversioned, so it matches the address the neighbour preload below used for this photo.
-  const medium = `/api/photos/${photo.id}/thumb?size=m`;
+  // Versioned by mtime when present so stepped photos hit the browser cache (max-age=604800).
+  const mediumUrl = (photoId, mtime) => `/api/photos/${photoId}/thumb?size=m${mtime != null ? `&v=${mtime}` : ''}`;
+  const medium = mediumUrl(photo.id, photo.mtime);
   s.img.classList.remove('pv-full');
   s.img.src = medium;
   s.img.alt = photo.name;
@@ -104,9 +105,8 @@ export async function showPhoto(id, query) {
   full.src = photo.full;
 
   // Neighbours load in the background, so stepping through feels instant.
-  for (const n of [photo.next, photo.previous]) {
-    if (n !== null) new Image().src = `/api/photos/${n}/thumb?size=m`;
-  }
+  if (photo.next !== null) new Image().src = mediumUrl(photo.next, photo.nextMtime);
+  if (photo.previous !== null) new Image().src = mediumUrl(photo.previous, photo.previousMtime);
 }
 
 /** Removes the viewer. Called whenever the app shows any page that isn't a photo. */

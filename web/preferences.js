@@ -136,6 +136,16 @@ export async function activityView() {
     h('div.panel', h('h2', 'Playback sessions'), sessions,
       h('h2', 'Background work'), jobs, h('div', h('div.actions', toggle, retry), note)));
   let timer, paused, disposed = false, version = 0;
+  function schedule() {
+    clearTimeout(timer);
+    if (!disposed && !document.hidden) timer = setTimeout(refresh, 3000);
+  }
+  const onVisibility = () => {
+    if (disposed) return;
+    if (document.hidden) clearTimeout(timer);
+    else void refresh();
+  };
+  document.addEventListener('visibilitychange', onVisibility);
   function task(name, text, active, done, total) {
     return h('div.status', h('strong', name), h('span.muted', text),
       active ? h('progress', { 'aria-label': name, max: total || 1, value: total ? done : undefined }) : null);
@@ -172,8 +182,15 @@ export async function activityView() {
         ? 'Playback continues during a pause. Retrying runs a new scan and checks missing captions and translations.'
         : 'Manage background work on the server computer.');
     } catch (error) { note.textContent = error.message; }
-    finally { if (!disposed && id === version) timer = setTimeout(refresh, 3000); }
+    finally { if (!disposed && id === version) schedule(); }
   }
   await refresh();
-  return { el, cleanup() { disposed = true; clearTimeout(timer); } };
+  return {
+    el,
+    cleanup() {
+      disposed = true;
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    },
+  };
 }

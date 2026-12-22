@@ -117,11 +117,19 @@ export function interactiveCard(x, link, watchHref) {
       const { clientX, clientY } = e;
       hold = setTimeout(open, 550);
       link.onpointermove = move => {
-        if (Math.hypot(move.clientX - clientX, move.clientY - clientY) > 10) clearTimeout(hold);
+        if (Math.hypot(move.clientX - clientX, move.clientY - clientY) > 10) {
+          clearTimeout(hold);
+          link.onpointermove = null;
+        }
       };
     }
   });
-  for (const event of ['pointerup', 'pointercancel', 'pointerleave']) link.addEventListener(event, () => clearTimeout(hold));
+  for (const event of ['pointerup', 'pointercancel', 'pointerleave']) {
+    link.addEventListener(event, () => {
+      clearTimeout(hold);
+      link.onpointermove = null;
+    });
+  }
   link.addEventListener('contextmenu', e => {
     if (e.pointerType === 'touch') {
       e.preventDefault();

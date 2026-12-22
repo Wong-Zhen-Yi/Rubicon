@@ -1,10 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Catalog } from '../catalog.ts';
-import type { ConfigStore } from '../config.ts';
+import type { ConfigStore, UpscalePreset, UpscaleTarget } from '../config.ts';
 import type { ItemRow } from '../db.ts';
 import type { FFmpeg } from '../ffmpeg.ts';
 import { HttpError } from '../http.ts';
+
+export interface UpscaleStatus {
+  enabled: boolean;
+  available: boolean;
+  reason: string | null;
+  shaders: boolean;
+  preset: UpscalePreset;
+  target: UpscaleTarget;
+}
 
 /**
  * What playback has to find out before it can decide: whether a file can be read, and whether this computer can
@@ -15,6 +24,7 @@ export class MediaProbe {
   private ff: FFmpeg;
   private store: ConfigStore;
   private upscaleAvailable = false;
+  private _upscaleShaders = false;
   private upscaleReason: string | null = null;
   private upscalePending: Promise<void> | null = null;
 
@@ -29,15 +39,34 @@ export class MediaProbe {
     return this.store.config.upscale && this.upscaleAvailable;
   }
 
+  /** Whether bundled libplacebo GLSL shaders compiled cleanly during the GPU probe. */
+  get upscaleShaders(): boolean {
+    return this._upscaleShaders;
+  }
+
+  get upscalePreset(): UpscalePreset {
+    return this.store.config.upscalePreset;
+  }
+
+  get upscaleTarget(): UpscaleTarget {
+    return this.store.config.upscaleTarget;
+  }
+
+  get placeboCacheDir(): string {
+    return this.store.path('cache', 'placebo');
+  }
+
   /** Re-run the libplacebo GPU probe and cache the result for synchronous playback decisions. */
   refreshUpscale(): Promise<void> {
     const p = this.ff.upscaleWorks().then(
       (res) => {
-        this.upscaleAvailable = res.ok;
+        this.upscaleAvailable = res.available;
+        this._upscaleShaders = res.shaders;
         this.upscaleReason = res.reason;
       },
       () => {
         this.upscaleAvailable = false;
+        this._upscaleShaders = false;
         this.upscaleReason = 'ffmpeg lacks libplacebo';
       },
     );
@@ -46,16 +75,19 @@ export class MediaProbe {
   }
 
   /** Wait for any in-flight upscale probe to settle, then return the current status. */
-  async readyUpscaleStatus(): Promise<{ enabled: boolean; available: boolean; reason: string | null }> {
+  async readyUpscaleStatus(): Promise<UpscaleStatus> {
     if (this.upscalePending) await this.upscalePending;
     return this.upscaleStatus();
   }
 
-  upscaleStatus(): { enabled: boolean; available: boolean; reason: string | null } {
+  upscaleStatus(): UpscaleStatus {
     return {
       enabled: this.store.config.upscale,
       available: this.upscaleAvailable,
       reason: this.upscaleReason,
+      shaders: this._upscaleShaders,
+      preset: this.store.config.upscalePreset,
+      target: this.store.config.upscaleTarget,
     };
   }
 
@@ -86,6 +118,49 @@ export class MediaProbe {
       }
       if (root && (!fs.existsSync(root) || this.catalog.listRootScans(item.library_id)
         .some((record) => record.root === root && (record.state === 'offline' || record.state === 'confirmationRequired')))) throw unavailable();
+      throw new HttpError(404, 'This video file is no longer on disk. Rescan the library if it was moved or removed.', 'SOURCE_UNAVAILABLE');
+    }
+  }
+
+  /** Async version of ensureReadableFile that avoids blocking the event loop on slow network/USB mounts. */
+  async ensureReadableFileAsync(item: Pick<ItemRow, 'path' | 'library_id'>): Promise<void> {
+    const unavailable = () => new HttpError(
+      503, 'The drive or folder for this library is not connected right now. Reconnect or mount it, then try again.', 'SOURCE_UNAVAILABLE',
+    );
+    const root = this.catalog.getLibrary(item.library_id)?.paths.find((p) => {
+      const relative = path.relative(p, item.path);
+      return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+    });
+    const mount = root && this.catalog.rootMounts(item.library_id).get(root);
+    if (mount) {
+      try {
+        const [mStat, pStat] = await Promise.all([fs.promises.stat(mount), fs.promises.stat(path.dirname(mount))]);
+        if (mStat.dev === pStat.dev) throw unavailable();
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+        throw unavailable();
+      }
+    }
+    try {
+      await fs.promises.access(item.path, fs.constants.R_OK);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EACCES' || code === 'EPERM') {
+        throw new HttpError(403, 'Rubicon does not have permission to read this video file.');
+      }
+      if (root) {
+        let rootExists = true;
+        try {
+          await fs.promises.access(root);
+        } catch {
+          rootExists = false;
+        }
+        if (!rootExists || this.catalog.listRootScans(item.library_id)
+          .some((record) => record.root === root && (record.state === 'offline' || record.state === 'confirmationRequired'))) {
+          throw unavailable();
+        }
+      }
       throw new HttpError(404, 'This video file is no longer on disk. Rescan the library if it was moved or removed.', 'SOURCE_UNAVAILABLE');
     }
   }

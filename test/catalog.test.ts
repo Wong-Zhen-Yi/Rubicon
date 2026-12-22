@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
 import { Catalog } from '../src/catalog.ts';
-import { openDb } from '../src/db.ts';
+import { openDb, SCHEMA_VERSION } from '../src/db.ts';
 import type { ProbeResult } from '../src/ffmpeg.ts';
 import { Scanner } from '../src/scanner.ts';
 
@@ -384,4 +385,171 @@ test('sidecar subtitles attach to the longest matching video name', async () => 
   const tracks = (file: string) => catalog.getItemDetail(user, files.get(file)!.id)!.media.subtitles;
   assert.deepEqual(tracks(movie).map((s) => s.language), ['en']);
   assert.deepEqual(tracks(sequel).map((s) => [s.language, s.forced]), [['fr', true]]);
+});
+
+test('getItemDetail O(1) neighbors handle movie ties, null seasons/episodes, and unnumbered extras', async () => {
+  const { dir, user, catalog, scan } = setup('neighbors');
+  const shows = path.join(dir, 'Shows', 'Test Show');
+  touch(shows, 'Season 1', 'Test Show S01E01.mkv');
+  touch(shows, 'Season 1', 'Test Show S01E02.mkv');
+  touch(shows, 'Season 1', 'Test Show - Alpha Extra.mkv');
+  touch(shows, 'Season 1', 'Test Show - Beta Extra.mkv');
+  touch(shows, 'Season 2', 'Test Show S02E01.mkv');
+  touch(shows, 'Unnumbered Bonus.mkv');
+  const showLib = catalog.createLibrary('Shows', 'shows', [path.join(dir, 'Shows')]);
+  await scan(showLib.id);
+
+  const seriesId = catalog.browseLibrary(user, showLib.id)!.series![0].id;
+  const eps = catalog.episodesOf(user, seriesId);
+  assert.equal(eps.length, 6);
+  for (let i = 0; i < eps.length; i++) {
+    const d = catalog.getItemDetail(user, eps[i].id)!;
+    assert.equal(d.previous?.id ?? null, i > 0 ? eps[i - 1].id : null, `episode ${i} previous`);
+    assert.equal(d.next?.id ?? null, i + 1 < eps.length ? eps[i + 1].id : null, `episode ${i} next`);
+  }
+
+  // Movies with identical sort_title tie-break by id.
+  const movies = path.join(dir, 'Movies');
+  touch(movies, 'A', 'Same Title.mkv');
+  touch(movies, 'B', 'Same Title.mkv');
+  touch(movies, 'C', 'Zebra.mkv');
+  const movieLib = catalog.createLibrary('Movies', 'movies', [movies]);
+  await scan(movieLib.id);
+  const list = catalog.browseLibrary(user, movieLib.id)!.items!;
+  assert.equal(list.length, 3);
+  for (let i = 0; i < list.length; i++) {
+    const d = catalog.getItemDetail(user, list[i].id)!;
+    assert.equal(d.previous?.id ?? null, i > 0 ? list[i - 1].id : null, `movie ${i} previous`);
+    assert.equal(d.next?.id ?? null, i + 1 < list.length ? list[i + 1].id : null, `movie ${i} next`);
+  }
+});
+
+test('denormalized audio_languages, hdr, and has_subs stay accurate on scan, sidecar refresh, and migration', async () => {
+  const { dir, db, user, catalog } = setup('denorm');
+  const root = path.join(dir, 'Movies');
+  const film = touch(root, 'HDR Film (2024).mkv');
+  const hdrProbe: ProbeResult = {
+    format: { duration: '120', bit_rate: '5000', format_name: 'matroska' },
+    streams: [
+      { index: 0, codec_type: 'video', codec_name: 'hevc', width: 3840, height: 2160, color_transfer: 'smpte2084' },
+      { index: 1, codec_type: 'audio', codec_name: 'ac3', channels: 6, tags: { language: 'jpn' } },
+      { index: 2, codec_type: 'audio', codec_name: 'aac', channels: 2, tags: { language: 'eng' } },
+      { index: 3, codec_type: 'audio', codec_name: 'aac', channels: 2, tags: { language: 'jpn' } },
+    ],
+  };
+  const scanner = new Scanner(catalog, { probe: async () => hdrProbe });
+  const lib = catalog.createLibrary('Movies', 'movies', [root]);
+  scanner.enqueue([lib.id]);
+  await scanner.idle();
+
+  let [item] = catalog.browseLibrary(user, lib.id)!.items!;
+  assert.deepEqual(item.languages, ['jpn', 'eng']);
+  assert.equal(item.hdr, true);
+  assert.equal(item.hasSubs, false);
+
+  // Adding a sidecar subtitle flips has_subs to true without re-probing; removing it flips it back to false.
+  const srt = touch(root, 'HDR Film (2024).en.srt');
+  scanner.enqueue([lib.id]);
+  await scanner.idle();
+  [item] = catalog.browseLibrary(user, lib.id)!.items!;
+  assert.equal(item.hasSubs, true);
+
+  // listLibraryFiles exposes scanner state fields.
+  const fileState = catalog.listLibraryFiles(lib.id).get(film)!;
+  assert.equal(fileState.title, 'HDR Film');
+  assert.equal(fileState.year, 2024);
+  assert.ok(fileState.external_subs?.includes('HDR Film (2024).en.srt'));
+
+  fs.rmSync(srt);
+  scanner.enqueue([lib.id]);
+  await scanner.idle();
+  [item] = catalog.browseLibrary(user, lib.id)!.items!;
+  assert.equal(item.hasSubs, false);
+
+  // Verify migration v4 -> v5 backfills audio_languages, hdr, and has_subs from existing probe_json / external_subs.
+  const migFile = path.join(dir, 'v4.db');
+  const legacy = new DatabaseSync(migFile);
+  legacy.exec(`
+    CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL, is_admin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+    CREATE TABLE sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, device TEXT);
+    CREATE TABLE libraries (id INTEGER PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL CHECK (type IN ('movies','shows','photos','models')), paths TEXT NOT NULL, created_at INTEGER NOT NULL, last_scan_at INTEGER, whole_computer INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE series (id INTEGER PRIMARY KEY, library_id INTEGER NOT NULL, title TEXT NOT NULL, sort_title TEXT NOT NULL, year INTEGER, folder TEXT, poster_path TEXT, added_at INTEGER NOT NULL);
+    CREATE TABLE items (id INTEGER PRIMARY KEY, library_id INTEGER NOT NULL, series_id INTEGER, kind TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, title TEXT NOT NULL, sort_title TEXT NOT NULL, year INTEGER, season INTEGER, episode INTEGER, duration REAL, container TEXT, video_codec TEXT, audio_codec TEXT, width INTEGER, height INTEGER, bitrate INTEGER, probe_json TEXT, external_subs TEXT NOT NULL DEFAULT '[]', poster_path TEXT, added_at INTEGER NOT NULL);
+    CREATE TABLE progress (user_id INTEGER NOT NULL, item_id INTEGER NOT NULL, position REAL NOT NULL DEFAULT 0, watched INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, change_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, item_id));
+    INSERT INTO users VALUES (1, 'home', '!', 1, 1);
+    INSERT INTO libraries VALUES (1, 'Movies', 'movies', '["/m"]', 1, NULL, 0);
+    INSERT INTO items (id, library_id, kind, path, size, mtime, title, sort_title, probe_json, external_subs, added_at)
+      VALUES (1, 1, 'movie', '/m/hdr.mkv', 10, 1, 'HDR', 'hdr',
+        '{"streams":[{"index":0,"codec_type":"video","color_transfer":"arib-std-b67"},{"index":1,"codec_type":"audio","tags":{"language":"fra"}},{"index":2,"codec_type":"subtitle"}]}',
+        '[]', 1);
+    PRAGMA user_version = 4;
+  `);
+  legacy.close();
+
+  const migrated = openDb(migFile);
+  databases.push(migrated);
+  assert.equal((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION);
+  const backfilled = migrated.prepare('SELECT audio_languages, hdr, has_subs FROM items WHERE id = 1').get() as {
+    audio_languages: string; hdr: number; has_subs: number;
+  };
+  assert.deepEqual({ ...backfilled }, { audio_languages: '["fra"]', hdr: 1, has_subs: 1 });
+  // Ensure unused db lint isn't triggered; verify summary columns exist on fresh DB too.
+  assert.ok(db.prepare('SELECT audio_languages, hdr, has_subs FROM items LIMIT 1').get());
+});
+
+test('albums cover CTE, photoDetail neighbor mtimes, and nested Catalog.transaction()', () => {
+  const { user, catalog } = setup('gallery-and-tx');
+  const lib = catalog.createLibrary('Photos', 'photos', ['/p']);
+  const albumA = catalog.ensureAlbum(lib.id, '/p', '/p/Trip');
+  const albumB = catalog.ensureAlbum(lib.id, '/p', '/p/Other');
+
+  // Batch writes inside nested transactions, rolling back an inner savepoint without aborting the outer tx.
+  catalog.transaction(() => {
+    catalog.upsertPhoto({
+      libraryId: lib.id, albumId: albumA, path: '/p/Trip/a.jpg', size: 10, mtime: 1000, format: 'jpg',
+      width: 100, height: 100, orientation: 1, takenAt: 100, camera: null, preview: null,
+    });
+    catalog.upsertPhoto({
+      libraryId: lib.id, albumId: albumA, path: '/p/Trip/b.jpg', size: 20, mtime: 2000, format: 'jpg',
+      width: 100, height: 100, orientation: 1, takenAt: 200, camera: null, preview: null,
+    });
+    catalog.upsertPhoto({
+      libraryId: lib.id, albumId: albumB, path: '/p/Other/c.jpg', size: 30, mtime: 3000, format: 'jpg',
+      width: 100, height: 100, orientation: 1, takenAt: 300, camera: null, preview: null,
+    });
+    assert.throws(() => {
+      catalog.transaction(() => {
+        catalog.upsertPhoto({
+          libraryId: lib.id, albumId: albumB, path: '/p/Other/rolled-back.jpg', size: 1, mtime: 4000, format: 'jpg',
+          width: 10, height: 10, orientation: 1, takenAt: 400, camera: null, preview: null,
+        });
+        throw new Error('inner rollback');
+      });
+    }, /inner rollback/);
+  });
+
+  const browse = catalog.browseLibrary(user, lib.id)!;
+  assert.equal(browse.allPhotos!.count, 3);
+  const trip = browse.albums!.find((a) => a.id === albumA)!;
+  const page = catalog.photoPage({ albumId: albumA }, 0, 10).photos;
+  assert.equal(page.length, 2);
+  // Cover is the newest photo in the album (b.jpg, mtime=2000).
+  assert.equal(trip.cover, `/api/photos/${page[1].id}/thumb?v=2000`);
+
+  const first = catalog.photoDetail(page[0].id, 'album')!;
+  assert.equal(first.previous, null);
+  assert.equal(first.previousMtime, null);
+  assert.equal(first.next, page[1].id);
+  assert.equal(first.nextMtime, 2000);
+
+  const second = catalog.photoDetail(page[1].id, 'album')!;
+  assert.equal(second.previous, page[0].id);
+  assert.equal(second.previousMtime, 1000);
+  assert.equal(second.next, null);
+  assert.equal(second.nextMtime, null);
+
+  // In 'all' scope (newest first: c -> b -> a), b's previous is c (3000) and next is a (1000).
+  const inAll = catalog.photoDetail(page[1].id, 'all')!;
+  assert.equal(inAll.previousMtime, 3000);
+  assert.equal(inAll.nextMtime, 1000);
 });

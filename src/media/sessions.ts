@@ -9,17 +9,27 @@ import type { PlayStatus } from '../contracts/index.ts';
 import type { ItemRow } from '../db.ts';
 import { buildTranscodeArgs, extractInitCodecs, type FFmpeg, type TranscodeRequest } from '../ffmpeg.ts';
 import { HttpError, sendFile } from '../http.ts';
+import { isAgentRequest, type Locks } from '../lock.ts';
 import { DIRECT_TYPES, outputSize, type Decision, type PlayTransport } from './decision.ts';
 import { formatHlsPlaylist } from './playlist.ts';
 import type { Transcoder } from './transcoder.ts';
 
+export interface SessionLockContext {
+  lockOwner?: string;
+  unlockToken?: string;
+}
+
 export interface PlaySession {
   id: string;
   itemId: number;
+  libraryId: number;
   itemPath: string;
   itemContainer: string | null;
   /** Paired device token that created this session, or null for local sessions. */
   ownerToken: string | null;
+  /** Lock owner & unlock token active when the session was created. */
+  lockOwner?: string;
+  unlockToken?: string;
   mode: 'direct' | 'transcode';
   transport: PlayTransport;
   width: number | null;
@@ -39,7 +49,9 @@ export interface PlaySession {
   lastUsed: number;
   lastRequestedSegment: number;
   prunedThrough: number;
+  segmentsReady: number;
   pausedByThrottle: boolean;
+  initCodecs?: string[];
   disposal?: Promise<void>;
   cacheFull?: boolean;
 }
@@ -66,6 +78,8 @@ const HLS_LIST_AHEAD_SEGMENTS = 15;
 const HLS_KEEP_BEHIND_SEGMENTS = 15;
 /** Soft per-session cache cap before rolling eviction trims watched segments on long videos. */
 const HLS_SESSION_SOFT_CAP_BYTES = 512 * 1024 ** 2;
+/** Interval between asynchronous HLS cache budget & throttle sweeps. */
+const HLS_BUDGET_INTERVAL_MS = 1000;
 
 const PLAY_MEDIA_FILE = /^(direct|master\.m3u8|index\.m3u8|init\.mp4|seg\d{5}\.m4s|stream)$/;
 const HLS_MEDIA_FILE = /^(master\.m3u8|index\.m3u8|init\.mp4|seg\d{5}\.m4s)$/;
@@ -79,9 +93,24 @@ export function isHlsMediaFile(file: string): boolean {
 }
 
 /** Streams a file as it is. */
-export function sendDirectFile(req: IncomingMessage, res: ServerResponse, filePath: string, container: string | null) {
+export function sendDirectFile(
+  req: IncomingMessage,
+  res: ServerResponse,
+  filePath: string,
+  container: string | null,
+  cache = 'private, max-age=3600',
+) {
   const type = DIRECT_TYPES[container ?? ''] ?? 'application/octet-stream';
-  sendFile(req, res, filePath, { type, cache: 'private, max-age=3600' });
+  return sendFile(req, res, filePath, { type, cache });
+}
+
+async function fileExists(p: string): Promise<boolean> {
+  try {
+    await fs.promises.access(p);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Every playback in progress, and the HLS conversions behind them: starting, pacing, trimming and serving. */
@@ -89,14 +118,17 @@ export class PlaySessions {
   private ff: FFmpeg;
   private store: ConfigStore;
   private transcoder: Transcoder;
+  private locks?: Locks;
   private sessions = new Map<string, PlaySession>();
   private hlsReaper: NodeJS.Timeout;
   private hlsBudgetCheck?: NodeJS.Timeout;
+  private hlsBudgetRunning = false;
 
-  constructor(ff: FFmpeg, store: ConfigStore, transcoder: Transcoder) {
+  constructor(ff: FFmpeg, store: ConfigStore, transcoder: Transcoder, locks?: Locks) {
     this.ff = ff;
     this.store = store;
     this.transcoder = transcoder;
+    this.locks = locks;
     // Conversions left behind when the server last stopped.
     fs.rmSync(store.path('cache', 'hls'), { recursive: true, force: true });
     this.hlsReaper = setInterval(() => {
@@ -114,9 +146,11 @@ export class PlaySessions {
   }
 
   activity(auth: Auth) {
-    return [...this.sessions.values()].map(({ mode, transport, height, ownerToken }) => ({
-      mode, transport, height, device: ownerToken ? auth.deviceName(ownerToken) : 'Server computer',
-    }));
+    return [...this.sessions.values()]
+      .filter((s) => !(this.locks?.hidden(s.itemPath) || this.locks?.hiddenLibrary(s.libraryId)))
+      .map(({ mode, transport, height, ownerToken }) => ({
+        mode, transport, height, device: ownerToken ? auth.deviceName(ownerToken) : 'Server computer',
+      }));
   }
 
   get busy() {
@@ -140,13 +174,24 @@ export class PlaySessions {
   }
 
   /** Remembers a playback. Without a `request` the file plays as it is. ffmpeg starts when the player first asks. */
-  add(id: string, item: ItemRow, d: Decision, ownerToken: string | null, transport: PlayTransport, request: TranscodeRequest | null) {
+  add(
+    id: string,
+    item: ItemRow,
+    d: Decision,
+    ownerToken: string | null,
+    transport: PlayTransport,
+    request: TranscodeRequest | null,
+    lockCtx?: SessionLockContext,
+  ) {
     this.sessions.set(id, {
       id,
       itemId: item.id,
+      libraryId: item.library_id,
       itemPath: item.path,
       itemContainer: item.container,
       ownerToken,
+      lockOwner: lockCtx?.lockOwner,
+      unlockToken: lockCtx?.unlockToken,
       mode: request ? 'transcode' : 'direct',
       transport,
       width: d.width,
@@ -166,8 +211,19 @@ export class PlaySessions {
       lastUsed: Date.now(),
       lastRequestedSegment: -1,
       prunedThrough: -1,
+      segmentsReady: 0,
       pausedByThrottle: false,
     });
+  }
+
+  private assertVisible(sess: PlaySession, req?: IncomingMessage) {
+    if (!this.locks) return;
+    if (req && isAgentRequest(req) && this.locks.isLocked(sess.itemPath, sess.libraryId)) {
+      throw new HttpError(404, 'Session not found.');
+    }
+    if (!this.locks.visibleTo(sess.unlockToken, sess.lockOwner ?? '', sess.itemPath, sess.libraryId)) {
+      throw new HttpError(404, 'Session not found.');
+    }
   }
 
   /**
@@ -193,18 +249,32 @@ export class PlaySessions {
     await Promise.all(ids.map((id) => this.stopSession(id)));
   }
 
-  private startHlsProcess(sess: PlaySession, cfg: Config) {
+  /** Immediately stop all active playback sessions for `owner` whose items are no longer visible under locks. */
+  async stopHiddenSessions(owner: string, token?: string) {
+    if (!this.locks) return;
+    const ids: string[] = [];
+    for (const [id, sess] of this.sessions) {
+      if (sess.lockOwner !== owner) continue;
+      if (!this.locks.visibleTo(token ?? sess.unlockToken, owner, sess.itemPath, sess.libraryId)) {
+        ids.push(id);
+      }
+    }
+    await Promise.all(ids.map((id) => this.stopSession(id)));
+  }
+
+  private async startHlsProcess(sess: PlaySession, cfg: Config) {
     // ensureHlsReady holds a pending slot across encodeConfig(); retries take a fresh one here.
     if (!this.transcoder.ensureTranscodeSlot()) this.transcoder.rejectTranscodeBusy(sess);
     const dir = sess.dir!;
     const req = sess.request!;
-    fs.mkdirSync(dir, { recursive: true });
+    await fs.promises.mkdir(dir, { recursive: true });
     sess.hwAccelUsed = cfg.hwAccel;
     sess.done = false;
     sess.error = null;
     sess.errorStatus = null;
     sess.prunedThrough = -1;
     sess.pausedByThrottle = false;
+    sess.initCodecs = undefined;
     let child: ChildProcess;
     try {
       child = this.ff.spawnStream(buildTranscodeArgs(req, cfg));
@@ -214,7 +284,9 @@ export class PlaySessions {
     }
     sess.child = child;
     this.transcoder.beginTranscode(child);
-    this.hlsBudgetCheck ??= setInterval(() => this.enforceHlsBudget(), 1000).unref();
+    this.hlsBudgetCheck ??= setInterval(() => {
+      void this.enforceHlsBudget();
+    }, HLS_BUDGET_INTERVAL_MS).unref();
     let stderr = '';
     child.stderr!.on('data', (b: Buffer) => {
       stderr = (stderr + b.toString()).slice(-4000);
@@ -242,10 +314,12 @@ export class PlaySessions {
     let text = '';
     for (;;) {
       try {
-        text = fs.readFileSync(playlistPath, 'utf8');
-      } catch {}
+        text = await fs.promises.readFile(playlistPath, 'utf8');
+      } catch {
+        text = '';
+      }
       if (
-        (text.includes('#EXTINF') && fs.existsSync(initPath)) ||
+        (text.includes('#EXTINF') && await fileExists(initPath)) ||
         !this.sessions.has(sess.id) ||
         sess.cacheFull ||
         sess.done ||
@@ -273,6 +347,15 @@ export class PlaySessions {
         if (!this.transcoder.takeTranscodeSlot()) this.transcoder.rejectTranscodeBusy(sess);
         let cfg: Config;
         try {
+          if (sess.request!.upscaleTo) {
+            const shadersAvailable = sess.request!.shadersAvailable ?? (await this.ff.upscaleWorks()).shaders;
+            sess.request = {
+              ...sess.request!,
+              upscalePreset: sess.request!.upscalePreset ?? this.store.config.upscalePreset,
+              shaderCacheDir: sess.request!.shaderCacheDir === undefined ? this.store.path('cache', 'placebo') : sess.request!.shaderCacheDir,
+              shadersAvailable,
+            };
+          }
           cfg = await this.transcoder.encodeConfig(sess.request!);
         } catch (err) {
           this.transcoder.releaseTranscodeSlot();
@@ -282,7 +365,7 @@ export class PlaySessions {
           this.transcoder.releaseTranscodeSlot();
           return;
         }
-        this.startHlsProcess(sess, cfg);
+        await this.startHlsProcess(sess, cfg);
         const deadline = Date.now() + HLS_FIRST_SEGMENT_MS;
         let text = await this.waitForFirstHlsSegment(sess, deadline);
         // If GPU upscaling failed before producing the first segment, retry once without upscaling.
@@ -294,16 +377,22 @@ export class PlaySessions {
           this.sessions.has(sess.id) &&
           !sess.disposal &&
           !sess.cacheFull &&
-          fs.existsSync(sess.request!.input)
+          await fileExists(sess.request!.input)
         ) {
           console.error(`[transcode] upscaling failed for item ${sess.itemId}; retrying without it.`);
           sess.upscaleFallback = true;
-          sess.request = { ...sess.request!, upscaleTo: null };
+          const activeReq = sess.request!;
+          const restoredKbps = activeReq.baseVideoKbps ?? activeReq.videoKbps;
+          sess.request = {
+            ...activeReq,
+            upscaleTo: null,
+            videoKbps: restoredKbps,
+            needs: activeReq.needs ? { ...activeReq.needs, upscale: false } : undefined,
+          };
+          sess.videoKbps = restoredKbps;
           sess.child = null;
-          try {
-            fs.rmSync(sess.dir!, { recursive: true, force: true });
-          } catch {}
-          this.startHlsProcess(sess, cfg);
+          await fs.promises.rm(sess.dir!, { recursive: true, force: true }).catch(() => {});
+          await this.startHlsProcess(sess, cfg);
           text = await this.waitForFirstHlsSegment(sess, Date.now() + HLS_FIRST_SEGMENT_MS);
         }
         // Automatic runtime fallback: if a hardware encoder failed before producing the first segment,
@@ -316,18 +405,16 @@ export class PlaySessions {
           this.sessions.has(sess.id) &&
           !sess.disposal &&
           !sess.cacheFull &&
-          fs.existsSync(sess.request!.input)
+          await fileExists(sess.request!.input)
         ) {
           console.error(`[transcode] ${cfg.hwAccel} failed for item ${sess.itemId}; retrying with processor.`);
           sess.hwFallback = true;
           sess.child = null;
-          try {
-            fs.rmSync(sess.dir!, { recursive: true, force: true });
-          } catch {}
-          this.startHlsProcess(sess, { ...cfg, hwAccel: 'none' });
+          await fs.promises.rm(sess.dir!, { recursive: true, force: true }).catch(() => {});
+          await this.startHlsProcess(sess, { ...cfg, hwAccel: 'none' });
           await this.waitForFirstHlsSegment(sess, Date.now() + HLS_FIRST_SEGMENT_MS);
         }
-        this.enforceHlsBudget();
+        await this.enforceHlsBudget();
       })().finally(() => {
         sess.starting = null;
       });
@@ -340,7 +427,7 @@ export class PlaySessions {
 
     let text = '';
     try {
-      text = fs.readFileSync(playlistPath, 'utf8');
+      text = await fs.promises.readFile(playlistPath, 'utf8');
     } catch {}
     if (!text.includes('#EXTINF')) {
       const msg = sess.error
@@ -361,12 +448,18 @@ export class PlaySessions {
     });
   }
 
-  private buildMasterPlaylist(sess: PlaySession): string {
-    const initPath = path.join(sess.dir!, 'init.mp4');
-    let codecs: string[] = [];
-    try {
-      codecs = extractInitCodecs(fs.readFileSync(initPath)).codecs;
-    } catch {}
+  private async buildMasterPlaylist(sess: PlaySession): Promise<string> {
+    let codecs = sess.initCodecs;
+    if (!codecs) {
+      const initPath = path.join(sess.dir!, 'init.mp4');
+      try {
+        const parsed = extractInitCodecs(await fs.promises.readFile(initPath)).codecs;
+        codecs = parsed;
+        if (parsed.length) sess.initCodecs = parsed;
+      } catch {
+        codecs = [];
+      }
+    }
     const bandwidth = (sess.videoKbps + 192) * 1000;
     const attrs = [`BANDWIDTH=${bandwidth}`];
     if (sess.width && sess.height && sess.request) {
@@ -380,18 +473,20 @@ export class PlaySessions {
     return lines.join('\n');
   }
 
-  private scanSessionDir(dir: string): { bytes: number; maxSegment: number; segments: { idx: number; name: string; size: number }[] } | null {
+  private async scanSessionDir(dir: string): Promise<{ bytes: number; maxSegment: number; segments: { idx: number; name: string; size: number }[] } | null> {
     let names: string[];
     try {
-      names = fs.readdirSync(dir);
+      names = await fs.promises.readdir(dir);
     } catch {
       return null;
     }
     let bytes = 0;
     let maxSegment = -1;
     const segments: { idx: number; name: string; size: number }[] = [];
-    for (const name of names) {
-      const size = fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.size ?? 0;
+    const stats = await Promise.all(names.map((name) => fs.promises.stat(path.join(dir, name)).catch(() => null)));
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      const size = stats[i]?.size ?? 0;
       bytes += size;
       const m = /^seg(\d{5})\.m4s$/.exec(name);
       if (m) {
@@ -407,10 +502,9 @@ export class PlaySessions {
    * Pace ffmpeg ahead of playback on POSIX so multi-hour conversions never flood the disk or starve
    * the player for I/O. Resumes immediately whenever the viewer catches up to the low-water mark.
    */
-  private updateThrottle(sess: PlaySession, maxProduced?: number) {
+  private applyThrottle(sess: PlaySession, highest: number) {
     if (process.platform === 'win32') return;
     if (!sess.dir || !sess.child || sess.done || sess.disposal || sess.child.exitCode !== null) return;
-    const highest = maxProduced ?? this.scanSessionDir(sess.dir)?.maxSegment ?? -1;
     if (highest < 0) return;
     const anchor = Math.max(0, sess.lastRequestedSegment);
     const ahead = highest - anchor;
@@ -427,18 +521,31 @@ export class PlaySessions {
     }
   }
 
+  private async updateThrottle(sess: PlaySession, maxProduced?: number) {
+    if (process.platform === 'win32') return;
+    if (!sess.dir || !sess.child || sess.done || sess.disposal || sess.child.exitCode !== null) return;
+    const scan = await this.scanSessionDir(sess.dir);
+    if (scan) sess.segmentsReady = scan.segments.length;
+    const highest = maxProduced ?? scan?.maxSegment ?? -1;
+    this.applyThrottle(sess, highest);
+  }
+
   /** Delete already-watched HLS segments behind the playhead so 3+ hour streams run in bounded disk space. */
-  private pruneWatchedSegments(sess: PlaySession, keepBehind: number, segments?: { idx: number; name: string; size: number }[]): number {
+  private async pruneWatchedSegments(
+    sess: PlaySession,
+    keepBehind: number,
+    segments?: { idx: number; name: string; size: number }[],
+  ): Promise<number> {
     if (!sess.dir || sess.lastRequestedSegment < keepBehind) return 0;
     const cutoff = sess.lastRequestedSegment - keepBehind;
     if (cutoff <= sess.prunedThrough) return 0;
-    const list = segments ?? this.scanSessionDir(sess.dir)?.segments ?? [];
+    const list = segments ?? (await this.scanSessionDir(sess.dir))?.segments ?? [];
     let freed = 0;
     let maxPruned = sess.prunedThrough;
     for (const seg of list) {
       if (seg.idx > cutoff) continue;
       try {
-        fs.rmSync(path.join(sess.dir, seg.name), { force: true });
+        await fs.promises.rm(path.join(sess.dir, seg.name), { force: true });
         freed += seg.size;
         if (seg.idx > maxPruned) maxPruned = seg.idx;
       } catch {}
@@ -447,46 +554,54 @@ export class PlaySessions {
     return freed;
   }
 
-  private enforceHlsBudget() {
-    const limit = this.store.config.maxHlsCacheBytes;
-    const softCap = Math.min(HLS_SESSION_SOFT_CAP_BYTES, Math.floor(limit * 0.5));
-    const active: { sess: PlaySession; bytes: number; segments: { idx: number; name: string; size: number }[] }[] = [];
-    let total = 0;
-    for (const sess of this.sessions.values()) {
-      if (!sess.dir || sess.disposal) continue;
-      if (!sess.child && !sess.done) continue;
-      const scan = this.scanSessionDir(sess.dir);
-      if (!scan) continue;
-      this.updateThrottle(sess, scan.maxSegment);
-      let { bytes, segments } = scan;
-      if (bytes > softCap && sess.lastRequestedSegment >= HLS_KEEP_BEHIND_SEGMENTS) {
-        const freed = this.pruneWatchedSegments(sess, HLS_KEEP_BEHIND_SEGMENTS, segments);
+  private async enforceHlsBudget() {
+    if (this.hlsBudgetRunning) return;
+    this.hlsBudgetRunning = true;
+    try {
+      const limit = this.store.config.maxHlsCacheBytes;
+      const softCap = Math.min(HLS_SESSION_SOFT_CAP_BYTES, Math.floor(limit * 0.5));
+      const active: { sess: PlaySession; bytes: number; segments: { idx: number; name: string; size: number }[] }[] = [];
+      let total = 0;
+      for (const sess of [...this.sessions.values()]) {
+        if (!sess.dir || sess.disposal) continue;
+        if (!sess.child && !sess.done) continue;
+        const scan = await this.scanSessionDir(sess.dir);
+        if (!scan) continue;
+        sess.segmentsReady = scan.segments.length;
+        this.applyThrottle(sess, scan.maxSegment);
+        let { bytes, segments } = scan;
+        if (bytes > softCap && sess.lastRequestedSegment >= HLS_KEEP_BEHIND_SEGMENTS) {
+          const freed = await this.pruneWatchedSegments(sess, HLS_KEEP_BEHIND_SEGMENTS, segments);
+          if (freed > 0) {
+            bytes = Math.max(0, bytes - freed);
+            segments = segments.filter((s) => s.idx > sess.prunedThrough);
+            sess.segmentsReady = segments.length;
+          }
+        }
+        total += bytes;
+        active.push({ sess, bytes, segments });
+      }
+      if (total <= limit) return;
+      // Before aborting any stream, aggressively prune already-watched segments down to 2 behind the playhead.
+      for (const entry of active) {
+        const freed = await this.pruneWatchedSegments(entry.sess, 2, entry.segments);
         if (freed > 0) {
-          bytes = Math.max(0, bytes - freed);
-          segments = segments.filter((s) => s.idx > sess.prunedThrough);
+          entry.bytes = Math.max(0, entry.bytes - freed);
+          total = Math.max(0, total - freed);
         }
       }
-      total += bytes;
-      active.push({ sess, bytes, segments });
-    }
-    if (total <= limit) return;
-    // Before aborting any stream, aggressively prune already-watched segments down to 2 behind the playhead.
-    for (const entry of active) {
-      const freed = this.pruneWatchedSegments(entry.sess, 2, entry.segments);
-      if (freed > 0) {
-        entry.bytes = Math.max(0, entry.bytes - freed);
-        total = Math.max(0, total - freed);
+      if (total <= limit) return;
+      active.sort((a, b) => b.bytes - a.bytes);
+      for (const { sess, bytes } of active) {
+        sess.cacheFull = true;
+        sess.errorStatus = 507;
+        sess.error = HLS_CACHE_FULL;
+        void this.disposeSessionFiles(sess);
+        total -= bytes;
+        if (total <= limit) break;
       }
-    }
-    if (total <= limit) return;
-    active.sort((a, b) => b.bytes - a.bytes);
-    for (const { sess, bytes } of active) {
-      sess.cacheFull = true;
-      sess.errorStatus = 507;
-      sess.error = HLS_CACHE_FULL;
-      void this.disposeSessionFiles(sess);
-      total -= bytes;
-      if (total <= limit) break;
+    } finally {
+      this.hlsBudgetRunning = false;
     }
   }
 
@@ -519,7 +634,7 @@ export class PlaySessions {
     return sess.disposal;
   }
 
-  /** Stop the 1s HLS cache scanner once no HLS session still has a cache directory. */
+  /** Stop the periodic HLS cache scanner once no HLS session still has a cache directory. */
   private stopHlsBudgetIfIdle() {
     if (!this.hlsBudgetCheck) return;
     // Keep scanning while any live session owns an HLS dir (including after ffmpeg exits, until dispose).
@@ -533,11 +648,13 @@ export class PlaySessions {
   async playFile(req: IncomingMessage, res: ServerResponse, id: string, file: string) {
     const sess = this.sessions.get(id);
     if (!sess || !isPlayMediaFile(file)) throw new HttpError(404, 'That stream has ended.');
+    this.assertVisible(sess, req);
     sess.lastUsed = Date.now();
 
     if (file === 'direct') {
       if (sess.mode !== 'direct') throw new HttpError(404, 'That stream has ended.');
-      return sendDirectFile(req, res, sess.itemPath, sess.itemContainer);
+      const cache = this.locks?.isLocked(sess.itemPath, sess.libraryId) ? 'no-store' : 'private, max-age=3600';
+      return sendDirectFile(req, res, sess.itemPath, sess.itemContainer, cache);
     }
 
     if (file === 'stream') {
@@ -552,6 +669,7 @@ export class PlaySessions {
   async hlsFile(req: IncomingMessage, res: ServerResponse, id: string, file: string) {
     const sess = this.sessions.get(id);
     if (!sess || !isHlsMediaFile(file)) throw new HttpError(404, 'That stream has ended.');
+    this.assertVisible(sess, req);
     sess.lastUsed = Date.now();
     return this.serveHlsSessionFile(req, res, sess, file);
   }
@@ -566,11 +684,12 @@ export class PlaySessions {
         const idx = Number(segMatch[1]);
         if (idx > sess.lastRequestedSegment) {
           sess.lastRequestedSegment = idx;
-          this.updateThrottle(sess);
+          void this.updateThrottle(sess);
         }
       }
       const p = path.join(sess.dir, file);
-      return sendFile(req, res, p, { type: 'video/mp4', cache: 'private, max-age=3600' });
+      const cache = this.locks?.isLocked(sess.itemPath, sess.libraryId) ? 'no-store' : 'private, max-age=3600';
+      return sendFile(req, res, p, { type: 'video/mp4', cache });
     }
 
     const headers = { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' };
@@ -581,24 +700,18 @@ export class PlaySessions {
     }
 
     const raw = await this.ensureHlsReady(sess);
-    const body = file === 'master.m3u8' ? this.buildMasterPlaylist(sess) : this.formatEventPlaylist(sess, raw);
+    const body = file === 'master.m3u8' ? await this.buildMasterPlaylist(sess) : this.formatEventPlaylist(sess, raw);
     res.writeHead(200, headers);
     res.end(body);
   }
 
   /** Diagnostic status for a playback session, so the client can surface real server errors instead of guessing. */
-  playStatus(id: string): PlayStatus {
+  playStatus(id: string, req?: IncomingMessage): PlayStatus {
     const sess = this.sessions.get(id);
     if (!sess) throw new HttpError(404, 'That stream has ended.');
+    this.assertVisible(sess, req);
     sess.lastUsed = Date.now();
-    let segmentsReady = 0;
-    if (sess.dir) {
-      try {
-        for (const name of fs.readdirSync(sess.dir)) {
-          if (/^seg\d{5}\.m4s$/.test(name)) segmentsReady++;
-        }
-      } catch {}
-    }
+    const segmentsReady = sess.segmentsReady;
     const state = sess.cacheFull || sess.error
       ? 'error'
       : sess.mode === 'direct'

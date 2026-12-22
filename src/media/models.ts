@@ -5,8 +5,11 @@ import type { ConfigStore } from '../config.ts';
 import type { ModelRow } from '../db.ts';
 import { run, type FFmpeg } from '../ffmpeg.ts';
 import { HttpError, sendFile } from '../http.ts';
+import type { Locks } from '../lock.ts';
 import { BLENDER_MODEL_FORMATS, findModelResource, read3mfThumbnail, readBlendThumbnail } from '../model-meta.ts';
 import { JobPool } from './artwork.ts';
+
+export type ModelArtLocks = Pick<Locks, 'hidden'>;
 
 /** Thumbnails are kept within this many pixels on their long side. */
 const THUMB_SIDE = 512;
@@ -57,6 +60,7 @@ function blenderCandidates(): string[] {
 export class ModelArt {
   private ff: FFmpeg;
   private store: ConfigStore;
+  private locks?: ModelArtLocks;
   private jobs = new JobPool(2);
   /** Blender takes a few seconds and a lot of memory, so one conversion at a time. */
   private conversions = new JobPool(1);
@@ -64,9 +68,10 @@ export class ModelArt {
   /** Models known to carry no preview, by id, with the file time that was checked. */
   private noPreview = new Map<number, number>();
 
-  constructor(ff: FFmpeg, store: ConfigStore) {
+  constructor(ff: FFmpeg, store: ConfigStore, locks?: ModelArtLocks) {
     this.ff = ff;
     this.store = store;
+    this.locks = locks;
   }
 
   get busy() {
@@ -99,9 +104,10 @@ export class ModelArt {
     }
     const out = this.cached(model, 'jpg');
     if (!fs.existsSync(out) && this.noPreview.get(model.id) !== model.mtime) {
+      if (res.destroyed) return;
       try {
         await this.jobs.run(out, async () => {
-          if (!res.destroyed && !fs.existsSync(out)) await this.fromPreview(model, out);
+          if (!fs.existsSync(out)) await this.fromPreview(model, out);
         });
       } catch {
         console.error(`[model] ${model.id}: the preview inside a ${model.format} file could not be read`);
@@ -198,7 +204,7 @@ export class ModelArt {
    */
   async file(req: IncomingMessage, res: ServerResponse, model: ModelRow, rel: string) {
     const file = await findModelResource(model.path, rel);
-    if (!file) throw new HttpError(404, 'That file is not beside this model.');
+    if (!file || this.locks?.hidden(file)) throw new HttpError(404, 'That file is not beside this model.');
     const isModel = path.resolve(file) === path.resolve(model.path);
     sendFile(req, res, file, {
       type: TYPES[path.extname(file).toLowerCase()] ?? 'application/octet-stream',

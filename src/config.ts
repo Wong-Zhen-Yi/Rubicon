@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 export type HwAccel = 'none' | 'nvenc' | 'qsv' | 'vaapi' | 'amf' | 'videotoolbox';
+export type UpscalePreset = 'balanced' | 'sharp' | 'cinematic' | 'anime';
+export type UpscaleTarget = 1080 | 1440 | 2160;
 
 export interface Config {
   host: string;
@@ -27,12 +29,12 @@ export interface Config {
   trustLocal: boolean;
   /**
    * Show titles written in other scripts (Japanese, Chinese, Korean, Cyrillic...) in English. Each title is
-   * translated once by a model in Ollama on this computer and saved in library.db.
+   * translated once by a local llama.cpp model (Hermes Agent llama-server) on this computer and saved in library.db.
    */
   translateTitles: boolean;
-  /** Ollama on this computer. Only localhost addresses are used, so titles never leave it. */
+  /** Local OpenAI-compatible llama-server endpoint (Hermes Agent runtime). Only localhost addresses are used, so titles never leave this computer. */
   ollamaUrl: string;
-  /** The Ollama model that translates titles. */
+  /** The local GGUF model name used to translate titles. */
   translateModel: string;
   /** Generate automatic English captions for movies with whisper.cpp. */
   autoCaptions: boolean;
@@ -40,14 +42,20 @@ export interface Config {
   whisperPath: string;
   captionModelPath: string;
   organizeShows: boolean;
-  /** Upscale videos below 1080p to 1080p on the server's GPU with libplacebo before streaming. */
+  /** Upscale videos below the target resolution on the server's GPU with libplacebo before streaming. */
   upscale: boolean;
+  /** Upscaling quality preset: balanced, sharp, cinematic, or anime. */
+  upscalePreset: UpscalePreset;
+  /** Maximum target height for GPU upscaling: 1080, 1440, or 2160. */
+  upscaleTarget: UpscaleTarget;
   /** Blender, which turns .blend files into glTF for the 3D viewer. Empty means "look on PATH and where it installs". */
   blenderPath: string;
 }
 
 /** NVIDIA comes first: it's the default, and conversions fall back to the processor when it isn't there. */
 export const HW_ACCELS: HwAccel[] = ['nvenc', 'none', 'qsv', 'vaapi', 'amf', 'videotoolbox'];
+export const UPSCALE_PRESETS: UpscalePreset[] = ['balanced', 'sharp', 'cinematic', 'anime'];
+export const UPSCALE_TARGETS: UpscaleTarget[] = [1080, 1440, 2160];
 
 const DEFAULTS: Config = {
   host: '0.0.0.0',
@@ -62,13 +70,15 @@ const DEFAULTS: Config = {
   autoUpdate: true,
   trustLocal: true,
   translateTitles: false,
-  ollamaUrl: 'http://127.0.0.1:11434',
-  translateModel: 'qwen3:4b-instruct',
+  ollamaUrl: 'http://127.0.0.1:18434/v1',
+  translateModel: 'gemma-4-E4B-it-Q4_K_M',
   autoCaptions: false,
   whisperPath: '',
   captionModelPath: '',
   organizeShows: false,
   upscale: false,
+  upscalePreset: 'balanced',
+  upscaleTarget: 1080,
   blenderPath: '',
 };
 
@@ -101,6 +111,9 @@ export function adoptLegacyDataDir(dir: string, legacy: string): string {
   }
 }
 
+/** Ollama's address, the default before Rubicon moved to Hermes Agent's llama-server. */
+const OLD_OLLAMA_URL = /^http:\/\/(127\.0\.0\.1|localhost):11434(\/v1)?\/?$/i;
+
 export class ConfigStore {
   readonly dataDir: string;
   readonly file: string;
@@ -110,7 +123,7 @@ export class ConfigStore {
     this.dataDir = dataDir;
     this.file = path.join(dataDir, 'config.json');
     fs.mkdirSync(dataDir, { recursive: true });
-    for (const sub of ['cache/thumbs', 'cache/subs', 'cache/posters', 'cache/photos', 'cache/models']) {
+    for (const sub of ['cache/thumbs', 'cache/subs', 'cache/posters', 'cache/photos', 'cache/models', 'cache/placebo']) {
       fs.mkdirSync(path.join(dataDir, sub), { recursive: true });
     }
     this.config = this.load();
@@ -127,6 +140,12 @@ export class ConfigStore {
     }
     if (fromFile.autoCaptions === undefined && typeof fromFile.captionModelPath === 'string' && fromFile.captionModelPath.trim()) {
       fromFile = { ...fromFile, autoCaptions: true };
+    }
+    // Titles used to be translated by Ollama, and its address was saved with every other default. Its model names
+    // mean nothing to llama-server, so both settings go back to their defaults.
+    if (typeof fromFile.ollamaUrl === 'string' && OLD_OLLAMA_URL.test(fromFile.ollamaUrl.trim())) {
+      const { ollamaUrl: _url, translateModel: _model, ...rest } = fromFile;
+      fromFile = rest;
     }
     const cfg = sanitize({ ...DEFAULTS, ...fromFile });
     if (!fs.existsSync(this.file)) this.write(cfg);
@@ -174,6 +193,9 @@ function sanitize(c: Config): Config {
   out.autoCaptions = typeof out.autoCaptions === 'boolean' ? out.autoCaptions : DEFAULTS.autoCaptions;
   out.organizeShows = typeof out.organizeShows === 'boolean' ? out.organizeShows : DEFAULTS.organizeShows;
   out.upscale = typeof out.upscale === 'boolean' ? out.upscale : DEFAULTS.upscale;
+  if (!UPSCALE_PRESETS.includes(out.upscalePreset)) out.upscalePreset = DEFAULTS.upscalePreset;
+  const target = Number(out.upscaleTarget);
+  out.upscaleTarget = UPSCALE_TARGETS.includes(target as UpscaleTarget) ? (target as UpscaleTarget) : DEFAULTS.upscaleTarget;
   out.scanIntervalMinutes = clampInt(out.scanIntervalMinutes, 0, 7 * 24 * 60, DEFAULTS.scanIntervalMinutes);
   for (const k of ['host', 'ffmpegPath', 'ffprobePath', 'vaapiDevice', 'whisperPath', 'captionModelPath', 'blenderPath'] as const) {
     out[k] = typeof out[k] === 'string' ? out[k] : DEFAULTS[k];

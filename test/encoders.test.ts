@@ -106,3 +106,27 @@ test('every encoder keeps the ffmpeg options it has always had', () => {
   const vaapi = buildTranscodeArgs(req, { hwAccel: 'vaapi', vaapiDevice: '/dev/dri/renderD128' } as never).join(' ');
   assert.match(vaapi, /-vaapi_device \/dev\/dri\/renderD128 -i in\.mkv .*,format=yuv420p,format=nv12,hwupload\[v\]/);
 });
+
+test('upscaled encodes tune NVENC spatial-aq and libx264 CRF to preserve detail', () => {
+  const req: TranscodeRequest = {
+    input: 'in.mkv', format: 'hls', hlsDir: 'out', start: 0, videoStream: 0, audioStream: 1, burnSubtitle: null,
+    copyVideo: false, copyAudio: true, maxHeight: 1080, videoKbps: 9200, hevcTag: false,
+    upscaleTo: { width: 1920, height: 1080 },
+  };
+  const options = (hwAccel: HwAccel) => {
+    const args = buildTranscodeArgs(req, { hwAccel, vaapiDevice: '/dev/dri/renderD128' } as never);
+    const from = args.indexOf('-c:v');
+    return args.slice(from + 1, args.indexOf('-c:a')).join(' ');
+  };
+  const nvenc = options('nvenc');
+  assert.match(nvenc, /-spatial-aq 1 -aq-strength 8/);
+  assert.match(nvenc, /-color_primaries bt709 -color_trc bt709 -colorspace bt709/);
+
+  const cpu = options('none');
+  assert.match(cpu, /-crf 20\b/);
+  assert.doesNotMatch(cpu, /-crf 22\b/);
+  assert.match(cpu, /-color_primaries bt709 -color_trc bt709 -colorspace bt709/);
+
+  const qsv = options('qsv');
+  assert.doesNotMatch(qsv, /-spatial-aq/);
+});

@@ -1,8 +1,7 @@
 // 3D model libraries: the album list (All Models first), an album's or the whole library's model grid, and model
 // cards for Home. Tiles without a thumbnail get one drawn by this browser, one at a time, and sent to the server so
 // every device has it. The viewer is in model-viewer.js; the 3D drawing in model-3d.js, loaded only when needed.
-import { api, bytes, fill, h, icon, store } from './lib.js';
-import { emptyState } from './app.js';
+import { api, bytes, emptyState, fill, h, icon, store } from './lib.js';
 import { lockButton } from './lock.js';
 
 const PAGE = 200;
@@ -319,31 +318,47 @@ export function modelsLibraryView(data) {
   }
   const sortKey = `albumSort.${lib.id}`;
   let sort = ALBUM_SORTS[store.get(sortKey, 'name')] ? store.get(sortKey, 'name') : 'name';
+  let filterTimer = 0;
   const select = h('select', { 'aria-label': 'Sort folders', onchange() {
     sort = select.value;
     store.set(sortKey, sort);
     draw();
   } }, Object.entries(ALBUM_SORTS).map(([key, s]) => h('option', { value: key, selected: key === sort }, s.label)));
-  const filter = h('input', { type: 'search', placeholder: 'Filter folders', 'aria-label': `Filter folders in ${lib.name}`, enterKeyHint: 'search', oninput: () => draw() });
+  const filter = h('input', {
+    type: 'search',
+    placeholder: 'Filter folders',
+    'aria-label': `Filter folders in ${lib.name}`,
+    enterKeyHint: 'search',
+    oninput() {
+      clearTimeout(filterTimer);
+      filterTimer = setTimeout(draw, 120);
+    },
+  });
   const grid = h('div.grid.album-grid');
   const count = h('div.sub');
+  const allCard = albumCard({ href: `#/models/${lib.id}`, name: 'All Models', all: true, ...allModels });
+  const albumEntries = albums.map((a) => ({
+    a,
+    search: [a.name, ...a.crumbs].join(' ').toLowerCase(),
+    node: albumCard({ href: `#/album/${a.id}`, ...a }),
+  }));
+  const noMatches = h('p.muted', 'No folders match.');
   const draw = () => {
     const term = filter.value.trim().toLowerCase();
-    const shown = albums
-      .filter((a) => !term || [a.name, ...a.crumbs].join(' ').toLowerCase().includes(term))
-      .sort(ALBUM_SORTS[sort].compare);
-    fill(grid,
-      term ? null : albumCard({ href: `#/models/${lib.id}`, name: 'All Models', all: true, ...allModels }),
-      shown.map((a) => albumCard({ href: `#/album/${a.id}`, ...a })));
+    const shown = albumEntries
+      .filter((e) => !term || e.search.includes(term))
+      .sort((x, y) => ALBUM_SORTS[sort].compare(x.a, y.a));
+    const nodes = term ? shown.map((e) => e.node) : [allCard, ...shown.map((e) => e.node)];
+    if (term && !shown.length) nodes.push(noMatches);
+    grid.replaceChildren(...nodes);
     count.textContent = `${modelCount(allModels.count)} in ${albums.length.toLocaleString()} folder${albums.length === 1 ? '' : 's'}`;
-    if (term && !shown.length) grid.append(h('p.muted', 'No folders match.'));
   };
   draw();
   fill(el,
     h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', h('label.search-field.compact', icon('search'), filter), select)),
     grid,
   );
-  return { el };
+  return { el, cleanup: () => clearTimeout(filterTimer) };
 }
 
 /**

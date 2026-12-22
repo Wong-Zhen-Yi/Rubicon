@@ -9,12 +9,22 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { api } from '../src/contracts/index.ts';
-import { HttpError } from '../src/http.ts';
-import { folderKey, IDLE_MS, insideFolder, Locks } from '../src/lock.ts';
+import { EventEmitter } from 'node:events';
+import { registerRoutes, type Deps } from '../src/api.ts';
+import { Catalog } from '../src/catalog.ts';
+import { ConfigStore } from '../src/config.ts';
+import { now, openDb, type ModelRow } from '../src/db.ts';
+import { FFmpeg } from '../src/ffmpeg.ts';
+import { HttpError, Router } from '../src/http.ts';
+import { folderKey, IDLE_MS, insideFolder, isAgentRequest, Locks } from '../src/lock.ts';
 import { startServer } from '../src/main.ts';
+import { Artwork } from '../src/media/artwork.ts';
+import { Captions } from '../src/media/captions.ts';
+import { ModelArt } from '../src/media/models.ts';
+import { Scanner } from '../src/scanner.ts';
+import { resolveRealPath, searchFolder } from '../src/storage.ts';
 import { cleanupStack } from './cleanup.ts';
-import { asciiStl, glbTriangle } from './model-fixtures.ts';
+import { asciiStl, glbTriangle, gltfWithSidecars, png } from './model-fixtures.ts';
 import { hasFfmpeg, makeImage } from './photo-fixtures.ts';
 
 test('folders match whole names, without case on Windows and macOS', () => {
@@ -118,11 +128,16 @@ test('each PIN opens only its own folders, for one device, until it is idle', as
   assert.equal(sees(again.token, 'device:phone', '/media/A/x.jpg'), false, 'Lock now');
 });
 
-function request(base: string, url: string, opts: { method?: string; cookie?: string; body?: unknown } = {}) {
+function request(base: string, url: string, opts: { method?: string; cookie?: string; body?: unknown; headers?: Record<string, string> } = {}) {
   return new Promise<{ status: number; headers: http.IncomingHttpHeaders; text: string; json: any }>((resolve, reject) => {
     const req = http.request(base + url, {
       method: opts.method ?? 'GET',
-      headers: { 'X-Requested-With': 'test', 'Content-Type': 'application/json', ...(opts.cookie ? { Cookie: opts.cookie } : {}) },
+      headers: {
+        'X-Requested-With': 'test',
+        'Content-Type': 'application/json',
+        ...(opts.cookie ? { Cookie: opts.cookie } : {}),
+        ...opts.headers,
+      },
     }, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (c) => chunks.push(c)).on('end', () => {
@@ -267,13 +282,13 @@ test('locked folders are hidden from every route until a device enters the PIN',
   const lockedItems = [zebra, quokka, walrusEpisode];
   /** Every GET route, with the locked ids where it takes one. A new route fails here until it's added. */
   const sweep = [
-    '/api/libraries', '/api/home', '/api/search?q=o', '/api/search?q=zebra', '/api/scan', '/api/surprise', '/api/activity',
+    '/api/libraries', '/api/home', '/api/search?q=o', '/api/search?q=zebra', '/api/scan', '/api/surprise', '/api/activity', '/api/prefs',
     `/api/saved?keys=i${zebra},i${quokka},s${walrus},i${walrusEpisode}`,
     ...Object.values(libs).map((id) => `/api/libraries/${id}`),
     `/api/libraries/${libs.Photos}/photos`, `/api/libraries/${libs.Models}/models`,
     `/api/fs?path=${encodeURIComponent(path.join(media, 'Movies'))}&files=1`,
     `/api/fs/search?path=${encodeURIComponent(media)}&q=a`,
-    '/api/fs/locations', '/api/lock',
+    '/api/fs/locations', '/api/fs/mounts', '/api/lock',
   ];
   /** Routes that take the id of something locked, with the name of what it is. */
   const itemRoutes = (id: number) => [
@@ -289,10 +304,22 @@ test('locked folders are hidden from every route until a device enters the PIN',
     ...[`/api/albums/${okapiAlbum}`, `/api/models/${okapi}`, `/api/models/${okapi}/thumb`, `/api/models/${okapi}/files/okapi.stl`,
       `/api/models/${okapi}/view.glb`, `/api/models/${okapi}/download`].map((u): [string, string] => ['Okapi', u]),
   ];
-  const covered = new Set([...sweep, ...idRoutes.map(([, u]) => u)].map((u) => u.split('?')[0].replace(/\/\d+(?=\/|$)/g, '/:id')));
-  const contractGets = Object.keys(api).filter((k) => k.startsWith('GET ')).map((k) => k.slice(4));
-  const notSwept = contractGets.filter((r) => !covered.has(r) && !/^\/api\/(me|pair|devices|control|play|upscale|settings|captions|translate|updates|fs\/mounts)\b/.test(r));
-  assert.deepEqual(notSwept, [], 'every route that can show library contents is swept');
+  const normalizeSwept = (u: string) => u
+    .split('?')[0]
+    .replace(/\/subtitles\/[^/]+$/, '/subtitles/:key')
+    .replace(/\/frames\/\d+$/, '/frames/:slot')
+    .replace(/\/files\/.+$/, '/files/*')
+    .replace(/\/\d+(?=\/|$)/g, '/:id');
+  const covered = new Set([...sweep, ...idRoutes.map(([, u]) => u)].map(normalizeSwept));
+  const probeRouter = new Router();
+  registerRoutes(probeRouter, {
+    catalog: {}, auth: {}, pairing: {}, host: '127.0.0.1', store: {}, ff: {}, scanner: {}, media: {}, locks: {}, onConfigChange: () => {},
+  } as unknown as Deps);
+  const registeredGets = probeRouter.list().filter((r) => r.method === 'GET').map((r) => r.pattern);
+  const notSwept = registeredGets.filter(
+    (r) => !covered.has(r) && !/^\/api\/(me|pair|devices|control|play|hls|events|upscale|settings|captions|translate|updates)\b/.test(r),
+  );
+  assert.deepEqual(notSwept, [], 'every registered GET route that can show library contents is swept');
 
   async function hidden(who: 'desktop' | 'phone', secrets = SECRETS) {
     for (const url of sweep) {
@@ -529,4 +556,426 @@ test('anyone who can run the repo’s code can reset the locks, while the server
   assert.equal(elsewhere.status, 1);
   assert.match(elsewhere.stderr, /There is no Rubicon library/);
   assert.equal(fs.existsSync(path.join(tmp, 'empty')), false, 'it creates no data folder');
+});
+
+test('folderKey normalizes dot segments and repeated slashes so traversal paths cannot bypass locks', async () => {
+  assert.equal(folderKey('/media/a/./b/../b//film.mkv', 'linux'), '/media/a/b/film.mkv');
+  assert.equal(folderKey('/media//Secret/./sub/..', 'linux'), '/media/Secret');
+  assert.equal(folderKey('D:\\Media\\Secret\\..\\Secret\\film.mkv', 'win32'), 'd:\\media\\secret\\film.mkv');
+  assert.equal(folderKey('D:/Media//Secret/./', 'win32'), 'd:\\media\\secret');
+  assert.equal(insideFolder(folderKey('/media/Open/../Secret/x.mkv', 'linux'), folderKey('/media/Secret', 'linux'), 'linux'), true);
+
+  const { locks } = lockBench();
+  await refused(locks.add('/a/..', '135790'), 400);
+  await refused(locks.add('/.', '135790'), 400);
+});
+
+test('isLocked, isLockedLibrary, hidesAnything, denyUnlock, isAgentRequest, abort safety, and unscoped', async () => {
+  const { locks, tick } = lockBench();
+  await locks.add('/media/Secret', '123456');
+  await locks.addLibrary(42, '654321');
+
+  // Request-independent helpers always report locked state, even outside a request or after unlock.
+  assert.equal(locks.isLocked('/media/Secret/file.mkv'), true);
+  assert.equal(locks.isLocked('/media/Open/../Secret/file.mkv'), true);
+  assert.equal(locks.isLocked('/media/Open/file.mkv'), false);
+  assert.equal(locks.isLocked('/media/Open/file.mkv', 42), true);
+  assert.equal(locks.isLockedLibrary(42), true);
+  assert.equal(locks.isLockedLibrary(7), false);
+  assert.equal(locks.hidesAnything(), false, 'outside a request scope');
+
+  const unlocked = await locks.unlock('123456', 'local', undefined);
+  assert.equal(locks.isLocked('/media/Secret/file.mkv'), true, 'isLocked ignores device unlocks');
+
+  // isAgentRequest detects agent/CLI headers.
+  const mkReq = (headers: http.IncomingHttpHeaders) => ({ headers }) as http.IncomingMessage;
+  assert.equal(isAgentRequest(mkReq({ 'x-rubicon-agent': '1' })), true);
+  assert.equal(isAgentRequest(mkReq({ 'x-rubicon-agent': '   ' })), false);
+  assert.equal(isAgentRequest(mkReq({ 'x-requested-with': 'cli-anything-rubicon' })), true);
+  assert.equal(isAgentRequest(mkReq({ 'x-requested-with': 'Rubicon-Agent/1.0' })), true);
+  assert.equal(isAgentRequest(mkReq({ 'x-requested-with': 'test' })), false);
+  assert.equal(isAgentRequest(mkReq({})), false);
+
+  // denyUnlock ignores valid unlock tokens and does not renew idle time.
+  const res = Object.assign(new EventEmitter(), { writeHead() {}, setHeader() {} }) as unknown as http.ServerResponse;
+  assert.equal(locks.run(res, unlocked.token, 'local', true, () => !locks.hidden('/media/Secret/a.mkv')), true);
+  assert.equal(locks.run(res, unlocked.token, 'local', true, () => locks.hidesAnything()), true, 'library 42 is still hidden');
+  assert.equal(locks.run(res, unlocked.token, 'local', true, () => locks.hidden('/media/Secret/a.mkv'), { denyUnlock: true }), true);
+  tick(IDLE_MS - 1000);
+  // A denyUnlock call must not renew the session.
+  locks.run(res, unlocked.token, 'local', true, () => locks.hidden('/media/Secret/a.mkv'), { denyUnlock: true });
+  tick(2000);
+  assert.equal(locks.run(res, unlocked.token, 'local', true, () => locks.hidden('/media/Secret/a.mkv')), true, 'expired without renewal');
+
+  // Client abort (res emitting close) must NOT drop the request lock scope mid-handler.
+  await locks.run(res, undefined, 'local', true, async () => {
+    assert.equal(locks.hidden('/media/Secret/a.mkv'), true);
+    res.emit('close');
+    await Promise.resolve();
+    assert.equal(locks.hidden('/media/Secret/a.mkv'), true, 'still hidden after client abort');
+    // unscoped explicitly escapes the request scope for background work.
+    assert.equal(locks.unscoped(() => locks.hidden('/media/Secret/a.mkv')), false);
+    assert.equal(locks.hidden('/media/Secret/a.mkv'), true, 'request scope restored after unscoped');
+  });
+
+  // When every lock is unlocked in scope, hidesAnything() returns false.
+  const u1 = await locks.unlock('123456', 'local', undefined);
+  await locks.unlock('654321', 'local', u1.token);
+  assert.equal(locks.run(res, u1.token, 'local', true, () => locks.hidesAnything()), false);
+});
+
+test('searchFolder respects enter predicate and symlink realpaths, and resolveRealPath resolves symlinks', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-storage-lock-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const openDir = path.join(tmp, 'Open');
+  const secretDir = path.join(tmp, 'Secret');
+  const secretLink = path.join(tmp, 'LinkToSecret');
+  fs.mkdirSync(openDir, { recursive: true });
+  fs.mkdirSync(secretDir, { recursive: true });
+  fs.writeFileSync(path.join(openDir, 'target-open.txt'), 'ok');
+  fs.writeFileSync(path.join(secretDir, 'target-secret.txt'), 'secret');
+  fs.symlinkSync(secretDir, secretLink);
+
+  const realSecret = await resolveRealPath(secretDir);
+  assert.equal(await resolveRealPath(secretLink), realSecret);
+  assert.equal(await resolveRealPath(path.join(tmp, 'does-not-exist')), path.join(tmp, 'does-not-exist'));
+
+  const visited: string[] = [];
+  const allow = (p: string) => {
+    visited.push(p);
+    return !insideFolder(folderKey(p), folderKey(secretDir)) && !insideFolder(folderKey(p), folderKey(realSecret));
+  };
+  const out = await searchFolder(tmp, 'target', 'all', new AbortController().signal, allow);
+  assert.deepEqual(out.matches.map((m) => m.name), ['target-open.txt']);
+  assert.equal(visited.some((p) => p.includes('target-secret')), false, 'never descended into Secret');
+
+  // Searching directly through a symlink pointing to a locked folder returns nothing.
+  const viaLink = await searchFolder(secretLink, 'target', 'all', new AbortController().signal, allow);
+  assert.deepEqual(viaLink.matches, []);
+});
+
+test('ModelArt.file blocks textures inside locked subfolders', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-model-lock-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const modelDir = path.join(tmp, 'Models', 'Hero');
+  const openTex = path.join(modelDir, 'textures');
+  const secretTex = path.join(modelDir, 'private');
+  fs.mkdirSync(openTex, { recursive: true });
+  fs.mkdirSync(secretTex, { recursive: true });
+  const { gltf, bin } = gltfWithSidecars();
+  const modelPath = path.join(modelDir, 'hero.gltf');
+  fs.writeFileSync(modelPath, gltf);
+  fs.writeFileSync(path.join(modelDir, 'scene.bin'), bin);
+  fs.writeFileSync(path.join(openTex, 'wood.png'), png(4, 4, [10, 20, 30, 255]));
+  fs.writeFileSync(path.join(secretTex, 'secret.png'), png(4, 4, [255, 0, 0, 255]));
+
+  const store = new ConfigStore(path.join(tmp, 'data'));
+  const db = openDb(store.path('library.db'));
+  cleanup.defer(() => db.close());
+  const locks = new Locks(db);
+  await locks.add(secretTex, '112233');
+
+  const modelArt = new ModelArt(new FFmpeg(() => store.config), store, locks);
+  const modelRow: ModelRow = {
+    id: 1, library_id: 1, album_id: 1, path: modelPath, size: gltf.length, mtime: 100,
+    name: 'hero.gltf', sort_name: 'hero.gltf', format: 'gltf', changed_at: 1, added_at: 1,
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const rel = decodeURIComponent((req.url ?? '/').slice(1));
+    try {
+      await locks.run(res, undefined, 'local', true, () => modelArt.file(req, res, modelRow, rel));
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: (err as Error).message }));
+    }
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  cleanup.defer(() => new Promise<void>((r) => server.close(() => r())));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+  assert.equal((await request(base, '/textures/wood.png')).status, 200);
+  assert.equal((await request(base, '/private/secret.png')).status, 404);
+});
+
+test('Captions skips movies in locked folders and locked libraries', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-captions-lock-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const store = new ConfigStore(path.join(tmp, 'data'));
+  const modelFile = path.join(tmp, 'fake-whisper.bin');
+  fs.writeFileSync(modelFile, 'stub');
+  store.update({ autoCaptions: true, captionModelPath: modelFile, whisperPath: 'nonexistent-whisper-binary' });
+
+  const db = openDb(store.path('library.db'));
+  cleanup.defer(() => db.close());
+  const catalog = new Catalog(db);
+  const locks = new Locks(db, { platform: 'linux' });
+
+  const openLib = Number(db.prepare("INSERT INTO libraries (name, type, paths, created_at) VALUES ('Movies', 'movies', '[]', ?)").run(now()).lastInsertRowid);
+  const lockedLib = Number(db.prepare("INSERT INTO libraries (name, type, paths, created_at) VALUES ('Private', 'movies', '[]', ?)").run(now()).lastInsertRowid);
+  const probe = JSON.stringify({ streams: [{ index: 0, codec_type: 'audio', codec_name: 'aac' }] });
+
+  // Create fake files on disk for locked movies; leave unlocked movie missing on disk so it checks quickly without running ffmpeg.
+  const lockedFile = path.join(tmp, 'Secret', 'locked.mkv');
+  fs.mkdirSync(path.dirname(lockedFile), { recursive: true });
+  fs.writeFileSync(lockedFile, 'fake');
+  const lockedLibFile = path.join(tmp, 'PrivateLib', 'priv.mkv');
+  fs.mkdirSync(path.dirname(lockedLibFile), { recursive: true });
+  fs.writeFileSync(lockedLibFile, 'fake');
+  const openFile = path.join(tmp, 'Open', 'missing.mkv');
+
+  const insertMovie = (libId: number, p: string, title: string) => Number(db.prepare(
+    `INSERT INTO items (library_id, kind, path, size, mtime, title, sort_title, probe_json, added_at) VALUES (?, 'movie', ?, 1, 1, ?, ?, ?, ?)`,
+  ).run(libId, p, title, title.toLowerCase(), probe, now()).lastInsertRowid);
+
+  const lockedId = insertMovie(openLib, lockedFile, 'Locked Movie');
+  const lockedLibId = insertMovie(lockedLib, lockedLibFile, 'Locked Lib Movie');
+  const openId = insertMovie(openLib, openFile, 'Open Movie');
+
+  await locks.add(path.dirname(lockedFile), '123456');
+  await locks.addLibrary(lockedLib, '654321');
+
+  const captions = new Captions(catalog, new FFmpeg(() => store.config), store, locks);
+  assert.equal(captions.addTrack(catalog.findItem(lockedId)!, { container: null, duration: null, size: 1, bitrate: null, video: null, audio: [{ index: 0, codec: 'aac', channels: 2, language: 'eng', title: null, default: true }], subtitles: [] }), undefined);
+  assert.equal(captions.addTrack(catalog.findItem(lockedLibId)!, { container: null, duration: null, size: 1, bitrate: null, video: null, audio: [{ index: 0, codec: 'aac', channels: 2, language: 'eng', title: null, default: true }], subtitles: [] }), undefined);
+  assert.equal(captions.addTrack(catalog.findItem(openId)!, { container: null, duration: null, size: 1, bitrate: null, video: null, audio: [{ index: 0, codec: 'aac', channels: 2, language: 'eng', title: null, default: true }], subtitles: [] }), 'pending');
+
+  captions.schedule();
+  while (captions.activity.running) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(captions.activity.total, 1, 'locked movies excluded from total');
+  assert.equal(captions.activity.checked, 1, 'only unlocked movie checked');
+  assert.equal(captions.activity.problem, false, 'locked movies never triggered whisper-cli');
+  assert.equal(captions.activity.failed, 0);
+});
+
+test('Artwork hides locked sidecars, sends no-store for unresized large posters, and prunes stale cache safely', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-artwork-lock-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const store = new ConfigStore(path.join(tmp, 'data'));
+  const db = openDb(store.path('library.db'));
+  cleanup.defer(() => db.close());
+  const catalog = new Catalog(db);
+  const locks = new Locks(db);
+
+  const lockedDir = path.join(tmp, 'Locked');
+  const openDir = path.join(tmp, 'Open');
+  fs.mkdirSync(lockedDir, { recursive: true });
+  fs.mkdirSync(openDir, { recursive: true });
+  const lockedSub = path.join(lockedDir, 'secret.srt');
+  fs.writeFileSync(lockedSub, '1\n00:00:00,000 --> 00:00:01,000\nSecret\n');
+  const bigPoster = path.join(openDir, 'poster.jpg');
+  fs.writeFileSync(bigPoster, Buffer.alloc(160 * 1024, 0xff));
+
+  await locks.add(lockedDir, '123456');
+
+  const fakeFf = {
+    toWebVtt: async () => { throw new Error('should not run for locked sub'); },
+    resizeImage: async () => new Promise(() => {}), // keep pending so fallback is tested
+    thumbnail: async () => {},
+    animatedThumbnail: async () => {},
+  } as unknown as FFmpeg;
+  const artwork = new Artwork(catalog, fakeFf, store, locks);
+
+  // Locked external subtitle returns 404.
+  const itemWithLockedSub = {
+    id: 1, library_id: 1, series_id: null, kind: 'movie' as const, path: path.join(openDir, 'a.mp4'),
+    size: 1, mtime: 1, title: 'A', sort_title: 'a', year: null, season: null, episode: null,
+    duration: 10, container: 'mp4', video_codec: null, audio_codec: null, width: null, height: null,
+    bitrate: null, probe_json: null, external_subs: JSON.stringify([{ path: lockedSub, lang: 'eng', forced: false, format: 'srt' }]),
+    poster_path: bigPoster, added_at: 1,
+  };
+  const dummyRes = Object.assign(new EventEmitter(), { writeHead() {}, setHeader() {}, destroyed: false }) as unknown as http.ServerResponse;
+  await refused(
+    locks.run(dummyRes, undefined, 'local', true, () => artwork.subtitle({} as http.IncomingMessage, dummyRes, itemWithLockedSub, 'x0')),
+    404,
+  );
+
+  // Large unresized poster sends Cache-Control: private, no-store on fallback.
+  const server = http.createServer(async (req, res) => {
+    await locks.run(res, undefined, 'local', true, () => artwork.itemImage(req, res, {
+      id: 1, path: path.join(openDir, 'a.mp4'), mtime: 1, duration: 10, poster_path: bigPoster,
+    }));
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  cleanup.defer(() => new Promise<void>((r) => server.close(() => r())));
+  const posterRes = await request(`http://127.0.0.1:${(server.address() as { port: number }).port}`, '/');
+  assert.equal(posterRes.status, 200);
+  assert.equal(posterRes.headers['cache-control'], 'private, no-store');
+
+  // pruneCache removes stale item caches while keeping valid items and Whisper auto-captions untouched.
+  const thumbsDir = store.path('cache', 'thumbs');
+  const subsDir = store.path('cache', 'subs');
+  fs.mkdirSync(thumbsDir, { recursive: true });
+  fs.mkdirSync(subsDir, { recursive: true });
+  fs.writeFileSync(path.join(thumbsDir, 'item-1-100.jpg'), 'keep');
+  fs.writeFileSync(path.join(thumbsDir, 'item-999-100.jpg'), 'drop');
+  fs.writeFileSync(path.join(subsDir, '999-s0-100.vtt'), 'drop');
+  fs.writeFileSync(path.join(subsDir, 'auto-999-abcdef.vtt'), 'keep-whisper');
+
+  const removed = await artwork.pruneCache(new Set([1]));
+  assert.equal(removed, 2);
+  assert.equal(fs.existsSync(path.join(thumbsDir, 'item-1-100.jpg')), true);
+  assert.equal(fs.existsSync(path.join(thumbsDir, 'item-999-100.jpg')), false);
+  assert.equal(fs.existsSync(path.join(subsDir, '999-s0-100.vtt')), false);
+  assert.equal(fs.existsSync(path.join(subsDir, 'auto-999-abcdef.vtt')), true);
+});
+
+test('agents cannot unlock, reset, or read locked folders even with a valid unlock token; locking stops active playback and hides scans/fs/libraries', { skip: !hasFfmpeg && 'ffmpeg not installed' }, async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-e2e-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const media = path.join(tmp, 'media');
+  const openDir = path.join(media, 'Movies', 'Open Movie (2001)');
+  const lockedDir = path.join(media, 'Movies', 'Locked Movie (2002)');
+  const privateLibDir = path.join(media, 'PrivateLib', 'Secret Film (2005)');
+  fs.mkdirSync(openDir, { recursive: true });
+  fs.mkdirSync(lockedDir, { recursive: true });
+  fs.mkdirSync(privateLibDir, { recursive: true });
+
+  const clip = path.join(tmp, 'clip.mp4');
+  const made = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=size=64x48:rate=10',
+    '-f', 'lavfi', '-i', 'sine', '-t', '1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', clip]);
+  assert.equal(made.status, 0, made.stderr.toString());
+  fs.copyFileSync(clip, path.join(openDir, 'Open Movie (2001).mp4'));
+  fs.copyFileSync(clip, path.join(lockedDir, 'Locked Movie (2002).mp4'));
+  fs.copyFileSync(clip, path.join(privateLibDir, 'Secret Film (2005).mp4'));
+  // Symlink sitting next to Open Movie that points at the locked folder.
+  const symlinkToLocked = path.join(media, 'Movies', 'AliasToLocked');
+  fs.symlinkSync(lockedDir, symlinkToLocked);
+
+  const app = await startServer({ dataDir: path.join(tmp, 'data'), port: 0, host: '127.0.0.1', quiet: true });
+  cleanup.defer(() => app.close());
+  const base = `http://127.0.0.1:${app.port}`;
+
+  const moviesLib = (await request(base, '/api/libraries', {
+    method: 'POST', body: { name: 'Movies', type: 'movies', paths: [path.join(media, 'Movies')] },
+  })).json;
+  const privateLib = (await request(base, '/api/libraries', {
+    method: 'POST', body: { name: 'PrivateVault', type: 'movies', paths: [path.join(media, 'PrivateLib')] },
+  })).json;
+  await app.scanner.idle();
+
+  // After finishing a scan of PrivateVault, libraryName is cleared (null) so it never leaks.
+  const scanAfter = (await request(base, '/api/scan')).json;
+  assert.equal(scanAfter.running, false);
+  assert.equal(scanAfter.libraryName, null);
+
+  const items = (await request(base, `/api/libraries/${moviesLib.id}`)).json.items;
+  const lockedMovie = items.find((m: any) => m.title.startsWith('Locked Movie')).id;
+
+  // Lock the subfolder and lock PrivateVault as a whole library.
+  assert.equal((await request(base, '/api/lock/folders', { method: 'POST', body: { item: lockedMovie, pin: '135791' } })).status, 200);
+  assert.equal((await request(base, '/api/lock/folders', { method: 'POST', body: { library: privateLib.id, pin: '246802' } })).status, 200);
+
+  // 1. Agent / CLI requests get 403 AGENT_FORBIDDEN on unlock & reset, and cannot see locked folders even with a valid token.
+  for (const agentHeaders of [{ 'X-Rubicon-Agent': '1' }, { 'X-Requested-With': 'cli-anything-rubicon' }] as Record<string, string>[]) {
+    const unlockBlocked = await request(base, '/api/lock/unlock', { method: 'POST', body: { pin: '135791' }, headers: agentHeaders });
+    assert.equal(unlockBlocked.status, 403);
+    assert.equal(unlockBlocked.json.code, 'AGENT_FORBIDDEN');
+
+    const resetBlocked = await request(base, '/api/lock/reset', { method: 'POST', body: { path: lockedDir }, headers: agentHeaders });
+    assert.equal(resetBlocked.status, 403);
+    assert.equal(resetBlocked.json.code, 'AGENT_FORBIDDEN');
+  }
+
+  // Unlock normally as a local user to obtain a valid unlock token.
+  const unlocked = await request(base, '/api/lock/unlock', { method: 'POST', body: { pin: '135791' } });
+  assert.equal(unlocked.status, 200);
+  const unlockCookieHeader = unlocked.headers['set-cookie']![0].split(';')[0];
+  const unlockTokenValue = decodeURIComponent(unlockCookieHeader.split('=')[1]);
+
+  // Normal local request sees the locked movie; agent request with the exact same X-Rubicon-Unlock token still gets 404.
+  assert.equal((await request(base, `/api/items/${lockedMovie}`, { cookie: unlockCookieHeader })).status, 200);
+  assert.equal((await request(base, `/api/items/${lockedMovie}`, {
+    headers: { 'X-Rubicon-Agent': '1', 'X-Rubicon-Unlock': unlockTokenValue },
+  })).status, 404);
+  assert.equal((await request(base, `/api/items/${lockedMovie}`, {
+    headers: { 'X-Requested-With': 'cli-anything-rubicon', 'X-Rubicon-Unlock': unlockTokenValue },
+  })).status, 404);
+  assert.deepEqual((await request(base, '/api/lock', {
+    headers: { 'X-Rubicon-Agent': '1', 'X-Rubicon-Unlock': unlockTokenValue },
+  })).json.unlocked, []);
+
+  // 2. Active playback session serves with Cache-Control: no-store while unlocked, then immediately returns 404 after POST /api/lock/lock.
+  const session = await request(base, `/api/items/${lockedMovie}/play`, {
+    method: 'POST',
+    cookie: unlockCookieHeader,
+    body: { vc: ['h264'], ac: ['aac'], containers: ['mp4'] },
+  });
+  assert.equal(session.status, 200, session.text);
+  assert.equal(session.json.mode, 'direct');
+
+  const directWhileUnlocked = await request(base, session.json.url, { cookie: unlockCookieHeader });
+  assert.equal(directWhileUnlocked.status, 200);
+  assert.equal(directWhileUnlocked.headers['cache-control'], 'no-store');
+  const statusWhileUnlocked = await request(base, session.json.statusUrl, { cookie: unlockCookieHeader });
+  assert.equal(statusWhileUnlocked.status, 200);
+
+  // Re-lock immediately terminates the active session and subsequent playFile / playStatus return 404.
+  assert.equal((await request(base, '/api/lock/lock', { method: 'POST', cookie: unlockCookieHeader, body: {} })).status, 200);
+  assert.equal((await request(base, session.json.url, { cookie: unlockCookieHeader })).status, 404);
+  assert.equal((await request(base, session.json.statusUrl, { cookie: unlockCookieHeader })).status, 404);
+
+  // 3. Traversal and symlinks to a locked folder are blocked in /api/fs, /api/fs/mounts, and omitted from directory listings.
+  const traversal = path.join(openDir, '..', 'Locked Movie (2002)');
+  assert.equal((await request(base, `/api/fs?path=${encodeURIComponent(traversal)}`)).status, 400);
+  assert.equal((await request(base, `/api/fs?path=${encodeURIComponent(symlinkToLocked)}`)).status, 400);
+  const moviesListing = (await request(base, `/api/fs?path=${encodeURIComponent(path.join(media, 'Movies'))}`)).json;
+  assert.equal(moviesListing.dirs.some((d: any) => d.name === 'Locked Movie (2002)' || d.name === 'AliasToLocked'), false);
+  assert.equal((await request(base, '/api/fs/mounts', { method: 'POST', body: { path: symlinkToLocked } })).status, 400);
+  assert.equal((await request(base, '/api/fs/mounts', { method: 'POST', body: { path: traversal } })).status, 400);
+
+  // 4. DELETE and POST /scan on a locked library return 404.
+  assert.equal((await request(base, `/api/libraries/${privateLib.id}`, { method: 'DELETE' })).status, 404);
+  assert.equal((await request(base, `/api/libraries/${privateLib.id}/scan`, { method: 'POST', body: {} })).status, 404);
+
+  // 5. Re-scanning all libraries via POST /api/scan runs unscoped and still clears libraryName on completion.
+  assert.equal((await request(base, '/api/scan', { method: 'POST', body: {} })).status, 200);
+  await app.scanner.idle();
+  assert.equal((await request(base, '/api/scan')).json.libraryName, null);
+});
+
+test('organizeLooseEpisodes leaves locked loose episodes untouched on disk', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-organize-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const showsRoot = path.join(tmp, 'Shows');
+  fs.mkdirSync(showsRoot, { recursive: true });
+  const lockedEp = path.join(showsRoot, 'Secret Show S01E01.mkv');
+  const openEp = path.join(showsRoot, 'Open Show S01E01.mkv');
+  fs.writeFileSync(lockedEp, 'locked-ep');
+  fs.writeFileSync(openEp, 'open-ep');
+
+  const db = openDb(':memory:');
+  cleanup.defer(() => db.close());
+  const catalog = new Catalog(db);
+  const locks = new Locks(db);
+  const lib = catalog.createLibrary('Shows', 'shows', [showsRoot]);
+  await locks.add(lockedEp, '112233');
+
+  const fakeFf = {
+    probe: async () => ({
+      format: { duration: '60', bit_rate: '1000', format_name: 'matroska' },
+      streams: [{ index: 0, codec_type: 'video' as const, codec_name: 'h264', width: 1280, height: 720 }],
+    }),
+  };
+  const scanner = new Scanner(catalog, fakeFf, () => true, {}, locks);
+  scanner.enqueue([lib.id]);
+  await scanner.idle();
+
+  assert.equal(fs.existsSync(lockedEp), true, 'locked loose episode stayed in place');
+  assert.equal(fs.existsSync(path.join(showsRoot, 'Secret Show')), false, 'no show folder created for locked episode');
+  assert.equal(fs.existsSync(openEp), false, 'unlocked loose episode was organized');
+  assert.equal(fs.existsSync(path.join(showsRoot, 'Open Show', 'Open Show S01E01.mkv')), true);
 });

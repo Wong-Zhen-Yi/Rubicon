@@ -36,6 +36,11 @@ export interface EncoderNeeds {
   upscale?: boolean;
 }
 
+export interface EncodeArgsOptions {
+  /** True when encoding frames upscaled by libplacebo, enabling higher detail retention. */
+  upscale?: boolean;
+}
+
 export interface EncoderAdapter {
   id: HwAccel;
   can: EncoderCapabilities;
@@ -44,7 +49,7 @@ export interface EncoderAdapter {
   /** Filters that bring 8-bit 4:2:0 frames to the encoder. */
   uploadFilters: string[];
   /** Options that choose and tune the encoder. `kbps` is the target bitrate. */
-  encodeArgs(codec: OutputCodec, kbps: number, maxHeight: number): string[];
+  encodeArgs(codec: OutputCodec, kbps: number, maxHeight: number, opts?: EncodeArgsOptions): string[];
   /** Options that make the keyframes forced at HLS segment boundaries real segment starts. */
   hlsKeyframeArgs: string[];
 }
@@ -55,15 +60,22 @@ const FILTERED_ON_THE_PROCESSOR = { tenBit: true, hdrTonemap: true, burnSubtitle
 function hardware(
   id: HwAccel,
   encoder: string[],
-  opts: { maxHeight?: number; deviceArgs?: EncoderAdapter['deviceArgs']; uploadFilters?: string[]; hlsKeyframeArgs?: string[] } = {},
+  opts: {
+    maxHeight?: number;
+    deviceArgs?: EncoderAdapter['deviceArgs'];
+    uploadFilters?: string[];
+    hlsKeyframeArgs?: string[];
+    upscaleArgs?: string[];
+  } = {},
 ): EncoderAdapter {
   return {
     id,
     can: { ...FILTERED_ON_THE_PROCESSOR, codecs: ['h264'], maxWidth: 4096, maxHeight: opts.maxHeight ?? 4096 },
     deviceArgs: opts.deviceArgs ?? (() => []),
     uploadFilters: opts.uploadFilters ?? [],
-    encodeArgs: (_codec, kbps) => [
+    encodeArgs: (_codec, kbps, _maxHeight, encodeOpts) => [
       '-c:v', ...encoder, '-profile:v', 'high',
+      ...(encodeOpts?.upscale && opts.upscaleArgs ? opts.upscaleArgs : []),
       '-b:v', `${kbps}k`, '-maxrate', `${Math.round(kbps * 1.5)}k`, '-bufsize', `${kbps * 2}k`,
     ],
     hlsKeyframeArgs: opts.hlsKeyframeArgs ?? [],
@@ -76,11 +88,11 @@ export const SOFTWARE: EncoderAdapter = {
   can: { ...FILTERED_ON_THE_PROCESSOR, codecs: ['h264', 'vp8'], maxWidth: 16384, maxHeight: 16384 },
   deviceArgs: () => [],
   uploadFilters: [],
-  encodeArgs: (codec, kbps, maxHeight) => codec === 'vp8'
+  encodeArgs: (codec, kbps, maxHeight, encodeOpts) => codec === 'vp8'
     ? ['-c:v', 'libvpx', '-deadline', 'realtime', '-cpu-used', '5', '-b:v', `${kbps}k`]
     : [
         '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'high',
-        '-level:v', maxHeight > 1080 ? '5.1' : '4.2', '-crf', '22',
+        '-level:v', maxHeight > 1080 ? '5.1' : '4.2', '-crf', encodeOpts?.upscale ? '20' : '22',
         '-maxrate', `${kbps}k`, '-bufsize', `${kbps * 2}k`,
       ],
   hlsKeyframeArgs: ['-sc_threshold', '0'],
@@ -88,7 +100,10 @@ export const SOFTWARE: EncoderAdapter = {
 
 const ADAPTERS: Record<HwAccel, EncoderAdapter> = {
   none: SOFTWARE,
-  nvenc: hardware('nvenc', ['h264_nvenc', '-preset', 'p4'], { hlsKeyframeArgs: ['-forced-idr', '1'] }),
+  nvenc: hardware('nvenc', ['h264_nvenc', '-preset', 'p4'], {
+    hlsKeyframeArgs: ['-forced-idr', '1'],
+    upscaleArgs: ['-spatial-aq', '1', '-aq-strength', '8'],
+  }),
   qsv: hardware('qsv', ['h264_qsv', '-preset', 'veryfast']),
   vaapi: hardware('vaapi', ['h264_vaapi'], {
     deviceArgs: (cfg) => ['-vaapi_device', cfg.vaapiDevice],

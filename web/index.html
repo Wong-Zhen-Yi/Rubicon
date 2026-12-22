@@ -9,14 +9,12 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/app.js"></script>
-  <!-- Fetch app.js's imports alongside it instead of after it has been parsed. -->
+  <!-- Fetch app.js's core imports alongside it instead of after it has been parsed. -->
   <link rel="modulepreload" href="/lib.js">
-  <link rel="modulepreload" href="/hls.js">
-  <link rel="modulepreload" href="/player.js">
-  <link rel="modulepreload" href="/settings.js">
-  <link rel="modulepreload" href="/settings-ui.js">
-  <link rel="modulepreload" href="/pair.js">
+  <link rel="modulepreload" href="/nav.js">
+  <link rel="modulepreload" href="/cards.js">
   <link rel="modulepreload" href="/live.js">
+  <link rel="modulepreload" href="/browse.js">
 </head>
 <body>
   <div id="app"></div>

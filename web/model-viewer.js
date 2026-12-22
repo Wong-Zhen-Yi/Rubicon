@@ -2,7 +2,7 @@
 // place, and moving to another model replaces the history entry. Drag turns the model, right-drag or two fingers
 // move it, the wheel or a pinch zooms.
 import { api, bytes, h, icon } from './lib.js';
-import { canGoBack, go } from './app.js';
+import { canGoBack, go } from './nav.js';
 import { formatName, modelFacts, refreshModelThumb, resumeModelThumbs, thumbUrl, wantsAnimated } from './models.js';
 
 const IDLE_MS = 3000;

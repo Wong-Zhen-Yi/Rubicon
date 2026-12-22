@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { ConfigStore, HW_ACCELS, adoptLegacyDataDir } from '../src/config.ts';
+import { ConfigStore, HW_ACCELS, UPSCALE_PRESETS, UPSCALE_TARGETS, adoptLegacyDataDir } from '../src/config.ts';
 
 function scratch(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-config-'));
@@ -49,4 +49,47 @@ test('upscaling starts off and only accepts booleans', () => {
   assert.equal(store.config.upscale, false);
   store.update({ upscale: true });
   assert.equal(store.config.upscale, true);
+});
+
+test('upscalePreset and upscaleTarget sanitize invalid values and create cache/placebo', () => {
+  const dir = scratch();
+  const store = new ConfigStore(dir);
+  assert.ok(fs.existsSync(path.join(dir, 'cache', 'placebo')));
+  assert.equal(store.config.upscalePreset, 'balanced');
+  assert.equal(store.config.upscaleTarget, 1080);
+
+  for (const preset of UPSCALE_PRESETS) {
+    store.update({ upscalePreset: preset });
+    assert.equal(store.config.upscalePreset, preset);
+  }
+  store.update({ upscalePreset: 'ultra' as any });
+  assert.equal(store.config.upscalePreset, 'balanced');
+
+  for (const target of UPSCALE_TARGETS) {
+    store.update({ upscaleTarget: target });
+    assert.equal(store.config.upscaleTarget, target);
+  }
+  store.update({ upscaleTarget: 720 as any });
+  assert.equal(store.config.upscaleTarget, 1080);
+  store.update({ upscaleTarget: '4k' as any });
+  assert.equal(store.config.upscaleTarget, 1080);
+});
+
+test('local translation defaults target Hermes llama-server and Gemma GGUF', () => {
+  const store = new ConfigStore(scratch());
+  assert.equal(store.config.ollamaUrl, 'http://127.0.0.1:18434/v1');
+  assert.equal(store.config.translateModel, 'gemma-4-E4B-it-Q4_K_M');
+});
+
+test('a saved Ollama address and model move to the Hermes defaults; a custom address stays', () => {
+  const load = (saved: object) => {
+    const dir = scratch();
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(saved));
+    const { ollamaUrl, translateModel } = new ConfigStore(dir).config;
+    return { ollamaUrl, translateModel };
+  };
+  const hermes = { ollamaUrl: 'http://127.0.0.1:18434/v1', translateModel: 'gemma-4-E4B-it-Q4_K_M' };
+  assert.deepEqual(load({ ollamaUrl: 'http://127.0.0.1:11434', translateModel: 'qwen3:4b-instruct' }), hermes);
+  const custom = { ollamaUrl: 'http://127.0.0.1:9000/v1', translateModel: 'my-model' };
+  assert.deepEqual(load(custom), custom);
 });
