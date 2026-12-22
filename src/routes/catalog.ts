@@ -1,6 +1,9 @@
 import type { WatchEvents } from '../events.ts';
-import { HttpError, type Router } from '../http.ts';
+import { HttpError, type Ctx, type Router } from '../http.ts';
 import { intParam, pageParams, route, scanStatusFor, validateLibrary, type Deps } from './helpers.ts';
+
+/** The order 3D models were asked for: `sort` is name, changed or size; `order` is asc or desc. */
+const modelSort = (ctx: Ctx) => ({ sort: ctx.query.get('sort'), order: ctx.query.get('order') });
 
 export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents) {
   const { catalog, scanner, media, locks } = d;
@@ -28,7 +31,7 @@ export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents) {
     const album = catalog.album(id);
     if (!album) throw new HttpError(404, 'That album is no longer in the library.');
     const { offset, limit } = pageParams(ctx);
-    if (catalog.albumKind(id) === 'models') return { album, ...catalog.modelPage({ albumId: album.id }, offset, limit) };
+    if (catalog.albumKind(id) === 'models') return { album, ...catalog.modelPage({ albumId: album.id }, offset, limit, modelSort(ctx)) };
     return { album, ...catalog.photoPage({ albumId: album.id }, offset, limit) };
   });
 
@@ -36,12 +39,12 @@ export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents) {
     const library = catalog.getLibrary(intParam(ctx, 'id'));
     if (!library || library.type !== 'models') throw new HttpError(404, '3D models library not found.');
     const { offset, limit } = pageParams(ctx);
-    return { library, ...catalog.modelPage({ libraryId: library.id }, offset, limit) };
+    return { library, ...catalog.modelPage({ libraryId: library.id }, offset, limit, modelSort(ctx)) };
   });
 
   route(r, 'GET /api/models/:id', async (ctx) => {
     const scope = ctx.query.get('in') === 'all' ? 'all' : 'album';
-    const found = catalog.modelDetail(intParam(ctx, 'id'), scope);
+    const found = catalog.modelDetail(intParam(ctx, 'id'), scope, modelSort(ctx));
     if (!found) throw new HttpError(404, 'That model is no longer in the library.');
     const model = media.model(found.id);
     const out = {
@@ -148,6 +151,13 @@ export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents) {
     if (!out) throw new HttpError(404, 'Library not found.');
     scanner.enqueue([id]);
     return out;
+  });
+
+  route(r, 'PUT /api/libraries/:id/hidden', async (ctx, body) => {
+    const id = intParam(ctx, 'id');
+    if (!catalog.getLibrary(id)) throw new HttpError(404, 'Library not found.');
+    catalog.setLibraryHidden(id, (await body()).hidden);
+    return { ok: true };
   });
 
   r.delete('/api/libraries/:id', (ctx) => {

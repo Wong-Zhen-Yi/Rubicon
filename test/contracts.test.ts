@@ -233,6 +233,16 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     assert.ok(Array.isArray(modelsRes.models) && modelsRes.models.every((m: unknown) => typeof m === 'string'));
   });
 
+  await t.test('hiding a library', async () => {
+    await expect(OK, 'PUT /api/libraries/:id/hidden', { id: 1 }, { body: { hidden: true } });
+    const listed = async () => (await call('GET /api/libraries')).json.find((l: any) => l.id === 1).hidden;
+    assert.equal(await listed(), true);
+    assert.equal((await call('GET /api/libraries/:id', { id: 1 })).json.library.hidden, true, 'its own page still opens');
+    await call('PUT /api/libraries/:id/hidden', { id: 1 }, { body: { hidden: false } });
+    assert.equal(await listed(), undefined);
+    await call('PUT /api/libraries/:id/hidden', { id: 999 }, { body: { hidden: true }, status: 404 });
+  });
+
   await t.test('photos libraries, albums and photos', async () => {
     const pictures = path.join(tmp, 'Pictures');
     fs.mkdirSync(path.join(pictures, 'Trip'), { recursive: true });
@@ -290,12 +300,13 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     assert.equal(created.type, 'models');
     await app.scanner.idle();
     const scanned = { ...lib, lastScanAt: 'number' };
-    const album = { id: 'number', libraryId: 'number', name: 'string', crumbs: [], count: 'number', cover: 'string', firstShotAt: 'number', lastShotAt: 'number' };
-    const { json: browse } = await expect({ library: scanned, allModels: { count: 'number', cover: 'string' }, albums: [album] }, 'GET /api/libraries/:id', { id: created.id });
+    const album = { id: 'number', libraryId: 'number', name: 'string', crumbs: [], count: 'number', cover: 'string', firstShotAt: 'number', lastShotAt: 'number', size: 'number' };
+    const { json: browse } = await expect({ library: scanned, allModels: { count: 'number', size: 'number', cover: 'string' }, albums: [album] }, 'GET /api/libraries/:id', { id: created.id });
     const model = { id: 'number', albumId: 'number', name: 'string', format: 'string', size: 'number', changedAt: 'number', thumb: 'string', view: 'string' };
     const page = { total: 'number', offset: 'number', models: [model] };
     const { json: albumPage } = await expect({ album: { ...album, cover: 'null' }, ...page }, 'GET /api/albums/:id', { id: browse.albums[0].id });
     await expect({ library: scanned, ...page }, 'GET /api/libraries/:id/models?offset=0&limit=5', { id: created.id });
+    await expect({ library: scanned, ...page }, 'GET /api/libraries/:id/models?sort=size&order=asc', { id: created.id });
     await call('GET /api/libraries/:id/models', { id: 1 }, { status: 404 });
     await call('GET /api/libraries/:id/models?offset=-1', { id: created.id }, { status: 400 });
     const detail = {

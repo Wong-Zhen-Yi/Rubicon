@@ -92,6 +92,8 @@ In the viewer, use the arrow keys or swipe to move between photos, double-click 
 
 Add a library of type **3D models** under **Settings → Libraries**, from chosen folders or with **Search this whole computer**. The search is as light as the one for photos, and it also leaves out files that only share a model's extension, such as the `.obj` files compilers make. Each folder of models is an album, and **All Models** lists every model, most recently changed first.
 
+Sort the folder list by **Largest** to see which folders take the most space, or open a folder or **All Models** and sort by **File size**, largest or smallest first. Models can also be sorted by name or by date changed, and the viewer's next and previous buttons follow the order you chose. Sizes count the model files themselves, not the textures and buffers beside them.
+
 The viewer draws models in the browser with WebGL, on the device's own graphics card: drag to turn the model, right-drag or drag with two fingers to move it, and scroll or pinch to zoom. Use the arrow keys or the side buttons to move between models. **W** shows the wireframe, **R** resets the view, **Space** plays or pauses animations, and **I** shows details such as the triangle count and size. Models that keep their textures and buffers in separate files load them from their own folder; Rubicon serves nothing else from beside a model (and blocks locked subfolders). On a phone, a model over 100 MB (300 MB for GLB and Blender files) asks before loading.
 
 GLB files over 8 MB with large textures open from a lighter copy, with textures of at most 2048 pixels; meshes and animations are unchanged. The server makes it once and keeps it in `cache/models`. The picture button, or **T**, switches to the full-size textures (on a phone, download the file for those). A model with several animations lists them at the bottom of the viewer.
@@ -101,6 +103,12 @@ Thumbnails come from the picture a file carries when it has one (Blender and 3MF
 A Blender (`.blend`) file opens from the GLB of the same name beside it, when that export is no more than two minutes older than the Blender file. Otherwise it is converted to glTF once with Blender, at low priority, with any scripts in the file turned off. Install Blender on the server computer; Rubicon finds it on PATH or where its installer puts it, or set its path in **Settings → Server → Program paths** or with `RUBICON_BLENDER`. Without Blender, an older export is shown if there is one; other Blender files still show their thumbnail.
 
 The 3D viewer uses [three.js](https://threejs.org), kept in `web/vendor/` so it works offline; `scripts/three/README.md` says how to update it.
+
+### Hidden libraries
+
+To tidy up, hide a library with the crossed-out eye beside it in the side bar, **Hide library** on its page, or **Hide** in **Settings → Libraries**. It leaves the side bar, Home (Continue watching and Next up included), Search, Surprise me and Watchlist on every device. Its files, watch history and scans carry on as before, and watchlist entries come back when it does. **Show** in **Settings → Libraries** brings it back.
+
+Hiding isn't private: any paired device can show the library again, and links to its pages still open. Use a lock for that.
 
 ### Locked folders
 

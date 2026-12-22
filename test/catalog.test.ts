@@ -553,3 +553,48 @@ test('albums cover CTE, photoDetail neighbor mtimes, and nested Catalog.transact
   assert.equal(inAll.previousMtime, 3000);
   assert.equal(inAll.nextMtime, 1000);
 });
+
+test('a hidden library leaves Home, search, Surprise me and saved titles, and comes back whole', async () => {
+  const { dir, db, user, catalog, scan } = setup('hidden');
+  touch(dir, 'Movies', 'Harbour One (2001).mkv');
+  touch(dir, 'Kids', 'Harbour Two (2002).mkv');
+  touch(dir, 'Shows', 'Harbour Show', 'Season 1', 'Harbour Show S01E01.mkv');
+  touch(dir, 'Shows', 'Harbour Show', 'Season 1', 'Harbour Show S01E02.mkv');
+  const movies = catalog.createLibrary('Movies', 'movies', [path.join(dir, 'Movies')]).id;
+  const kids = catalog.createLibrary('Kids', 'movies', [path.join(dir, 'Kids')]).id;
+  const shows = catalog.createLibrary('Shows', 'shows', [path.join(dir, 'Shows')]).id;
+  for (const id of [movies, kids, shows]) await scan(id);
+  const kid = (catalog.browseLibrary(user, kids) as any).items[0].id;
+  const series = (catalog.browseLibrary(user, shows) as any).series[0].id;
+  catalog.recordProgress(user, kid, 50, 100);
+  catalog.setItemWatched(user, catalog.episodesOf(user, series)[0].id, true);
+
+  const seen = () => {
+    const home = catalog.getHome(user);
+    const found = catalog.search(user, 'harbour');
+    return {
+      recent: home.recent.map((r) => r.library.id), continuing: home.continueWatching.length, nextUp: home.nextUp.length,
+      movies: found.movies.length, series: found.series.length,
+      saved: catalog.savedTitles(user, [`i${kid}`, `s${series}`]).length,
+    };
+  };
+  const all = { recent: [kids, movies, shows], continuing: 1, nextUp: 1, movies: 2, series: 1, saved: 2 };
+  assert.deepEqual(seen(), all);
+
+  catalog.setLibraryHidden(kids, true);
+  catalog.setLibraryHidden(kids, true);
+  catalog.setLibraryHidden(shows, true);
+  assert.deepEqual(seen(), { recent: [movies], continuing: 0, nextUp: 0, movies: 1, series: 0, saved: 0 });
+  for (let i = 0; i < 20; i++) assert.equal(catalog.surprise(user)?.libraryId, movies);
+  assert.deepEqual(catalog.listLibraries().map((l) => [l.id, l.hidden, l.count]), [[kids, true, 1], [movies, undefined, 1], [shows, true, 1]]);
+  assert.equal((catalog.browseLibrary(user, kids) as any).items.length, 1, 'its own page still opens');
+  assert.equal(new Catalog(db).listLibraries()[0].hidden, true, 'kept after a restart');
+
+  catalog.setLibraryHidden(kids, false);
+  catalog.setLibraryHidden(shows, false);
+  assert.deepEqual(seen(), all);
+
+  catalog.setLibraryHidden(kids, true);
+  catalog.deleteLibrary(kids);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM hidden_libraries').get()!.n, 0);
+});

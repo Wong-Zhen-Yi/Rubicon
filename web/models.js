@@ -1,7 +1,8 @@
 // 3D model libraries: the album list (All Models first), an album's or the whole library's model grid, and model
 // cards for Home. Tiles without a thumbnail get one drawn by this browser, one at a time, and sent to the server so
 // every device has it. The viewer is in model-viewer.js; the 3D drawing in model-3d.js, loaded only when needed.
-import { api, bytes, emptyState, fill, h, icon, store } from './lib.js';
+import { announce, api, bytes, emptyState, fill, h, icon, store, toast } from './lib.js';
+import { hiddenNote, hideButton } from './hide.js';
 import { lockButton } from './lock.js';
 
 const PAGE = 200;
@@ -243,14 +244,14 @@ function thumbImage(model, { retry = true, animated = wantsAnimated() } = {}) {
 
 // ---- Pages -------------------------------------------------------------------------------------
 
-function albumCard({ href, name, crumbs = [], count, cover, all = false }) {
+function albumCard({ href, name, crumbs = [], count, size, cover, all = false }) {
   return h('a.card.album-card', { href },
     h('div.art.album-art.model-art', { class: all ? 'all-photos' : undefined },
       cover ? coverImage(cover) : h('span.model-format', icon('cube')),
       all ? h('span.album-badge', icon('grid'), 'All') : null),
     h('div.card-title', name),
     crumbs.length ? h('div.card-meta.crumbs', crumbs.join(' › ')) : null,
-    h('div.card-meta', modelCount(count)),
+    h('div.card-meta', `${modelCount(count)} · ${bytes(size)}`),
   );
 }
 
@@ -290,9 +291,9 @@ function coverImage(src) {
   return img;
 }
 
-function modelTile(m, scope) {
+function modelTile(m, scope, by) {
   return h('a.model-tile', {
-    href: `#/model/${m.id}?in=${scope}`, 'data-model': m.id, role: 'listitem', 'aria-label': `${m.name}, ${formatName(m.format)}`,
+    href: `#/model/${m.id}?in=${scope}${sortQuery(scope, by)}`, 'data-model': m.id, role: 'listitem', 'aria-label': `${m.name}, ${formatName(m.format)}`,
   },
     h('div.model-thumb', thumbImage(m)),
     h('div.model-name', m.name),
@@ -312,14 +313,40 @@ const ALBUM_SORTS = {
   name: { label: 'Name', compare: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }) },
   newest: { label: 'Recently changed', compare: (a, b) => (b.lastShotAt ?? 0) - (a.lastShotAt ?? 0) },
   count: { label: 'Most models', compare: (a, b) => b.count - a.count },
+  size: { label: 'Largest', compare: (a, b) => b.size - a.size },
 };
+
+/** How a grid of models can be sorted, by the server (MODEL_SORTS in catalog.ts). `orders` names `dir` first. */
+const MODEL_SORTS = {
+  name: { label: 'Name', dir: 'asc', orders: ['A to Z', 'Z to A'] },
+  changed: { label: 'Date changed', dir: 'desc', orders: ['Newest first', 'Oldest first'] },
+  size: { label: 'File size', dir: 'desc', orders: ['Largest first', 'Smallest first'] },
+};
+const USUAL_SORT = { album: 'name', all: 'changed' };
+
+/** The order last chosen in this browser: one for every folder, and one for All Models. */
+function savedSort(scope) {
+  const saved = store.get(`modelSort.${scope}`, null);
+  const sort = Object.hasOwn(MODEL_SORTS, saved?.sort ?? '') ? saved.sort : USUAL_SORT[scope];
+  return { sort, order: saved?.sort === sort && ['asc', 'desc'].includes(saved.order) ? saved.order : MODEL_SORTS[sort].dir };
+}
+
+/** An order as address parameters, or nothing for the usual one. The viewer passes them on, to step the same way. */
+function sortQuery(scope, { sort, order }) {
+  return sort === USUAL_SORT[scope] && order === MODEL_SORTS[sort].dir ? '' : `&sort=${sort}&order=${order}`;
+}
+
+/** The first page of a folder of models, in the order last chosen. A folder of photos ignores the order. */
+export function albumQuery() {
+  return sortQuery('album', savedSort('album'));
+}
 
 /** A 3D models library: All Models, then every folder that holds models. */
 export function modelsLibraryView(data) {
   const { library: lib, allModels, albums } = data;
   const el = h('div');
   if (!allModels.count) {
-    fill(el, h('div.page-head', h('h1', lib.name)), emptyState('This library has no 3D models yet',
+    fill(el, hiddenNote(lib), h('div.page-head', h('h1', lib.name), hideButton(lib)), emptyState('This library has no 3D models yet',
       lib.lastScanAt ? 'No 3D model files were found in its folders.' : 'The first scan has not finished yet. A whole-computer search can take a while.',
       h('a.btn', { href: '#/settings/libraries' }, 'Check library folders')));
     return { el };
@@ -363,31 +390,50 @@ export function modelsLibraryView(data) {
   };
   draw();
   fill(el,
-    h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', h('label.search-field.compact', icon('search'), filter), select)),
+    hiddenNote(lib),
+    h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', h('label.search-field.compact', icon('search'), filter), select, hideButton(lib))),
     grid,
   );
   return { el, cleanup: () => clearTimeout(filterTimer) };
 }
 
 /**
- * The models of one folder (by name) or of a whole library (newest change first). Pages load as the grid nears the
- * bottom of the screen. `first` is the album's first page when the caller already has it.
+ * The models of one folder (by name) or of a whole library (newest change first), or in the order chosen here. Pages
+ * load as the grid nears the bottom of the screen. `first` is the album's first page, asked for with `albumQuery`,
+ * when the caller already has it.
  */
 export async function modelGridView({ params }, scope, first = null) {
   const id = Number(params[0]);
   const url = scope === 'album' ? `/api/albums/${id}` : `/api/libraries/${id}/models`;
-  first ??= await api(`${url}?offset=0&limit=${PAGE}`);
+  let by = savedSort(scope);
+  const load = (offset) => api(`${url}?offset=${offset}&limit=${PAGE}${sortQuery(scope, by)}`);
+  first ??= await load(0);
   const el = h('div.model-page');
   const back = scope === 'album' ? first.album.libraryId : id;
   const title = scope === 'album' ? first.album.name : 'All Models';
   const crumbs = scope === 'album' && first.album.crumbs.length ? h('div.sub.crumbs', first.album.crumbs.join(' › ')) : null;
+  const sortBy = h('select', { 'aria-label': 'Sort by', onchange() {
+    by = { sort: sortBy.value, order: MODEL_SORTS[sortBy.value].dir };
+    fillOrder();
+    void resort();
+  } }, Object.entries(MODEL_SORTS).map(([key, s]) => h('option', { value: key, selected: key === by.sort }, s.label)));
+  const order = h('select', { 'aria-label': 'Order', onchange() {
+    by = { ...by, order: order.value };
+    void resort();
+  } });
+  const fillOrder = () => {
+    const { dir, orders } = MODEL_SORTS[by.sort];
+    const dirs = dir === 'asc' ? ['asc', 'desc'] : ['desc', 'asc'];
+    fill(order, dirs.map((d, i) => h('option', { value: d, selected: d === by.order }, orders[i])));
+  };
+  fillOrder();
   el.append(h('div.page-head',
     h('div',
       h('a.btn.ghost.small.back-link', { href: `#/library/${back}` }, icon('back'), scope === 'all' ? first.library.name : 'Folders'),
       h('h1', title),
       crumbs,
       h('div.sub', modelCount(first.total))),
-    scope === 'album' ? h('div.toolbar', lockButton({ album: id }, 'folder')) : null,
+    h('div.toolbar', first.total ? [sortBy, order] : null, scope === 'album' ? lockButton({ album: id }, 'folder') : null),
   ));
   if (!first.total) {
     el.append(emptyState('No models here', 'The files in this folder may have been moved or deleted.'));
@@ -395,30 +441,32 @@ export async function modelGridView({ params }, scope, first = null) {
   }
   const grid = h('div.model-grid', { role: 'list' });
   el.append(grid);
-  const add = (models) => grid.append(...models.map((m) => modelTile(m, scope)));
+  const add = (models) => grid.append(...models.map((m) => modelTile(m, scope, by)));
   add(first.models);
 
+  let { total } = first;
   let loaded = first.models.length;
   let loading = false;
+  // Counts changes of order, so a page asked for in an earlier one is thrown away.
+  let round = 0;
   const sentinel = h('div.photo-more', { 'aria-hidden': 'true' });
   el.append(sentinel);
   const more = async () => {
-    if (loading || loaded >= first.total) return;
+    if (loading || loaded >= total) return;
+    const asked = round;
     loading = true;
     try {
-      const page = await api(`${url}?offset=${loaded}&limit=${PAGE}`);
+      const page = await load(loaded);
+      if (asked !== round) return;
       loaded += page.models.length;
       add(page.models);
-      if (!page.models.length) loaded = first.total;
+      if (!page.models.length) loaded = total;
     } catch {
       // Tried again the next time the bottom comes into view.
     } finally {
-      loading = false;
+      if (asked === round) loading = false;
     }
-    if (loaded >= first.total) {
-      observer.disconnect();
-      sentinel.remove();
-    } else if (sentinel.getBoundingClientRect().top < innerHeight + 1200) {
+    if (asked === round && loaded < total && sentinel.getBoundingClientRect().top < innerHeight + 1200) {
       void more();
     }
   };
@@ -426,7 +474,46 @@ export async function modelGridView({ params }, scope, first = null) {
     if (entries.some((e) => e.isIntersecting)) void more();
   }, { rootMargin: '1200px 0px' });
   observer.observe(sentinel);
-  return { el, cleanup: () => observer.disconnect() };
+
+  /** Starts the grid again in the order now chosen. The old one stays until the new one is here. */
+  let shown = by;
+  const resort = async () => {
+    const asked = ++round;
+    loading = true;
+    grid.setAttribute('aria-busy', 'true');
+    try {
+      const page = await load(0);
+      if (asked !== round) return;
+      shown = by;
+      store.set(`modelSort.${scope}`, by);
+      total = page.total;
+      loaded = page.models.length;
+      grid.replaceChildren();
+      add(page.models);
+      const { label, dir, orders } = MODEL_SORTS[by.sort];
+      announce(`Sorted by ${label.toLowerCase()}, ${orders[by.order === dir ? 0 : 1].toLowerCase()}`);
+    } catch (err) {
+      if (asked !== round) return;
+      by = shown;
+      sortBy.value = by.sort;
+      fillOrder();
+      toast(err.message, 'error');
+    } finally {
+      if (asked === round) {
+        loading = false;
+        grid.removeAttribute('aria-busy');
+      }
+    }
+    // The bottom may already be in view, which the observer doesn't report again.
+    if (asked === round && sentinel.getBoundingClientRect().top < innerHeight + 1200) void more();
+  };
+  return {
+    el,
+    cleanup() {
+      round++;
+      observer.disconnect();
+    },
+  };
 }
 
 /** Details for the viewer's info panel. `stats` comes from the drawn model, once it has loaded. */

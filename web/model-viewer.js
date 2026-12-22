@@ -39,7 +39,7 @@ function build() {
   );
   const s = {
     el, stage, canvas, name, position, close, infoBtn, wireBtn, resetBtn, playBtn, fullBtn, clips, clipBar, download, prev, next, info, status,
-    model: null, stats: null, scope: 'album', seq: 0, returnFocus: null, idleTimer: 0, three: null, view: null, wire: false, full: false, loading: false,
+    model: null, stats: null, scope: 'album', by: '', seq: 0, returnFocus: null, idleTimer: 0, three: null, view: null, wire: false, full: false, loading: false,
     resize: null,
   };
   close.addEventListener('click', () => leave(s));
@@ -58,7 +58,7 @@ function build() {
   return s;
 }
 
-/** Shows model `id`, opening the viewer if it is closed. `in=all` steps through the whole library. */
+/** Shows model `id`, opening the viewer if it is closed. `in=all` steps through the whole library, `sort` and `order` as its page is sorted. */
 export async function showModel(id, query) {
   const scope = query.get('in') === 'all' ? 'all' : 'album';
   if (!v) {
@@ -71,6 +71,7 @@ export async function showModel(id, query) {
   const s = v;
   const seq = ++s.seq;
   s.scope = scope;
+  s.by = ['sort', 'order'].filter((k) => query.has(k)).map((k) => `&${k}=${encodeURIComponent(query.get(k))}`).join('');
   wake(s);
   s.view?.clear();
   s.stats = null;
@@ -78,7 +79,7 @@ export async function showModel(id, query) {
   s.full = false;
   let model;
   try {
-    model = await api(`/api/models/${id}?in=${scope}`);
+    model = await api(`/api/models/${id}?in=${scope}${s.by}`);
   } catch (err) {
     if (seq === s.seq) s.status.textContent = err.message;
     return;
@@ -212,7 +213,7 @@ function leave(s) {
 function step(s, dir) {
   const target = dir < 0 ? s.model?.previous : s.model?.next;
   if (target === null || target === undefined) return;
-  go(`/model/${target}?in=${s.scope}`, { replace: true });
+  go(`/model/${target}?in=${s.scope}${s.by}`, { replace: true });
 }
 
 function toggleInfo(s) {

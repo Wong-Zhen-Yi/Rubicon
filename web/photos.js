@@ -1,8 +1,9 @@
 // Photos libraries: the album list (All Photos first), an album's or the whole library's photo grid, and photo cards
 // for Home. The full-screen viewer is in photo-viewer.js.
 import { api, bytes, emptyState, fill, h, icon, store } from './lib.js';
+import { hiddenNote, hideButton } from './hide.js';
 import { lockButton } from './lock.js';
-import { modelGridView } from './models.js';
+import { albumQuery, modelGridView } from './models.js';
 
 /** Photos asked for at a time. The server allows up to 500. */
 const PAGE = 200;
@@ -61,7 +62,7 @@ export function photosLibraryView(data) {
   const { library: lib, allPhotos, albums } = data;
   const el = h('div');
   if (!allPhotos.count) {
-    fill(el, h('div.page-head', h('h1', lib.name)), emptyState('This library has no photos yet',
+    fill(el, hiddenNote(lib), h('div.page-head', h('h1', lib.name), hideButton(lib)), emptyState('This library has no photos yet',
       lib.lastScanAt ? 'No pictures were found in its folders.' : 'The first scan has not finished yet. A whole-computer search can take a while.',
       h('a.btn', { href: '#/settings/libraries' }, 'Check library folders')));
     return { el };
@@ -105,7 +106,8 @@ export function photosLibraryView(data) {
   };
   draw();
   fill(el,
-    h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', h('label.search-field.compact', icon('search'), filter), select)),
+    hiddenNote(lib),
+    h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', h('label.search-field.compact', icon('search'), filter), select, hideButton(lib))),
     grid,
   );
   return { el, cleanup: () => clearTimeout(filterTimer) };
@@ -118,7 +120,7 @@ export function photosLibraryView(data) {
 export async function photoGridView({ params }, scope) {
   const id = Number(params[0]);
   const url = scope === 'album' ? `/api/albums/${id}` : `/api/libraries/${id}/photos`;
-  const first = await api(`${url}?offset=0&limit=${PAGE}`);
+  const first = await api(`${url}?offset=0&limit=${PAGE}${scope === 'album' ? albumQuery() : ''}`);
   // An album of a 3D models library: its own grid.
   if (first.models) return modelGridView({ params }, 'album', first);
   const el = h('div.photo-page');

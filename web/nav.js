@@ -10,6 +10,7 @@ let handlers = {
   canGoBack() {
     return false;
   },
+  redraw() {},
   async refreshLibraries() {
     return state.libraries;
   },
@@ -25,6 +26,11 @@ export function go(path, opts) {
 
 export function canGoBack() {
   return handlers.canGoBack();
+}
+
+/** Draws the current page again, with fresh data. */
+export function redraw() {
+  return handlers.redraw();
 }
 
 export function refreshLibraries() {

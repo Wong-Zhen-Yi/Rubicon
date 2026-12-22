@@ -60,6 +60,8 @@ export interface LibraryInfo {
   paths: string[];
   /** Photos and 3D model libraries: searches every drive of this computer instead of `paths`. */
   wholeComputer: boolean;
+  /** Present and true when it's left out of the side bar, Home, Search and Watchlist on every device. */
+  hidden?: boolean;
 }
 
 export interface LibraryListItem extends LibraryInfo {
@@ -116,6 +118,8 @@ export interface AlbumSummary {
   cover: string | null;
   firstShotAt: number | null;
   lastShotAt: number | null;
+  /** 3D models only: how many bytes its model files take up together. */
+  size?: number;
 }
 
 export interface PhotoSummary {
@@ -285,6 +289,9 @@ type SeriesListRow = Pick<SeriesRow, 'id' | 'library_id' | 'title' | 'year'> & {
 const filteredTable = (table: string, column = 'path') =>
   `(SELECT * FROM ${table} WHERE NOT locked(${column}) AND NOT locked_library(library_id))`;
 
+/** Leaves out libraries hidden to tidy up, on the pages that mix libraries. Their own pages still open. */
+const NOT_HIDDEN = 'NOT IN (SELECT library_id FROM hidden_libraries)';
+
 const PROGRESS_JOIN = `
   LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?
   LEFT JOIN series s ON s.id = i.series_id
@@ -331,6 +338,9 @@ export function ensureCatalogTables(db: DatabaseSync) {
       root TEXT NOT NULL,
       mount TEXT NOT NULL,
       PRIMARY KEY (library_id, root)
+    );
+    CREATE TABLE IF NOT EXISTS hidden_libraries (
+      library_id INTEGER PRIMARY KEY REFERENCES libraries(id) ON DELETE CASCADE
     );`);
   const progressCols = db.prepare('PRAGMA table_info(progress)').all() as { name: string }[];
   if (!progressCols.some((c) => c.name === 'change_seq')) {
@@ -506,7 +516,7 @@ function photoSummary(r: PhotoListRow): PhotoSummary {
   };
 }
 
-type AlbumListRow = AlbumRow & { n: number; first: number | null; last: number | null; cover: number | null; cover_mtime: number | null };
+type AlbumListRow = AlbumRow & { n: number; first: number | null; last: number | null; cover: number | null; cover_mtime: number | null; bytes: number | null };
 
 function albumSummary(a: AlbumListRow, kind: Gallery = 'photos'): AlbumSummary {
   const rel = path.relative(a.root, a.path);
@@ -515,6 +525,7 @@ function albumSummary(a: AlbumListRow, kind: Gallery = 'photos'): AlbumSummary {
     id: a.id, libraryId: a.library_id, name: a.name, crumbs, count: a.n,
     cover: a.cover === null ? null : `/api/${kind}/${a.cover}/thumb?v=${a.cover_mtime}`,
     firstShotAt: a.first, lastShotAt: a.last,
+    ...(kind === 'models' ? { size: a.bytes ?? 0 } : {}),
   };
 }
 
@@ -528,9 +539,24 @@ const GALLERY: Record<Gallery, { table: string; date: string }> = {
 
 type ModelListRow = Pick<ModelRow, 'id' | 'album_id' | 'name' | 'format' | 'size' | 'mtime' | 'changed_at'>;
 const MODEL_COLS = 'm.id, m.album_id, m.name, m.format, m.size, m.mtime, m.changed_at';
-/** Albums by file name; All Models newest change first. */
-const MODEL_ALBUM_ORDER = 'ORDER BY m.sort_name, m.id';
-const MODEL_ALL_ORDER = 'ORDER BY m.changed_at DESC, m.sort_name DESC, m.id DESC';
+/** What models can be sorted by. Every column runs the same way, so the viewer can find neighbours by comparing rows. */
+const MODEL_SORTS = {
+  name: { cols: ['sort_name', 'id'], dir: 'asc' },
+  changed: { cols: ['changed_at', 'sort_name', 'id'], dir: 'desc' },
+  size: { cols: ['size', 'sort_name', 'id'], dir: 'desc' },
+} as const;
+export type ModelSort = { sort?: string | null; order?: string | null };
+
+/** The asked-for order, or the usual one: albums by file name, All Models newest change first. */
+function modelOrder(scope: 'album' | 'all', { sort, order }: ModelSort = {}) {
+  const key = sort && Object.hasOwn(MODEL_SORTS, sort) ? sort as keyof typeof MODEL_SORTS : scope === 'album' ? 'name' : 'changed';
+  const { cols, dir } = MODEL_SORTS[key];
+  return { cols, ascending: (order === 'asc' || order === 'desc' ? order : dir) === 'asc' };
+}
+
+function modelOrderBy(cols: readonly ('sort_name' | 'id' | 'changed_at' | 'size')[], ascending: boolean) {
+  return `ORDER BY ${cols.map((c) => `${c} ${ascending ? 'ASC' : 'DESC'}`).join(', ')}`;
+}
 
 function modelSummary(r: ModelListRow): ModelSummary {
   const v = `v=${r.mtime}`;
@@ -801,7 +827,17 @@ export class Catalog implements CatalogStore {
     if (types.has('shows')) counts.shows = tally(`SELECT s.library_id AS id, COUNT(DISTINCT s.id) AS n FROM ${this.seriesTable()} s JOIN ${this.itemsTable()} i ON i.series_id = s.id GROUP BY s.library_id`);
     if (types.has('photos')) counts.photos = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${this.photosTable()} GROUP BY library_id`);
     if (types.has('models')) counts.models = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${this.modelsTable()} GROUP BY library_id`);
-    return visibleLibs.map((lib) => ({ ...lib, count: counts[lib.type]?.get(lib.id) ?? 0 }));
+    const hidden = this.hiddenLibraryIds();
+    return visibleLibs.map((lib) => ({ ...lib, count: counts[lib.type]?.get(lib.id) ?? 0, ...(hidden.has(lib.id) ? { hidden: true } : {}) }));
+  }
+
+  private hiddenLibraryIds(): Set<number> {
+    return new Set((this.db.prepare('SELECT library_id AS id FROM hidden_libraries').all() as { id: number }[]).map((r) => r.id));
+  }
+
+  /** Hide a library from the side bar, Home, Search and Watchlist on every device, or show it again. Not a lock. */
+  setLibraryHidden(id: number, hidden: boolean) {
+    this.db.prepare(hidden ? 'INSERT OR IGNORE INTO hidden_libraries (library_id) VALUES (?)' : 'DELETE FROM hidden_libraries WHERE library_id = ?').run(id);
   }
 
   listLibraryIds(): number[] {
@@ -842,6 +878,7 @@ export class Catalog implements CatalogStore {
     const lib = this.getLibraryRow(libraryId);
     const library = lib && this.visibleLibrary(lib);
     if (!lib || !library) return null;
+    if (this.hiddenLibraryIds().has(lib.id)) library.hidden = true;
     if (lib.type === 'photos') return { library, allPhotos: this.allPhotosSummary(lib.id), albums: this.albums(lib.id) };
     if (lib.type === 'models') return { library, allModels: this.allModelsSummary(lib.id), albums: this.albums(lib.id, 'models') };
     if (lib.type === 'movies') {
@@ -922,14 +959,14 @@ export class Catalog implements CatalogStore {
   }
 
   surprise(userId: number) {
-    const row = this.db.prepare(`${this.summarySelect()} WHERE i.id = (SELECT id FROM ${this.itemsTable()} ORDER BY random() LIMIT 1)`)
+    const row = this.db.prepare(`${this.summarySelect()} WHERE i.id = (SELECT id FROM ${this.itemsTable()} WHERE library_id ${NOT_HIDDEN} ORDER BY random() LIMIT 1)`)
       .get(userId) as SummaryRow | undefined;
     return row ? this.item(row) : null;
   }
 
   savedTitles(userId: number, keys: string[]) {
-    const item = this.db.prepare(`${this.summarySelect()} WHERE i.id = ?`);
-    const series = this.db.prepare(`${this.seriesSelect()} WHERE s.id = ? GROUP BY s.id`);
+    const item = this.db.prepare(`${this.summarySelect()} WHERE i.id = ? AND i.library_id ${NOT_HIDDEN}`);
+    const series = this.db.prepare(`${this.seriesSelect()} WHERE s.id = ? AND s.library_id ${NOT_HIDDEN} GROUP BY s.id`);
     const titles: (SeriesSummary | ItemSummary)[] = [];
     for (const key of keys) {
       const id = Number(key.slice(1));
@@ -952,7 +989,7 @@ export class Catalog implements CatalogStore {
     const modelsTbl = this.modelsTable();
 
     const continueRows = this.db
-      .prepare(`${summarySql} WHERE p.watched = 0 AND p.position > 0 ORDER BY p.updated_at DESC LIMIT 20`)
+      .prepare(`${summarySql} WHERE p.watched = 0 AND p.position > 0 AND i.library_id ${NOT_HIDDEN} ORDER BY p.updated_at DESC LIMIT 20`)
       .all(userId) as unknown as SummaryRow[];
     const continueIds = new Set(continueRows.map((r) => r.id));
 
@@ -960,7 +997,7 @@ export class Catalog implements CatalogStore {
       .prepare(
         `SELECT i.series_id AS id, MAX(${ITEM_LAST_WATCHED}) AS last_watched
          FROM progress p JOIN ${itemsTbl} i ON i.id = p.item_id
-         WHERE p.user_id = ? AND i.series_id IS NOT NULL
+         WHERE p.user_id = ? AND i.series_id IS NOT NULL AND i.library_id ${NOT_HIDDEN}
          GROUP BY i.series_id HAVING last_watched IS NOT NULL ORDER BY last_watched DESC LIMIT 20`,
       )
       .all(userId) as { id: number }[];
@@ -1006,7 +1043,7 @@ export class Catalog implements CatalogStore {
       }
     }
 
-    const rows = this.db.prepare('SELECT * FROM libraries ORDER BY name COLLATE NOCASE').all() as unknown as LibraryRow[];
+    const rows = this.db.prepare(`SELECT * FROM libraries WHERE id ${NOT_HIDDEN} ORDER BY name COLLATE NOCASE`).all() as unknown as LibraryRow[];
     const libs = rows.flatMap((l) => {
       const library = this.visibleLibrary(l);
       return library ? [{ ...l, library }] : [];
@@ -1046,13 +1083,13 @@ export class Catalog implements CatalogStore {
     const en = this.englishTitles ? like : null;
     const summarySql = this.summarySelect();
     const movies = this.db
-      .prepare(`${summarySql} WHERE i.kind = 'movie' AND (i.title LIKE ? ESCAPE '\\' OR ti.english LIKE ? ESCAPE '\\') ORDER BY i.sort_title LIMIT 40`)
+      .prepare(`${summarySql} WHERE i.kind = 'movie' AND i.library_id ${NOT_HIDDEN} AND (i.title LIKE ? ESCAPE '\\' OR ti.english LIKE ? ESCAPE '\\') ORDER BY i.sort_title LIMIT 40`)
       .all(userId, like, en) as unknown as SummaryRow[];
     const episodes = this.db
-      .prepare(`${summarySql} WHERE i.kind = 'episode' AND (i.title LIKE ? ESCAPE '\\' OR ti.english LIKE ? ESCAPE '\\') ORDER BY s.sort_title, i.season, i.episode LIMIT 40`)
+      .prepare(`${summarySql} WHERE i.kind = 'episode' AND i.library_id ${NOT_HIDDEN} AND (i.title LIKE ? ESCAPE '\\' OR ti.english LIKE ? ESCAPE '\\') ORDER BY s.sort_title, i.season, i.episode LIMIT 40`)
       .all(userId, like, en) as unknown as SummaryRow[];
     const series = this.db
-      .prepare(`${this.seriesSelect()} WHERE (s.title LIKE ? ESCAPE '\\' OR ts.english LIKE ? ESCAPE '\\') GROUP BY s.id ORDER BY s.sort_title LIMIT 40`)
+      .prepare(`${this.seriesSelect()} WHERE s.library_id ${NOT_HIDDEN} AND (s.title LIKE ? ESCAPE '\\' OR ts.english LIKE ? ESCAPE '\\') GROUP BY s.id ORDER BY s.sort_title LIMIT 40`)
       .all(userId, like, en) as unknown as SeriesListRow[];
     return { movies: movies.map(this.item), series: series.map(this.series), episodes: episodes.map(this.item) };
   }
@@ -1205,19 +1242,19 @@ export class Catalog implements CatalogStore {
     const table = this.galleryRows(kind);
     const rows = this.db.prepare(
       `WITH ranked AS (
-         SELECT album_id, id, mtime, ${date} AS d,
+         SELECT album_id, id, mtime, size, ${date} AS d,
                 ROW_NUMBER() OVER (PARTITION BY album_id ORDER BY ${date} DESC, sort_name DESC, id DESC) AS rn
          FROM ${table}
          WHERE library_id = ?
        ),
        stats AS (
-         SELECT album_id, COUNT(*) AS n, MIN(d) AS first, MAX(d) AS last,
+         SELECT album_id, COUNT(*) AS n, MIN(d) AS first, MAX(d) AS last, SUM(size) AS bytes,
                 MAX(CASE WHEN rn = 1 THEN id END) AS cover,
                 MAX(CASE WHEN rn = 1 THEN mtime END) AS cover_mtime
          FROM ranked
          GROUP BY album_id
        )
-       SELECT a.*, s.n, s.first, s.last, s.cover, s.cover_mtime
+       SELECT a.*, s.n, s.first, s.last, s.bytes, s.cover, s.cover_mtime
        FROM ${this.albumsTable()} a
        JOIN stats s ON s.album_id = a.id
        WHERE a.library_id = ?
@@ -1252,7 +1289,7 @@ export class Catalog implements CatalogStore {
     const { date } = GALLERY[kind];
     const table = this.galleryRows(kind);
     const row = this.db.prepare(
-      `SELECT a.*, COUNT(p.id) AS n, MIN(p.${date}) AS first, MAX(p.${date}) AS last, NULL AS cover, NULL AS cover_mtime
+      `SELECT a.*, COUNT(p.id) AS n, MIN(p.${date}) AS first, MAX(p.${date}) AS last, SUM(p.size) AS bytes, NULL AS cover, NULL AS cover_mtime
        FROM ${this.albumsTable()} a LEFT JOIN ${table} p ON p.album_id = a.id WHERE a.id = ? GROUP BY a.id`,
     ).get(albumId) as AlbumListRow | undefined;
     if (row && !row.n && this.hidesAnything()) return null;
@@ -1384,20 +1421,22 @@ export class Catalog implements CatalogStore {
   // ---- 3D models --------------------------------------------------------------------------
   private allModelsSummary(libraryId: number) {
     const modelsTbl = this.modelsTable();
-    const n = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${modelsTbl} WHERE library_id = ?`).get(libraryId) as { n: number }).n;
-    const cover = this.db.prepare(`SELECT m.id, m.mtime FROM ${modelsTbl} m WHERE m.library_id = ? ${MODEL_ALL_ORDER} LIMIT 1`)
+    const { n, bytes } = this.db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM ${modelsTbl} WHERE library_id = ?`)
+      .get(libraryId) as { n: number; bytes: number };
+    const cover = this.db.prepare(`SELECT m.id, m.mtime FROM ${modelsTbl} m WHERE m.library_id = ? ORDER BY m.changed_at DESC, m.sort_name DESC, m.id DESC LIMIT 1`)
       .get(libraryId) as { id: number; mtime: number } | undefined;
-    return { count: n, cover: cover ? `/api/models/${cover.id}/thumb?v=${cover.mtime}` : null };
+    return { count: n, size: bytes, cover: cover ? `/api/models/${cover.id}/thumb?v=${cover.mtime}` : null };
   }
 
-  /** A page of models: an album by name, or a whole library newest change first. */
-  modelPage(scope: PhotoScope, offset: number, limit: number) {
+  /** A page of models: an album by name, or a whole library newest change first, unless `by` asks for another order. */
+  modelPage(scope: PhotoScope, offset: number, limit: number, by?: ModelSort) {
     const modelsTbl = this.modelsTable();
-    const [where, id, order] = 'albumId' in scope
-      ? ['m.album_id = ?', scope.albumId, MODEL_ALBUM_ORDER]
-      : ['m.library_id = ?', scope.libraryId, MODEL_ALL_ORDER];
+    const [where, id, kind] = 'albumId' in scope
+      ? ['m.album_id = ?', scope.albumId, 'album' as const]
+      : ['m.library_id = ?', scope.libraryId, 'all' as const];
+    const { cols, ascending } = modelOrder(kind, by);
     const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${modelsTbl} m WHERE ${where}`).get(id) as { n: number }).n;
-    const rows = this.db.prepare(`SELECT ${MODEL_COLS} FROM ${modelsTbl} m WHERE ${where} ${order} LIMIT ? OFFSET ?`)
+    const rows = this.db.prepare(`SELECT ${MODEL_COLS} FROM ${modelsTbl} m WHERE ${where} ${modelOrderBy(cols, ascending)} LIMIT ? OFFSET ?`)
       .all(id, limit, offset) as unknown as ModelListRow[];
     return { total, offset, models: rows.map(modelSummary) };
   }
@@ -1406,24 +1445,23 @@ export class Catalog implements CatalogStore {
     return (this.db.prepare(`SELECT * FROM ${this.modelsTable()} WHERE id = ?`).get(id) as ModelRow | undefined) ?? null;
   }
 
-  /** One model with its neighbours in `scope`, so the viewer can step through. */
-  modelDetail(id: number, scope: 'album' | 'all') {
+  /** One model with its neighbours in `scope`, in the same order as `modelPage`, so the viewer can step through. */
+  modelDetail(id: number, scope: 'album' | 'all', by?: ModelSort) {
     const m = this.findModel(id);
     if (!m) return null;
     const modelsTbl = this.modelsTable();
-    // Albums run by name, All Models newest first: "next" is a later name, or an older change.
-    const [where, key, cols, at, ascending] = scope === 'album'
-      ? ['album_id = ?', m.album_id, '(sort_name, id)', [m.sort_name, m.id], true]
-      : ['library_id = ?', m.library_id, '(changed_at, sort_name, id)', [m.changed_at, m.sort_name, m.id], false];
-    const order = (dir: string) => cols.slice(1, -1).split(', ').map((c) => `${c} ${dir}`).join(', ');
+    const [where, key] = scope === 'album' ? ['album_id = ?', m.album_id] : ['library_id = ?', m.library_id];
+    const { cols, ascending } = modelOrder(scope, by);
+    const at = cols.map((c) => m[c]);
+    const tuple = `(${cols.join(', ')})`;
     const marks = at.map(() => '?').join(', ');
-    const neighbour = (cmp: string, dir: string) => (this.db
-      .prepare(`SELECT id FROM ${modelsTbl} WHERE ${where} AND ${cols} ${cmp} (${marks}) ORDER BY ${order(dir)} LIMIT 1`)
+    const neighbour = (cmp: '<' | '>') => (this.db
+      .prepare(`SELECT id FROM ${modelsTbl} WHERE ${where} AND ${tuple} ${cmp} (${marks}) ${modelOrderBy(cols, cmp === '>')} LIMIT 1`)
       .get(key, ...at) as { id: number } | undefined)?.id ?? null;
-    const count = (cmp: string) => (this.db.prepare(`SELECT COUNT(*) AS n FROM ${modelsTbl} WHERE ${where} AND ${cols} ${cmp} (${marks})`)
+    const count = (cmp: string) => (this.db.prepare(`SELECT COUNT(*) AS n FROM ${modelsTbl} WHERE ${where} AND ${tuple} ${cmp} (${marks})`)
       .get(key, ...at) as { n: number }).n;
-    const previous = ascending ? neighbour('<', 'DESC') : neighbour('>', 'ASC');
-    const next = ascending ? neighbour('>', 'ASC') : neighbour('<', 'DESC');
+    const previous = neighbour(ascending ? '<' : '>');
+    const next = neighbour(ascending ? '>' : '<');
     const index = count(ascending ? '<' : '>');
     const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${modelsTbl} WHERE ${where}`).get(key) as { n: number }).n;
     const album = this.db.prepare('SELECT name FROM albums WHERE id = ?').get(m.album_id) as { name: string };

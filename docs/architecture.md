@@ -78,13 +78,14 @@ Route handlers register contracted endpoints by key (`route('GET /api/devices', 
 | --- | --- |
 | `GET /api/libraries`, `GET /api/libraries/:id` | all libraries; everything in one library (`items`, `series`, `allPhotos`+`albums`, or `allModels`+`albums`) |
 | `POST /api/libraries`, `PUT` and `DELETE /api/libraries/:id` | adds, updates or removes a library |
+| `PUT /api/libraries/:id/hidden` | takes `{ hidden }`: leaves a library out of the side bar, Home, Search, Surprise me and Watchlist on every device (`hidden: true` in `GET /api/libraries`); not a lock |
 | `GET /api/series/:id`, `GET /api/items/:id` | a show with episodes; a movie or episode with tracks, chapters, auto-caption status, and neighbours |
 | `GET /api/home`, `GET /api/search`, `GET /api/surprise`, `GET /api/saved` | Home shelves, title search, random pick, and watchlist lookup |
 | `GET /api/items/:id/image`, `GET /api/series/:id/image` | posters, stills, or animated GIF previews |
 | `POST /api/libraries/:id/scan`, `POST` and `GET /api/scan` | starts a scan (with optional `{ confirmEmpty }`); progress and per-root status |
 | `GET /api/translate`, `POST /api/translate`, `GET /api/translate/models` | local title translation status, trigger, and available local GGUF / `llama-server` models |
 | `GET /api/libraries/:id/photos`, `GET /api/albums/:id`, `GET /api/photos/:id`, `GET /api/photos/:id/{thumb,full}` | paginated photo browsing (up to 500/page, default 200), thumbnails (`s`/`m`), and full images |
-| `GET /api/libraries/:id/models`, `GET /api/models/:id`, `GET /api/models/:id/{files/*,view.glb,thumb,download}` | paginated 3D model browsing, sidecar assets, Blender glTF conversion, static/animated thumbnails, and downloads |
+| `GET /api/libraries/:id/models`, `GET /api/models/:id`, `GET /api/models/:id/{files/*,view.glb,thumb,download}` | paginated 3D model browsing (`sort=name\|changed\|size` and `order=asc\|desc`, also on `GET /api/albums/:id` for a folder of models and on `GET /api/models/:id` for its neighbours), sidecar assets, Blender glTF conversion, static/animated thumbnails, and downloads |
 
 Only a local caller is sent an item's, photo's, or model's full server path.
 
@@ -157,7 +158,7 @@ Titles written in non-Latin scripts are translated once locally and cached in `t
 | `libraries`, `series`, `items`, `progress`, `translations` | `src/catalog.ts`, `src/scanner.ts`, `src/translate.ts` | Video libraries, shows, movies/episodes, watch state, and cached English titles |
 | `albums`, `photos`, `models` | `src/catalog.ts`, `src/scanner.ts` | Photo and 3D model folder albums and gallery entries |
 | `locked_folders` | `src/lock.ts` | Locked folder/library keys and scrypt PIN hashes |
-| `mounts`, `prefs`, `root_scans` | `src/catalog.ts`, `src/scanner.ts` | Saved storage locations, household view preferences, and root scan health |
+| `mounts`, `prefs`, `root_scans`, `hidden_libraries` | `src/catalog.ts`, `src/scanner.ts` | Saved storage locations, household view preferences, root scan health, and libraries hidden to tidy up |
 
 ## Locked folders (`src/lock.ts`)
 
@@ -169,7 +170,7 @@ Answers that touched an unlocked folder are sent with `Cache-Control: no-store`.
 
 ## Web client (`web/`)
 
-`web/` uses plain browser ES modules with no framework or bundler. Shared navigation and card rendering live in `web/nav.js` and `web/cards.js` so views (`app.js`, `browse.js`, `player.js`, `photos.js`, `models.js`, `settings.js`, `lock.js`, `pair.js`) form a strict DAG with zero circular imports (verified by `npm run check`). `web/live.js` subscribes to `GET /api/events` for live watch-state updates, and `web/enhance.js` provides optional WebGL2 Direct Play enhancement.
+`web/` uses plain browser ES modules with no framework or bundler. Shared navigation and card rendering live in `web/nav.js` and `web/cards.js` so views (`app.js`, `browse.js`, `player.js`, `photos.js`, `models.js`, `settings.js`, `lock.js`, `hide.js`, `pair.js`) form a strict DAG with zero circular imports (verified by `npm run check`). `web/live.js` subscribes to `GET /api/events` for live watch-state updates, and `web/enhance.js` provides optional WebGL2 Direct Play enhancement.
 
 ## Notes for future native or mobile clients
 

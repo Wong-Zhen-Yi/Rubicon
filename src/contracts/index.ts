@@ -50,6 +50,7 @@ export const api = {
   // Catalog and scans
   'GET /api/libraries': { response: catalog.libraries },
   'GET /api/libraries/:id': { response: catalog.libraryBrowse },
+  'PUT /api/libraries/:id/hidden': { request: catalog.libraryHiddenRequest, response: pairing.ok },
   'GET /api/libraries/:id/photos': { response: catalog.allPhotosPage },
   'GET /api/albums/:id': { response: catalog.albumPage },
   'GET /api/photos/:id': { response: catalog.photoDetail },

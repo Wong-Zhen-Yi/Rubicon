@@ -1,4 +1,4 @@
-import { array, boolean, nullable, number, object, oneOf, optional, string, union, type Infer } from './schema.ts';
+import { array, body, boolean, flag, nullable, number, object, oneOf, optional, string, union, type Infer } from './schema.ts';
 
 export const libraryInfo = object({
   id: number,
@@ -8,6 +8,8 @@ export const libraryInfo = object({
   paths: array(string),
   /** Photos and 3D model libraries: every drive of the server's computer instead of `paths`. */
   wholeComputer: boolean,
+  /** Present and true when it's left out of the side bar, Home, Search and Watchlist on every device. */
+  hidden: optional(boolean),
 });
 
 export const libraryListItem = object({
@@ -21,9 +23,13 @@ export const libraryListItem = object({
   count: number,
   /** Present and true only when this library is PIN-locked and currently unlocked on this device. */
   locked: optional(boolean),
+  /** Present and true when it's left out of the side bar, Home, Search and Watchlist on every device. */
+  hidden: optional(boolean),
 });
 
 export const libraries = array(libraryListItem);
+
+export const libraryHiddenRequest = body({ hidden: flag });
 
 export const itemSummary = object({
   id: number,
@@ -74,6 +80,8 @@ export const albumSummary = object({
   /** Photos: when they were taken. 3D models: when their files last changed. */
   firstShotAt: nullable(number),
   lastShotAt: nullable(number),
+  /** 3D models only: bytes its model files take up together. */
+  size: optional(number),
 });
 
 export const photoSummary = object({
@@ -110,6 +118,7 @@ export const modelSummary = object({
 });
 export const allModels = object({
   count: number,
+  size: number,
   cover: nullable(string),
 });
 export const libraryBrowse = union(

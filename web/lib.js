@@ -116,6 +116,8 @@ const ICONS = {
   cube: 'M12 2.5 20.5 7v10L12 21.5 3.5 17V7zM3.5 7 12 11.5 20.5 7M12 11.5v10',
   wire: 'M4 19 12 4l8 15zM8 11.5h8M12 4v15M4 19l8-7.5 8 7.5',
   recenter: 'M12 3v4M12 17v4M3 12h4M17 12h4M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
+  eye: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
+  eyeOff: 'M4 4l16 16M9.9 5.2A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3 3.8M6.5 6.7A16 16 0 0 0 2 12s3.5 7 10 7a10 10 0 0 0 5-1.3M10 10a3 3 0 0 0 4 4',
   lock: 'M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4M12 15v2',
   unlock: 'M6 11h12v10H6zM8 11V7a4 4 0 0 1 7.5-2M12 15v2',
   palette: 'M12 3a9 9 0 1 0 0 18h1.5a2.5 2.5 0 0 0 0-5H12a2 2 0 0 1 0-4h5a4 4 0 0 0 4-4 5 5 0 0 0-9-5zM7.5 11.5h.01M10 8h.01M14.5 8h.01',
@@ -265,11 +267,12 @@ function raiseToasts(host) {
   if (host.childElementCount) host.showPopover();
 }
 
-export function toast(message, kind = '') {
+/** Shows a passing message. `action` adds a button to it: `{ label, run }`. */
+export function toast(message, kind = '', action = null) {
   // Never toast behind a modal: it would be inert and missed. Wait until it closes.
   const modal = document.querySelector('dialog:modal');
   if (modal) {
-    modal.addEventListener('close', () => toast(message, kind), { once: true });
+    modal.addEventListener('close', () => toast(message, kind, action), { once: true });
     return;
   }
   const host = toastHost();
@@ -288,13 +291,14 @@ export function toast(message, kind = '') {
       // Wait while the pointer or focus is on the toast.
       if (el.matches(':hover, :focus-within')) arm();
       else dismiss();
-    }, kind === 'error' ? 8000 : 4500);
+    }, kind === 'error' || action ? 8000 : 4500);
   };
   const el = h('div.toast', {
     class: kind || undefined,
     ...(kind === 'error' ? { role: 'alert' } : {}),
   },
     h('span.toast-text', message),
+    action ? h('button.toast-action', { type: 'button', onclick: () => { dismiss(); action.run(); } }, action.label) : null,
     h('button.toast-close', { type: 'button', 'aria-label': 'Dismiss notification', onclick: dismiss }, icon('close')),
   );
   host.append(el);

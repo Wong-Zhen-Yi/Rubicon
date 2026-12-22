@@ -1,4 +1,5 @@
 import { ApiError, announce, api, emptyState, fill, clock, episodeCode, h, icon, languageName, libraryIcon, prefs, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
+import { hiddenNote, hideButton, setLibraryHidden } from './hide.js';
 import { canGoBack, go, refreshLibraries, registerNavigation, state } from './nav.js';
 import { art, frameCard, gridSection, movieCard, seriesCard, shelf, spotlight, watchHref } from './cards.js';
 import { applyChange, keepFocus, liveCard, onStateChange, redrawCards, watchLive } from './live.js';
@@ -84,9 +85,14 @@ onLockChange(async (kind) => {
       return go('/', { replace: true });
     }
   }
-  contentKey = null; // The same page, drawn again with what's now shown.
-  render();
+  redrawPage();
 });
+
+/** Draw the same page again, with what's now shown. */
+function redrawPage() {
+  contentKey = null;
+  return render();
+}
 
 const live = watchLive((changes) => {
   redrawCards(changes);
@@ -544,7 +550,7 @@ async function reloadLibraries() {
   renderRail();
 }
 
-registerNavigation({ go: navigate, canGoBack: hasBackHistory, refreshLibraries: reloadLibraries });
+registerNavigation({ go: navigate, canGoBack: hasBackHistory, redraw: redrawPage, refreshLibraries: reloadLibraries });
 
 function renderRail() {
   const rail = document.querySelector('.rail');
@@ -553,9 +559,10 @@ function renderRail() {
     h('a', { href: '#/', 'data-path': '/' }, icon('home'), 'Home'),
     h('a', { href: '#/search', 'data-path': '/search' }, icon('search'), 'Search'),
   ];
-  const libraries = state.libraries.map((l) =>
+  const libraries = state.libraries.filter((l) => !l.hidden).map((l) => h('div.rail-library',
     h('a', { href: `#/library/${l.id}`, 'data-path': `/library/${l.id}` }, icon(libraryIcon(l.type)), l.name, h('span.count', String(l.count))),
-  );
+    h('button.rail-hide', { type: 'button', title: 'Hide on every device', 'aria-label': `Hide ${l.name}`, onclick: () => setLibraryHidden(l, true) }, icon('eyeOff')),
+  ));
   const activity = h('a', { href: '#/activity', 'data-path': '/activity' }, icon('activity'), 'Activity');
   const saved = h('a', { href: '#/watchlist', 'data-path': '/watchlist' }, icon('list'), 'Watchlist');
   const settings = h('a', { href: '#/settings', 'data-path': '/settings' }, icon('gear'), 'Settings');
@@ -843,6 +850,13 @@ async function watchlistView() {
 async function homeView() {
   const el = h('div');
   const data = await api('/api/home');
+  // Another device may have hidden or shown a library since the side bar was drawn: make it match these shelves.
+  const listed = librariesReady.then(() => {
+    const ids = (list) => list.map((l) => l.id).sort().join();
+    if (ids(data.recent.map((r) => r.library)) !== ids(state.libraries.filter((l) => !l.hidden))) return refreshLibraries();
+  }).catch(() => {});
+  // An empty Home says whether libraries are hidden, which only the library list knows.
+  if (!data.recent.length) await listed;
   let cleanups = drawHome(el, data);
   const changes = onStateChange(data.continueWatching, async () => {
     const fresh = await api('/api/home').catch(() => null);
@@ -877,6 +891,13 @@ function drawHome(el, data) {
     : h('div.page-head', h('h1', 'Home')));
 
   // `recent` has an entry for every library, so this doesn't need to wait for the library list.
+  if (!data.recent.length && state.libraries.some((l) => l.hidden)) {
+    el.append(
+      homeTitle(false),
+      emptyState('Every library is hidden', 'Your files haven’t moved. Choose what to show in Settings.', h('a.btn.primary', { href: '#/settings/libraries' }, icon('eye'), 'Choose libraries')),
+    );
+    return cleanups;
+  }
   if (!data.recent.length) {
     el.append(
       homeTitle(false),
@@ -1259,10 +1280,11 @@ async function libraryView({ params, query }) {
   }
 
   const el = h('div',
+    hiddenNote(lib),
     h('div.page-head',
       h('div', h('h1', lib.name), count),
       h('div.toolbar',
-        h('label.search-field.compact', icon('search'), filter), sortBy, order, reshuffle,
+        h('label.search-field.compact', icon('search'), filter), sortBy, order, reshuffle, hideButton(lib),
       ),
     ),
     entries.length

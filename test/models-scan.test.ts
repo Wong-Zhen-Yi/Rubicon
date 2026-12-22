@@ -89,6 +89,50 @@ test('a 3D models library turns folders into albums and leaves out textures and 
   assert.equal(catalog.listLibraries().find((l) => l.id === lib.id)!.count, 6);
 });
 
+test('models sort by name, date or size, both ways, and stepping follows the same order', async (t) => {
+  const { dir, catalog, scan } = setup(t);
+  const root = path.join(dir, 'Models');
+  // Padded to made-up sizes. Two are the same size, so neighbours must not skip or repeat either.
+  const stl = (pad: number) => asciiStl() + ' '.repeat(pad);
+  write(path.join(root, 'Big', 'b-mid.stl'), stl(500), 1_600_000_000);
+  write(path.join(root, 'Big', 'a-large.stl'), stl(9000), 1_500_000_000);
+  write(path.join(root, 'Big', 'c-mid.stl'), stl(500), 1_700_000_000);
+  write(path.join(root, 'Small', 'd-small.stl'), stl(0), 1_650_000_000);
+  const lib = catalog.createLibrary('Models', 'models', [root]);
+  await scan(lib.id);
+
+  const browse = catalog.browseLibrary(1, lib.id)! as any;
+  const base = asciiStl().length;
+  assert.deepEqual(browse.albums.map((a: any) => [a.name, a.size]), [['Big', base * 3 + 10000], ['Small', base]]);
+  assert.equal(browse.allModels.size, base * 4 + 10000);
+  const big = browse.albums[0].id;
+  assert.equal(catalog.album(big)!.size, base * 3 + 10000);
+
+  const names = (scope: any, by?: any) => catalog.modelPage(scope, 0, 50, by).models.map((m) => m.name[0]).join('');
+  const all = { libraryId: lib.id };
+  assert.equal(names(all), 'cdba', 'newest change first unless asked');
+  assert.equal(names(all, { sort: 'size' }), 'acbd', 'largest first');
+  assert.equal(names(all, { sort: 'size', order: 'asc' }), 'dbca');
+  assert.equal(names(all, { sort: 'name' }), 'abcd');
+  assert.equal(names(all, { sort: 'changed', order: 'asc' }), 'abdc');
+  assert.equal(names({ albumId: big }), 'abc');
+  assert.equal(names({ albumId: big }, { sort: 'size', order: 'asc' }), 'bca');
+  assert.equal(names(all, { sort: 'constructor', order: 'sideways' }), 'cdba', 'anything else is the usual order');
+  assert.equal(catalog.modelPage(all, 2, 1, { sort: 'size' }).models[0].name, 'b-mid.stl', 'pages follow the order');
+
+  for (const [scope, kind] of [[all, 'all'], [{ albumId: big }, 'album']] as const) {
+    for (const sort of ['name', 'changed', 'size']) {
+      for (const order of ['asc', 'desc']) {
+        const ids = catalog.modelPage(scope, 0, 50, { sort, order }).models.map((m) => m.id);
+        for (const [i, id] of ids.entries()) {
+          const d = catalog.modelDetail(id, kind, { sort, order })!;
+          assert.deepEqual([d.previous, d.next, d.index, d.total], [ids[i - 1] ?? null, ids[i + 1] ?? null, i, ids.length], `${kind} ${sort} ${order}`);
+        }
+      }
+    }
+  }
+});
+
 test('rescans keep unchanged models, update changed ones and remove deleted ones and empty albums', async (t) => {
   const { dir, catalog, scan } = setup(t);
   const root = path.join(dir, 'Models');

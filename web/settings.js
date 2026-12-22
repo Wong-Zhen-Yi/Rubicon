@@ -3,6 +3,7 @@ import { go, refreshLibraries, state } from './nav.js';
 import { homeShortcutHelp, openPairDialog } from './pair.js';
 import { appearanceTab } from './preferences.js';
 import { chooseStorage } from './storage.js';
+import { setLibraryHidden } from './hide.js';
 import { lockedFoldersTab, lockLibrary, lockState, onLockChange } from './lock.js';
 import { copyChip, draftInput, sectionHeader, selectControl, settingCard, settingRow, statusPill, stepper, switchRow } from './settings-ui.js';
 
@@ -53,7 +54,7 @@ const SEARCH_INDEX = [
   { tab: 'appearance', target: 'set-previews', title: 'Animated previews', keywords: 'hover clip gif video' },
   { tab: 'appearance', target: 'set-reduceMotion', title: 'Reduce motion', keywords: 'animation transitions accessibility' },
   { tab: 'locks', title: 'Locked folders and PINs', keywords: 'pin hide private password forgot reset unlock lock now' },
-  { tab: 'libraries', title: 'Media libraries', keywords: 'movies shows tv photos 3d models blender scan add folder lock' },
+  { tab: 'libraries', title: 'Media libraries', keywords: 'movies shows tv photos 3d models blender scan add folder lock hide hidden show' },
   { tab: 'drives', title: 'Mounted drives', keywords: 'storage disk mount unmount nas network folder path' },
   { tab: 'playback', target: 'set-encoder', title: 'Hardware conversion', keywords: 'transcode transcoding gpu nvenc nvidia intel qsv quick sync vaapi amd amf videotoolbox cpu processor encoder' },
   { tab: 'playback', target: 'set-transcodes', title: 'Streams converting at once', keywords: 'concurrent max transcodes limit simultaneous' },
@@ -260,6 +261,7 @@ async function librariesTab() {
       translateStatus,
       settingCard({
         title: 'Libraries',
+        description: libs.length ? 'Hide leaves a library out of the side bar, Home, Search and Watchlist on every device. Anyone can show it again here. To keep it private, use Lock.' : null,
         action: libs.length ? [
           h('button.btn.small.ghost', { type: 'button', onclick: scanAll }, icon('refresh'), 'Scan all'),
           h('button.btn.small.ghost', { type: 'button', onclick: translateAll, title: 'Translate titles in other languages to English, on this computer' }, icon('translate'), 'Translate'),
@@ -267,10 +269,10 @@ async function librariesTab() {
         ] : null,
       },
         libs.length
-          ? libs.map((l) => h('div.list-item',
+          ? libs.map((l) => h('div.list-item', { class: l.hidden ? 'is-hidden-library' : undefined },
               h('div.s-icon-tile', icon(libraryIcon(l.type))),
               h('div.grow.s-item-body',
-                h('div.s-item-title', l.name, l.locked ? statusPill('accent', 'Unlocked') : null),
+                h('div.s-item-title', l.name, l.locked ? statusPill('accent', 'Unlocked') : null, l.hidden ? statusPill('muted', 'Hidden') : null),
                 h('div.s-row-desc', [
                   LIBRARY_TYPE_LABELS[l.type] ?? l.type,
                   libraryCount(l),
@@ -281,6 +283,7 @@ async function librariesTab() {
                   : l.paths.map((p) => h('div.s-path.s-mono', p)),
               ),
               h('div.s-item-actions',
+                h('button.btn.small', { type: 'button', 'data-hide': l.id, 'aria-label': `${l.hidden ? 'Show' : 'Hide'} ${l.name}`, onclick: () => toggleHidden(l) }, icon(l.hidden ? 'eye' : 'eyeOff'), l.hidden ? 'Show' : 'Hide'),
                 h('button.btn.small', { type: 'button', 'aria-label': `Scan ${l.name}`, onclick: () => scanOne(l) }, 'Scan'),
                 h('button.btn.small', { type: 'button', 'aria-label': `Edit ${l.name}`, onclick: () => editLibrary(l, draw) }, 'Edit'),
                 h('button.btn.small', { type: 'button', 'aria-label': l.locked ? `Lock ${l.name} again` : `Lock ${l.name}`, onclick: () => lockLibrary(l) }, icon('lock'), 'Lock'),
@@ -295,6 +298,14 @@ async function librariesTab() {
       ),
     );
   };
+
+  // Drawing the list again replaces the button that was pressed, so put focus back on it.
+  const toggleHidden = (l) => setLibraryHidden(l, !l.hidden, {
+    async after() {
+      await draw();
+      panel.querySelector(`[data-hide="${l.id}"]`)?.focus({ preventScroll: true });
+    },
+  });
 
   const scanAll = async () => {
     try {
