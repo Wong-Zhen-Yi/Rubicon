@@ -153,6 +153,8 @@ export const photoDetail = object({
   path: optional(string),
   previous: nullable(number),
   next: nullable(number),
+  previousMtime: optional(nullable(number)),
+  nextMtime: optional(nullable(number)),
   /** Where it sits in the album or library being stepped through, from 0. */
   index: number,
   total: number,

@@ -9,8 +9,10 @@ import { Catalog } from '../src/catalog.ts';
 import { ConfigStore } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
 import { encoderFor } from '../src/encoders.ts';
-import { FFmpeg, buildTranscodeArgs, extractInitCodecs, type TranscodeRequest } from '../src/ffmpeg.ts';
+import { FFmpeg, buildTranscodeArgs, escapeFilterPath, extractInitCodecs, upscaleFilter, type TranscodeRequest } from '../src/ffmpeg.ts';
 import { formatHlsPlaylist, MediaService } from '../src/media.ts';
+import { decide } from '../src/media/decision.ts';
+import { Transcoder } from '../src/media/transcoder.ts';
 import { Scanner } from '../src/scanner.ts';
 import { parseM3u8 } from '../web/hls.js';
 
@@ -47,7 +49,7 @@ test('buildTranscodeArgs builds libplacebo upscale filter chains', async (t) => 
   };
 
   try {
-    await t.test('upscale args use libplacebo inside the box and init Vulkan before the input', () => {
+    await t.test('upscale args use libplacebo inside the box, normalize color/SAR, and init Vulkan before the input', () => {
       const args = buildTranscodeArgs({ ...baseReq, upscaleTo: { width: 1920, height: 1080 } }, store.config);
       assert.ok(args.indexOf('-init_hw_device') >= 0, 'expected -init_hw_device');
       assert.ok(args.indexOf('-init_hw_device') < args.indexOf('-i'), '-init_hw_device must precede -i');
@@ -55,8 +57,52 @@ test('buildTranscodeArgs builds libplacebo upscale filter chains', async (t) => 
       assert.match(filter, /libplacebo=/);
       assert.match(filter, /w=1920:h=1080/);
       assert.match(filter, /force_original_aspect_ratio=decrease/);
+      assert.match(filter, /reset_sar=true/);
+      assert.match(filter, /colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv/);
       assert.match(filter, /upscaler=ewa_lanczossharp/);
+      assert.match(filter, /deband=true/);
       assert.doesNotMatch(filter, /scale=-2/);
+      assert.doesNotMatch(filter, /,format=yuv420p/, 'libplacebo already outputs yuv420p without redundant format filter');
+      const joined = args.join(' ');
+      assert.match(joined, /-color_primaries bt709 -color_trc bt709 -colorspace bt709/);
+    });
+
+    await t.test('upscaleFilter configures all 4 presets, HDR GPU tonemapping, shader cache escaping, and shader fallback', () => {
+      const box = { width: 1920, height: 1080 };
+
+      const balanced = upscaleFilter(box, { preset: 'balanced' });
+      assert.match(balanced, /upscaler=ewa_lanczossharp:downscaler=hermite:antiringing=0\.8:deband=true:deband_iterations=1:deband_threshold=3\.0:deband_radius=16:deband_grain=4/);
+      assert.doesNotMatch(balanced, /custom_shader_path=/);
+
+      const cinematic = upscaleFilter(box, { preset: 'cinematic', shadersAvailable: true });
+      assert.match(cinematic, /upscaler=ewa_lanczos:downscaler=mitchell:antiringing=0\.7:deband=true:deband_iterations=1:deband_threshold=3\.0:deband_radius=16:deband_grain=5/);
+      assert.match(cinematic, /custom_shader_path=.*cas\.glsl/);
+
+      const sharp = upscaleFilter(box, { preset: 'sharp', shadersAvailable: true });
+      assert.match(sharp, /upscaler=ewa_lanczossharp:downscaler=ewa_lanczos:antiringing=0\.8:deband=true:deband_iterations=1:deband_threshold=3\.5:deband_radius=16:deband_grain=3/);
+      assert.match(sharp, /custom_shader_path=.*sharp-sr\.glsl/);
+
+      const anime = upscaleFilter(box, { preset: 'anime', shadersAvailable: true });
+      assert.match(anime, /upscaler=spline36:downscaler=hermite:antiringing=1\.0:deband=true:deband_iterations=2:deband_threshold=4\.5:deband_radius=16:deband_grain=2/);
+      assert.match(anime, /custom_shader_path=.*anime-restore\.glsl/);
+
+      // shadersAvailable: false gracefully falls back to built-in kernels + deband.
+      for (const preset of ['cinematic', 'sharp', 'anime'] as const) {
+        const fallback = upscaleFilter(box, { preset, shadersAvailable: false });
+        assert.doesNotMatch(fallback, /custom_shader_path=/);
+      }
+
+      // HDR + upscale uses libplacebo GPU tonemapping instead of software zscale.
+      const hdrArgs = buildTranscodeArgs({ ...baseReq, hdrTonemap: true, upscaleTo: box }, store.config);
+      const hdrFilter = filterOf(hdrArgs);
+      assert.match(hdrFilter, /tonemapping=bt\.2390:gamut_mode=perceptual:peak_detect=true/);
+      assert.doesNotMatch(hdrFilter, /zscale/);
+
+      // Windows path escaping for shader_cache and custom_shader_path.
+      const winPath = "C:\\Users\\Alice's Media\\AppData\\Roaming\\Rubicon\\cache\\placebo";
+      assert.equal(escapeFilterPath(winPath), "C\\:/Users/Alice\\'s Media/AppData/Roaming/Rubicon/cache/placebo");
+      const withCache = upscaleFilter(box, { preset: 'balanced', shaderCacheDir: winPath });
+      assert.ok(withCache.includes("shader_cache=C\\:/Users/Alice\\'s Media/AppData/Roaming/Rubicon/cache/placebo"));
     });
 
     await t.test('no upscale keeps the downscale-only scale step', () => {
@@ -67,15 +113,22 @@ test('buildTranscodeArgs builds libplacebo upscale filter chains', async (t) => 
       assert.match(filter, /scale=-2:/);
     });
 
-    await t.test('burn-in overlays before upscaling', () => {
+    await t.test('burn-in upscales video first, then scales bitmap subtitles with scale2ref and overlays', () => {
       const args = buildTranscodeArgs({ ...baseReq, burnSubtitle: 3, upscaleTo: { width: 1920, height: 1080 } }, store.config);
-      assert.match(filterOf(args), /overlay.*libplacebo/);
+      const filter = filterOf(args);
+      assert.match(filter, /^\[0:0\]libplacebo=.*\[up\];\[0:3\]\[up\]scale2ref=flags=lanczos\[sub\]\[up2\];\[up2\]\[sub\]overlay\[v\]$/);
+
+      const vaapiCfg = { ...store.config, hwAccel: 'vaapi' as const };
+      const vaapiArgs = buildTranscodeArgs({ ...baseReq, burnSubtitle: 3, upscaleTo: { width: 1920, height: 1080 } }, vaapiCfg);
+      assert.match(filterOf(vaapiArgs), /\[up2\]\[sub\]overlay,format=nv12,hwupload\[v\]$/);
     });
 
-    await t.test('vaapi uploads after the upscale', () => {
+    await t.test('vaapi uploads after the upscale without redundant yuv420p format conversion', () => {
       const vaapiCfg = { ...store.config, hwAccel: 'vaapi' as const };
       const args = buildTranscodeArgs({ ...baseReq, upscaleTo: { width: 1920, height: 1080 } }, vaapiCfg);
-      assert.match(filterOf(args), /libplacebo.*hwupload/);
+      const filter = filterOf(args);
+      assert.match(filter, /libplacebo=.*format=yuv420p,format=nv12,hwupload\[v\]$/);
+      assert.doesNotMatch(filter, /,format=yuv420p,/);
     });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -535,7 +588,7 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
     });
 
     const upscaleProbe = await ff.upscaleWorks();
-    await t.test('libplacebo upscales a 320x240 source to fit 1920x1080', { skip: !upscaleProbe.ok }, async () => {
+    await t.test('libplacebo upscales a 320x240 source to fit 1920x1080 across presets', { skip: !upscaleProbe.available }, async () => {
       const item = itemByPath(tsFile);
       const hlsDir = path.join(root, 'hls-upscale');
       fs.mkdirSync(hlsDir, { recursive: true });
@@ -551,10 +604,13 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
           copyVideo: false,
           copyAudio: true,
           maxHeight: 1080,
-          videoKbps: 8000,
+          videoKbps: 9200,
           hevcTag: false,
           aacAdtsToAsc: true,
           upscaleTo: { width: 1920, height: 1080 },
+          upscalePreset: 'cinematic',
+          shaderCacheDir: store.path('cache', 'placebo'),
+          shadersAvailable: upscaleProbe.shaders,
         },
         { ...store.config, hwAccel: (await ff.pickEncoder()).id },
       );
@@ -573,6 +629,43 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
         { encoding: 'utf8' },
       ).trim();
       assert.equal(dims, '1440,1080');
+
+      // Verify all bundled shader presets compile and run a frame cleanly when shaders are supported.
+      if (upscaleProbe.shaders) {
+        for (const preset of ['balanced', 'cinematic', 'sharp', 'anime'] as const) {
+          const chain = upscaleFilter(
+            { width: 640, height: 360 },
+            { preset, shaderCacheDir: store.path('cache', 'placebo'), shadersAvailable: true },
+          );
+          runFfmpeg([
+            '-init_hw_device', 'vulkan',
+            '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=24',
+            '-frames:v', '1',
+            '-filter_complex', `[0:v]${chain}[v]`,
+            '-map', '[v]', '-f', 'null', '-',
+          ]);
+        }
+      }
+    });
+
+    await t.test('ff.version() caches results per binary path and resets on refreshPaths()', async () => {
+      const v1 = await ff.version();
+      assert.ok(v1.ffmpeg && v1.ffprobe);
+      const origBin = ff.ffmpeg;
+      // Same resolved path reuses cached promise without failing even if checked again.
+      const v2 = await ff.version();
+      assert.deepEqual(v2, v1);
+      // Changing path via refreshPaths clears cache.
+      store.update({ ffmpegPath: path.join(root, 'missing-ffmpeg') });
+      ff.refreshPaths();
+      try {
+        const missing = await ff.version();
+        assert.equal(missing.ffmpeg, null);
+      } finally {
+        store.update({ ffmpegPath: '' });
+        ff.refreshPaths();
+        assert.equal(ff.ffmpeg, origBin);
+      }
     });
 
     await t.test('upscale decision rules and runtime fallback', async (st) => {
@@ -600,7 +693,7 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
       const origUpscaleWorks = ff.upscaleWorks.bind(ff);
       const origSpawn = ff.spawnStream.bind(ff);
       try {
-        ff.upscaleWorks = async () => ({ ok: true, reason: null });
+        ff.upscaleWorks = async () => ({ available: true, reason: null, shaders: true });
         await media.refreshUpscale();
         store.update({ upscale: true });
 
@@ -614,9 +707,33 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
           const off = media.decide(small, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4&forceTranscode=1'));
           store.update({ upscale: true });
           assert.ok(d.videoKbps > off.videoKbps, `expected upscaled bitrate (${d.videoKbps}) > native (${off.videoKbps})`);
+          assert.equal(d.baseVideoKbps, off.videoKbps);
         });
 
-        await st.test('widescreen 1080p is never upscaled', () => {
+        await st.test('upscaleTarget 1080 / 1440 / 2160 and preset flow through decide()', () => {
+          const d1080 = decide(mid, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4'), 'mse', { enabled: true, preset: 'sharp', target: 1080 });
+          assert.deepEqual(d1080.upscaleTo, { width: 1920, height: 1080 });
+          assert.equal(d1080.upscalePreset, 'sharp');
+          assert.equal(d1080.baseVideoKbps, 4000);
+          assert.equal(d1080.videoKbps, 9200);
+
+          const d1440 = decide(mid, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4'), 'mse', { enabled: true, preset: 'anime', target: 1440 });
+          assert.deepEqual(d1440.upscaleTo, { width: 2560, height: 1440 });
+          assert.equal(d1440.upscalePreset, 'anime');
+          assert.equal(d1440.baseVideoKbps, 4000);
+          assert.equal(d1440.videoKbps, 13800);
+
+          const d2160 = decide(wide, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4'), 'mse', { enabled: true, preset: 'cinematic', target: 2160 });
+          assert.deepEqual(d2160.upscaleTo, { width: 3840, height: 2160 });
+          assert.equal(d2160.upscalePreset, 'cinematic');
+          assert.equal(d2160.videoKbps, 23000);
+
+          // Explicit maxHeight caps upscaleTarget.
+          const capped = decide(mid, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4&maxHeight=1080'), 'mse', { enabled: true, preset: 'sharp', target: 2160 });
+          assert.deepEqual(capped.upscaleTo, { width: 1920, height: 1080 });
+        });
+
+        await st.test('widescreen 1080p is never upscaled at 1080p target', () => {
           const d = media.decide(wide, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4'));
           assert.equal(d.upscaleTo, null);
         });
@@ -635,14 +752,73 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
           assert.equal(off.copyVideo, true);
 
           store.update({ upscale: true });
-          ff.upscaleWorks = async () => ({ ok: false, reason: 'no Vulkan GPU' });
+          ff.upscaleWorks = async () => ({ available: false, reason: 'no Vulkan GPU', shaders: false });
           await media.refreshUpscale();
           const noGpu = media.decide(small, new URLSearchParams('format=hls&vc=h264&ac=aac&containers=mp4'));
           assert.equal(noGpu.upscaleTo, null);
           assert.equal(noGpu.copyVideo, true);
 
-          ff.upscaleWorks = async () => ({ ok: true, reason: null });
+          ff.upscaleWorks = async () => ({ available: true, reason: null, shaders: true });
           await media.refreshUpscale();
+        });
+
+        await st.test('progressive upscale fallback restores baseVideoKbps and clears needs.upscale', async () => {
+          const transcoder = new Transcoder(ff, store);
+          const spawnedArgs: string[][] = [];
+          ff.spawnStream = (args: string[]) => {
+            spawnedArgs.push(args);
+            const fcIdx = args.indexOf('-filter_complex');
+            if (fcIdx >= 0 && args[fcIdx + 1]?.includes('libplacebo')) {
+              const bad = [...args];
+              bad[fcIdx + 1] = '[0:V:0]nonexistentfilter[v]';
+              return origSpawn(bad);
+            }
+            return origSpawn(args);
+          };
+          const d = decide(small, new URLSearchParams('format=mp4&vc=h264&ac=aac'), 'mse', { enabled: true, preset: 'cinematic', target: 1080 });
+          const sess: any = { hwAccelUsed: 'none', hwFallback: false, upscaleFallback: false, request: null };
+          const req = { method: 'GET', headers: {} } as http.IncomingMessage;
+          const res: any = {
+            destroyed: false,
+            writableEnded: false,
+            writeHead() { return this; },
+            write() { return true; },
+            end() { this.writableEnded = true; },
+            once() {},
+            off() {},
+            on() {},
+            emit() { return false; },
+          };
+          try {
+            await transcoder.streamProgressive(req, res, small.id, {
+              input: small.path,
+              format: 'mp4',
+              start: 0,
+              videoStream: d.videoStream,
+              audioStream: d.audioStream,
+              burnSubtitle: null,
+              copyVideo: false,
+              copyAudio: true,
+              maxHeight: d.maxHeight,
+              videoKbps: d.videoKbps,
+              baseVideoKbps: d.baseVideoKbps,
+              hevcTag: false,
+              upscaleTo: d.upscaleTo,
+              upscalePreset: d.upscalePreset,
+              needs: d.needs,
+            }, sess);
+            assert.equal(sess.upscaleFallback, true);
+            assert.equal(sess.request.upscaleTo, null);
+            assert.equal(sess.request.videoKbps, d.baseVideoKbps);
+            assert.equal(sess.request.needs.upscale, false);
+            assert.equal(spawnedArgs.length, 2);
+            assert.match(spawnedArgs[0].join(' '), /cas\.glsl/);
+            assert.doesNotMatch(spawnedArgs[1].join(' '), /libplacebo/);
+            assert.ok(spawnedArgs[1].includes(`${d.baseVideoKbps}k`), `expected fallback bitrate ${d.baseVideoKbps}k`);
+          } finally {
+            ff.spawnStream = origSpawn;
+            for (const child of transcoder.transcodes) child.kill('SIGKILL');
+          }
         });
 
         await st.test('failed upscale retries without upscaling', async () => {

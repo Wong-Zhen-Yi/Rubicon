@@ -96,11 +96,11 @@ export class PhotoArt {
   }
 
   private async make(req: IncomingMessage, res: ServerResponse, photo: PhotoRow, out: string, scale: string, side: number) {
+    if (res.destroyed || req.destroyed) return;
     if (!fs.existsSync(photo.path)) throw new HttpError(404, 'That photo is no longer on disk.');
     try {
       await this.jobs.run(out, async () => {
-        if (res.destroyed || req.destroyed) return;
-        await this.render(photo, out, scale, side);
+        if (!fs.existsSync(out)) await this.render(photo, out, scale, side);
       });
     } catch {
       console.error(`[photo] ${photo.id}: a ${photo.format} picture could not be converted`);

@@ -6,6 +6,9 @@ import { mediaInfo, type Catalog, type MediaInfo, type SubtitleTrack } from '../
 import type { ConfigStore } from '../config.ts';
 import type { ItemRow } from '../db.ts';
 import { run, type FFmpeg } from '../ffmpeg.ts';
+import type { Locks } from '../lock.ts';
+
+export type CaptionLocks = Pick<Locks, 'isLocked' | 'unscoped'>;
 
 const GENERATED: SubtitleTrack = {
   key: 'auto', kind: 'text', codec: 'webvtt', language: 'eng', title: 'Automatic English captions',
@@ -23,11 +26,13 @@ export class Captions {
   private catalog: Catalog;
   private ff: FFmpeg;
   private store: ConfigStore;
+  private locks?: CaptionLocks;
 
-  constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore) {
+  constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore, locks?: CaptionLocks) {
     this.catalog = catalog;
     this.ff = ff;
     this.store = store;
+    this.locks = locks;
   }
 
   readyFile(item: ItemRow) {
@@ -43,6 +48,7 @@ export class Captions {
       return;
     }
     if (!this.store.config.autoCaptions || !this.store.config.captionModelPath) return;
+    if (this.locks?.isLocked(item.path, item.library_id)) return;
     return this.problem || this.failed.has(this.cacheFile(item)) ? 'unavailable' as const : 'pending' as const;
   }
 
@@ -59,12 +65,16 @@ export class Captions {
     if (this.controller.signal.aborted) return;
     this.queued = true;
     if (this.running) return;
-    this.running = (async () => {
-      while (this.queued && !this.controller.signal.aborted) {
-        this.queued = false;
-        await this.generate();
-      }
-    })().finally(() => { this.running = null; });
+    const start = () => {
+      this.running = (async () => {
+        while (this.queued && !this.controller.signal.aborted) {
+          this.queued = false;
+          await this.generate();
+        }
+      })().finally(() => { this.running = null; });
+    };
+    if (this.locks) this.locks.unscoped(start);
+    else start();
   }
 
   async stop() {
@@ -77,6 +87,20 @@ export class Captions {
     return this.store.path('cache', 'subs', `auto-${item.id}-${key}.vtt`);
   }
 
+  private countUnlockedMovies(): number {
+    if (!this.locks) return this.catalog.movieCount();
+    let total = 0;
+    let afterId = 0;
+    for (;;) {
+      const batch = this.catalog.captionMovies(afterId, 200);
+      if (!batch.length) return total;
+      for (const movie of batch) {
+        afterId = movie.id;
+        if (!this.locks.isLocked(movie.path, movie.library_id)) total++;
+      }
+    }
+  }
+
   private async generate() {
     const { autoCaptions, captionModelPath, whisperPath } = this.store.config;
     const signal = this.controller.signal;
@@ -87,7 +111,7 @@ export class Captions {
     try {
       if (!fs.statSync(captionModelPath).isFile()) throw new Error('Expected a model file.');
       const bin = whisperPath || 'whisper-cli';
-      this.total = this.catalog.movieCount();
+      this.total = this.countUnlockedMovies();
       let afterId = 0;
       for (;;) {
         const movies = this.catalog.captionMovies(afterId, 50);
@@ -95,6 +119,7 @@ export class Captions {
         for (const movie of movies) {
           if (this.paused || signal.aborted || !this.store.config.autoCaptions || this.store.config.captionModelPath !== captionModelPath || this.store.config.whisperPath !== whisperPath) return;
           afterId = movie.id;
+          if (this.locks?.isLocked(movie.path, movie.library_id)) continue;
           if (this.readyFile(movie)) { this.checked++; continue; }
           const audio = mediaInfo(movie).audio;
           const track = audio.find((a) => a.default) ?? audio[0];

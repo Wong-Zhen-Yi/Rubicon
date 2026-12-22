@@ -1,5 +1,5 @@
-import { api, confirmDialog, fill, h, icon, libraryCount, libraryIcon, store, toast, uid } from './lib.js';
-import { emptyState, go, refreshLibraries, state } from './app.js';
+import { api, confirmDialog, emptyState, fill, h, icon, libraryCount, libraryIcon, store, toast, uid } from './lib.js';
+import { go, refreshLibraries, state } from './nav.js';
 import { homeShortcutHelp, openPairDialog } from './pair.js';
 import { appearanceTab } from './preferences.js';
 import { chooseStorage } from './storage.js';
@@ -57,11 +57,11 @@ const SEARCH_INDEX = [
   { tab: 'drives', title: 'Mounted drives', keywords: 'storage disk mount unmount nas network folder path' },
   { tab: 'playback', target: 'set-encoder', title: 'Hardware conversion', keywords: 'transcode transcoding gpu nvenc nvidia intel qsv quick sync vaapi amd amf videotoolbox cpu processor encoder' },
   { tab: 'playback', target: 'set-transcodes', title: 'Streams converting at once', keywords: 'concurrent max transcodes limit simultaneous' },
-  { tab: 'playback', target: 'set-upscale', title: 'Upscale low-resolution video', keywords: 'upscaling 1080p super resolution gpu quality' },
+  { tab: 'playback', target: 'set-upscale', title: 'Upscale low-resolution video', keywords: 'upscaling 1080p 1440p 4k 2160p preset target super resolution gpu quality anime cinematic sharp' },
   { tab: 'captions', target: 'set-captions', title: 'Automatic movie captions', keywords: 'whisper auto speech text model ggml' },
   { tab: 'captions', target: 'set-subtitles', title: 'Subtitle appearance', keywords: 'cc font size opacity background raise lift position style' },
   { tab: 'language', target: 'set-english', title: 'Show titles in English', keywords: 'translate japanese chinese korean cyrillic language' },
-  { tab: 'language', target: 'set-model', title: 'Local model', keywords: 'ollama llm endpoint openai translation' },
+  { tab: 'language', target: 'set-model', title: 'Local model', keywords: 'local model llama llama.cpp hermes llm endpoint openai translate translation' },
   { tab: 'server', target: 'set-updates', title: 'Software updates', keywords: 'version git commit automatic reload' },
   { tab: 'server', target: 'set-scan', title: 'Rescan libraries', keywords: 'scan interval minutes schedule automatic' },
   { tab: 'server', target: 'set-organize', title: 'Organize show folders', keywords: 'episodes tv shows subfolders move' },
@@ -1044,9 +1044,11 @@ const SERVER_DEFAULTS = {
   vaapiDevice: '/dev/dri/renderD128',
   maxTranscodes: 4,
   upscale: false,
+  upscalePreset: 'balanced',
+  upscaleTarget: 1080,
   translateTitles: false,
-  ollamaUrl: 'http://127.0.0.1:11434',
-  translateModel: 'qwen3:4b-instruct',
+  ollamaUrl: 'http://127.0.0.1:18434/v1',
+  translateModel: 'gemma-4-E4B-it-Q4_K_M',
   scanIntervalMinutes: 60,
   organizeShows: false,
   ffmpegPath: '',
@@ -1188,16 +1190,62 @@ function playbackTab(server) {
   const upscaling = server.toggle('upscale', {
     id: 'set-upscale',
     label: 'Upscale low-resolution video',
-    description: 'Sharpen videos below 1080p with the graphics card while they play.',
+    description: 'Sharpen videos below the target resolution with the graphics card while they play.',
     status: upscale.available ? null : `Unavailable on this computer (${upscale.reason ?? 'no supported graphics card'}).`,
     disabled: !upscale.available,
   });
+
+  const UPSCALE_PRESET_OPTIONS = [
+    ['balanced', 'Balanced (deband + sharp)'],
+    ['sharp', 'Sharp (detail reconstruction)'],
+    ['cinematic', 'Cinematic (CAS sharpen)'],
+    ['anime', 'Animation (line restore)'],
+  ];
+  const UPSCALE_TARGET_OPTIONS = [
+    ['1080', '1080p'],
+    ['1440', '1440p'],
+    ['2160', '4K (2160p)'],
+  ];
+  const upscalePreset = selectControl({
+    label: 'Upscale preset',
+    options: UPSCALE_PRESET_OPTIONS,
+    value: config.upscalePreset ?? SERVER_DEFAULTS.upscalePreset,
+    disabled: !upscale.available,
+    onchange: (v) => server.save('upscalePreset', v),
+  });
+  const upscalePresetRow = settingRow({
+    id: 'set-upscale-preset',
+    title: 'Upscale preset',
+    description: 'Quality profile used by the server GPU upscaler.',
+    status: upscale.available
+      ? (upscale.shaders ? 'GLSL shader hooks available.' : 'Using built-in libplacebo filters (GLSL shader hooks unavailable).')
+      : null,
+    control: upscalePreset.el,
+    reset: server.reset('upscalePreset', !upscale.available),
+  });
+  server.show('upscalePreset', (v) => { upscalePreset.select.value = v; upscalePresetRow.sync(); });
+
+  const upscaleTarget = selectControl({
+    label: 'Upscale target',
+    options: UPSCALE_TARGET_OPTIONS,
+    value: String(config.upscaleTarget ?? SERVER_DEFAULTS.upscaleTarget),
+    disabled: !upscale.available,
+    onchange: (v) => server.save('upscaleTarget', Number(v)),
+  });
+  const upscaleTargetRow = settingRow({
+    id: 'set-upscale-target',
+    title: 'Upscale target',
+    description: 'Maximum output height when upscaling low-resolution video.',
+    control: upscaleTarget.el,
+    reset: server.reset('upscaleTarget', !upscale.available),
+  });
+  server.show('upscaleTarget', (v) => { upscaleTarget.select.value = String(v); upscaleTargetRow.sync(); });
 
   return {
     el: h('div.panel',
       sectionHeader({ title: 'Playback', subtitle: 'How the server converts video for each device.', scope: 'server' }),
       settingCard({ title: 'Conversion' }, encoderRow.row, vaapi.row, countRow.row),
-      settingCard({ title: 'Picture' }, upscaling.row),
+      settingCard({ title: 'Picture' }, upscaling.row, upscalePresetRow.row, upscaleTargetRow.row),
     ),
     // Leaving the page must not drop a press the stepper is still waiting to report.
     cleanup: () => count.flush(),
@@ -1241,25 +1289,24 @@ function languageTab(server) {
   const detectBtn = h('button.btn.small', { type: 'button', onclick: () => detect(true) }, 'Detect models');
   const endpoint = server.text('ollamaUrl', {
     title: 'Endpoint',
-    description: 'Ollama, or another OpenAI-compatible server on this computer.',
+    description: 'Local model server (llama.cpp / Hermes Agent runtime), or another OpenAI-compatible server on this computer.',
     type: 'url',
     placeholder: SERVER_DEFAULTS.ollamaUrl,
     disabled: !local,
   });
   const model = server.text('translateModel', {
     title: 'Model',
-    description: 'The model that translates titles.',
+    description: 'The local GGUF model that translates titles.',
+    placeholder: SERVER_DEFAULTS.translateModel,
     list: modelListId,
     disabled: !local,
     extra: [modelList, local ? detectBtn : null],
     below: [found, choices],
   });
 
-  const command = h('div');
   let models = [];
   const draw = () => {
     const chosen = server.settings.config.translateModel;
-    fill(command, copyChip(`ollama pull ${chosen}`, 'Copy ollama pull command'));
     fill(modelList, models.map((m) => h('option', { value: m })));
     fill(choices, models.slice(0, 12).map((m) => h('button.s-model', {
       type: 'button', disabled: !local, 'aria-pressed': String(m === chosen), onclick: () => server.save('translateModel', m),
@@ -1271,7 +1318,7 @@ function languageTab(server) {
       ({ models } = await api('/api/translate/models'));
       found.textContent = models.length
         ? `Found ${models.length} model${models.length === 1 ? '' : 's'} on this computer.`
-        : asked ? 'No models found. Check that Ollama or your local server is running.' : '';
+        : asked ? 'No models found. Check that your local model server (llama.cpp / Hermes Agent runtime) is running.' : '';
     } catch (err) {
       if (asked) found.textContent = err.message;
     } finally {
@@ -1291,13 +1338,17 @@ function languageTab(server) {
 
   return {
     el: h('div.panel',
-      sectionHeader({ title: 'Translation', subtitle: 'English titles for your library, made by a model on your own computer.', scope: 'server' }),
+      sectionHeader({ title: 'Translation', subtitle: 'English titles for your library, made by a local model on your own computer.', scope: 'server' }),
       settingCard({ title: 'Titles' }, english.row),
-      settingCard({ id: 'set-model', title: 'Local model' },
+      settingCard({ id: 'set-model', title: 'Local model server (llama.cpp / Hermes Agent runtime)' },
         local ? null : localNote('The endpoint and model can only be changed on the computer running Rubicon.'),
         endpoint.row,
         model.row,
-        settingRow({ title: 'Install in Ollama', description: 'Run this on the server computer if the model is missing.', control: command }).row,
+        settingRow({
+          title: 'Runtime',
+          description: 'Uses your local llama.cpp / Hermes Agent runtime by default, or any localhost OpenAI-compatible server.',
+          control: copyChip(SERVER_DEFAULTS.ollamaUrl, 'Copy default local model server URL'),
+        }).row,
       ),
     ),
   };

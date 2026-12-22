@@ -5,8 +5,12 @@ import type { ConfigStore } from '../config.ts';
 import type { ModelRow } from '../db.ts';
 import { run, type FFmpeg } from '../ffmpeg.ts';
 import { HttpError, sendFile } from '../http.ts';
+import type { Locks } from '../lock.ts';
 import { BLENDER_MODEL_FORMATS, findModelResource, read3mfThumbnail, readBlendThumbnail } from '../model-meta.ts';
 import { JobPool } from './artwork.ts';
+import { writeLightGlb } from './glb-light.ts';
+
+export type ModelArtLocks = Pick<Locks, 'hidden'>;
 
 /** Thumbnails are kept within this many pixels on their long side. */
 const THUMB_SIDE = 512;
@@ -20,6 +24,10 @@ const MAX_TURNTABLE_FRAMES = 60;
 export const MAX_THUMB_BYTES = 1024 * 1024;
 /** The biggest animated thumbnail (GIF or MJPEG frame sequence) a browser may send. */
 export const MAX_ANIMATED_THUMB_BYTES = 4 * 1024 * 1024;
+/** Blender files bigger than this are converted only when someone opens them, not for a thumbnail. */
+const QUICK_CONVERT_BYTES = 50 * 1024 * 1024;
+/** Exporting and then saving leaves the Blender file slightly newer than a GLB that still matches it. */
+const EXPORT_SLACK_MS = 2 * 60 * 1000;
 /** Background behind models with a transparent preview, the colour of the app's tiles. */
 const BACKDROP = '0x1d2027';
 
@@ -57,24 +65,29 @@ function blenderCandidates(): string[] {
 export class ModelArt {
   private ff: FFmpeg;
   private store: ConfigStore;
+  private locks?: ModelArtLocks;
   private jobs = new JobPool(2);
   /** Blender takes a few seconds and a lot of memory, so one conversion at a time. */
   private conversions = new JobPool(1);
+  private lightCopies = new JobPool(2);
+  /** Light copies that needn't or couldn't be made, by the path they would have had. */
+  private asIs = new Set<string>();
   private blender: Promise<string | null> | null = null;
   /** Models known to carry no preview, by id, with the file time that was checked. */
   private noPreview = new Map<number, number>();
 
-  constructor(ff: FFmpeg, store: ConfigStore) {
+  constructor(ff: FFmpeg, store: ConfigStore, locks?: ModelArtLocks) {
     this.ff = ff;
     this.store = store;
+    this.locks = locks;
   }
 
   get busy() {
-    return this.jobs.busy || this.conversions.busy;
+    return this.jobs.busy || this.conversions.busy || this.lightCopies.busy;
   }
 
   get count() {
-    return this.jobs.count + this.conversions.count;
+    return this.jobs.count + this.conversions.count + this.lightCopies.count;
   }
 
   private cached(model: ModelRow, ext: 'jpg' | 'gif' | 'glb') {
@@ -99,9 +112,10 @@ export class ModelArt {
     }
     const out = this.cached(model, 'jpg');
     if (!fs.existsSync(out) && this.noPreview.get(model.id) !== model.mtime) {
+      if (res.destroyed) return;
       try {
         await this.jobs.run(out, async () => {
-          if (!res.destroyed && !fs.existsSync(out)) await this.fromPreview(model, out);
+          if (!fs.existsSync(out)) await this.fromPreview(model, out);
         });
       } catch {
         console.error(`[model] ${model.id}: the preview inside a ${model.format} file could not be read`);
@@ -198,7 +212,7 @@ export class ModelArt {
    */
   async file(req: IncomingMessage, res: ServerResponse, model: ModelRow, rel: string) {
     const file = await findModelResource(model.path, rel);
-    if (!file) throw new HttpError(404, 'That file is not beside this model.');
+    if (!file || this.locks?.hidden(file)) throw new HttpError(404, 'That file is not beside this model.');
     const isModel = path.resolve(file) === path.resolve(model.path);
     sendFile(req, res, file, {
       type: TYPES[path.extname(file).toLowerCase()] ?? 'application/octet-stream',
@@ -211,25 +225,92 @@ export class ModelArt {
     sendFile(req, res, model.path, { type: 'application/octet-stream', cache: 'private, max-age=86400' });
   }
 
-  /** A Blender file as glTF, converted once by Blender and kept. */
-  async view(req: IncomingMessage, res: ServerResponse, model: ModelRow) {
-    if (!BLENDER_MODEL_FORMATS.has(model.format)) throw new HttpError(404, 'Open this model as it is.');
+  /**
+   * A GLB to look at: the model itself, or for a Blender file the GLB exported beside it, or else one Blender makes
+   * once. `light` sends a copy with smaller textures, made once and kept. `quick` is for thumbnails, which aren't worth
+   * a long conversion.
+   */
+  async view(req: IncomingMessage, res: ServerResponse, model: ModelRow, { light = false, quick = false } = {}) {
+    const blend = BLENDER_MODEL_FORMATS.has(model.format);
+    if (!blend && !(light && model.format === 'glb')) throw new HttpError(404, 'Open this model as it is.');
+    const source = blend ? await this.blendSource(model, quick) : model.path;
+    const file = light ? await this.lightCopy(model, source) : source;
+    // Checked each time, since a GLB beside a Blender file can change on its own.
+    if (!res.destroyed) await sendFile(req, res, file, { type: 'model/gltf-binary', cache: 'private, no-cache' });
+  }
+
+  private async blendSource(model: ModelRow, quick: boolean): Promise<string> {
+    const exported = await this.exportedGlb(model);
+    if (exported?.current) return exported.file;
     const out = this.cached(model, 'glb');
-    if (!fs.existsSync(out)) {
-      const blender = await this.findBlender();
-      if (!blender) throw new HttpError(415, 'Install Blender on the server to open Blender files.');
-      if (!fs.existsSync(model.path)) throw new HttpError(404, 'That model is no longer on disk.');
-      try {
-        await this.conversions.run(out, async () => {
-          if (!fs.existsSync(out)) await this.convert(blender, model, out);
-        });
-      } catch {
-        console.error(`[model] ${model.id}: Blender could not convert the file`);
-        throw new HttpError(415, 'Blender could not open this file.');
-      }
-      if (!fs.existsSync(out)) throw new HttpError(503, 'The model is not ready yet.');
+    if (fs.existsSync(out)) return out;
+    const blender = await this.findBlender();
+    if (!blender) {
+      if (exported) return exported.file;
+      throw new HttpError(415, 'Install Blender on the server to open Blender files.');
     }
-    if (!res.destroyed) sendFile(req, res, out, { type: 'model/gltf-binary', cache: 'private, max-age=86400' });
+    if (!fs.existsSync(model.path)) throw new HttpError(404, 'That model is no longer on disk.');
+    if (quick && model.size > QUICK_CONVERT_BYTES) throw new HttpError(413, 'This Blender file is converted when it is opened.');
+    try {
+      await this.conversions.run(out, async () => {
+        if (!fs.existsSync(out)) await this.convert(blender, model, out);
+      });
+    } catch {
+      console.error(`[model] ${model.id}: Blender could not convert the file`);
+      throw new HttpError(415, 'Blender could not open this file.');
+    }
+    if (!fs.existsSync(out)) throw new HttpError(503, 'The model is not ready yet.');
+    return out;
+  }
+
+  /** The GLB with the same name beside a Blender file, and whether it is as new as the Blender file. */
+  private async exportedGlb(model: ModelRow): Promise<{ file: string; current: boolean } | null> {
+    const file = `${model.path.slice(0, -path.extname(model.path).length)}.glb`;
+    try {
+      // Not through a link, which could lead out of the folder.
+      const [glb, blend] = await Promise.all([fs.promises.lstat(file), fs.promises.stat(model.path)]);
+      if (!glb.isFile() || this.locks?.hidden(file)) return null;
+      return { file, current: glb.mtimeMs >= blend.mtimeMs - EXPORT_SLACK_MS };
+    } catch {
+      return null;
+    }
+  }
+
+  /** `source` with smaller textures, or `source` itself when it is light already or can't be made lighter. */
+  private async lightCopy(model: ModelRow, source: string): Promise<string> {
+    const st = await fs.promises.stat(source).catch(() => null);
+    if (!st) throw new HttpError(404, 'That model is no longer on disk.');
+    const prefix = `${model.id}-${model.mtime}-light-`;
+    const dir = this.store.path('cache', 'models');
+    const out = path.join(dir, `${prefix}${Math.floor(st.mtimeMs)}.glb`);
+    if (fs.existsSync(out)) return out;
+    if (this.asIs.has(out)) return source;
+    const tmp = `${out}.tmp`;
+    try {
+      await this.lightCopies.run(out, async () => {
+        if (fs.existsSync(out)) return;
+        await fs.promises.mkdir(dir, { recursive: true });
+        if (!(await writeLightGlb(this.ff.ffmpeg, source, tmp))) {
+          this.asIs.add(out);
+          return;
+        }
+        // Copies of an earlier export go.
+        for (const name of await fs.promises.readdir(dir)) {
+          if (name.startsWith(prefix) && name.endsWith('.glb')) await fs.promises.rm(path.join(dir, name), { force: true });
+        }
+        await fs.promises.rename(tmp, out);
+      });
+    } catch {
+      this.asIs.add(out);
+      await fs.promises.rm(tmp, { force: true }).catch(() => {});
+      console.error(`[model] ${model.id}: a lighter copy could not be made; sending the original`);
+    }
+    return fs.existsSync(out) ? out : source;
+  }
+
+  /** Whether the viewer can show this model. */
+  async canView(model: ModelRow) {
+    return !BLENDER_MODEL_FORMATS.has(model.format) || !!(await this.exportedGlb(model)) || this.canConvert();
   }
 
   /** Whether Blender files can be shown in 3D: Blender is installed on this computer. */
@@ -247,7 +328,9 @@ export class ModelArt {
     const dir = this.store.path('cache', 'models');
     const names = await fs.promises.readdir(dir).catch(() => [] as string[]);
     for (const name of names) {
-      const m = name.match(/^(\d+)-(\d+)\.(jpg|gif|glb)$/);
+      // Still being written.
+      if (this.busy && name.includes('.tmp')) continue;
+      const m = name.match(/^(\d+)-(\d+)(?:-light-\d+)?\.(jpg|gif|glb)$/);
       if (m && current.get(Number(m[1])) === Number(m[2])) continue;
       await fs.promises.rm(path.join(dir, name), { force: true }).catch(() => {});
     }

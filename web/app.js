@@ -1,4 +1,6 @@
-import { ApiError, announce, api, fill, clock, episodeCode, h, icon, languageName, libraryIcon, prefs, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
+import { ApiError, announce, api, emptyState, fill, clock, episodeCode, h, icon, languageName, libraryIcon, prefs, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
+import { canGoBack, go, refreshLibraries, registerNavigation, state } from './nav.js';
+import { art, frameCard, gridSection, movieCard, seriesCard, shelf, spotlight, watchHref } from './cards.js';
 import { applyChange, keepFocus, liveCard, onStateChange, redrawCards, watchLive } from './live.js';
 import { homeShortcutHelp, loadPairingQr, openPairDialog } from './pair.js';
 import { playerView } from './player.js';
@@ -6,16 +8,17 @@ import { settingsView } from './settings.js';
 import { storageBrowser } from './storage.js';
 
 import { activityView, applyAppearance } from './preferences.js';
-import { interactiveCard, libraryTools, saveButton, savedTitles } from './browse.js';
+import { libraryTools, saveButton, savedTitles } from './browse.js';
 import { photoCard, photoGridView, photosLibraryView } from './photos.js';
 import { closePhotoViewer, showPhoto } from './photo-viewer.js';
 import { modelCard, modelGridView, modelsLibraryView } from './models.js';
 import { closeModelViewer, showModel } from './model-viewer.js';
 import { lockButton, lockNow, lockState, onLockChange, openUnlock, refreshLock } from './lock.js';
 
+export { canGoBack, emptyState, frameCard, go, movieCard, refreshLibraries, seriesCard, state };
+
 applyAppearance();
 const app = document.getElementById('app');
-export const state = { me: null, libraries: [] };
 
 // ---------- Routing ----------
 const routes = [
@@ -32,7 +35,10 @@ const routes = [
   [/^\/models\/(\d+)$/, (ctx) => modelGridView(ctx, 'all')],
   [/^\/model\/(\d+)$/, modelView],
   [/^\/search$/, searchView],
-  [/^\/settings(?:\/(\w+))?$/, settingsView],
+  [/^\/settings(?:\/(\w+))?$/, async (ctx) => {
+    await librariesReady.catch(() => {});
+    return settingsView(ctx);
+  }],
 ];
 
 let cleanup = null;
@@ -172,8 +178,18 @@ let entryIdx = -1;
 let replacing = false;
 /** Route key (`path` or `path?qs`) of the content page currently in `.main`, including under the player. */
 let contentKey = null;
+const MAX_SCROLL_ENTRIES = 100;
 const scrollByIdx = new Map();
 let ignoreScrollSave = false;
+
+function rememberScroll(idx, y) {
+  if (idx < 0) return;
+  scrollByIdx.delete(idx);
+  scrollByIdx.set(idx, y);
+  if (scrollByIdx.size > MAX_SCROLL_ENTRIES) {
+    scrollByIdx.delete(scrollByIdx.keys().next().value);
+  }
+}
 
 function routeKey(path, query) {
   const qs = query.toString();
@@ -181,7 +197,7 @@ function routeKey(path, query) {
 }
 
 /** Navigate to an app path. `replace` swaps the current history entry instead of adding one. */
-export function go(path, { replace = false } = {}) {
+function navigate(path, { replace = false } = {}) {
   if (!replace) {
     clearTimeout(scrollTimer);
     saveScroll(true);
@@ -193,7 +209,7 @@ export function go(path, { replace = false } = {}) {
 }
 
 /** True when the previous history entry is a page of this app, so going back doesn't leave it. */
-export function canGoBack() {
+function hasBackHistory() {
   return entryIdx > 0;
 }
 
@@ -213,14 +229,14 @@ function saveScroll(flush = false) {
   if (ignoreScrollSave) return;
   if ((activePlayer && !activePlayer.view.isMini()) || document.querySelector('.main > .skeleton')) return;
   const y = Math.round(window.scrollY);
-  if (entryIdx >= 0) scrollByIdx.set(entryIdx, y);
+  rememberScroll(entryIdx, y);
   if (flush) updateEntry({ scrollY: y });
 }
 
 function restoreScroll(y) {
   ignoreScrollSave = true;
   window.scrollTo(0, y);
-  if (entryIdx >= 0) scrollByIdx.set(entryIdx, y);
+  rememberScroll(entryIdx, y);
   // Let the scroll event from scrollTo settle before saving positions again.
   requestAnimationFrame(() => {
     requestAnimationFrame(() => { ignoreScrollSave = false; });
@@ -523,10 +539,12 @@ function placeRailMenu(disclosure) {
   menu.style.right = 'auto';
 }
 
-export async function refreshLibraries() {
+async function reloadLibraries() {
   state.libraries = await api('/api/libraries');
   renderRail();
 }
+
+registerNavigation({ go: navigate, canGoBack: hasBackHistory, refreshLibraries: reloadLibraries });
 
 function renderRail() {
   const rail = document.querySelector('.rail');
@@ -793,191 +811,7 @@ function showSplash(me) {
 }
 
 const touchDevice = matchMedia('(hover: none) and (pointer: coarse)');
-
-// ---------- Shared pieces ----------
-export function emptyState(title, text, ...actions) {
-  return h('div.empty', h('h2', title), text ? h('p', { style: { margin: 0 } }, text) : null, ...actions);
-}
-
-const IMAGE_RETRY_MS = [2000, 6000, 15000];
 const LIBRARY_ARTWORK_CONCURRENCY = 2;
-
-function art(src, label, { wide = false, progress = 0, watched = false, badge = null, playable = false, eager = false, animated = false, deferImage } = {}) {
-  if (animated && store.get('previews', true) && !store.get('reduceMotion', false) && !reducedMotion.matches) src += '?animated=1&v=2';
-  const img = h('img', { alt: '', loading: eager || deferImage ? 'eager' : 'lazy', decoding: 'async' });
-  img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
-  // The server makes a thumbnail the first time it is asked for one, which can take a while on a slow disk
-  // with a page full of cards waiting, and a phone drops requests when it locks or switches apps. Try again
-  // a few times before settling for the title card. A changed address makes the browser really refetch.
-  let tries = 0;
-  let retryNumber = 0;
-  const retry = () => {
-    img.src = `${src}${src.includes('?') ? '&' : '?'}retry=${++retryNumber}`;
-  };
-  img.addEventListener('error', () => {
-    if (tries >= IMAGE_RETRY_MS.length) {
-      if (!deferImage) return img.remove();
-      tries = 0;
-      deferImage(img, retry, { afterRedraw: true });
-      return;
-    }
-    setTimeout(() => {
-      if (deferImage) deferImage(img, retry);
-      else if (img.isConnected) retry();
-    }, IMAGE_RETRY_MS[tries++]);
-  });
-  if (deferImage) deferImage(img, () => { img.src = src; });
-  else img.src = src;
-  return h('div.art', { class: wide ? 'wide' : undefined },
-    h('div.fallback', label),
-    img,
-    playable ? h('span.play-hint', { 'aria-hidden': 'true' }, icon('play')) : null,
-    watched ? h('span.seen', { title: 'Watched', role: 'img', 'aria-label': 'Watched' }, icon('check')) : null,
-    badge ? h('span.badge-count', { title: `${badge} unwatched`, 'aria-label': `${badge} unwatched` }, String(badge)) : null,
-    progress > 0 && progress < 1
-      ? h('div.bar', { role: 'img', 'aria-label': `${Math.round(progress * 100)}% watched` }, h('i', { style: { width: `${(progress * 100).toFixed(1)}%` } }))
-      : null,
-  );
-}
-
-export function movieCard(m, deferImage, opts) {
-  return liveCard(m, (it, defer) => interactiveCard(it, drawMovieCard(it, defer, opts), watchHref), deferImage);
-}
-
-function drawMovieCard(m, deferImage, { showRuntime = false } = {}) {
-  const meta = [m.year, showRuntime ? runtime(m.duration) : null].filter(Boolean).join(' · ');
-  return h('a.card', { href: `#/item/${m.id}` },
-    art(m.image, m.title, { progress: m.duration ? m.position / m.duration : 0, watched: m.watched, animated: true, deferImage }),
-    h('div.card-title', m.title),
-    h('div.card-meta', meta || '\u00a0'),
-  );
-}
-
-export function seriesCard(s, deferImage) {
-  const left = s.episodes - s.watched;
-  return interactiveCard(s, h('a.card', { href: `#/series/${s.id}` },
-    art(s.image, s.title, { animated: true, watched: left === 0 && s.episodes > 0, badge: left > 0 && s.watched > 0 ? left : null, deferImage }),
-    h('div.card-title', s.title),
-    h('div.card-meta', [s.year, `${s.episodes} episode${s.episodes === 1 ? '' : 's'}`].filter(Boolean).join(', ')),
-  ), watchHref);
-}
-
-/** 16:9 card that plays straight away: used for continue watching, next up and episodes. */
-export function frameCard(it, opts) {
-  return liveCard(it, (x, defer) => interactiveCard(x, drawFrameCard(x, defer, opts), watchHref));
-}
-
-function drawFrameCard(it, deferImage, { play = true } = {}) {
-  const isEp = it.kind === 'episode';
-  const title = isEp ? it.seriesTitle ?? it.title : it.title;
-  const meta = isEp ? [episodeCode(it), it.title].filter(Boolean).join('  ') : [it.year, runtime(it.duration)].filter(Boolean).join(', ');
-  const left = it.duration && it.position ? `${clock(it.duration - it.position)} left` : null;
-  return h('a.card', { href: play ? watchHref(it) : `#/item/${it.id}` },
-    art(it.image, title, { wide: true, progress: it.duration ? it.position / it.duration : 0, watched: it.watched, playable: play, animated: true, deferImage }),
-    h('div.card-title', title),
-    h('div.card-meta', [meta, left].filter(Boolean).join(', ')),
-  );
-}
-
-function watchHref(it) {
-  return `#/watch/${it.id}${it.position && !it.watched ? `?t=${Math.floor(it.position)}` : ''}`;
-}
-
-let shelfSeq = 0;
-/** A horizontal row of cards with Previous and Next buttons. The row itself stays natively scrollable. */
-function shelf(title, link, cards, frames = false, cleanups = null, seeAllName = null) {
-  const headingId = `shelf-${++shelfSeq}`;
-  const track = h('div.row', { class: frames ? 'frames' : undefined, role: 'list', 'aria-labelledby': headingId });
-  // Wrap rather than set role on the card itself, which would hide that it is a link.
-  for (const c of cards) track.append(h('div.slot', { role: 'listitem' }, c));
-  const prev = h('button.shelf-btn', { type: 'button', 'aria-label': `Previous: ${title}`, disabled: true, onclick: () => page(-1) }, icon('left'));
-  const next = h('button.shelf-btn', { type: 'button', 'aria-label': `Next: ${title}`, onclick: () => page(1) }, icon('right'));
-  const nav = h('div.shelf-nav', prev, next);
-
-  // Scroll to the first card that is cut off, measured from the cards themselves rather than a fixed width.
-  function page(dir) {
-    const box = track.getBoundingClientRect();
-    const items = [...track.children];
-    const target = dir > 0
-      ? items.find((c) => c.getBoundingClientRect().right > box.right + 1)
-      : items.findLast((c) => c.getBoundingClientRect().left < box.left - 1);
-    if (!target) return;
-    const r = target.getBoundingClientRect();
-    track.scrollBy({ left: dir > 0 ? r.left - box.left : r.right - box.right, behavior: reducedMotion.matches ? 'auto' : 'smooth' });
-  }
-
-  let frame = 0;
-  function sync() {
-    frame = 0;
-    const max = track.scrollWidth - track.clientWidth;
-    const atStart = track.scrollLeft <= 1;
-    const atEnd = track.scrollLeft >= max - 1;
-    nav.hidden = max <= 1;
-    track.classList.toggle('fade-start', !atStart);
-    track.classList.toggle('fade-end', !atEnd && max > 1);
-    // A button that disables under focus would drop focus to the page; hand it to its partner.
-    if (atStart && document.activeElement === prev) next.focus();
-    if (atEnd && document.activeElement === next) prev.focus();
-    prev.disabled = atStart;
-    next.disabled = atEnd;
-  }
-  const schedule = () => (frame ||= requestAnimationFrame(sync));
-  track.addEventListener('scroll', schedule, { passive: true });
-  const observer = new ResizeObserver(schedule);
-  observer.observe(track);
-  cleanups?.push(() => {
-    observer.disconnect();
-    cancelAnimationFrame(frame);
-  });
-
-  return h('section.shelf',
-    h('div.shelf-head',
-      h('h2', { id: headingId }, title),
-      h('div.shelf-tools', link ? h('a.see-all', { href: link, 'aria-label': `See all ${seeAllName || title}` }, 'See all') : null, nav),
-    ),
-    track,
-  );
-}
-
-/** A heading over a wrapping grid of cards, laid out like a library page. Used for search results. */
-function gridSection(title, cards, frames = false) {
-  return h('section.shelf',
-    h('div.shelf-head', h('h2', title)),
-    h('div.grid', { class: frames ? 'frames' : undefined }, cards),
-  );
-}
-
-/** The large panel at the top of Home: whatever the viewer is most likely to want next. */
-function spotlight(it, eyebrow) {
-  if (!it.kind) return drawSpotlight(it, null, eyebrow);
-  return liveCard(it, (x, defer) => drawSpotlight(x, defer, eyebrow));
-}
-
-function drawSpotlight(it, deferImage, eyebrow) {
-  const isEp = it.kind === 'episode';
-  const title = isEp ? it.seriesTitle ?? it.title : it.title;
-  const sub = !it.kind ? `${it.episodes} episodes` : isEp ? [episodeCode(it), it.title].filter(Boolean).join('  ') : [it.year, runtime(it.duration)].filter(Boolean).join(', ');
-  const progress = it.duration && it.position ? Math.min(1, it.position / it.duration) : 0;
-  const resume = progress > 0 && !it.watched;
-  return h('section.spotlight', { 'aria-label': eyebrow },
-    h('div.backdrop', h('img', { src: it.image, alt: '' })),
-    h('div.spotlight-info',
-      h('div.eyebrow', eyebrow),
-      h('h2.spotlight-title', title),
-      sub ? h('div.spotlight-sub', sub) : null,
-      resume
-        ? h('div.spotlight-progress',
-            h('div.meter', { role: 'img', 'aria-label': `${Math.round(progress * 100)}% watched` }, h('i', { style: { width: `${(progress * 100).toFixed(1)}%` } })),
-            h('span', `${clock(it.duration - it.position)} left`))
-        : null,
-      h('div.actions',
-        it.kind ? h('a.btn.primary.large', { href: watchHref(it) }, icon('play'), resume ? 'Resume' : 'Play') : null,
-        h('a.btn.large.glass', { href: !it.kind ? `#/series/${it.id}` : isEp && it.seriesId ? `#/series/${it.seriesId}` : `#/item/${it.id}` }, icon('info'), isEp ? 'Show details' : 'Details'),
-      ),
-    ),
-    h('a.spotlight-art', { href: it.kind ? watchHref(it) : `#/series/${it.id}`, tabIndex: -1, 'aria-hidden': 'true' }, art(it.image, title, { wide: true, playable: true, eager: true, deferImage })),
-  );
-}
 
 /** Stands for the photo viewer in the route table; render() opens the viewer over the page instead. */
 function photoView() {}
@@ -1399,7 +1233,7 @@ async function libraryView({ params, query }) {
     updateEntry(fromTop ? { scrollY: 0 } : {}, `#/library/${lib.id}${qs.toString() ? `?${qs}` : ''}`);
     prefs.set(sortKey, { sort: spec.key, order: spec.shuffle ? undefined : dir });
     if (fromTop) {
-      if (entryIdx >= 0) scrollByIdx.set(entryIdx, 0);
+      rememberScroll(entryIdx, 0);
       window.scrollTo(0, 0);
     }
     announce(spec.shuffle
@@ -1525,7 +1359,7 @@ async function seriesView({ params, query }) {
             `${n.position ? 'Resume' : 'Play'} ${episodeCode(n)}`.trim())
         : null,
       saveButton(s),
-      n && upscale?.available && n.height && n.height < 1080 ? upscaleToggle(upscale) : null,
+      n && canUpscaleVideo(upscale, n.width, n.height) ? upscaleToggle(upscale) : null,
       lockButton({ series: s.id }, 'show'),
       h('button.btn', {
         type: 'button',
@@ -1660,7 +1494,17 @@ function libraryName(id, fromApi = null) {
   return fromApi || state.libraries.find((l) => l.id === id)?.name || 'Library';
 }
 
+function canUpscaleVideo(upscale, width, height) {
+  if (!upscale?.available || !height) return false;
+  const boxH = upscale.target || 1080;
+  const boxW = Math.round((boxH * 16) / 9);
+  if (width) return width < boxW && height < boxH;
+  return height < boxH;
+}
+
 function upscaleToggle(upscaleState) {
+  const boxH = upscaleState?.target || 1080;
+  const label = `Upscale to ${boxH === 2160 ? '4K' : `${boxH}p`}`;
   const input = h('input', {
     type: 'checkbox',
     checked: upscaleState.enabled,
@@ -1678,7 +1522,7 @@ function upscaleToggle(upscaleState) {
       }
     },
   });
-  return h('label.check', input, 'Upscale to 1080p');
+  return h('label.check', input, label);
 }
 
 // ---------- Item ----------
@@ -1690,7 +1534,7 @@ async function itemView({ params }) {
   ]);
   const m = it.media;
   const isEp = it.kind === 'episode';
-  const canUpscale = !!(upscale?.available && m.video?.width && m.video?.height && m.video.width < 1920 && m.video.height < 1080);
+  const canUpscale = Boolean(m.video?.width && m.video?.height && canUpscaleVideo(upscale, m.video.width, m.video.height));
   const actions = h('div.actions');
   const facts = h('div.facts');
   /** Everything that depends on how much has been watched. */
@@ -1795,6 +1639,7 @@ async function searchView({ query }) {
     h('a', { href: '#/search?mode=files', 'aria-current': files ? 'page' : undefined }, 'Files & folders'),
   );
   if (files) {
+    await librariesReady.catch(() => {});
     const browser = storageBrowser({ libraries: state.libraries });
     return { el: h('div.storage-page', heading, tabs, browser.el), cleanup: browser.cleanup };
   }

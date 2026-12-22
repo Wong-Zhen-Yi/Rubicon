@@ -251,3 +251,49 @@ test('a paired phone can set up a folder PIN from Settings → Locked folders', 
     await phone.close();
   }
 });
+
+test('folder pickers offer the libraries even when the library list loads slowly', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-slow-list-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const models = path.join(root, 'Models');
+  fs.mkdirSync(path.join(models, 'Ships'), { recursive: true });
+  fs.writeFileSync(path.join(models, 'Ships', 'boat.glb'), glbTriangle());
+  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true });
+  t.after(() => app.close());
+  const base = `http://127.0.0.1:${app.port}`;
+  await fetch(base + '/api/libraries', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'test' },
+    body: JSON.stringify({ name: 'Models', type: 'models', paths: [models] }),
+  });
+  await app.scanner.idle();
+
+  // The splash waits for a click, so the page can be given a slow library list before anything loads.
+  const slowly = (hash: string) => `
+    const ready = Date.now() + 15000;
+    const enter = () => [...document.querySelectorAll('button')].find((b) => b.textContent.includes('Open library'));
+    while (!enter() && Date.now() < ready) await new Promise((r) => setTimeout(r, 50));
+    if (!enter()) throw new Error('No splash screen');
+    const realFetch = window.fetch;
+    window.fetch = async (...args) => {
+      if (new URL(args[0]?.url ?? args[0], location.href).pathname === '/api/libraries') await new Promise((r) => setTimeout(r, 1500));
+      return realFetch(...args);
+    };
+    location.hash = '${hash}';
+    enter().click();
+  `;
+  const check = async (name: string, hash: string, body: string) => {
+    const page = await openChrome(base, '1280,800', path.join(root, name));
+    try {
+      assert.equal(await page.run(`${slowly(hash)}${PRELUDE}${body}`), true);
+    } finally {
+      await page.close();
+    }
+  };
+  await check('settings', '#/settings/locks', `
+    (await wait(() => [...document.querySelectorAll('.panel button')].find((b) => b.textContent.includes('Lock a folder')), 'Lock a folder button')).click();
+    return !!(await wait(() => [...document.querySelectorAll('dialog.storage-dialog .picker-list button')].find((b) => b.textContent.includes('Models')), 'Models in the picker', 5000));
+  `);
+  await check('search', '#/search?mode=files', `
+    return !!(await wait(() => [...document.querySelectorAll('.storage-page .picker-list button')].find((b) => b.textContent.includes('Models')), 'Models in file search', 5000));
+  `);
+});

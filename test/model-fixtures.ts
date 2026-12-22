@@ -18,6 +18,56 @@ export function glbTriangle(color: [number, number, number] = [0.8, 0.3, 0.2]): 
   return glb(json, positions);
 }
 
+/** An RGB PNG of noise, which doesn't compress: big for its size, like a real texture. */
+export function noisePng(width: number, height: number, alpha = false): Buffer {
+  const channels = alpha ? 4 : 3;
+  let seed = 1;
+  const raw = Buffer.alloc((1 + width * channels) * height);
+  for (let i = 0; i < raw.length; i++) {
+    seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+    raw[i] = i % (1 + width * channels) === 0 ? 0 : seed >> 16;
+  }
+  return pngFile(width, height, alpha ? 6 : 2, raw);
+}
+
+/** A textured triangle as a GLB, with `clips` animations that slide it along. */
+export function glbTextured(texture: Buffer, { alphaMode = 'OPAQUE', clips = [] as string[] } = {}): Buffer {
+  const parts = [
+    Buffer.from(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]).buffer), texture,
+    Buffer.from(new Float32Array([0, 0, 1, 0, 0, 1]).buffer),
+    Buffer.from(new Float32Array([0, 1]).buffer), Buffer.from(new Float32Array([0, 0, 0, 1, 0, 0]).buffer),
+  ];
+  const bufferViews: object[] = [];
+  const chunks: Buffer[] = [];
+  let at = 0;
+  for (const p of parts) {
+    bufferViews.push({ buffer: 0, byteOffset: at, byteLength: p.length });
+    chunks.push(p, Buffer.alloc((4 - (p.length % 4)) % 4));
+    at += p.length + ((4 - (p.length % 4)) % 4);
+  }
+  return glb({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ mesh: 0 }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, material: 0 }] }],
+    materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 }, metallicFactor: 0 }, doubleSided: true, alphaMode }],
+    textures: [{ source: 0 }],
+    images: [{ bufferView: 1, mimeType: 'image/png' }],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
+      { bufferView: 2, componentType: 5126, count: 3, type: 'VEC2' },
+      { bufferView: 3, componentType: 5126, count: 2, type: 'SCALAR', min: [0], max: [1] },
+      { bufferView: 4, componentType: 5126, count: 2, type: 'VEC3' },
+    ],
+    ...(clips.length ? {
+      animations: clips.map((name) => ({ name, samplers: [{ input: 2, output: 3 }], channels: [{ sampler: 0, target: { node: 0, path: 'translation' } }] })),
+    } : {}),
+    bufferViews,
+    buffers: [{ byteLength: at }],
+  }, Buffer.concat(chunks));
+}
+
 function glb(json: object, bin: Buffer): Buffer {
   let text = Buffer.from(JSON.stringify(json));
   text = Buffer.concat([text, Buffer.alloc((4 - (text.length % 4)) % 4, 0x20)]);
@@ -87,7 +137,10 @@ export function coffObject(): Buffer {
 export function png(width: number, height: number, rgba: [number, number, number, number]): Buffer {
   const row = Buffer.alloc(1 + width * 4);
   for (let x = 0; x < width; x++) Buffer.from(rgba).copy(row, 1 + x * 4);
-  const raw = Buffer.concat(Array.from({ length: height }, () => row));
+  return pngFile(width, height, 6, Buffer.concat(Array.from({ length: height }, () => row)));
+}
+
+function pngFile(width: number, height: number, colourType: number, raw: Buffer): Buffer {
   const chunk = (type: string, data: Buffer) => {
     const len = Buffer.alloc(4);
     len.writeUInt32BE(data.length);
@@ -100,7 +153,7 @@ export function png(width: number, height: number, rgba: [number, number, number
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
   ihdr[8] = 8;
-  ihdr[9] = 6;
+  ihdr[9] = colourType;
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0)),

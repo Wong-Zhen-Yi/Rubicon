@@ -2,6 +2,7 @@ import { array, body, boolean, flag, known, looseNumber, maybe, number, nullable
 
 /** How a converted stream is delivered. */
 const CONVERTED_TRANSPORTS = ['hls-native', 'hls-mse', 'progressive'] as const;
+const UPSCALE_PRESETS = ['balanced', 'sharp', 'cinematic', 'anime'] as const;
 
 export const playRequest = body({
   /** Preferred delivery when conversion is needed. */
@@ -20,6 +21,10 @@ export const playRequest = body({
   start: looseNumber,
   noDirect: flag,
   forceTranscode: flag,
+  /** Optional per-session server-side GPU upscaling overrides. */
+  upscale: maybe(boolean),
+  upscalePreset: known(UPSCALE_PRESETS, undefined),
+  upscaleTarget: maybe(oneOf(1080, 1440, 2160)),
 });
 
 const PLAY_WORK = ['direct', 'remux', 'audioConvert', 'videoConvert'] as const;

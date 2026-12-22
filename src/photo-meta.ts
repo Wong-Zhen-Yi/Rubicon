@@ -44,10 +44,12 @@ export function displaySize(meta: Pick<PhotoMeta, 'width' | 'height' | 'orientat
 const EMPTY: PhotoMeta = { width: null, height: null, orientation: 1, takenAt: null, camera: null, preview: null };
 /** At most this much of one file is read, so a damaged file can't make the scan read gigabytes. */
 const READ_BUDGET = 4 * 1024 * 1024;
+/** First chunk read in a single syscall; almost all photo headers fit inside 64 KB. */
+const HEAD_BUF_BYTES = 64 * 1024;
 
 type Read = (offset: number, length: number) => Promise<Buffer>;
 
-export async function readPhotoMeta(file: string): Promise<PhotoMeta> {
+export async function readPhotoMeta(file: string, knownSize?: number): Promise<PhotoMeta> {
   let handle: fs.promises.FileHandle;
   try {
     handle = await fs.promises.open(file, 'r');
@@ -55,14 +57,37 @@ export async function readPhotoMeta(file: string): Promise<PhotoMeta> {
     return { ...EMPTY };
   }
   try {
-    const size = (await handle.stat()).size;
-    let budget = READ_BUDGET;
+    const statSize = knownSize !== undefined ? knownSize : (await handle.stat()).size;
+    if (statSize <= 0) return { ...EMPTY };
+    const headLen = Math.min(statSize, HEAD_BUF_BYTES);
+    const headBuf = Buffer.allocUnsafe(headLen);
+    let headRead = 0;
+    while (headRead < headLen) {
+      const { bytesRead } = await handle.read(headBuf, headRead, headLen - headRead, headRead);
+      if (bytesRead === 0) break;
+      headRead += bytesRead;
+    }
+    const head = headBuf.subarray(0, headRead);
+    const size = headRead < headLen ? headRead : statSize;
+    let budget = Math.max(0, READ_BUDGET - head.length);
     const read: Read = async (offset, length) => {
       if (offset < 0 || offset >= size || length <= 0) return Buffer.alloc(0);
-      const n = Math.min(length, size - offset, budget);
+      const avail = Math.min(length, size - offset);
+      if (offset + avail <= head.length) return head.subarray(offset, offset + avail);
+      if (offset < head.length) {
+        const fromHead = head.length - offset;
+        const need = Math.min(avail - fromHead, budget);
+        if (need <= 0) throw new Error('read budget spent');
+        budget -= need;
+        const out = Buffer.allocUnsafe(fromHead + need);
+        head.copy(out, 0, offset, head.length);
+        const { bytesRead } = await handle.read(out, fromHead, need, head.length);
+        return out.subarray(0, fromHead + bytesRead);
+      }
+      const n = Math.min(avail, budget);
       if (n <= 0) throw new Error('read budget spent');
       budget -= n;
-      const buf = Buffer.alloc(n);
+      const buf = Buffer.allocUnsafe(n);
       const { bytesRead } = await handle.read(buf, 0, n, offset);
       return buf.subarray(0, bytesRead);
     };

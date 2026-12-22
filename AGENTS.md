@@ -13,9 +13,53 @@ The user's media library is private. An agent working on this app never learns w
 **Work with synthetic data instead:**
 
 - Reproduce bugs and check changes with fake media in a scratch folder: empty or tiny files whose names you make up (`Movies/Test Movie (2001)/Test Movie (2001).mkv`). `test/server.test.ts` shows the pattern: an `mkdtemp` folder passed as `dataDir`.
-- To run the app, start your own server with `RUBICON_DATA_DIR` set to a scratch folder and `RUBICON_PORT` set to a port other than 8420, then add only your fake library. Talk only to that server, by API, browser or screenshot.
+- Use `npm run fixture` (or `npm run fixture -- --seed`) to launch a privacy-safe isolated server with an `mkdtemp` data folder and a random non-8420 loopback port. Or start your own server with `RUBICON_DATA_DIR` set to a scratch folder and `RUBICON_PORT` set to a port other than 8420, then add only your fake library. Talk only to that server, by API, browser or screenshot.
 - When diagnosing needs the user's real data (a file that won't play, a scan that misses a show), ask the user to run the command themselves and paste back only the output that matters, such as ffprobe stream info with the file name removed.
 
 **If library data reaches you anyway** (a log pasted into chat, test output, an error message): use only what the task needs, and keep it out of commits, code, comments, test fixtures, memory files, issues, PRs and any request to an outside service. Tell the user what you saw and how it got to you, so the leak can be fixed.
 
 **In the code:** library data stays on the user's machine. Features don't send names, paths or metadata to outside services, and logs record what went wrong without listing the user's files.
+
+## Locked folders are off-limits to all models and agents
+
+PIN-locked folders and locked libraries are strictly off-limits to every AI agent, CLI automation harness, and local model:
+
+- **Never read, list, unlock, or run `npm run reset-locks` on locked folders.**
+- **Server enforcement (`src/lock.ts`, `src/server.ts`, `src/routes/lock.ts`):** HTTP requests carrying `X-Rubicon-Agent` or `X-Requested-With: cli-anything-*` are rejected with `403 AGENT_FORBIDDEN` on `POST /api/lock/unlock` and `POST /api/lock/reset`, and any unlock cookie/header is ignored so locked folders stay completely hidden (`404`).
+- **CLI enforcement (`agent-harness/`):** `cli-anything-rubicon` always sends `X-Rubicon-Agent: cli-anything-rubicon` and `X-Requested-With: cli-anything-rubicon`, has no `lock unlock` command, and never stores or transmits unlock tokens.
+- **Local model enforcement:** Local LLM title translation (`src/translate.ts`, powered by Hermes Agent's local `llama-server`) and local Whisper caption generation (`src/media/captions.ts`) both skip locked folders and locked libraries. 3D model sidecar fetches (`GET /api/models/:id/files/*`) also block locked subfolders.
+
+## Codebase map, CLI & agent conventions
+
+### Directory map
+
+| Path | Role |
+| --- | --- |
+| `src/main.ts`, `src/detach.ts`, `src/update.ts`, `src/restart.ts` | Server CLI (`--port`, `--host`, `--data-dir`, `--headless`, `--live-web`, `--no-update`, `-V`, `-h`), background launcher (`serve`, `restart`, `status`, `open`), and Git updater |
+| `src/server.ts`, `src/http.ts`, `src/auth.ts`, `src/pairing.ts` | HTTP server, auth/CSRF/agent gates, `Router` (with `router.list()`), device trust, and pairing |
+| `src/api.ts`, `src/routes/` | `src/api.ts` facade over `src/routes/{helpers,pairing,catalog,playback,lock,settings}.ts` |
+| `src/contracts/` | Zero-dependency runtime schemas + TypeScript types (`pairing`, `playback`, `catalog`, `lock`, `settings`, `events`, `schema.ts`) with `desc` introspection |
+| `src/catalog.ts`, `src/db.ts`, `src/scanner.ts`, `src/parse.ts`, `src/lock.ts`, `src/storage.ts`, `src/translate.ts` | SQLite catalog, migrations, media/photo/model scanner, PIN locks, storage browsing, and Hermes `llama-server` title translation |
+| `src/media.ts`, `src/media/` | Playback pipeline (`probe`, `decision`, `sessions`, `playlist`, `transcoder`, `artwork`, `captions`, `caption-setup`, `photos`, `models`) |
+| `shaders/` | Bundled `libplacebo` GLSL shaders (`cas.glsl`, `sharp-sr.glsl`, `anime-restore.glsl`) |
+| `web/` | Zero-bundler browser ES modules (`app.js`, `nav.js`, `cards.js`, `browse.js`, `player.js`, `hls.js`, `enhance.js`, `photos.js`, `models.js`, `lock.js`, `settings.js`, `live.js`) |
+| `scripts/` | Agent and maintenance scripts (`fixture-server.ts`, `check-repo.ts`, `describe-api.ts`, `reset-locks.ts`) |
+| `agent-harness/` | Python `cli-anything-rubicon` CLI harness and tests |
+
+### Essential commands
+
+```sh
+npm run check                  # Verify 0 circular imports in src/ & web/, SKILL.md parity, and shader //!HOOK headers
+npm run test:unit              # Fast unit tests (no ffmpeg/Chrome required)
+npm test                       # Full Node test suite (unit + integration)
+npm run fixture -- --seed      # Start an isolated synthetic Rubicon server and print { url, port, dataDir, mediaDir }
+npm run describe-api           # Print machine-readable JSON manifest of contracted API routes (--md for Markdown)
+```
+
+### Invariants to preserve
+
+- **Node.js 24+ erasable TypeScript & zero root runtime deps:** `src/` and `scripts/` run directly on Node 24 type stripping (`erasableSyntaxOnly: true`, `verbatimModuleSyntax: true`, explicit `.ts` extensions on relative imports, no `enum`, `namespace`, or parameter properties). Do not add runtime npm dependencies to the root `package.json`.
+- **No circular static runtime imports:** Both `src/**/*.ts` and `web/**/*.js` must stay acyclic (`npm run check` enforces this).
+- **`--headless` lazy-load boundary:** `src/server.ts` loads the library stack on the first trusted request under `--headless`. Lazily loaded modules must not depend on newly added exports from the eager startup set (`server.ts`, `http.ts`, `auth.ts`, `pairing.ts`, `network.ts`, `config.ts`, `db.ts`).
+- **API contracts & lock sweep:** Register JSON routes through `src/contracts/index.ts` and keep `test/contracts.test.ts` updated. Any new `GET` route that can expose library contents must be included in the locked-folder sweep in `test/lock.test.ts`.
+- **Skill mirror parity:** Keep `skills/cli-anything-rubicon/SKILL.md` and `agent-harness/cli_anything/rubicon/skills/SKILL.md` byte-for-byte identical (`npm run check` verifies this).

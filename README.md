@@ -5,14 +5,14 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 - **Libraries** for movies and TV shows, built from your folder and file names
 - **Photos libraries** from chosen folders or the whole computer, with an album per folder, an All Photos timeline and a full-screen viewer. JPEG, PNG, GIF, WebP, AVIF, BMP, TIFF, HEIC, JPEG XL and camera RAW
 - **3D model libraries** with a viewer you can turn, zoom and step through: glTF/GLB, OBJ, STL, PLY, FBX, COLLADA, 3MF, AMF, 3DS, USD/USDZ, VRML, MagicaVoxel, LightWave, and Blender files when Blender is installed
-- **Folders locked with a PIN**: hide a movie, show, album or any folder behind its own 6-digit PIN, on every device, without touching the files
+- **Folders locked with a PIN**: hide a movie, show, album, library or any folder behind its own 6-digit PIN, on every device, without touching the files
 - **Plays files as they are when the browser can**, and converts them with ffmpeg on the fly when it can't (MKV, HEVC, 10-bit, AC3/DTS audio, and so on)
 - **Hardware conversion** with NVIDIA NVENC, Intel Quick Sync, VAAPI, AMD AMF or Apple VideoToolbox
-- **Audio track switching, subtitles** (embedded or `.srt`/`.ass`/`.vtt` files next to the video), and burned-in picture subtitles (PGS/VobSub)
+- **Audio track switching, subtitles** (embedded or `.srt`/`.ass`/`.vtt` files next to the video), automatic local Whisper English captions, and burned-in picture subtitles (PGS/VobSub)
 - **Resume, continue watching, next up**, and watched state, shared across your devices: start on the TV, finish on your phone. Open pages follow along as another device plays
 - **No accounts or passwords.** The computer running the server is trusted; other devices get in by scanning a QR code shown on it
-- **Optional GPU upscaling** for video below 1080p, with a Vulkan GPU and an ffmpeg build that includes libplacebo
-- **Local title translation** through Ollama, plus a desktop mini player that keeps playing while you browse
+- **GPU upscaling & client-side enhancement**: server-side Vulkan/libplacebo upscaling up to 1080p, 1440p, or 4K with bundled GLSL shaders (`balanced`, `sharp`, `cinematic`, `anime`) and GPU HDR tone mapping, plus browser-side WebGL2 enhancement (`CAS`, `FSR`, `Anime`) on Direct Play
+- **Local title translation** via Hermes Agent's local `llama.cpp` (`llama-server`), plus a desktop mini player that keeps playing while you browse
 - **A lightweight server and a desktop app.** The server uses Node.js, ffmpeg, and Node's built-in SQLite. The desktop app uses Electron. Paired devices can still use a browser.
 
 ## Requirements
@@ -30,7 +30,7 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 3. Double-click `tray\build.cmd` once. It installs Electron and builds `Rubicon.exe` with the C# compiler built into Windows.
 4. Run `Rubicon.exe`. It starts the server and opens Rubicon in its Electron window. Allow Node.js through Windows Firewall when asked if you want other devices to connect. For server controls, right-click the tray icon and choose **Server controls**.
 
-To run the server in a console window instead, double-click `start.cmd`.
+To run the server in a console window instead, double-click `start.cmd` (or run `start.cmd --help` for flags; set `RUBICON_NO_PAUSE=1` in scripts to never pause on error).
 
 ### Linux
 
@@ -44,7 +44,18 @@ ln -s "$PWD/start.sh" ~/.local/bin/rubicon  # run once from the checkout
 rubicon
 ```
 
-Add `~/.local/bin` to your `PATH` if needed. `rubicon` replaces any background server and Rubicon window already running with new ones, so a launch always shows the installed version. Use `rubicon serve` for background server startup on its own, `rubicon restart` to replace the background server, or `./start.sh` for foreground server logs. The commands accept `--no-update`.
+Add `~/.local/bin` to your `PATH` if needed. `rubicon` replaces any background server and Rubicon window already running with new ones, so a launch always shows the installed version.
+
+| Command | Purpose |
+| --- | --- |
+| `rubicon [options]` | Start the background server and open the Electron window |
+| `rubicon serve [options]` | Start the background server without opening a window |
+| `rubicon restart [options]` | Replace the unmanaged background server |
+| `rubicon status [--json]` | Check whether a server is running for the current data folder |
+| `rubicon open <url>` | Open the desktop window at an existing server address |
+| `./start.sh [options]` / `node src/main.ts [options]` | Run the server in the foreground with live logs |
+
+Server options accepted by both `node src/main.ts` and `rubicon`: `--port <1-65535>`, `--host <addr>`, `--data-dir <path>`, `--headless`, `--live-web`, `--no-update`, `-V`/`--version`, and `-h`/`--help`.
 
 If systemd already manages your server, use `./start.sh open http://127.0.0.1:8420` with the service's address to open its desktop window. A server started with `--headless` (see [Start at sign-in without a window](#start-at-sign-in-without-a-window)) is also found by plain `rubicon` when both use the same data folder.
 
@@ -56,9 +67,16 @@ On the computer running the server there's nothing to set up: open the page and 
 
 Use the **•••** menu on a card to play a title, change its watched status or add it to **Watchlist**. The watchlist, library filters, grid layout, shelf order and appearance are saved in this browser. On phones, open **More** for Watchlist, Activity and Settings. Choose **Settings → Appearance** to change the theme, accent, poster size and previews.
 
-Hover over the timeline or drag it for a scene preview. Rubicon generates up to 120 preview frames per video version on demand. Double-tap the left or right side of a video to skip ten seconds. The player’s gear menu includes speed, chapters, statistics, control locking and text subtitle styling. Subtitle timing resets for each video.
+Hover over the timeline or drag it for a scene preview. Rubicon generates up to 120 preview frames per video version on demand. Double-tap the left or right side of a video to skip ten seconds. The player's gear menu includes speed, chapters, statistics, control locking, Direct Play WebGL2 enhancement, and text subtitle styling. Subtitle timing resets for each video.
 
 Open **Activity** to see playback sessions, scans, automatic captions, translation and preview work. On the server computer, pause background work between jobs or resume it. Pausing lasts until you resume or restart the server.
+
+### GPU upscaling and video enhancement
+
+Rubicon offers both server-side GPU upscaling and browser-side enhancement:
+
+- **Server-side GPU upscaling (`libplacebo` + Vulkan):** Enable **GPU upscaling** in **Settings → Playback & quality** (or toggle per video on its details page). Videos below your target resolution (`1080p`, `1440p`, or `4K / 2160p`) are upscaled on the server GPU using bundled GLSL shaders in `shaders/` (`cas.glsl`, `sharp-sr.glsl`, `anime-restore.glsl`), with BT.709 color normalization and GPU HDR (`bt.2390`) tone mapping. Choose from four presets: `balanced`, `sharp`, `cinematic`, or `anime`. Compiled shaders are cached in `cache/placebo` inside the data folder. Requires an ffmpeg build with `libplacebo` and a Vulkan-capable GPU; if GPU upscaling fails, Rubicon falls back automatically.
+- **Client-side Direct Play enhancement (WebGL2):** For videos playing directly without server conversion, pick **Off**, **CAS**, **FSR**, or **Anime** in the player's gear menu to sharpen and restore detail in real time on the viewing device's GPU (`web/enhance.js`).
 
 ### Photos
 
@@ -74,19 +92,23 @@ In the viewer, use the arrow keys or swipe to move between photos, double-click 
 
 Add a library of type **3D models** under **Settings → Libraries**, from chosen folders or with **Search this whole computer**. The search is as light as the one for photos, and it also leaves out files that only share a model's extension, such as the `.obj` files compilers make. Each folder of models is an album, and **All Models** lists every model, most recently changed first.
 
-The viewer draws models in the browser with WebGL, on the device's own graphics card: drag to turn the model, right-drag or drag with two fingers to move it, and scroll or pinch to zoom. Use the arrow keys or the side buttons to move between models. **W** shows the wireframe, **R** resets the view, **Space** plays or pauses animations, and **I** shows details such as the triangle count and size. Models that keep their textures and buffers in separate files load them from their own folder; Rubicon serves nothing else from beside a model. On a phone, a model over 100 MB asks before loading.
+The viewer draws models in the browser with WebGL, on the device's own graphics card: drag to turn the model, right-drag or drag with two fingers to move it, and scroll or pinch to zoom. Use the arrow keys or the side buttons to move between models. **W** shows the wireframe, **R** resets the view, **Space** plays or pauses animations, and **I** shows details such as the triangle count and size. Models that keep their textures and buffers in separate files load them from their own folder; Rubicon serves nothing else from beside a model (and blocks locked subfolders). On a phone, a model over 100 MB (300 MB for GLB and Blender files) asks before loading.
 
-Thumbnails come from the picture a file carries when it has one (Blender and 3MF files usually do). Otherwise the first browser that shows the model draws one and sends it to the server, so every device sees it; models over 50 MB keep a tile with their format until someone opens them. They are kept in the data folder's `cache/models`.
+GLB files over 8 MB with large textures open from a lighter copy, with textures of at most 2048 pixels; meshes and animations are unchanged. The server makes it once and keeps it in `cache/models`. The picture button, or **T**, switches to the full-size textures (on a phone, download the file for those). A model with several animations lists them at the bottom of the viewer.
 
-Blender (`.blend`) files are opened by converting them to glTF once with Blender, at low priority, with any scripts in the file turned off. Install Blender on the server computer; Rubicon finds it on PATH or where its installer puts it, or set its path in **Settings → Server → Program paths** or with `RUBICON_BLENDER`. Without Blender, Blender files still show their thumbnail.
+Thumbnails come from the picture a file carries when it has one (Blender and 3MF files usually do). Otherwise the first browser that shows the model draws one and sends it to the server, so every device sees it; models over 50 MB keep a tile with their format until someone opens them, except that computers also draw GLB files, and Blender files with a GLB beside them, up to 300 MB. They are kept in the data folder's `cache/models`.
+
+A Blender (`.blend`) file opens from the GLB of the same name beside it, when that export is no more than two minutes older than the Blender file. Otherwise it is converted to glTF once with Blender, at low priority, with any scripts in the file turned off. Install Blender on the server computer; Rubicon finds it on PATH or where its installer puts it, or set its path in **Settings → Server → Program paths** or with `RUBICON_BLENDER`. Without Blender, an older export is shown if there is one; other Blender files still show their thumbnail.
 
 The 3D viewer uses [three.js](https://threejs.org), kept in `web/vendor/` so it works offline; `scripts/three/README.md` says how to update it.
 
 ### Locked folders
 
-Choose **Lock this movie**, **Lock this show**, **Lock this album** or **Lock this folder** on its page, or **Settings → Locked folders → Lock a folder** on the computer running Rubicon, and pick a 6-digit PIN. Each locked folder has its own PIN. Until it's entered, the folder is hidden on every device: its titles, thumbnails, Home shelves, Continue watching, search results, library counts and the folder browser all leave it out, and its pages answer as if it didn't exist.
+Choose **Lock this movie**, **Lock this show**, **Lock this album**, **Lock this library**, or **Lock this folder** on its page, or **Settings → Locked folders → Lock a folder** on the computer running Rubicon, and pick a 6-digit PIN. Each locked folder has its own PIN. Until it's entered, the folder is hidden on every device: its titles, thumbnails, Home shelves, Continue watching, search results, library counts and the folder browser all leave it out, and its pages answer as if it didn't exist.
 
 **Unlock** in the side bar (under **More** on a phone) asks for a PIN and shows every folder that PIN opens, on that device only: unlocking on a phone doesn't unlock the desktop app. A folder stays shown until the device has been idle for 15 minutes, **Lock now** is pressed, the browser closes or the server restarts. Five wrong PINs make a device wait 30 seconds, then twice as long after each wrong one; 20 wrong PINs from all devices within an hour pause unlocking everywhere for an hour.
+
+Local AI features (title translation and automatic Whisper captions) skip locked folders and locked libraries, and AI/CLI automation clients (`X-Rubicon-Agent` / `cli-anything-rubicon`) cannot unlock or read locked folders.
 
 The lock is Rubicon's own: the files on disk aren't moved, renamed, encrypted or given new permissions, and other programs and people using the computer can still open them, along with the thumbnails in the data folder's cache. The PIN is kept only as a scrypt hash in `library.db`. If a PIN is forgotten, someone at the computer running Rubicon can remove that folder's lock in **Settings → Locked folders** by typing where the folder is; locked folders aren't listed anywhere else.
 
@@ -136,7 +158,7 @@ The same link or code stays active permanently across restarts and can pair mult
 
 **Settings → Devices**, the page Settings opens on, lists every paired device with when it was last used, removes them, and holds device preferences such as autoplay. A paired device stays paired, however long it goes unused, until it is removed there, so a phone never has to ask for the pairing code again. Everyone shares one watch history. The browser tab title stays **Rubicon**, so movie and show names do not appear in the device’s browsing history.
 
-Pairing needs the server to accept connections from other devices (`host` set to `0.0.0.0`, the default). The active pairing code is stored in `library.db`. Paired devices have almost the same access as the server computer, including settings, so only pair devices you trust. The one exception is the ffmpeg location: it names a program the server runs, so it can only be changed on the server computer.
+Pairing needs the server to accept connections from other devices (`host` set to `0.0.0.0`, the default). The active pairing code is stored in `library.db`. Paired devices have almost the same access as the server computer, including settings, so only pair devices you trust. The one exception is program paths and local model settings: they can only be changed on the server computer.
 
 On Linux, if the pairing dialog says Rubicon only listens on this computer, restart it with `RUBICON_HOST=0.0.0.0 ./start.sh` to listen on the network. For a persistent setting, set `"host": "0.0.0.0"` in `config.json`, or update `RUBICON_HOST` in the launcher or systemd service if it is set there.
 
@@ -176,11 +198,13 @@ Enable **Move loose episodes and their subtitle files into show subfolders durin
 
 On the computer running Rubicon, go to **Settings → Subtitles & captions → Automatic movie captions** and click **Install automatic captions**. Rubicon downloads the multilingual base model (142 MiB), sets it up with whisper.cpp, and starts caption generation. It reuses a compatible `whisper-cli` if one is already installed. Bundled CPU builds support x64 and ARM64 on glibc-based Linux and Windows. The Windows build requires the Microsoft Visual C++ Redistributable. Other systems can use a compatible `whisper-cli` on PATH or set its path in **Advanced caption settings**. [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/)
 
-Rubicon captions each movie’s default audio track in the background and translates non-English dialogue into English. Select **Automatic English captions** in the player. Audio and captions stay on the server. [whisper.cpp release](https://github.com/ggml-org/whisper.cpp/releases/tag/b5907) · [Multilingual base model](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin)
+Rubicon captions each movie's default audio track in the background (skipping locked folders and locked libraries) and translates non-English dialogue into English. Select **Automatic English captions** in the player. Audio and captions stay on the server. [whisper.cpp release](https://github.com/ggml-org/whisper.cpp/releases/tag/b5907) · [Multilingual base model](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin)
 
 ### English titles
 
-Titles written in other scripts (Japanese, Chinese, Korean, Cyrillic, Greek, Arabic, Thai and so on) can be shown in English. Each title is translated once by a model running in [Ollama](https://ollama.com) on the server computer and saved in `library.db`, so titles never leave it and nothing is translated twice. Install Ollama, run `ollama pull qwen3:4b-instruct`, then press **Translate** next to **Scan all** in **Settings → Libraries**. After that, new titles are translated after each scan. The original title still shows under the English one, and search finds either. Titles in Latin letters (French, Spanish...) are left as they are. Turn English titles off in **Settings → Language & translation**.
+Titles written in other scripts (Japanese, Chinese, Korean, Cyrillic, Greek, Arabic, Thai and so on) can be shown in English. Each title is translated once by a local `llama.cpp` (`llama-server`) model running on the server computer (following Hermes Agent's local model runtime) and saved in `library.db`, so titles never leave the machine and nothing is translated twice. Locked folders and locked libraries are always skipped.
+
+Start `llama-server` on this computer (default `http://127.0.0.1:18434/v1` with `gemma-4-E4B-it-Q4_K_M`, or let Rubicon auto-discover Hermes's managed server from `~/.hermes/runtimes/llamacpp/server.json` and local `.gguf` models in `~/.hermes/models/`), then press **Translate** next to **Scan all** in **Settings → Libraries**. After that, new titles are translated after each scan. The original title still shows under the English one, and search finds either. Titles in Latin letters (French, Spanish...) are left as they are. Turn English titles off in **Settings → Language & translation**.
 
 ## Configuration
 
@@ -191,25 +215,39 @@ Settings live in `config.json` in the data folder:
 | Windows | `%APPDATA%\Rubicon` |
 | Linux | `~/.local/share/rubicon` (or `$XDG_DATA_HOME`) |
 
-If you used the app when it was called Open Video Stream, Rubicon moves the old `OpenVideoStream` (or `open-video-stream`) folder to the new name the first time it runs. The data folder also holds the database (`library.db`) and cached thumbnails and subtitles. The address and port require a restart.
+If you used the app when it was called Open Video Stream, Rubicon moves the old `OpenVideoStream` (or `open-video-stream`) folder to the new name the first time it runs. The data folder also holds the database (`library.db`) and cached thumbnails, subtitles, and shaders. The address and port require a restart.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `host` | `0.0.0.0` | Address to listen on. `127.0.0.1` keeps it to this computer. |
 | `port` | `8420` | Port to listen on. |
-| `ffmpegPath`, `ffprobePath` | empty | Full paths to the binaries. Empty means `bin/`, then PATH. |
-| `hwAccel` | `nvenc` | `none` (the processor), `nvenc`, `qsv`, `vaapi`, `amf` or `videotoolbox`. If the chosen encoder isn't available, Rubicon uses another graphics encoder that works, or the processor. |
+| `ffmpegPath`, `ffprobePath`, `blenderPath` | empty | Full paths to external binaries. Empty means `bin/`, PATH, or standard install locations. |
+| `hwAccel` | `nvenc` | `none` (the processor), `nvenc`, `qsv`, `vaapi`, `amf` or `videotoolbox`. Falls back to another working graphics encoder or the processor. |
 | `vaapiDevice` | `/dev/dri/renderD128` | VAAPI render node (Linux). |
 | `maxTranscodes` | `4` | Most streams converting at once. |
-| `maxHlsCacheBytes` | `4294967296` (4 GiB) | Temporary HLS cache budget. Rubicon checks it periodically and stops the largest conversions when the cache exceeds it. |
+| `maxHlsCacheBytes` | `4294967296` (4 GiB) | Temporary HLS cache budget. Stops the largest conversions when exceeded. |
 | `scanIntervalMinutes` | `60` | Automatic rescan interval. `0` turns it off. |
-| `trustLocal` | `true` | Trust browsers on this computer without pairing. Set to `false` if a reverse proxy on this computer forwards outside requests to the server, or everyone coming through it would be trusted. |
-| `translateTitles` | `false` | Show titles in other scripts in English (see below). **Translate** in Settings → Libraries turns it on. |
-| `ollamaUrl` | `http://127.0.0.1:11434` | Ollama on this computer. Only localhost addresses are accepted. |
-| `translateModel` | `qwen3:4b-instruct` | The Ollama model that translates titles. |
-| `upscale` | `false` | Upscale videos below 1080p to 1080p on the server's GPU with libplacebo before streaming. Requires ffmpeg with `libplacebo` and a Vulkan GPU. Starts off; toggle it on a video's details page or in **Settings → Playback & quality**. |
+| `trustLocal` | `true` | Trust browsers on this computer without pairing. Set to `false` behind a local reverse proxy. |
+| `translateTitles` | `false` | Show non-Latin titles in English via local `llama-server`. |
+| `ollamaUrl` | `http://127.0.0.1:18434/v1` | Local OpenAI-compatible `llama-server` `/v1` base URL (kept as `ollamaUrl` for config compatibility). Loopback addresses only. |
+| `translateModel` | `gemma-4-E4B-it-Q4_K_M` | Local GGUF model ID used for title translation. |
+| `upscale` | `false` | Upscale videos below `upscaleTarget` on the server GPU with `libplacebo` and Vulkan. |
+| `upscalePreset` | `balanced` | Server GPU upscaling preset: `balanced`, `sharp`, `cinematic`, or `anime`. |
+| `upscaleTarget` | `1080` | Maximum GPU upscaling target height: `1080`, `1440`, or `2160`. |
+| `autoCaptions`, `whisperPath`, `captionModelPath` | `false` / empty | Automatic local `whisper.cpp` English movie captioning. |
+| `organizeShows` | `false` | Move loose root episodes and matching subtitles into show subfolders during scans. |
 
-Environment variables override the file: `RUBICON_DATA_DIR`, `RUBICON_HOST`, `RUBICON_PORT`, `RUBICON_FFMPEG`, `RUBICON_FFPROBE`.
+Environment variables override the file (and CLI flags `--port`, `--host`, `--data-dir` override environment variables):
+
+| Variable | Meaning |
+| --- | --- |
+| `RUBICON_DATA_DIR` | Override data directory |
+| `RUBICON_HOST`, `RUBICON_PORT` | Override bind address and listen port |
+| `RUBICON_FFMPEG`, `RUBICON_FFPROBE`, `RUBICON_BLENDER` | Override external binary paths |
+| `RUBICON_AUTO_UPDATE` | Set to `0` to disable automatic GitHub updates |
+| `RUBICON_UPDATE_INTERVAL_SECONDS` | Update check interval in seconds (`1`–`86400`) |
+| `RUBICON_TRUST_TAILNET` | Set to `1` to trust direct Tailscale peers without pairing |
+| `RUBICON_NO_PAUSE` | Set to `1` so `start.cmd` on Windows never pauses on error |
 
 ## Running it in the background
 
@@ -275,9 +313,9 @@ npm start -- http://127.0.0.1:9000   # or any address
 
 When you press play, the browser reports which codecs it can decode and the server picks the lightest option:
 
-1. **Direct play.** MP4/WebM files the browser supports are streamed untouched, with normal seeking.
+1. **Direct play.** MP4/WebM files the browser supports are streamed untouched, with normal seeking (and optional WebGL2 enhancement in the browser).
 2. **Repackaging.** The video is fine but the container or audio isn't (an H.264 MKV with AC3 audio, say). ffmpeg copies the video and converts only the audio, which barely uses the CPU.
-3. **Converting.** The video codec isn't supported, or you picked a lower quality, or you're burning in picture subtitles. ffmpeg re-encodes to H.264, using the GPU unless `hwAccel` is `none`.
+3. **Converting.** The video codec isn't supported, or you picked a lower quality, or you enabled server-side GPU upscaling, or you're burning in picture subtitles. ffmpeg re-encodes to H.264, using the GPU unless `hwAccel` is `none`.
 
 Rubicon creates a short-lived playback session per stream with a random session URL, so mobile media players (iOS Safari, Chrome/Firefox on iOS, in-app browsers, and Android WebViews) do not fail when they omit cookies on media requests. When a video needs repackaging or conversion, Apple browsers play it as native HLS (`master.m3u8`), and Android and desktop browsers stream the same fMP4 HLS segments through MediaSource Extensions (`web/hls.js`) with automatic segment retries and buffer eviction. If the chosen encoder isn't available, the server tries the computer's other graphics encoders and then the processor. If an encoder fails while converting, the processor takes over. Browsers without H.264/AAC or MediaSource support can still fall back to progressive MP4 or WebM (VP8 + Opus).
 
@@ -286,25 +324,31 @@ Converted video is sent as it's produced. Seeking within what has arrived is ins
 ## Development
 
 ```sh
-npm run dev     # restarts on file changes
-npm test        # unit tests, plus integration tests that use ffmpeg and Chrome when available
+npm run dev                # restarts on file changes
+npm run check              # verify 0 circular imports, SKILL.md parity, and shader headers
+npm run test:unit          # fast unit tests (no ffmpeg/Chrome needed)
+npm test                   # full test suite (unit + integration with ffmpeg/Chrome)
+npm run fixture -- --seed  # isolated synthetic server for agent/CLI testing
+npm run describe-api       # JSON manifest of contracted API routes (--md for Markdown)
 ```
 
 [docs/architecture.md](docs/architecture.md) explains how the parts fit together. Node runs the TypeScript in `src/` directly (type stripping), so there is no build step. The web client in `web/` is plain JavaScript modules with no framework or bundler.
 
 | Path | What it does |
 | --- | --- |
-| `src/main.ts`, `src/update.ts` | Startup, Git updates and shutdown |
-| `src/server.ts` | HTTP server, auth gate, and loading the library on demand for headless starts |
-| `src/api.ts` | JSON API routes |
-| `src/contracts/` | The JSON that playback and pairing routes take and return, as types and a validator |
-| `src/scanner.ts`, `src/parse.ts` | Library scanning and file name parsing |
-| `src/media.ts`, `src/media/` | Playback decisions, streaming, conversion, subtitles, thumbnails |
-| `src/ffmpeg.ts`, `src/encoders.ts` | Running ffmpeg, and choosing an encoder |
-| `src/auth.ts`, `src/db.ts`, `src/config.ts` | Paired devices and the shared profile, SQLite schema, config file |
-| `src/events.ts` | Pushes watch-state changes to open pages |
-| `src/pairing.ts`, `src/qr.ts`, `src/network.ts` | Permanent pairing codes, the QR encoder, which addresses to offer |
-| `web/` | Browser client: `app.js` (views), `player.js`, `settings.js`, `live.js` (live watch state) |
+| `src/main.ts`, `src/detach.ts`, `src/update.ts` | Server CLI, background launcher (`serve`, `restart`, `status`, `open`), and Git updates |
+| `src/server.ts`, `src/http.ts` | HTTP server, auth/agent gates, router, and headless lazy loading |
+| `src/api.ts`, `src/routes/` | JSON API facade and domain route handlers (`pairing`, `catalog`, `playback`, `lock`, `settings`) |
+| `src/contracts/` | Runtime-validated JSON contracts and schema descriptors across all five API domains |
+| `src/scanner.ts`, `src/parse.ts`, `src/translate.ts` | Library scanning, file name parsing, and local Hermes `llama-server` title translation |
+| `src/media.ts`, `src/media/` | Playback decisions, streaming, GPU upscaling, captions, photos, 3D models, thumbnails |
+| `shaders/` | Bundled `libplacebo` GLSL upscaling shaders (`cas.glsl`, `sharp-sr.glsl`, `anime-restore.glsl`) |
+| `src/ffmpeg.ts`, `src/encoders.ts` | Running ffmpeg, and choosing a hardware or CPU encoder |
+| `src/auth.ts`, `src/db.ts`, `src/config.ts`, `src/lock.ts` | Paired devices, SQLite schema, config file, and PIN-locked folders |
+| `src/events.ts`, `src/pairing.ts`, `src/qr.ts`, `src/network.ts` | Live watch-state SSE, permanent pairing codes, QR encoder, and network discovery |
+| `web/` | Browser client: `app.js`, `nav.js`, `cards.js`, `player.js`, `enhance.js`, `settings.js`, `live.js` |
+| `scripts/` | Synthetic fixture server, repo health check, API manifest generator, and lock reset tool |
+| `agent-harness/` | Isolated Python CLI (`cli-anything-rubicon`) for synthetic-library automation |
 | `desktop/` | Electron desktop app that shows the web client (`main.js`) |
 | `tray/` | Windows tray app (C# 5 / WinForms, built by `build.ps1` with the in-box `csc.exe`) |
 

@@ -1,4 +1,5 @@
 import { api, clock, fill, h, store } from './lib.js';
+import { ENHANCE_LABELS } from './enhance.js';
 
 export function seekPreview(host, id, duration) {
   const image = h('img', { alt: '', hidden: true });
@@ -70,13 +71,14 @@ export async function chapterList(host, id, seek) {
   } catch { fill(host, 'Could not read chapters.'); }
 }
 
-export function statsPanel(video, plan, media, status) {
+export function statsPanel(video, plan, media, status, { enhanceMode = 'off' } = {}) {
   const panel = h('dl.kv');
   function row(label, value) { panel.append(h('dt', label), h('dd', String(value ?? '—'))); }
   row('Playback', plan?.mode);
   row('Transport', plan?.transport);
   row('Source', [media.video?.codec, media.video?.height && media.video.height + 'p'].filter(Boolean).join(' ') || '—');
   row('Output', video.videoWidth ? video.videoWidth + ' × ' + video.videoHeight : '—');
+  if (enhanceMode && enhanceMode !== 'off') row('Enhancement', ENHANCE_LABELS[enhanceMode] ?? enhanceMode);
   const quality = video.getVideoPlaybackQuality?.();
   row('Dropped frames', quality?.droppedVideoFrames);
   let buffered = 0;
@@ -84,6 +86,11 @@ export function statsPanel(video, plan, media, status) {
     if (video.buffered.start(i) <= video.currentTime && video.currentTime <= video.buffered.end(i)) buffered = video.buffered.end(i) - video.currentTime;
   }
   row('Buffered', buffered.toFixed(1) + ' s');
-  status.then(s => { if (s?.hwAccel) row('Encoder', s.hwFallback ? 'Software fallback' : s.hwAccel); });
+  status.then((s) => {
+    if (s?.hwAccel) row('Encoder', s.hwFallback ? 'Software fallback' : s.hwAccel);
+    if (plan?.reasons?.includes('upscale') || s?.upscaleFallback) {
+      row('Server upscaling', s?.upscaleFallback ? 'Fallback (off)' : 'Active (libplacebo)');
+    }
+  });
   return panel;
 }

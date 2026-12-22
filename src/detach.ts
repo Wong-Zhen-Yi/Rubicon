@@ -1,6 +1,6 @@
 import { fork, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, readFileSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -8,16 +8,161 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
+const HELP_TEXT = `Usage:
+  rubicon [options]                Start the background server and open the desktop window
+  rubicon serve [options]          Start the background server without opening a window
+  rubicon restart [options]        Restart the unmanaged background server
+  rubicon status [--json]          Check whether Rubicon is running for the current data folder
+  rubicon open <url>               Open the desktop window at an existing http(s) server URL
+
+Server options (forwarded to rubicon / serve / restart):
+  --port <1-65535>                 Override listen port (overrides RUBICON_PORT)
+  --host <addr>                    Override bind address (overrides RUBICON_HOST)
+  --data-dir <path>                Override data directory (overrides RUBICON_DATA_DIR)
+  --headless                       Start with only pairing ready until a trusted client connects
+  --live-web                       Serve web/ files directly from disk without caching
+  --no-update                      Disable automatic GitHub updates for this launch
+
+General options:
+  -h, --help                       Show this help message and exit
+  -V, --version                    Print Rubicon version and exit
+`;
+
+const KNOWN_VALUE_FLAGS = new Set(['--port', '--host', '--data-dir']);
+const KNOWN_BOOL_FLAGS = new Set(['--headless', '--live-web', '--no-update']);
+
+function readPackageVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown };
+    return typeof pkg.version === 'string' && pkg.version ? pkg.version : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function validateServerFlags(flags: string[]): { dataDir?: string } {
+  let dataDir: string | undefined;
+  for (let i = 0; i < flags.length; i++) {
+    const arg = flags[i];
+    if (KNOWN_BOOL_FLAGS.has(arg)) continue;
+    const eq = arg.indexOf('=');
+    const name = eq >= 0 ? arg.slice(0, eq) : arg;
+    if (KNOWN_VALUE_FLAGS.has(name)) {
+      const value = eq >= 0 ? arg.slice(eq + 1) : flags[i + 1];
+      if (value === undefined || value === '' || (eq < 0 && value.startsWith('-'))) {
+        console.error(`Option ${name} requires a value.\nRun "rubicon --help" for usage.`);
+        process.exit(2);
+      }
+      if (name === '--port') {
+        const port = Number(value);
+        if (!/^\d+$/.test(value) || !Number.isInteger(port) || port < 1 || port > 65535) {
+          console.error(`Invalid value for --port: "${value}". Expected an integer between 1 and 65535.`);
+          process.exit(2);
+        }
+      }
+      if (name === '--data-dir') dataDir = path.resolve(value);
+      if (eq < 0) i++;
+      continue;
+    }
+    console.error(`${arg.startsWith('-') ? `Unknown option: ${arg}` : `Unexpected argument: ${arg}`}\nRun "rubicon --help" for usage.`);
+    process.exit(2);
+  }
+  return { dataDir };
+}
+
 const args = process.argv.slice(2);
-const open = args[0] === 'open';
+const first = args[0];
+
+if (first === '-h' || first === '--help' || first === 'help') {
+  process.stdout.write(HELP_TEXT);
+  process.exit(0);
+}
+
+if (first === '-V' || first === '--version') {
+  let commit: string | undefined;
+  try {
+    const { installedCommit } = await import('./update.ts');
+    commit = await installedCommit();
+  } catch {
+    // update.ts is optional in minimal installs
+  }
+  const version = readPackageVersion();
+  console.log(commit ? `Rubicon ${version} (${commit.slice(0, 7)})` : `Rubicon ${version}`);
+  process.exit(0);
+}
+
+if (first === 'status') {
+  const rest = args.slice(1);
+  let jsonOutput = false;
+  let dataDirArg: string | undefined;
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === '-h' || arg === '--help') {
+      console.log('Usage: rubicon status [--json] [--data-dir <path>]\nCheck whether a Rubicon server is running for the data folder.');
+      process.exit(0);
+    }
+    if (arg === '--json') {
+      jsonOutput = true;
+      continue;
+    }
+    if (arg === '--data-dir' || arg.startsWith('--data-dir=')) {
+      const value = arg.startsWith('--data-dir=') ? arg.slice('--data-dir='.length) : rest[i + 1];
+      if (!value || (!arg.startsWith('--data-dir=') && value.startsWith('-'))) {
+        console.error('Option --data-dir requires a value.\nRun "rubicon status --help" for usage.');
+        process.exit(2);
+      }
+      dataDirArg = path.resolve(value);
+      if (!arg.startsWith('--data-dir=')) i++;
+      continue;
+    }
+    console.error(`Unknown argument for status: ${arg}\nRun "rubicon status --help" for usage.`);
+    process.exit(2);
+  }
+  const { defaultDataDir } = await import('./config.ts');
+  const { detachedServerAddress } = await import('./restart.ts');
+  const dataDir = dataDirArg ?? defaultDataDir();
+  const address = await detachedServerAddress(dataDir).catch(() => undefined);
+  const running = address !== undefined;
+  const url = address || null;
+  if (jsonOutput) {
+    console.log(JSON.stringify({ running, url, dataDir }));
+  } else if (running) {
+    console.log(url ? `Rubicon is running at ${url}.` : 'Rubicon is running.');
+    console.log(`  Data folder: ${dataDir}`);
+  } else {
+    console.log('Rubicon is not running.');
+    console.log(`  Data folder: ${dataDir}`);
+  }
+  process.exit(0);
+}
+
+const open = first === 'open';
+const restart = first === 'restart';
+const serve = first === 'serve';
+
+if (first !== undefined && !first.startsWith('-') && !open && !restart && !serve) {
+  console.error(`Unknown command: ${first}\nRun "rubicon --help" for usage.`);
+  process.exit(2);
+}
+
 const target = open ? URL.parse(args[1] ?? '') : null;
 if (open && (args.length !== 2 || !target || !['http:', 'https:'].includes(target.protocol))) {
   console.error('Usage: rubicon open <http://… or https://…>');
   process.exit(2);
 }
-const restart = args[0] === 'restart';
-const desktop = !restart && args[0] !== 'serve';
+
+const desktop = !restart && !serve;
 if (!desktop) args.shift();
+
+let explicitDataDir: string | undefined;
+if (!open) {
+  if (args.includes('-h') || args.includes('--help')) {
+    process.stdout.write(HELP_TEXT);
+    process.exit(0);
+  }
+  explicitDataDir = validateServerFlags(args).dataDir;
+  if (explicitDataDir) process.env.RUBICON_DATA_DIR = explicitDataDir;
+}
 
 const desktopDir = fileURLToPath(new URL('../desktop', import.meta.url));
 const electron = path.join(desktopDir, 'node_modules', 'electron', 'dist',
@@ -31,7 +176,7 @@ if (desktop) {
   }
   try {
     const { defaultDataDir } = await import('./config.ts');
-    const dataDir = defaultDataDir();
+    const dataDir = explicitDataDir ?? defaultDataDir();
     process.env.RUBICON_DATA_DIR = dataDir;
     if (target) {
       await openDesktop(target.href);
@@ -57,7 +202,7 @@ if (restart) {
   try {
     const { defaultDataDir } = await import('./config.ts');
     const { stopDetachedServer } = await import('./restart.ts');
-    await stopDetachedServer(defaultDataDir());
+    await stopDetachedServer(explicitDataDir ?? defaultDataDir());
   } catch (err) {
     const reason = (err as Error).message.startsWith('A service manager') ? ` ${(err as Error).message}` : '';
     console.error(`Rubicon could not stop the background server.${reason}`);

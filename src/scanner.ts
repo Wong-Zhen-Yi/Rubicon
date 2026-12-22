@@ -1,8 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { primaryVideoStream, type CatalogStore, type ExternalSubtitle, type LibraryInfo, type RootScanRecord, type RootScanState } from './catalog.ts';
+import {
+  primaryVideoStream,
+  type CatalogStore,
+  type ExternalSubtitle,
+  type LibraryFileEntry,
+  type LibraryInfo,
+  type RootScanRecord,
+  type RootScanState,
+} from './catalog.ts';
 import { now, type LibraryType } from './db.ts';
 import type { FFmpeg, ProbeResult } from './ffmpeg.ts';
+import type { Locks } from './lock.ts';
 import { looksLikeModel, MODEL_EXTENSIONS, modelFormat } from './model-meta.ts';
 import { displaySize, PHOTO_EXTENSIONS, photoFormat, readPhotoMeta } from './photo-meta.ts';
 import {
@@ -17,6 +26,12 @@ const PHOTO_SKIP_DIRS = new Set(['@eadir', '$recycle.bin', 'system volume inform
 export const MIN_COMPUTER_PHOTO_SIDE = 256;
 /** Automatic scans of a whole-computer library are at least this far apart. A manual scan runs any time. */
 export const COMPUTER_RESCAN_SECONDS = 24 * 60 * 60;
+/** Number of file DB writes batched into a single SQLite transaction. */
+const DB_BATCH_SIZE = 150;
+/** Bounded filesystem I/O concurrency during video directory walks. */
+const WALK_IO_CONCURRENCY = 8;
+
+export type ScannerLocks = Pick<Locks, 'isLocked' | 'unscoped'>;
 
 /** Options for photos and 3D model libraries. Tests pass their own roots so a test never walks the real disk. */
 export interface PhotoScanOptions {
@@ -44,6 +59,28 @@ class Pacer {
     this.start = performance.now();
   }
 }
+
+/** Simple semaphore bounding concurrent filesystem calls without deadlocking recursive directory walks. */
+class Concurrency {
+  private active = 0;
+  private waiting: (() => void)[] = [];
+  private max: number;
+  constructor(max: number) {
+    this.max = max;
+  }
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.max) await new Promise<void>((r) => this.waiting.push(r));
+    this.active++;
+    try {
+      return await fn();
+    } finally {
+      this.active--;
+      this.waiting.shift()?.();
+    }
+  }
+}
+
 export interface ScanStatus {
   running: boolean;
   libraryId: number | null;
@@ -68,6 +105,8 @@ interface FoundFile {
   seriesPoster: string | null;
 }
 
+type SeriesCache = Map<string, { id: number; poster: string | null }>;
+
 export class Scanner {
   status: ScanStatus = blankStatus();
   private queue: number[] = [];
@@ -80,11 +119,12 @@ export class Scanner {
   private gate?: Promise<void>;
   private resume?: () => void;
   private photoOptions: PhotoScanOptions;
+  private locks?: ScannerLocks;
 
   get paused() { return !!this.gate; }
 
   setPaused(paused: boolean) {
-    if (paused && !this.gate) this.gate = new Promise(resolve => { this.resume = resolve; });
+    if (paused && !this.gate) this.gate = new Promise((resolve) => { this.resume = resolve; });
     if (!paused) {
       this.resume?.();
       this.gate = this.resume = undefined;
@@ -93,11 +133,18 @@ export class Scanner {
   /** Called each time the queue empties, so new titles can be translated. */
   onIdle: (() => void) | null = null;
 
-  constructor(catalog: CatalogStore, ff: Pick<FFmpeg, 'probe'>, organizeShows = () => false, photoOptions: PhotoScanOptions = {}) {
+  constructor(
+    catalog: CatalogStore,
+    ff: Pick<FFmpeg, 'probe'>,
+    organizeShows = () => false,
+    photoOptions: PhotoScanOptions = {},
+    locks?: ScannerLocks,
+  ) {
     this.catalog = catalog;
     this.ff = ff;
     this.organizeShows = organizeShows;
     this.photoOptions = photoOptions;
+    this.locks = locks;
   }
 
   /** Queue libraries for scanning; returns immediately. */
@@ -108,7 +155,11 @@ export class Scanner {
       if (!this.queue.includes(id) && this.status.libraryId !== id) this.queue.push(id);
     }
     // An empty queue (startup or Scan all with no libraries) must not invent a finished scan.
-    if (!this.status.running && this.queue.length) void this.drain();
+    if (!this.status.running && this.queue.length) {
+      const start = () => { void this.drain(); };
+      if (this.locks) this.locks.unscoped(start);
+      else start();
+    }
   }
 
   /**
@@ -116,11 +167,12 @@ export class Scanner {
    * scanned in the last day, because walking every drive each hour would not be light.
    */
   enqueueAll(opts: { automatic?: boolean } = {}) {
-    const ids = this.catalog.listLibraryIds().filter((id) => {
+    const collect = () => this.catalog.listLibraryIds().filter((id) => {
       if (!opts.automatic) return true;
       const lib = this.catalog.getLibrary(id);
       return !lib?.wholeComputer || !lib.lastScanAt || now() - lib.lastScanAt >= COMPUTER_RESCAN_SECONDS;
     });
+    const ids = this.locks ? this.locks.unscoped(collect) : collect();
     this.enqueue(ids);
   }
 
@@ -155,7 +207,11 @@ export class Scanner {
     while (this.status.running) await new Promise((r) => setTimeout(r, 50));
   }
 
-  private async drain() {
+  private drain(): Promise<void> {
+    return this.locks ? this.locks.unscoped(() => this.runDrain()) : this.runDrain();
+  }
+
+  private async runDrain() {
     this.status = { ...blankStatus(), running: true, startedAt: now() };
     while (this.queue.length) {
       while (this.gate) await this.gate;
@@ -173,8 +229,13 @@ export class Scanner {
     }
     this.status.running = false;
     this.status.libraryId = null;
+    this.status.libraryName = null;
     this.status.finishedAt = now();
     this.onIdle?.();
+  }
+
+  private inTransaction<T>(fn: () => T): T {
+    return this.catalog.transaction ? this.catalog.transaction(fn) : fn();
   }
 
   private async scanLibrary(lib: LibraryInfo) {
@@ -191,12 +252,14 @@ export class Scanner {
       roots = await this.photoOptions.computerRoots().catch(() => []);
     }
     const allowEmptyPrune = this.confirmEmpty.delete(lib.id);
-    const existing: Map<string, { id: number; size: number; mtime: number }> = photos
+    const existing: Map<string, LibraryFileEntry> = photos
       ? this.catalog.listPhotoFiles!(lib.id)
       : models ? this.catalog.listModelFiles!(lib.id) : this.catalog.listLibraryFiles(lib.id);
     const pacer = new Pacer(this.photoOptions.pace ?? { workMs: 15, restMs: 30 });
     const enter = whole ? this.photoOptions.computerFolders?.() ?? (() => true) : undefined;
     const albums = new Map<string, number>();
+    const seriesCache: SeriesCache = new Map();
+    const walkIo = new Concurrency(WALK_IO_CONCURRENCY);
     const found: FoundFile[] = [];
     const unreadableDirs: string[] = [];
     const seen = new Set<string>();
@@ -244,7 +307,7 @@ export class Scanner {
             pace: () => pacer.step(),
             gate: () => this.gate,
           })
-          : await walk(root, root, found, this.status.errors, unreadableDirs, seen, seriesPoster);
+          : await walk(root, root, found, this.status.errors, unreadableDirs, seen, seriesPoster, walkIo);
         if (entryCount < 0 || !sameFolder(stat, (await readRoot(root, mount)).stat)) throw new Error('Root changed.');
       } catch {
         found.length = before;
@@ -274,11 +337,36 @@ export class Scanner {
     if (lib.type === 'shows' && this.organizeShows()) this.organizeLooseEpisodes(lib, found, existing, rootStats);
     this.status.found += found.length;
 
+    // Batch DB writes into chunks of DB_BATCH_SIZE inside transactions so SQLite doesn't fsync per file.
+    const pendingWrites: (() => void)[] = [];
+    const flushWrites = () => {
+      if (!pendingWrites.length) return;
+      const batch = pendingWrites.splice(0, pendingWrites.length);
+      this.inTransaction(() => {
+        for (const write of batch) write();
+      });
+    };
+    const queueWrite = (write: () => void) => {
+      pendingWrites.push(write);
+      if (pendingWrites.length >= DB_BATCH_SIZE) flushWrites();
+    };
+    const recordError = (info: { state: RootScanState; reason: string | null; errors: number } | undefined, msg: string) => {
+      this.status.errors.push(msg);
+      if (info) {
+        info.errors++;
+        if (info.state === 'online') {
+          info.state = 'partial';
+          info.reason = msg;
+        }
+      }
+    };
+
     // Probe a few files at once; ffprobe is mostly I/O bound.
     const work = found.slice();
     const worker = async () => {
       for (let f = work.shift(); f; f = work.shift()) {
         if (this.gate) {
+          flushWrites();
           while (this.gate) await this.gate;
           if (!this.checkFolders(lib)) return;
         }
@@ -293,57 +381,88 @@ export class Scanner {
             continue;
           }
           try {
-            const kept = models ? await this.indexModel(lib, f, prev?.id, albums) : await this.indexPhoto(lib, f, prev?.id, whole, albums);
-            if (!kept) seen.delete(f.file);
-            else if (!prev) {
-              this.status.added++;
-              if (info) info.added++;
-            } else if (info) {
-              info.updated++;
+            const write = models
+              ? await this.prepareModel(lib, f, prev?.id, albums)
+              : await this.preparePhoto(lib, f, prev?.id, whole, albums);
+            if (!write) {
+              seen.delete(f.file);
+            } else {
+              queueWrite(() => {
+                try {
+                  write();
+                  if (!prev) {
+                    this.status.added++;
+                    if (info) info.added++;
+                  } else if (info) {
+                    info.updated++;
+                  }
+                } catch {
+                  recordError(info, models ? 'A 3D model could not be indexed.' : 'A photo could not be indexed.');
+                }
+              });
             }
           } catch {
-            const msg = models ? 'A 3D model could not be indexed.' : 'A photo could not be indexed.';
-            this.status.errors.push(msg);
-            if (info) {
-              info.errors++;
-              if (info.state === 'online') {
-                info.state = 'partial';
-                info.reason = msg;
-              }
-            }
+            recordError(info, models ? 'A 3D model could not be indexed.' : 'A photo could not be indexed.');
           }
           this.status.processed++;
           continue;
         }
         try {
           if (prev && prev.size === f.size && prev.mtime === f.mtime) {
-            // Unchanged media, but subtitle or poster files beside it may have changed.
-            this.refreshSidecars(prev.id, f, lib);
+            // Unchanged media: skip DB writes when sidecars, poster and parsed metadata haven't changed.
+            // For shows, still sync each series once per scan (via seriesCache) so a newly added show poster is picked up.
+            const meta = describe(lib.type, f);
+            const posterPath = findPoster(f, lib.type);
+            const unchanged = this.sidecarsUnchanged(prev, meta, f.subtitles, posterPath);
+            if (!unchanged) {
+              queueWrite(() => {
+                try {
+                  this.refreshSidecars(prev.id, f, lib, meta, posterPath, seriesCache);
+                } catch {
+                  recordError(info, 'A video could not be indexed.');
+                }
+              });
+            } else if (meta.kind === 'episode') {
+              const key = sortTitle(meta.series!);
+              const cached = seriesCache.get(key);
+              if (!cached || cached.poster !== f.seriesPoster) {
+                queueWrite(() => {
+                  try {
+                    const seriesId = this.seriesFor(lib, meta, f.seriesPoster, seriesCache);
+                    if (seriesId !== (prev.series_id ?? null)) {
+                      this.refreshSidecars(prev.id, f, lib, meta, posterPath, seriesCache);
+                    }
+                  } catch {
+                    recordError(info, 'A video could not be indexed.');
+                  }
+                });
+              }
+            }
           } else {
             const probe = await this.ff.probe(f.file);
-            this.upsert(lib, f, probe, prev?.id);
-            if (!prev) {
-              this.status.added++;
-              if (info) info.added++;
-            } else if (info) {
-              info.updated++;
-            }
+            queueWrite(() => {
+              try {
+                this.upsert(lib, f, probe, prev?.id, seriesCache);
+                if (!prev) {
+                  this.status.added++;
+                  if (info) info.added++;
+                } else if (info) {
+                  info.updated++;
+                }
+              } catch {
+                recordError(info, 'A video could not be indexed.');
+              }
+            });
           }
         } catch {
-          this.status.errors.push('A video could not be indexed.');
-          if (info) {
-            info.errors++;
-            if (info.state === 'online') {
-              info.state = 'partial';
-              info.reason = 'A video could not be indexed.';
-            }
-          }
+          recordError(info, 'A video could not be indexed.');
         }
         this.status.processed++;
       }
     };
     // Photos and models are read one at a time to keep the scan light; ffprobe on videos is mostly I/O bound.
     await Promise.all(Array.from({ length: gallery ? 1 : 4 }, worker));
+    flushWrites();
     if (this.stopped) return;
 
     // A drive can disappear while ffprobe is working. Check again before deleting any rows.
@@ -429,6 +548,8 @@ export class Scanner {
       .flatMap((id) => this.catalog.getLibrary(id)?.paths ?? []);
     for (const file of found) {
       if (path.dirname(file.file) !== file.root || file.subtitles.some((sub) => subtitleUses.get(sub.path)! > 1)) continue;
+      if (this.locks?.isLocked(file.file, lib.id)) continue;
+      if (file.subtitles.some((sub) => this.locks?.isLocked(sub.path, lib.id))) continue;
       const episode = parseEpisodeName(path.basename(file.file));
       if (!episode.series || episode.episode === null) continue;
       const key = JSON.stringify([file.root, episode.series.toLowerCase(), episode.year]);
@@ -437,6 +558,7 @@ export class Scanner {
       const name = safeShowFolder(episode.series, episode.year);
       if (!name) continue;
       const folder = matches?.values().next().value ?? path.join(file.root, name);
+      if (this.locks?.isLocked(folder, lib.id)) continue;
       if (otherRoots.some((root) => root === file.root || root === folder || isInside(root, file.root) || isInside(folder, root))) continue;
       const target = path.join(folder, path.basename(file.file));
       try {
@@ -477,14 +599,25 @@ export class Scanner {
     for (const file of byFile.values()) found.push(file);
   }
 
-  private upsert(lib: LibraryInfo, f: FoundFile, probe: ProbeResult, existingId: number | undefined) {
+  private sidecarsUnchanged(prev: LibraryFileEntry, meta: Described, subtitles: ExternalSubtitle[], posterPath: string | null): boolean {
+    if (prev.external_subs === undefined || prev.title === undefined) return false;
+    if (prev.external_subs !== JSON.stringify(subtitles)) return false;
+    if ((prev.poster_path ?? null) !== posterPath) return false;
+    if (prev.title !== meta.title) return false;
+    if ((prev.year ?? null) !== meta.year) return false;
+    if ((prev.season ?? null) !== meta.season) return false;
+    if ((prev.episode ?? null) !== meta.episode) return false;
+    return meta.kind === 'episode' ? prev.series_id != null : (prev.series_id ?? null) === null;
+  }
+
+  private upsert(lib: LibraryInfo, f: FoundFile, probe: ProbeResult, existingId: number | undefined, seriesCache: SeriesCache) {
     const video = primaryVideoStream(probe.streams);
     const audio = probe.streams.find((s) => s.codec_type === 'audio');
     const meta = describe(lib.type, f);
     this.catalog.upsertScannedItem(
       {
         libraryId: lib.id,
-        seriesId: this.seriesFor(lib, meta, f.seriesPoster),
+        seriesId: this.seriesFor(lib, meta, f.seriesPoster, seriesCache),
         kind: meta.kind,
         path: f.file,
         size: f.size,
@@ -510,9 +643,15 @@ export class Scanner {
     );
   }
 
-  /** Reads one picture's headers and saves it. False when a whole-computer search leaves it out as too small. */
-  private async indexPhoto(lib: LibraryInfo, f: FoundFile, existingId: number | undefined, whole: boolean, albums: Map<string, number>) {
-    const meta = await readPhotoMeta(f.file);
+  /** Reads one picture's headers and returns its DB write closure. Null when a whole-computer search leaves it out as too small. */
+  private async preparePhoto(
+    lib: LibraryInfo,
+    f: FoundFile,
+    existingId: number | undefined,
+    whole: boolean,
+    albums: Map<string, number>,
+  ): Promise<(() => void) | null> {
+    const meta = await readPhotoMeta(f.file, f.size);
     if (meta.width === null || meta.height === null) {
       // Headers that this reader doesn't know: ask ffprobe, at the lowest priority.
       try {
@@ -524,55 +663,73 @@ export class Scanner {
       }
     }
     const shown = displaySize(meta);
-    if (whole && shown.width && shown.height && Math.min(shown.width, shown.height) < MIN_COMPUTER_PHOTO_SIDE) return false;
+    if (whole && shown.width && shown.height && Math.min(shown.width, shown.height) < MIN_COMPUTER_PHOTO_SIDE) return null;
     const folder = path.dirname(f.file);
-    let albumId = albums.get(folder);
-    if (albumId === undefined) {
-      albumId = this.catalog.ensureAlbum!(lib.id, f.root, folder);
-      albums.set(folder, albumId);
-    }
-    this.catalog.upsertPhoto!({
-      libraryId: lib.id, albumId, path: f.file, size: f.size, mtime: f.mtime, format: photoFormat(f.file),
-      width: shown.width, height: shown.height, orientation: meta.orientation, takenAt: meta.takenAt, camera: meta.camera,
-      preview: meta.preview,
-    }, existingId);
-    return true;
+    return () => {
+      let albumId = albums.get(folder);
+      if (albumId === undefined) {
+        albumId = this.catalog.ensureAlbum!(lib.id, f.root, folder);
+        albums.set(folder, albumId);
+      }
+      this.catalog.upsertPhoto!({
+        libraryId: lib.id, albumId, path: f.file, size: f.size, mtime: f.mtime, format: photoFormat(f.file),
+        width: shown.width, height: shown.height, orientation: meta.orientation, takenAt: meta.takenAt, camera: meta.camera,
+        preview: meta.preview,
+      }, existingId);
+    };
   }
 
   /**
-   * Saves one 3D model. Only its first bytes are read, to leave out files that share a model's extension, such as
-   * compilers' .obj files. False when it isn't a model.
+   * Checks one 3D model's header bytes and returns its DB write closure. Only its first bytes are read,
+   * to leave out files that share a model's extension, such as compilers' .obj files. Null when it isn't a model.
    */
-  private async indexModel(lib: LibraryInfo, f: FoundFile, existingId: number | undefined, albums: Map<string, number>) {
-    if (!(await looksLikeModel(f.file))) return false;
+  private async prepareModel(
+    lib: LibraryInfo,
+    f: FoundFile,
+    existingId: number | undefined,
+    albums: Map<string, number>,
+  ): Promise<(() => void) | null> {
+    if (!(await looksLikeModel(f.file))) return null;
     const folder = path.dirname(f.file);
-    let albumId = albums.get(folder);
-    if (albumId === undefined) {
-      albumId = this.catalog.ensureAlbum!(lib.id, f.root, folder);
-      albums.set(folder, albumId);
-    }
-    this.catalog.upsertModel!({ libraryId: lib.id, albumId, path: f.file, size: f.size, mtime: f.mtime, format: modelFormat(f.file) }, existingId);
-    return true;
+    return () => {
+      let albumId = albums.get(folder);
+      if (albumId === undefined) {
+        albumId = this.catalog.ensureAlbum!(lib.id, f.root, folder);
+        albums.set(folder, albumId);
+      }
+      this.catalog.upsertModel!({ libraryId: lib.id, albumId, path: f.file, size: f.size, mtime: f.mtime, format: modelFormat(f.file) }, existingId);
+    };
   }
 
   /** Cheap refresh for unchanged media: names, folders and sidecar files, without re-probing. */
-  private refreshSidecars(id: number, f: FoundFile, lib: LibraryInfo) {
-    const meta = describe(lib.type, f);
+  private refreshSidecars(
+    id: number,
+    f: FoundFile,
+    lib: LibraryInfo,
+    meta: Described,
+    posterPath: string | null,
+    seriesCache: SeriesCache,
+  ) {
     this.catalog.refreshItemSidecars(id, {
-      seriesId: this.seriesFor(lib, meta, f.seriesPoster),
+      seriesId: this.seriesFor(lib, meta, f.seriesPoster, seriesCache),
       title: meta.title,
       sortTitle: itemSortTitle(meta, f),
       year: meta.year,
       season: meta.season,
       episode: meta.episode,
       externalSubs: f.subtitles,
-      posterPath: findPoster(f, lib.type),
+      posterPath,
     });
   }
 
-  private seriesFor(lib: LibraryInfo, meta: Described, poster: string | null): number | null {
+  private seriesFor(lib: LibraryInfo, meta: Described, poster: string | null, cache: SeriesCache): number | null {
     if (meta.kind !== 'episode') return null;
-    return this.catalog.ensureSeries(lib.id, meta.series!, sortTitle(meta.series!), meta.seriesYear, meta.seriesFolder, poster);
+    const key = sortTitle(meta.series!);
+    const cached = cache.get(key);
+    if (cached && cached.poster === poster) return cached.id;
+    const id = this.catalog.ensureSeries(lib.id, meta.series!, key, meta.seriesYear, meta.seriesFolder, poster);
+    cache.set(key, { id, poster });
+    return id;
   }
 }
 
@@ -588,10 +745,11 @@ function blankStatus(): ScanStatus {
 async function walk(
   root: string, dir: string, out: FoundFile[], errors: string[], unreadableDirs: string[], seen: Set<string>,
   seriesPoster: string | null | undefined,
+  io: Concurrency,
 ): Promise<number> {
   let entries: fs.Dirent[];
   try {
-    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    entries = await io.run(() => fs.promises.readdir(dir, { withFileTypes: true }));
   } catch {
     if (root !== dir) errors.push('A library subfolder could not be read.');
     unreadableDirs.push(dir);
@@ -602,33 +760,42 @@ async function walk(
   // In a shows library, the first folder below the root supplies the poster for all its episodes.
   if (dir !== root && seriesPoster === undefined) seriesPoster = findImage(dir, ['poster', 'folder', 'cover', 'show'], images);
   const subtitlesByVideo = new Map<string, ExternalSubtitle[]>();
+  const subDirs: string[] = [];
+  const videoEntries: { name: string; full: string }[] = [];
   for (const e of entries) {
     if (e.name.startsWith('.')) continue;
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
       if (SKIP_DIRS.has(e.name.toLowerCase())) continue;
-      await walk(root, full, out, errors, unreadableDirs, seen, seriesPoster);
+      subDirs.push(full);
     } else if (e.isFile() || e.isSymbolicLink()) {
       if (!VIDEO_EXTENSIONS.has(path.extname(e.name).toLowerCase())) continue;
       if (/(^|[-._\s])sample$/i.test(stripExt(e.name))) continue;
-      try {
-        const st = await fs.promises.stat(full);
-        if (!st.isFile()) continue;
-        const base = stripExt(e.name);
-        const subtitles = subtitlesByVideo.get(base) ?? [];
-        subtitlesByVideo.set(base, subtitles);
-        out.push({
-          root, file: full, size: st.size, mtime: Math.floor(st.mtimeMs), subtitles, images, seriesPoster: seriesPoster ?? null,
-        });
-      } catch (err) {
-        errors.push('A video file could not be read during the scan.');
-        // A temporary stat failure should not delete the item and its playback progress.
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== 'ENOENT' && code !== 'ENOTDIR') seen.add(full);
-      }
+      videoEntries.push({ name: e.name, full });
     }
   }
+  await Promise.all(videoEntries.map(({ name, full }) => io.run(async () => {
+    try {
+      const st = await fs.promises.stat(full);
+      if (!st.isFile()) return;
+      const base = stripExt(name);
+      let subtitles = subtitlesByVideo.get(base);
+      if (!subtitles) {
+        subtitles = [];
+        subtitlesByVideo.set(base, subtitles);
+      }
+      out.push({
+        root, file: full, size: st.size, mtime: Math.floor(st.mtimeMs), subtitles, images, seriesPoster: seriesPoster ?? null,
+      });
+    } catch (err) {
+      errors.push('A video file could not be read during the scan.');
+      // A temporary stat failure should not delete the item and its playback progress.
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') seen.add(full);
+    }
+  })));
   if (subtitlesByVideo.size) assignSubtitles(dir, names, subtitlesByVideo);
+  await Promise.all(subDirs.map((full) => walk(root, full, out, errors, unreadableDirs, seen, seriesPoster, io)));
   return entries.length;
 }
 
@@ -672,14 +839,16 @@ async function walkGallery(
       const full = path.join(dir, e.name);
       if (e.isDirectory()) {
         if (PHOTO_SKIP_DIRS.has(e.name.toLowerCase())) continue;
-        if (opts.enter && !opts.enter(dir, e.name)) continue;
-        const st = await fs.promises.lstat(full).catch(() => null);
-        if (!st) {
-          unreadableDirs.push(full);
-          continue;
+        if (opts.enter) {
+          if (!opts.enter(dir, e.name)) continue;
+          const st = await fs.promises.lstat(full).catch(() => null);
+          if (!st) {
+            unreadableDirs.push(full);
+            continue;
+          }
+          // A whole-computer search walks each disk from its own root.
+          if (st.dev !== rootStat.dev) continue;
         }
-        // A whole-computer search walks each disk from its own root.
-        if (opts.enter && st.dev !== rootStat.dev) continue;
         stack.push(full);
       } else if (e.isFile() || e.isSymbolicLink()) {
         if (!opts.extensions.has(path.extname(e.name).toLowerCase())) continue;

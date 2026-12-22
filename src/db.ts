@@ -102,6 +102,9 @@ export interface ItemRow {
   external_subs: string; // JSON array of {path, lang, forced, format}
   poster_path: string | null;
   added_at: number;
+  audio_languages?: string; // JSON array of distinct audio language codes
+  hdr?: number;
+  has_subs?: number;
 }
 
 const SCHEMA = `
@@ -168,11 +171,16 @@ CREATE TABLE IF NOT EXISTS items (
   external_subs TEXT NOT NULL DEFAULT '[]',
   poster_path TEXT,
   added_at INTEGER NOT NULL,
+  audio_languages TEXT NOT NULL DEFAULT '[]',
+  hdr INTEGER NOT NULL DEFAULT 0,
+  has_subs INTEGER NOT NULL DEFAULT 0,
   UNIQUE (library_id, path)
 );
 CREATE INDEX IF NOT EXISTS items_series ON items(series_id, season, episode);
 CREATE INDEX IF NOT EXISTS items_added ON items(added_at DESC);
 CREATE INDEX IF NOT EXISTS items_library ON items(library_id, sort_title);
+CREATE INDEX IF NOT EXISTS items_lib_added ON items(library_id, added_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS items_kind_sort ON items(kind, sort_title, id);
 CREATE TABLE IF NOT EXISTS progress (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
@@ -193,6 +201,7 @@ CREATE TABLE IF NOT EXISTS albums (
   added_at INTEGER NOT NULL,
   UNIQUE (library_id, path)
 );
+CREATE INDEX IF NOT EXISTS albums_lib_sort ON albums(library_id, sort_name, id);
 CREATE TABLE IF NOT EXISTS photos (
   id INTEGER PRIMARY KEY,
   library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
@@ -216,7 +225,7 @@ CREATE TABLE IF NOT EXISTS photos (
 );
 CREATE INDEX IF NOT EXISTS photos_album ON photos(album_id, shot_at, sort_name, id);
 CREATE INDEX IF NOT EXISTS photos_library ON photos(library_id, shot_at, sort_name, id);
-CREATE INDEX IF NOT EXISTS photos_added ON photos(library_id, added_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS photos_added ON photos(library_id, added_at DESC, shot_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS models (
   id INTEGER PRIMARY KEY,
   library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
@@ -232,8 +241,9 @@ CREATE TABLE IF NOT EXISTS models (
   UNIQUE (library_id, path)
 );
 CREATE INDEX IF NOT EXISTS models_album ON models(album_id, sort_name, id);
+CREATE INDEX IF NOT EXISTS models_album_changed ON models(album_id, changed_at DESC, sort_name DESC, id DESC);
 CREATE INDEX IF NOT EXISTS models_library ON models(library_id, changed_at, sort_name, id);
-CREATE INDEX IF NOT EXISTS models_added ON models(library_id, added_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS models_added ON models(library_id, added_at DESC, changed_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS pairing_codes (
   code TEXT PRIMARY KEY,
   created_at INTEGER NOT NULL,
@@ -255,7 +265,60 @@ CREATE TABLE IF NOT EXISTS root_scans (
 );
 `;
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
+
+const HDR_TRANSFERS_DB = new Set(['smpte2084', 'arib-std-b67']);
+
+/** Compute denormalized item summary fields from stored probe_json and external_subs. */
+export function summarizeItemColumns(probeJson: string | null | undefined, externalSubs: string | null | undefined): {
+  audio_languages: string;
+  hdr: number;
+  has_subs: number;
+} {
+  let streams: Array<{
+    codec_type?: string;
+    color_transfer?: string;
+    disposition?: { attached_pic?: number };
+    tags?: { language?: string };
+  }> = [];
+  if (probeJson) {
+    try {
+      const parsed = JSON.parse(probeJson) as { streams?: typeof streams };
+      if (Array.isArray(parsed?.streams)) streams = parsed.streams;
+    } catch {}
+  }
+  let extCount = 0;
+  if (externalSubs && externalSubs !== '[]') {
+    try {
+      const parsed = JSON.parse(externalSubs);
+      if (Array.isArray(parsed)) extCount = parsed.length;
+    } catch {}
+  }
+  const langs: string[] = [];
+  const seenLangs = new Set<string>();
+  let hdr = 0;
+  let hasSubStream = false;
+  let sawPrimaryVideo = false;
+  for (const s of streams) {
+    if (s.codec_type === 'audio') {
+      const lang = s.tags?.language;
+      if (lang && !seenLangs.has(lang)) {
+        seenLangs.add(lang);
+        langs.push(lang);
+      }
+    } else if (s.codec_type === 'video' && !sawPrimaryVideo && !s.disposition?.attached_pic) {
+      sawPrimaryVideo = true;
+      if (s.color_transfer && HDR_TRANSFERS_DB.has(s.color_transfer.toLowerCase())) hdr = 1;
+    } else if (s.codec_type === 'subtitle') {
+      hasSubStream = true;
+    }
+  }
+  return {
+    audio_languages: langs.length ? JSON.stringify(langs) : '[]',
+    hdr,
+    has_subs: hasSubStream || extCount > 0 ? 1 : 0,
+  };
+}
 
 export interface Migration {
   version: number;
@@ -354,6 +417,39 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 5,
+    up(db) {
+      const itemCols = new Set((db.prepare('PRAGMA table_info(items)').all() as { name: string }[]).map((c) => c.name));
+      if (!itemCols.has('audio_languages')) {
+        db.exec("ALTER TABLE items ADD COLUMN audio_languages TEXT NOT NULL DEFAULT '[]'");
+      }
+      if (!itemCols.has('hdr')) {
+        db.exec('ALTER TABLE items ADD COLUMN hdr INTEGER NOT NULL DEFAULT 0');
+      }
+      if (!itemCols.has('has_subs')) {
+        db.exec('ALTER TABLE items ADD COLUMN has_subs INTEGER NOT NULL DEFAULT 0');
+      }
+      const rows = db.prepare('SELECT id, probe_json, external_subs FROM items').all() as {
+        id: number; probe_json: string | null; external_subs: string;
+      }[];
+      const upd = db.prepare('UPDATE items SET audio_languages = ?, hdr = ?, has_subs = ? WHERE id = ?');
+      for (const r of rows) {
+        const s = summarizeItemColumns(r.probe_json, r.external_subs);
+        upd.run(s.audio_languages, s.hdr, s.has_subs, r.id);
+      }
+      db.exec(`
+        DROP INDEX IF EXISTS photos_added;
+        CREATE INDEX photos_added ON photos(library_id, added_at DESC, shot_at DESC, id DESC);
+        DROP INDEX IF EXISTS models_added;
+        CREATE INDEX models_added ON models(library_id, added_at DESC, changed_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS items_lib_added ON items(library_id, added_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS albums_lib_sort ON albums(library_id, sort_name, id);
+        CREATE INDEX IF NOT EXISTS models_album_changed ON models(album_id, changed_at DESC, sort_name DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS items_kind_sort ON items(kind, sort_title, id);
+      `);
+    },
+  },
 ];
 
 export function openDb(file: string, migrations: readonly Migration[] = MIGRATIONS): DatabaseSync {
@@ -369,7 +465,9 @@ export function openDb(file: string, migrations: readonly Migration[] = MIGRATIO
 }
 
 function initializeDb(db: DatabaseSync, file: string, existed: boolean, migrations: readonly Migration[]) {
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+  db.exec(
+    'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32000; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;',
+  );
   const currentVersion = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
   const targetVersion = migrations.length ? migrations[migrations.length - 1].version : 0;
 

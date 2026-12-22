@@ -362,17 +362,38 @@ export const prefs = {
   },
 };
 
+export function emptyState(title, text, ...actions) {
+  return h('div.empty', h('h2', title), text ? h('p', { style: { margin: 0 } }, text) : null, ...actions);
+}
+
+const storeCache = new Map();
+const STORE_MISSING = Symbol('missing');
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', () => storeCache.clear());
+}
+
 export const store = {
   get(key, fallback) {
+    if (storeCache.has(key)) {
+      const cached = storeCache.get(key);
+      return cached === STORE_MISSING ? fallback : cached;
+    }
     try {
       // ovs.*: settings saved before the rename to Rubicon.
       const v = localStorage.getItem('rubicon.' + key) ?? localStorage.getItem('ovs.' + key);
-      return v === null ? fallback : JSON.parse(v);
+      if (v === null) {
+        storeCache.set(key, STORE_MISSING);
+        return fallback;
+      }
+      const parsed = JSON.parse(v);
+      storeCache.set(key, parsed);
+      return parsed;
     } catch {
       return fallback;
     }
   },
   set(key, value) {
+    storeCache.set(key, value);
     try {
       localStorage.setItem('rubicon.' + key, JSON.stringify(value));
     } catch {}

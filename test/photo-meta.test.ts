@@ -116,3 +116,46 @@ test('HEIC size and rotation come from item properties, the date from its Exif i
   assert.equal(meta.takenAt, local(2023, 7, 14, 18, 22, 5));
   assert.equal(meta.camera, 'Apple iPhone Test');
 });
+
+test('readPhotoMeta buffers the first 64 KB and skips stat when knownSize is passed', async (t) => {
+  const dir = scratch(t);
+  const file = path.join(dir, 'IMG_0003.heic');
+  const bytes = fakeHeic(4032, 3024, 3, { orientation: 6, date: '2023:07:14 18:22:05', make: 'Apple', model: 'iPhone Test' });
+  fs.writeFileSync(file, bytes);
+
+  // Verify knownSize skips handle.stat() and serves all small-file reads from the single initial 64 KB read.
+  const openOrig = fs.promises.open;
+  let statCalls = 0;
+  let readCalls = 0;
+  t.mock.method(fs.promises, 'open', async (...args: Parameters<typeof openOrig>) => {
+    const h = await openOrig(...args);
+    const statOrig = h.stat.bind(h);
+    const readOrig = h.read.bind(h);
+    h.stat = (async (...a: any[]) => { statCalls++; return statOrig(...a); }) as typeof h.stat;
+    h.read = (async (...a: any[]) => { readCalls++; return readOrig(...a); }) as typeof h.read;
+    return h;
+  });
+
+  const withSize = await readPhotoMeta(file, bytes.length);
+  assert.equal(statCalls, 0, 'skips stat when knownSize is supplied');
+  assert.equal(readCalls, 1, 'reads the entire header in a single syscall');
+  assert.deepEqual([withSize.width, withSize.height, withSize.orientation, withSize.camera], [4032, 3024, 6, 'Apple iPhone Test']);
+
+  statCalls = 0;
+  readCalls = 0;
+  const withoutSize = await readPhotoMeta(file);
+  assert.equal(statCalls, 1, 'stats file when knownSize is omitted');
+  assert.equal(readCalls, 1, 'still only performs one read syscall for headers within 64 KB');
+  assert.deepEqual(withoutSize, withSize);
+
+  // Verify reads beyond the 64 KB head buffer still work cleanly (e.g. JPEG with a >64 KB APP2 padding segment before SOF0).
+  const bigJpeg = path.join(dir, 'big-header.jpg');
+  const pad = Buffer.alloc(65000, 0x00); // APP2 segment > 64 KB
+  const app2 = Buffer.concat([Buffer.from([0xff, 0xe2]), Buffer.from([(pad.length + 2) >> 8, (pad.length + 2) & 0xff]), pad]);
+  const sof0 = Buffer.from([0xff, 0xc0, 0x00, 0x0b, 0x08, 0x01, 0x20, 0x01, 0x80, 0x01, 0x01, 0x11, 0x00]); // 384 x 288
+  const fullJpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), app2, sof0, Buffer.from([0xff, 0xd9])]);
+  fs.writeFileSync(bigJpeg, fullJpeg);
+
+  const bigMeta = await readPhotoMeta(bigJpeg, fullJpeg.length);
+  assert.deepEqual([bigMeta.width, bigMeta.height], [384, 288]);
+});

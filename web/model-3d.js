@@ -28,17 +28,29 @@ function plainMaterial(geometry) {
   });
 }
 
+/** GLBs bigger than this are first shown from the server's copy with smaller textures. */
+const LIGHT_OVER_BYTES = 8 * 1024 * 1024;
+
+function viewUrl(model, { full, quick }) {
+  const light = !full && (model.format === 'blend' || (model.format === 'glb' && model.size > LIGHT_OVER_BYTES));
+  if (!light) return model.view;
+  const version = model.view.split('?')[1];
+  return `/api/models/${model.id}/view.glb?${version}&light=1${quick ? '&quick=1' : ''}`;
+}
+
 /**
  * Loads a model (a summary from the API) as a three.js object. `onProgress(fraction)` follows the download when
- * the server says how big it is. Textures and buffers a model names are fetched from beside it by the loaders.
+ * the server says how big it is. Big GLBs come with smaller textures unless `full` is asked for; `light` in the result
+ * says when they did. `quick` is for thumbnails: the server then refuses long conversions. Textures and buffers a model names are fetched from beside it by the loaders.
  */
-export async function loadModel(model, { onProgress } = {}) {
-  const url = model.view;
+export async function loadModel(model, { onProgress, full = false, quick = false } = {}) {
+  const url = viewUrl(model, { full, quick });
   const format = model.format === 'blend' ? 'glb' : model.format;
   const progress = (e) => onProgress?.(e.lengthComputable && e.total ? e.loaded / e.total : null);
   const manager = new T.LoadingManager();
   let object;
   let animations = [];
+  let light = false;
   switch (format) {
     case 'glb':
     case 'gltf': {
@@ -46,6 +58,7 @@ export async function loadModel(model, { onProgress } = {}) {
       const gltf = await loader.loadAsync(url, progress);
       object = gltf.scene ?? gltf.scenes?.[0];
       animations = gltf.animations ?? [];
+      light = !!gltf.asset?.extras?.rubiconLight;
       break;
     }
     case 'obj': {
@@ -128,7 +141,7 @@ export async function loadModel(model, { onProgress } = {}) {
   const root = new T.Group();
   if (Z_UP.has(format)) object.rotation.x = -Math.PI / 2;
   root.add(object);
-  return { object: root, animations };
+  return { object: root, animations, light };
 }
 
 /** Triangles, points, meshes and materials in an object, for the details panel. */
@@ -164,11 +177,13 @@ function dispose(object) {
   });
 }
 
-function dataUrlBytes(url) {
-  const bin = atob(url.slice(url.indexOf(',') + 1));
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
+function canvasJpegBlob(canvas, quality = 0.85) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error('Could not encode thumbnail.'));
+    }, 'image/jpeg', quality);
+  });
 }
 
 /**
@@ -204,6 +219,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
   let model = null;
   let grid = null;
   let mixer = null;
+  let clips = [];
+  let clip = 0;
   let clipDuration = 0;
   let playing = false;
   let wire = false;
@@ -311,8 +328,10 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       scene.add(object);
       if (animations.length) {
         mixer = new T.AnimationMixer(object);
-        mixer.clipAction(animations[0]).play();
-        clipDuration = animations[0].duration || 0;
+        clips = animations;
+        clip = 0;
+        mixer.clipAction(clips[0]).play();
+        clipDuration = clips[0].duration || 0;
         playing = true;
         clock.getDelta();
       }
@@ -330,6 +349,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         grid.material.dispose();
       }
       model = grid = mixer = null;
+      clips = [];
+      clip = 0;
       clipDuration = 0;
       playing = false;
     },
@@ -360,6 +381,32 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     get hasAnimation() {
       return !!mixer;
     },
+    /** The names of the model's animations, in file order. */
+    get clipNames() {
+      return clips.map((c, i) => c.name || `Animation ${i + 1}`);
+    },
+    get clip() {
+      return clip;
+    },
+    /** Plays another of the model's animations, from its start. */
+    setClip(index) {
+      if (!mixer || !clips[index]) return;
+      mixer.stopAllAction();
+      clip = index;
+      clipDuration = clips[index].duration || 0;
+      mixer.clipAction(clips[index]).reset().play();
+      this.setPlaying(true);
+    },
+    /** Where the camera is, to come back to with `lookFrom` after the same model is loaded again. */
+    viewpoint() {
+      return { position: camera.position.clone(), target: controls?.target.clone() };
+    },
+    lookFrom({ position, target }) {
+      camera.position.copy(position);
+      if (target) controls?.target.copy(target);
+      controls?.update();
+      request();
+    },
     get playing() {
       return playing;
     },
@@ -382,7 +429,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         position: camera.position.clone(), target: controls?.target.clone(),
         aspect: camera.aspect, near: camera.near, far: camera.far, grid: grid?.visible, wire,
       };
-      let bytes;
+      let blob;
       try {
         renderer.setPixelRatio(1);
         renderer.setSize(side, side, false);
@@ -398,8 +445,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         }
         camera.updateProjectionMatrix();
         renderer.render(scene, camera);
-        // Read straight after drawing, before the browser clears the canvas.
-        bytes = dataUrlBytes(renderer.domElement.toDataURL('image/jpeg', 0.85));
+        // Snapshot straight after drawing, before restoring the stage.
+        blob = await canvasJpegBlob(renderer.domElement, 0.85);
       } finally {
         renderer.setPixelRatio(ratio);
         renderer.setSize(size.x || side, size.y || side, false);
@@ -415,7 +462,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         if (interactive) renderer.render(scene, camera);
         else request();
       }
-      return new Blob([bytes], { type: 'image/jpeg' });
+      return blob;
     },
     /**
      * A 360-degree turntable of the model as concatenated JPEG frames (`video/x-motion-jpeg`), so the server can
@@ -461,7 +508,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
           }
           if (mixer && clipDuration > 0) mixer.setTime((i / count) * clipDuration);
           renderer.render(scene, camera);
-          parts.push(dataUrlBytes(renderer.domElement.toDataURL('image/jpeg', 0.85)));
+          const frameBlob = await canvasJpegBlob(renderer.domElement, 0.85);
+          parts.push(new Uint8Array(await frameBlob.arrayBuffer()));
           if (yieldMs > 0 && i + 1 < count && performance.now() - slice >= yieldMs) {
             await new Promise((r) => setTimeout(r, 0));
             slice = performance.now();
@@ -498,7 +546,37 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
   };
 }
 
+const THUMB_IDLE_MS = 30_000;
 let thumbStage = null;
+let thumbStageIdleTimer = 0;
+let thumbStageBusy = 0;
+
+function acquireThumbStage(side) {
+  clearTimeout(thumbStageIdleTimer);
+  thumbStageIdleTimer = 0;
+  thumbStageBusy++;
+  if (!thumbStage) {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = side;
+    thumbStage = createStage(canvas, { interactive: false, keepPixels: true });
+  }
+  return thumbStage;
+}
+
+function releaseThumbStage() {
+  thumbStage?.clear();
+  thumbStageBusy = Math.max(0, thumbStageBusy - 1);
+  if (thumbStageBusy === 0 && thumbStage) {
+    clearTimeout(thumbStageIdleTimer);
+    thumbStageIdleTimer = setTimeout(() => {
+      thumbStageIdleTimer = 0;
+      if (thumbStageBusy === 0 && thumbStage) {
+        thumbStage.dispose();
+        thumbStage = null;
+      }
+    }, THUMB_IDLE_MS);
+  }
+}
 
 /**
  * Draws a model's 360-degree turntable off screen and returns concatenated JPEG frames (`video/x-motion-jpeg`) for
@@ -506,41 +584,33 @@ let thumbStage = null;
  * `shouldStop` becomes true before it finishes.
  */
 export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 12, shouldStop = null } = {}) {
-  const { object, animations } = await loadModel(model);
+  const { object, animations } = await loadModel(model, { quick: true });
   if (shouldStop?.()) {
     dispose(object);
     return null;
   }
-  if (!thumbStage) {
-    const canvas = document.createElement('canvas');
-    canvas.width = canvas.height = side;
-    thumbStage = createStage(canvas, { interactive: false, keepPixels: true });
-  }
+  const stage = acquireThumbStage(side);
   try {
-    thumbStage.resize(side, side);
-    thumbStage.show(object, animations);
-    return await thumbStage.turntable({ side, frames, yieldMs, shouldStop });
+    stage.resize(side, side);
+    stage.show(object, animations);
+    return await stage.turntable({ side, frames, yieldMs, shouldStop });
   } finally {
-    thumbStage.clear();
+    releaseThumbStage();
   }
 }
 
 /**
  * Draws a model's thumbnail off screen and returns it as a JPEG blob. One drawing surface is kept for all of them,
- * since a browser allows only a few at a time.
+ * since a browser allows only a few at a time, and is disposed after 30 seconds of idle.
  */
 export async function drawThumbnail(model, side = 512) {
-  const { object } = await loadModel(model);
-  if (!thumbStage) {
-    const canvas = document.createElement('canvas');
-    canvas.width = canvas.height = side;
-    thumbStage = createStage(canvas, { interactive: false, keepPixels: true });
-  }
+  const { object } = await loadModel(model, { quick: true });
+  const stage = acquireThumbStage(side);
   try {
-    thumbStage.resize(side, side);
-    thumbStage.show(object);
-    return await thumbStage.snapshot(side);
+    stage.resize(side, side);
+    stage.show(object);
+    return await stage.snapshot(side);
   } finally {
-    thumbStage.clear();
+    releaseThumbStage();
   }
 }

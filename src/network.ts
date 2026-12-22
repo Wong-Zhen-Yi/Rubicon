@@ -78,24 +78,43 @@ export function isPairingAddress(ip: string) {
   return isPrivate(ip) || isCgnat(ip);
 }
 
+const IFACE_CACHE_TTL_MS = 5_000;
+let ifaceCache: { at: number; fn: typeof os.networkInterfaces; own: Set<string>; tailscale: Set<string> } | null = null;
+
+/** Drop cached network interface address sets (for tests or manual refresh). */
+export function clearNetworkCache() {
+  ifaceCache = null;
+}
+
+function cachedInterfaceSets() {
+  const nowMs = Date.now();
+  const fn = os.networkInterfaces;
+  if (ifaceCache && ifaceCache.fn === fn && nowMs >= ifaceCache.at && nowMs - ifaceCache.at < IFACE_CACHE_TTL_MS) {
+    return ifaceCache;
+  }
+  const own = new Set<string>();
+  const tailscale = new Set<string>();
+  for (const [name, list] of Object.entries(fn())) {
+    const isTs = /tailscale/i.test(name);
+    for (const a of list ?? []) {
+      own.add(a.address.toLowerCase());
+      if (isTs && a.family === 'IPv4' && isCgnat(a.address)) tailscale.add(a.address);
+    }
+  }
+  ifaceCache = { at: nowMs, fn, own, tailscale };
+  return ifaceCache;
+}
+
 /** Whether an IP address (as a socket reports it) belongs to this computer: loopback or any of its adapters. */
 export function isOwnAddress(ip: string): boolean {
   const addr = ip.replace(/^::ffff:/i, '').toLowerCase();
   if (addr === '::1' || addr.startsWith('127.')) return true;
-  for (const list of Object.values(os.networkInterfaces())) {
-    for (const a of list ?? []) if (a.address.toLowerCase() === addr) return true;
-  }
-  return false;
+  return cachedInterfaceSets().own.has(addr);
 }
 
 /** This computer's own Tailscale IPv4 addresses. */
 export function tailscaleAddresses(): Set<string> {
-  const out = new Set<string>();
-  for (const [name, list] of Object.entries(os.networkInterfaces())) {
-    if (!/tailscale/i.test(name)) continue;
-    for (const a of list ?? []) if (a.family === 'IPv4' && isCgnat(a.address)) out.add(a.address);
-  }
-  return out;
+  return cachedInterfaceSets().tailscale;
 }
 
 /**

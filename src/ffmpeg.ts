@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Config } from './config.ts';
+import type { Config, UpscalePreset } from './config.ts';
 import { encoderFor, encoderOrder, EncoderRegistry, SOFTWARE, type EncoderAdapter, type EncoderNeeds } from './encoders.ts';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -105,10 +105,12 @@ export class FFmpeg {
     this.ffprobe = resolveBinary(this.cfg().ffprobePath, 'ffprobe');
     this.encoders.reset();
     this.upscaleCheck = null;
+    this.versionCache.clear();
   }
 
   private encoders = new EncoderRegistry((adapter) => this.encoderRuns(adapter));
-  private upscaleCheck: Promise<{ ok: boolean; reason: string | null }> | null = null;
+  private upscaleCheck: Promise<UpscaleProbeResult> | null = null;
+  private versionCache = new Map<string, Promise<string | null>>();
 
   /**
    * Whether this ffmpeg can encode H.264 with a graphics encoder on this computer: built with it, and the
@@ -138,19 +140,19 @@ export class FFmpeg {
   }
 
   /**
-   * Whether this ffmpeg can upscale with libplacebo on a Vulkan GPU. Checked once per ffmpeg path:
-   * first confirm the filter is compiled in, then run a one-frame probe through the real upscale filter.
+   * Whether this ffmpeg can upscale with libplacebo on a Vulkan GPU, and whether bundled custom GLSL shaders
+   * compile cleanly. Checked once per ffmpeg path: first confirm the filter is compiled in, then run a one-frame
+   * probe through the base upscale filter, followed by a fast custom-shader probe using cas.glsl.
    */
-  upscaleWorks(): Promise<{ ok: boolean; reason: string | null }> {
+  upscaleWorks(): Promise<UpscaleProbeResult> {
     if (!this.upscaleCheck) {
       this.upscaleCheck = (async () => {
         try {
           const filters = await run(this.ffmpeg, ['-hide_banner', '-filters'], { timeoutMs: 10000 });
           if (filters.code !== 0 || !/\blibplacebo\b/.test(filters.stdout.toString())) {
-            return { ok: false, reason: 'ffmpeg lacks libplacebo' };
+            return { available: false, reason: 'ffmpeg lacks libplacebo', shaders: false };
           }
-          const chain = upscaleFilter({ width: 512, height: 288 });
-          const probe = await run(
+          const probeFrame = (chain: string) => run(
             this.ffmpeg,
             [
               '-hide_banner', '-loglevel', 'error', '-nostdin',
@@ -162,9 +164,21 @@ export class FFmpeg {
             ],
             { timeoutMs: 15000 },
           );
-          return probe.code === 0 ? { ok: true, reason: null } : { ok: false, reason: 'no Vulkan GPU' };
+          if (fs.existsSync(shaderPath('cas.glsl'))) {
+            const shaderChain = upscaleFilter({ width: 512, height: 288 }, { preset: 'cinematic', shadersAvailable: true });
+            const shaderProbe = await probeFrame(shaderChain);
+            if (shaderProbe.code === 0) {
+              return { available: true, reason: null, shaders: true };
+            }
+          }
+          const chain = upscaleFilter({ width: 512, height: 288 }, { preset: 'balanced', shadersAvailable: false });
+          const probe = await probeFrame(chain);
+          if (probe.code !== 0) {
+            return { available: false, reason: 'no Vulkan GPU', shaders: false };
+          }
+          return { available: true, reason: null, shaders: false };
         } catch {
-          return { ok: false, reason: 'ffmpeg lacks libplacebo' };
+          return { available: false, reason: 'ffmpeg lacks libplacebo', shaders: false };
         }
       })();
     }
@@ -172,13 +186,20 @@ export class FFmpeg {
   }
 
   async version(): Promise<{ ffmpeg: string | null; ffprobe: string | null }> {
-    const first = async (bin: string) => {
-      try {
-        const r = await run(bin, ['-hide_banner', '-version'], { timeoutMs: 10000 });
-        return r.code === 0 ? r.stdout.toString().split('\n')[0]?.trim() || null : null;
-      } catch {
-        return null;
+    const first = (bin: string) => {
+      let cached = this.versionCache.get(bin);
+      if (!cached) {
+        cached = (async () => {
+          try {
+            const r = await run(bin, ['-hide_banner', '-version'], { timeoutMs: 10000 });
+            return r.code === 0 ? r.stdout.toString().split('\n')[0]?.trim() || null : null;
+          } catch {
+            return null;
+          }
+        })();
+        this.versionCache.set(bin, cached);
       }
+      return cached;
     };
     const [ffmpeg, ffprobe] = await Promise.all([first(this.ffmpeg), first(this.ffprobe)]);
     return { ffmpeg, ffprobe };
@@ -312,14 +333,121 @@ export class FFmpeg {
 export const TEXT_SUB_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text', 'microdvd', 'subviewer']);
 export const BITMAP_SUB_CODECS = new Set(['hdmv_pgs_subtitle', 'dvd_subtitle', 'dvb_subtitle', 'xsub', 'pgssub']);
 
+export interface UpscaleProbeResult {
+  available: boolean;
+  reason: string | null;
+  shaders: boolean;
+}
+
 export interface UpscaleBox {
   width: number;
   height: number;
 }
 
-/** libplacebo GPU upscaler: fits inside `box` preserving aspect ratio with even dimensions, outputting yuv420p. */
-export function upscaleFilter(box: UpscaleBox): string {
-  return `libplacebo=w=${box.width}:h=${box.height}:force_original_aspect_ratio=decrease:force_divisible_by=2:upscaler=ewa_lanczossharp:format=yuv420p`;
+export interface UpscaleFilterOptions {
+  preset?: UpscalePreset;
+  hdrTonemap?: boolean;
+  shaderCacheDir?: string | null;
+  shadersAvailable?: boolean;
+}
+
+/** Resolve a bundled mpv/libplacebo GLSL shader in ./shaders. */
+export function shaderPath(name: string): string {
+  return path.join(APP_ROOT, 'shaders', name);
+}
+
+/** Escape a filesystem path for use inside an ffmpeg filtergraph option value (Linux & Windows). */
+export function escapeFilterPath(filePath: string): string {
+  return filePath.replaceAll('\\', '/').replaceAll(':', '\\:').replaceAll("'", "\\'");
+}
+
+const UPSCALE_PRESET_PARAMS: Record<UpscalePreset, { params: string[]; shader?: string }> = {
+  balanced: {
+    params: [
+      'upscaler=ewa_lanczossharp',
+      'downscaler=hermite',
+      'antiringing=0.8',
+      'deband=true',
+      'deband_iterations=1',
+      'deband_threshold=3.0',
+      'deband_radius=16',
+      'deband_grain=4',
+    ],
+  },
+  cinematic: {
+    params: [
+      'upscaler=ewa_lanczos',
+      'downscaler=mitchell',
+      'antiringing=0.7',
+      'deband=true',
+      'deband_iterations=1',
+      'deband_threshold=3.0',
+      'deband_radius=16',
+      'deband_grain=5',
+    ],
+    shader: 'cas.glsl',
+  },
+  sharp: {
+    params: [
+      'upscaler=ewa_lanczossharp',
+      'downscaler=ewa_lanczos',
+      'antiringing=0.8',
+      'deband=true',
+      'deband_iterations=1',
+      'deband_threshold=3.5',
+      'deband_radius=16',
+      'deband_grain=3',
+    ],
+    shader: 'sharp-sr.glsl',
+  },
+  anime: {
+    params: [
+      'upscaler=spline36',
+      'downscaler=hermite',
+      'antiringing=1.0',
+      'deband=true',
+      'deband_iterations=2',
+      'deband_threshold=4.5',
+      'deband_radius=16',
+      'deband_grain=2',
+    ],
+    shader: 'anime-restore.glsl',
+  },
+};
+
+/**
+ * libplacebo GPU upscaler: fits inside `box` preserving aspect ratio with even dimensions,
+ * normalizing SAR and color space to BT.709 TV yuv420p, with optional GPU HDR tone mapping and shaders.
+ */
+export function upscaleFilter(box: UpscaleBox, opts: UpscaleFilterOptions = {}): string {
+  const preset: UpscalePreset = opts.preset && Object.hasOwn(UPSCALE_PRESET_PARAMS, opts.preset) ? opts.preset : 'balanced';
+  const spec = UPSCALE_PRESET_PARAMS[preset];
+  const parts = [
+    `w=${box.width}`,
+    `h=${box.height}`,
+    'force_original_aspect_ratio=decrease',
+    'force_divisible_by=2',
+    'reset_sar=true',
+    'colorspace=bt709',
+    'color_primaries=bt709',
+    'color_trc=bt709',
+    'range=tv',
+  ];
+  if (opts.hdrTonemap) {
+    parts.push('tonemapping=bt.2390', 'gamut_mode=perceptual', 'peak_detect=true');
+  }
+  parts.push(...spec.params);
+  if (spec.shader && opts.shadersAvailable !== false) {
+    const fullShaderPath = shaderPath(spec.shader);
+    if (fs.existsSync(fullShaderPath)) {
+      parts.push(`custom_shader_path=${escapeFilterPath(fullShaderPath)}`);
+    }
+  }
+  if (opts.shaderCacheDir) {
+    parts.push(`shader_cache=${escapeFilterPath(opts.shaderCacheDir)}`);
+  }
+  parts.push('format=yuv420p');
+  return `libplacebo=${parts.join(':')}`;
 }
 
 /** Software HDR-to-SDR tone mapping (PQ/HLG -> BT.709 SDR) applied when re-encoding HDR video to 8-bit SDR. */
@@ -343,12 +471,20 @@ export interface TranscodeRequest {
   maxHeight: number;
   /** Target video bitrate in kbit/s when encoding. */
   videoKbps: number;
+  /** Non-upscaled bitrate in kbit/s, restored if GPU upscaling fails at runtime. */
+  baseVideoKbps?: number;
   hevcTag: boolean;
   /** Apply aac_adtstoasc when copying AAC into MP4/fMP4 (fixes ADTS AAC from MPEG-TS, etc.). */
   aacAdtsToAsc?: boolean;
   /** When set, upscale the video on the GPU with libplacebo to fit inside this box. */
   upscaleTo?: UpscaleBox | null;
-  /** When set, tone-map HDR (PQ/HLG) to SDR BT.709 during software filtering. */
+  /** libplacebo upscaling preset when `upscaleTo` is set. */
+  upscalePreset?: UpscalePreset;
+  /** Persistent shader cache directory for libplacebo. */
+  shaderCacheDir?: string | null;
+  /** Whether custom GLSL shaders passed the startup libplacebo probe. */
+  shadersAvailable?: boolean;
+  /** When set, tone-map HDR (PQ/HLG) to SDR BT.709 during filtering. */
   hdrTonemap?: boolean;
   /** What the encoder has to be able to do, when the video is encoded. */
   needs?: EncoderNeeds;
@@ -375,11 +511,27 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
   const scale = `scale=-2:'max(2,trunc(min(${req.maxHeight},ih)/2)*2)'`;
   const vIn = req.videoStream != null ? `0:${req.videoStream}` : '0:V:0';
   if (encodeVideo) {
-    let chain = req.burnSubtitle !== null ? `[${vIn}][0:${req.burnSubtitle}]overlay` : `[${vIn}]`;
-    const resize = req.upscaleTo ? upscaleFilter(req.upscaleTo) : scale;
-    const tonemap = req.hdrTonemap && !req.upscaleTo ? [HDR_TONEMAP_FILTER] : [];
-    chain += (req.burnSubtitle !== null ? ',' : '') + [resize, ...tonemap, 'format=yuv420p', ...encoder.uploadFilters].join(',');
-    args.push('-filter_complex', chain + '[v]', '-map', '[v]');
+    let filterComplex: string;
+    if (req.upscaleTo) {
+      const up = upscaleFilter(req.upscaleTo, {
+        preset: req.upscalePreset,
+        hdrTonemap: req.hdrTonemap,
+        shaderCacheDir: req.shaderCacheDir,
+        shadersAvailable: req.shadersAvailable,
+      });
+      if (req.burnSubtitle !== null) {
+        const upload = encoder.uploadFilters.length ? ',' + encoder.uploadFilters.join(',') : '';
+        filterComplex = `[${vIn}]${up}[up];[0:${req.burnSubtitle}][up]scale2ref=flags=lanczos[sub][up2];[up2][sub]overlay${upload}[v]`;
+      } else {
+        filterComplex = `[${vIn}]${[up, ...encoder.uploadFilters].join(',')}[v]`;
+      }
+    } else {
+      let chain = req.burnSubtitle !== null ? `[${vIn}][0:${req.burnSubtitle}]overlay` : `[${vIn}]`;
+      const tonemap = req.hdrTonemap ? [HDR_TONEMAP_FILTER] : [];
+      chain += (req.burnSubtitle !== null ? ',' : '') + [scale, ...tonemap, 'format=yuv420p', ...encoder.uploadFilters].join(',');
+      filterComplex = chain + '[v]';
+    }
+    args.push('-filter_complex', filterComplex, '-map', '[v]');
   } else {
     args.push('-map', vIn);
   }
@@ -392,8 +544,8 @@ export function buildTranscodeArgs(req: TranscodeRequest, cfg: Config): string[]
   } else if (req.format === 'webm') {
     args.push(...encoder.encodeArgs('vp8', req.videoKbps, req.maxHeight), '-g', '48');
   } else {
-    args.push(...encoder.encodeArgs('h264', req.videoKbps, req.maxHeight));
-    if (req.hdrTonemap) args.push('-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709');
+    args.push(...encoder.encodeArgs('h264', req.videoKbps, req.maxHeight, { upscale }));
+    if (req.hdrTonemap || upscale) args.push('-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709');
     if (req.format === 'hls') {
       // Align keyframes to HLS segment boundaries regardless of frame rate or VFR.
       args.push('-force_key_frames', `expr:gte(t,n_forced*${HLS_SEGMENT_SECONDS})`, ...encoder.hlsKeyframeArgs);

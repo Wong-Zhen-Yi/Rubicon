@@ -1,7 +1,8 @@
 import { announce, api, ApiError, fill, clock, episodeCode, h, icon, languageName, store, toast } from './lib.js';
 import { chapterList, seekPreview, statsPanel, subtitleStyle } from './playback-tools.js';
-import { canGoBack, go } from './app.js';
+import { canGoBack, go } from './nav.js';
 import { attachHlsMse, supportsMseHls } from './hls.js';
+import { createVideoEnhancer, ENHANCE_LABELS, ENHANCE_MODES, supportsWebGL2 } from './enhance.js';
 
 /**
  * A stream that hasn't produced its first frame by now is treated as broken. Some browsers (Apple's engine
@@ -104,6 +105,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   let hlsController = null;
   let offset = 0;
   let subCues = [];
+  let subMaxEnd = [];
   let subKey = null;
   let destroyed = false;
   let loadId = 0;
@@ -119,6 +121,9 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   let stallTimer = 0;
   let autoplay = store.get('autoplay', true);
   let mini = Boolean(initialMini) && !MOBILE_MINI_BLOCK.matches;
+  const canEnhance = supportsWebGL2();
+  let enhanceMode = canEnhance ? store.get('videoEnhance', 'off') : 'off';
+  if (!ENHANCE_MODES.includes(enhanceMode)) enhanceMode = 'off';
 
   // ---------- DOM ----------
   const video = h('video', { playsInline: true, preload: 'auto' });
@@ -273,6 +278,13 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   const miniBar = h('div.p-mini-bar', miniTitleBtn, miniPlayBtn, miniNextBtn, miniExpandBtn, miniCloseBtn);
 
   const stage = h('div.p-stage', video, subs, center, errorBox);
+  const enhancer = canEnhance ? createVideoEnhancer(video, stage) : null;
+  if (enhancer && enhanceMode !== 'off') enhancer.setMode(enhanceMode);
+  function setEnhanceMode(next) {
+    if (!enhancer) return;
+    enhanceMode = enhancer.setMode(next);
+    store.set('videoEnhance', enhanceMode);
+  }
   const menuHost = h('div');
   const upNextHost = h('div');
   const root = h('div.player', {
@@ -800,14 +812,17 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     }
     if (!video.paused && Date.now() - lastReport > 10000) report();
   }
+  function needsRaf() {
+    return !destroyed && !video.paused && (!root.classList.contains('idle') || mini);
+  }
   function tick() {
     raf = 0;
-    if (destroyed) return;
+    if (!needsRaf()) return;
     syncUi(false);
-    if (!video.paused) raf = requestAnimationFrame(tick);
+    raf = requestAnimationFrame(tick);
   }
   function startRaf() {
-    if (!raf && !destroyed) raf = requestAnimationFrame(tick);
+    if (!raf && needsRaf()) raf = requestAnimationFrame(tick);
   }
   function stopRaf() {
     if (raf) {
@@ -978,6 +993,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     const wasBurning = opts.burn;
     subKey = key;
     subCues = [];
+    subMaxEnd = [];
     fill(subs, );
     syncCcBtns();
     if (track?.kind === 'bitmap') {
@@ -994,7 +1010,15 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
       const res = await fetch(`/api/items/${it.id}/subtitles/${key}.vtt`, { credentials: 'same-origin' });
       if (!res.ok) throw new Error((await res.json().catch(() => null))?.error ?? `HTTP ${res.status}`);
       const text = await res.text();
-      if (subKey === key) subCues = parseVtt(text);
+      if (subKey === key) {
+        subCues = parseVtt(text);
+        subMaxEnd = new Array(subCues.length);
+        let maxEnd = -Infinity;
+        for (let i = 0; i < subCues.length; i++) {
+          if (subCues[i].end > maxEnd) maxEnd = subCues[i].end;
+          subMaxEnd[i] = maxEnd;
+        }
+      }
     } catch (err) {
       toast(`Subtitles could not load: ${err.message}`, 'error');
     }
@@ -1008,7 +1032,24 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
       lastCueText = '';
       return;
     }
-    const active = subCues.filter((c) => t >= c.start && t <= c.end);
+    // Binary search for the rightmost cue with start <= t, then walk backwards while prefix maxEnd >= t.
+    let lo = 0;
+    let hi = subCues.length - 1;
+    let rightmost = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (subCues[mid].start <= t) {
+        rightmost = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const active = [];
+    for (let i = rightmost; i >= 0 && subMaxEnd[i] >= t; i--) {
+      if (subCues[i].end >= t) active.push(subCues[i]);
+    }
+    if (active.length > 1) active.reverse();
     const key = active.map((c) => c.text).join('\n');
     if (key === lastCueText) return;
     lastCueText = key;
@@ -1041,9 +1082,21 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     } else if (kind === 'style') {
       heading = 'Subtitle appearance';
       items = [back(), textStyle.panel()];
+    } else if (kind === 'enhance') {
+      heading = 'Video enhancement';
+      const descriptions = {
+        off: 'Show the video untouched',
+        cas: 'Contrast-adaptive sharpening on this device',
+        fsr: 'Edge-adaptive spatial upscaling + sharpening (FSR)',
+        anime: 'Dark-line sharpening and flat-area smoothing',
+      };
+      items = [
+        back(),
+        ...ENHANCE_MODES.map((m) => choice(enhanceMode === m, ENHANCE_LABELS[m], descriptions[m], () => setEnhanceMode(m))),
+      ];
     } else if (kind === 'stats') {
       heading = 'Playback statistics';
-      items = [back(), statsPanel(video, plan, it.media, inspectServerStatus(plan, loadId))];
+      items = [back(), statsPanel(video, plan, it.media, inspectServerStatus(plan, loadId), { enhanceMode })];
     } else if (kind === 'options') {
       heading = 'Playback options';
       const entry = (label, onclick) => h('button', { type: 'button', role: 'menuitem', onclick }, label);
@@ -1065,6 +1118,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
         menuBtns.audio ? entry('Audio track', () => openMenu('audio')) : null,
         hasSubMenu() ? entry('Subtitles', () => openMenu('subs')) : null,
         entry('Quality', () => openMenu('quality')),
+        canEnhance ? entry('Video enhancement · ' + ENHANCE_LABELS[enhanceMode], () => openMenu('enhance')) : null,
         entry('Playback speed · ' + video.playbackRate + '×', () => openMenu('speed')),
         entry('Chapters', () => openMenu('chapters')),
         entry('Subtitle appearance', () => openMenu('style')),
@@ -1215,11 +1269,13 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
       root.setAttribute('role', 'region');
       root.setAttribute('aria-label', `Mini player: ${it.title}`);
       showControls();
+      requestAnimationFrame(() => enhancer?.syncSize());
     } else {
       root.removeAttribute('role');
       root.removeAttribute('aria-label');
       syncUi(true);
       kickIdle();
+      requestAnimationFrame(() => enhancer?.syncSize());
     }
   }
   function requestMinimize() {
@@ -1247,12 +1303,16 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     root.classList.remove('idle');
     clearTimeout(idleTimer);
     if (wasIdle) syncUi(true);
+    startRaf();
   }
   function kickIdle() {
     showControls();
     if (mini) return;
     idleTimer = setTimeout(() => {
-      if (!mini && !video.paused && !menuOpen && !upNextTimer && !seek.classList.contains('dragging')) root.classList.add('idle');
+      if (!mini && !video.paused && !menuOpen && !upNextTimer && !seek.classList.contains('dragging')) {
+        root.classList.add('idle');
+        stopRaf();
+      }
     }, 3000);
   }
   root.addEventListener('pointermove', kickIdle);
@@ -1406,16 +1466,26 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     if (wasFs && !nowFs && !exitingFs && androidBack) exitedFullscreen(false);
     if (!nowFs) exitingFs = false;
     wasFs = nowFs;
+    enhancer?.syncSize();
+    requestAnimationFrame(() => enhancer?.syncSize());
   };
   document.addEventListener('fullscreenchange', onFs);
   document.addEventListener('webkitfullscreenchange', onFs);
+  const onEnterPip = () => enhancer?.setBypassed(true);
+  const onLeavePip = () => enhancer?.setBypassed(videoFs);
+  const onWebkitPresMode = () => enhancer?.setBypassed(videoFs || video.webkitPresentationMode === 'picture-in-picture');
+  video.addEventListener('enterpictureinpicture', onEnterPip);
+  video.addEventListener('leavepictureinpicture', onLeavePip);
+  video.addEventListener('webkitpresentationmodechanged', onWebkitPresMode);
   video.addEventListener('webkitbeginfullscreen', () => {
     videoFs = true;
+    enhancer?.setBypassed(true);
     onFs();
   });
   video.addEventListener('webkitendfullscreen', () => {
     const asked = exitingFs;
     videoFs = false;
+    enhancer?.setBypassed(Boolean(document.pictureInPictureElement || video.webkitPresentationMode === 'picture-in-picture'));
     onFs();
     if (!asked) exitedFullscreen(true);
   });
@@ -1563,6 +1633,9 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     document.removeEventListener('keydown', onKey);
     document.removeEventListener('fullscreenchange', onFs);
     document.removeEventListener('webkitfullscreenchange', onFs);
+    video.removeEventListener('enterpictureinpicture', onEnterPip);
+    video.removeEventListener('leavepictureinpicture', onLeavePip);
+    video.removeEventListener('webkitpresentationmodechanged', onWebkitPresMode);
     document.removeEventListener('visibilitychange', markHidden);
     window.removeEventListener('blur', markBlur);
     window.removeEventListener('offline', onOffline);
@@ -1571,6 +1644,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     if (fullscreenElement()) exitFullscreen();
     if (videoFs) video.webkitExitFullscreen?.();
     unlockOrientation();
+    enhancer?.destroy();
     video.pause();
     detachMedia();
     if (!stoppingSession) stopSession(plan);
@@ -1607,6 +1681,7 @@ function describeMode(plan, { active = false } = {}) {
   if (plan.mode === 'direct') return 'Direct play';
   if (plan.copyVideo && plan.copyAudio) return active ? 'Repackaging' : 'Repackaged';
   if (plan.copyVideo) return active ? 'Converting audio' : 'Converted audio';
+  if (plan.reasons?.includes('upscale')) return active ? 'Upscaling' : 'Upscaled';
   return active ? 'Converting video' : 'Converted video';
 }
 

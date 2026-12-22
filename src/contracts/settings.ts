@@ -1,6 +1,8 @@
 import { array, body, boolean, nullable, number, object, oneOf, optional, string, type Infer } from './schema.ts';
 
 const hwAccel = oneOf('none', 'nvenc', 'qsv', 'vaapi', 'amf', 'videotoolbox');
+const upscalePreset = oneOf('balanced', 'sharp', 'cinematic', 'anime');
+const upscaleTarget = oneOf(1080, 1440, 2160);
 
 export const config = object({
   host: string,
@@ -22,6 +24,8 @@ export const config = object({
   captionModelPath: string,
   organizeShows: boolean,
   upscale: boolean,
+  upscalePreset,
+  upscaleTarget,
   blenderPath: string,
 });
 
@@ -29,6 +33,9 @@ export const upscaleStatus = object({
   enabled: boolean,
   available: boolean,
   reason: nullable(string),
+  shaders: optional(boolean),
+  preset: optional(upscalePreset),
+  target: optional(upscaleTarget),
 });
 
 export const settingsResponse = object({
@@ -42,7 +49,7 @@ export const settingsResponse = object({
   activeTranscodes: number,
   hwAccelOptions: array(hwAccel),
   hwAccelActive: hwAccel,
-  upscale: object({ available: boolean, reason: nullable(string) }),
+  upscale: object({ available: boolean, reason: nullable(string), shaders: optional(boolean) }),
   canChangePrograms: boolean,
   commit: nullable(string),
   autoUpdate: boolean,

@@ -16,6 +16,7 @@ export const UNLOCK_HEADER = 'x-rubicon-unlock';
 export const IDLE_MS = 15 * 60_000;
 const LIBRARY_PREFIX = 'library:';
 const PIN = /^\d{6}$/;
+const AGENT_CLIENT = /cli-anything|rubicon-agent/i;
 
 export function libraryLockKey(libraryId: number) {
   return `${LIBRARY_PREFIX}${libraryId}`;
@@ -23,6 +24,18 @@ export function libraryLockKey(libraryId: number) {
 
 export function isLibraryLockPath(value: string) {
   return value.startsWith(LIBRARY_PREFIX);
+}
+
+/** Whether a request comes from an AI agent or automation CLI, which must never see unlocked folders. */
+export function isAgentRequest(req: IncomingMessage): boolean {
+  const agent = req.headers['x-rubicon-agent'];
+  if (typeof agent === 'string' ? agent.trim().length > 0 : Array.isArray(agent) && agent.some((v) => v.trim().length > 0)) {
+    return true;
+  }
+  const requestedWith = req.headers['x-requested-with'];
+  if (typeof requestedWith === 'string') return AGENT_CLIENT.test(requestedWith);
+  if (Array.isArray(requestedWith)) return requestedWith.some((v) => AGENT_CLIENT.test(v));
+  return false;
 }
 /** Wrong PINs a device may enter before it has to wait. */
 const FREE_GUESSES = 5;
@@ -60,8 +73,8 @@ interface Scope {
   unlocked: ReadonlySet<number>;
   /** Set when the request touched a file in a folder it unlocked: its answer mustn't be cached. */
   sawLocked: boolean;
-  /** Work a request starts can outlive it; once it's answered, that work sees everything, like any background job. */
-  open: boolean;
+  /** Active for the entire handler lifetime (even across client aborts); cleared once the handler settles. */
+  active: boolean;
 }
 
 export function ensureLockTables(db: DatabaseSync) {
@@ -78,10 +91,12 @@ export function ensureLockTables(db: DatabaseSync) {
 
 /** Folders compare without case on Windows and macOS, whose disks usually ignore it, and without a trailing separator. */
 export function folderKey(folder: string, platform: NodeJS.Platform = process.platform) {
+  if (!folder || isLibraryLockPath(folder)) return folder;
   const windows = platform === 'win32';
-  let key = windows ? folder.replaceAll('/', '\\') : folder;
+  const format = windows ? path.win32 : path.posix;
+  let key = format.normalize(windows ? folder.replaceAll('/', '\\') : folder);
   const sep = windows ? '\\' : '/';
-  const root = (windows ? path.win32 : path.posix).parse(key).root;
+  const root = format.parse(key).root;
   while (key.length > root.length && key.endsWith(sep)) key = key.slice(0, -1);
   return windows || platform === 'darwin' ? key.toLowerCase() : key;
 }
@@ -166,6 +181,7 @@ export class Locks {
   private everyoneWaitsUntil = 0;
   /** SQLite's count of changes made by other connections, such as `npm run reset-locks`. */
   private dataVersion = -1;
+  private dataVersionStmt: ReturnType<DatabaseSync['prepare']>;
 
   /** For the catalog: hides the files of folders the current request hasn't unlocked. */
   readonly filter: RowFilter = {
@@ -180,12 +196,13 @@ export class Locks {
     this.platform = opts.platform ?? process.platform;
     this.log = opts.log ?? ((line) => console.warn(line));
     ensureLockTables(db);
-    this.load();
+    this.dataVersionStmt = db.prepare('PRAGMA data_version');
+    this.reloadIfChanged();
   }
 
   /** Reads the locks again when another program changed the database. */
   private reloadIfChanged() {
-    const { data_version: version } = this.db.prepare('PRAGMA data_version').get() as { data_version: number };
+    const { data_version: version } = this.dataVersionStmt.get() as { data_version: number };
     if (version === this.dataVersion) return;
     this.dataVersion = version;
     this.load();
@@ -223,7 +240,36 @@ export class Locks {
 
   private scope() {
     const s = this.scopes.getStore();
-    return s?.open ? s : undefined;
+    return s?.active ? s : undefined;
+  }
+
+  /** Runs `fn` (and any background work it starts) explicitly outside any HTTP request lock scope. */
+  unscoped<T>(fn: () => T): T {
+    return this.scopes.exit(fn);
+  }
+
+  /** Request-independent check: whether a library is locked as a whole (regardless of any device unlock). */
+  isLockedLibrary(libraryId: number): boolean {
+    this.reloadIfChanged();
+    return this.folders.some((f) => f.libraryId === libraryId);
+  }
+
+  /** Request-independent check: whether `file` or its library is locked (regardless of any device unlock). */
+  isLocked(file: string, libraryId?: number): boolean {
+    this.reloadIfChanged();
+    if (!this.folders.length) return false;
+    if (libraryId != null && this.folders.some((f) => f.libraryId === libraryId)) return true;
+    if (!file) return false;
+    const key = folderKey(file, this.platform);
+    return this.folders.some((f) => f.libraryId === undefined && insideFolder(key, f.key, this.platform));
+  }
+
+  /** Whether the current request scope has at least one locked folder hidden from it. */
+  hidesAnything(): boolean {
+    this.reloadIfChanged();
+    const scope = this.scope();
+    if (!scope || !this.folders.length) return false;
+    return this.folders.some((f) => !scope.unlocked.has(f.id));
   }
 
   // ---- Requests -----------------------------------------------------------------------------
@@ -231,11 +277,19 @@ export class Locks {
   /**
    * Answers one request with what its device may see. `token` is the unlock cookie or header, `owner` the device
    * asking. `renew` keeps an unlock alive; status polling passes false so an open page alone doesn't.
+   * When `opts.denyUnlock` is true (e.g. AI agent / CLI requests), unlock tokens are ignored.
    */
-  run<T>(res: ServerResponse, token: string | undefined, owner: string, renew: boolean, handler: () => T): T {
+  run<T>(
+    res: ServerResponse,
+    token: string | undefined,
+    owner: string,
+    renew: boolean,
+    handler: () => T,
+    opts?: { denyUnlock?: boolean },
+  ): T {
     this.reloadIfChanged();
-    const scope: Scope = { unlocked: this.unlockedBy(token, owner, renew), sawLocked: false, open: true };
-    res.once('close', () => { scope.open = false; });
+    const unlocked: ReadonlySet<number> = opts?.denyUnlock ? new Set() : this.unlockedBy(token, owner, renew);
+    const scope: Scope = { unlocked, sawLocked: false, active: true };
     // Anything from a folder the device unlocked is sent with no-store, so it doesn't stay in the browser's cache
     // after the folder locks again. Handlers send headers in writeHead (directly, or through write and end).
     const writeHead = res.writeHead;
@@ -247,7 +301,19 @@ export class Locks {
       }
       return (writeHead as (...a: any[]) => ServerResponse).apply(this, args);
     } as typeof res.writeHead;
-    return this.scopes.run(scope, handler);
+    return this.scopes.run(scope, () => {
+      try {
+        const result = handler();
+        if (result && typeof (result as unknown as PromiseLike<unknown>).then === 'function') {
+          return (result as unknown as Promise<unknown>).finally(() => { scope.active = false; }) as unknown as T;
+        }
+        scope.active = false;
+        return result;
+      } catch (err) {
+        scope.active = false;
+        throw err;
+      }
+    });
   }
 
   /** Whether the current request is kept from seeing `file`. Outside a request nothing is hidden. */
@@ -280,6 +346,7 @@ export class Locks {
 
   /** Whether a device may see `file` (and optionally its library), outside its own requests (for events). */
   visibleTo(token: string | undefined, owner: string, file: string, libraryId?: number): boolean {
+    this.reloadIfChanged();
     if (!this.folders.length) return true;
     const unlocked = this.record(token, owner)?.folders;
     const key = folderKey(file, this.platform);
@@ -402,16 +469,20 @@ export class Locks {
   // ---- Locked folders -----------------------------------------------------------------------
 
   isRootFolder(folder: string): boolean {
-    const format = this.platform === 'win32' ? path.win32 : path.posix;
-    return !format.isAbsolute(folder) || format.parse(folder).root === folder;
+    const windows = this.platform === 'win32';
+    const format = windows ? path.win32 : path.posix;
+    const normalized = format.normalize(windows ? folder.replaceAll('/', '\\') : folder);
+    return !format.isAbsolute(normalized) || format.parse(normalized).root === normalized;
   }
 
   /** Locks a folder (or a single file) with its own PIN. Nothing on disk changes. */
   async add(folder: string, pin: unknown): Promise<LockedFolder> {
     const value = checkPin(pin);
-    const format = this.platform === 'win32' ? path.win32 : path.posix;
-    if (!format.isAbsolute(folder)) throw new HttpError(400, 'Choose a folder in a library.');
-    if (format.parse(folder).root === folder) throw new HttpError(400, 'A whole drive can’t be locked. Choose a folder on it.');
+    const windows = this.platform === 'win32';
+    const format = windows ? path.win32 : path.posix;
+    const normalized = format.normalize(windows ? folder.replaceAll('/', '\\') : folder);
+    if (!format.isAbsolute(normalized)) throw new HttpError(400, 'Choose a folder in a library.');
+    if (format.parse(normalized).root === normalized) throw new HttpError(400, 'A whole drive can’t be locked. Choose a folder on it.');
     const key = folderKey(folder, this.platform);
     if (this.folders.some((f) => f.key === key)) throw new HttpError(409, 'That folder is already locked.');
     const hash = await hashPin(value);
@@ -425,12 +496,14 @@ export class Locks {
   /** Locks several folders at once with the same PIN (for a multi-folder library). */
   async addMany(folders: string[], pin: unknown): Promise<LockedFolder[]> {
     const value = checkPin(pin);
-    const format = this.platform === 'win32' ? path.win32 : path.posix;
+    const windows = this.platform === 'win32';
+    const format = windows ? path.win32 : path.posix;
     const unique: { folder: string; key: string }[] = [];
     const seen = new Set<string>();
     for (const folder of folders) {
-      if (!format.isAbsolute(folder)) throw new HttpError(400, 'Choose a folder in a library.');
-      if (format.parse(folder).root === folder) throw new HttpError(400, 'A whole drive can’t be locked. Choose a folder on it.');
+      const normalized = format.normalize(windows ? folder.replaceAll('/', '\\') : folder);
+      if (!format.isAbsolute(normalized)) throw new HttpError(400, 'Choose a folder in a library.');
+      if (format.parse(normalized).root === normalized) throw new HttpError(400, 'A whole drive can’t be locked. Choose a folder on it.');
       const key = folderKey(folder, this.platform);
       if (seen.has(key) || this.folders.some((f) => f.key === key)) continue;
       seen.add(key);
