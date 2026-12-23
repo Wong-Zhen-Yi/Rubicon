@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS LaunchAgent for Rubicon: starts a headless Rubicon server when you sign in, without opening a window.
+  It listens for paired devices and loads the library, ffmpeg and scans only when one connects (or this Mac
+  opens Rubicon). Replace /Users/YOUR_USER/Rubicon and node path if needed, then:
+    mkdir -p ~/Library/LaunchAgents
+    cp deploy/com.rubicon.server.plist ~/Library/LaunchAgents/com.rubicon.server.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rubicon.server.plist
+  Restart after manual edits with:
+    launchctl kickstart -k gui/$(id -u)/com.rubicon.server
+  Open the desktop window on it with `rubicon`, or `./start.sh open http://127.0.0.1:8420`.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.rubicon.server</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>src/main.ts</string>
+    <string>--headless</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/YOUR_USER/Rubicon</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>Umask</key>
+  <integer>63</integer>
+</dict>
+</plist>

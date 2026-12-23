@@ -98,7 +98,7 @@ test('every encoder keeps the ffmpeg options it has always had', () => {
   assert.equal(options('qsv'), `h264_qsv -preset veryfast ${rate} ${keys}`);
   assert.equal(options('vaapi'), `h264_vaapi ${rate} ${keys}`);
   assert.equal(options('amf'), `h264_amf -quality speed ${rate} ${keys}`);
-  assert.equal(options('videotoolbox'), `h264_videotoolbox ${rate} ${keys}`);
+  assert.equal(options('videotoolbox'), `h264_videotoolbox -realtime 1 ${rate} ${keys}`);
   assert.equal(options('none'), `libx264 -preset veryfast -profile:v high -level:v 4.2 -crf 22 -maxrate 4000k -bufsize 8000k ${keys} -sc_threshold 0`);
   assert.equal(options('nvenc', { format: 'webm' }), 'libvpx -deadline realtime -cpu-used 5 -b:v 4000k -g 48', 'WebM never uses the graphics card');
   assert.equal(options('nvenc', { copyVideo: true }), 'copy');
@@ -129,4 +129,16 @@ test('upscaled encodes tune NVENC spatial-aq and libx264 CRF to preserve detail'
 
   const qsv = options('qsv');
   assert.doesNotMatch(qsv, /-spatial-aq/);
+
+  const vt = options('videotoolbox');
+  assert.match(vt, /-realtime 1/);
+  assert.match(vt, /-spatial_aq 1/);
+  assert.match(vt, /-color_primaries bt709 -color_trc bt709 -colorspace bt709/);
+});
+
+test('encoderOrder prioritizes VideoToolbox on macOS and NVENC elsewhere', () => {
+  assert.deepEqual(encoderOrder('nvenc', 'darwin').slice(0, 2), ['nvenc', 'videotoolbox']);
+  assert.deepEqual(encoderOrder('videotoolbox', 'darwin')[0], 'videotoolbox');
+  assert.deepEqual(encoderOrder('amf', 'linux').slice(0, 2), ['amf', 'nvenc']);
+  assert.deepEqual(encoderOrder('none', 'darwin'), ['none']);
 });

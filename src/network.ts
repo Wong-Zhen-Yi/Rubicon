@@ -9,9 +9,16 @@ export interface NetAddress {
   tailscale: boolean;
 }
 
-// Adapters other devices can't reach: WSL, Hyper-V's internal switch, Docker, VirtualBox and VMware host-only
-// networks. A Hyper-V *external* switch (also "vEthernet (…)") carries the real network, so it is kept.
-const VIRTUAL = /\bWSL\b|Default Switch|docker|vboxnet|VirtualBox|VMware|VMnet|^veth|^br-|^virbr/i;
+// Adapters other devices can't reach: WSL, Hyper-V's internal switch, Docker, VirtualBox, VMware host-only
+// networks, and macOS peer-to-peer / internal interfaces (AWDL, Low-Latency WLAN, Apple USB/Thunderbolt bridges).
+// A Hyper-V *external* switch (also "vEthernet (…)") carries the real network, so it is kept.
+const VIRTUAL = /\bWSL\b|Default Switch|docker|vboxnet|VirtualBox|VMware|VMnet|^veth|^br-|^virbr|^awdl|^llw|^anpi|^ap\d|^bridge\d|^gif\d|^stf\d|^XHC/i;
+
+function isTailscaleAdapter(name: string, address: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (/tailscale/i.test(name)) return true;
+  // On macOS, Tailscale uses a utun* interface with a CGNAT 100.64.0.0/10 address.
+  return platform === 'darwin' && /^utun\d+$/i.test(name) && isTailnetPeer(address);
+}
 
 /**
  * IPv4 addresses other devices might use to reach this computer, most useful first: the local network,
@@ -24,9 +31,9 @@ export function networkAddresses(): NetAddress[] {
   for (const [name, list] of Object.entries(os.networkInterfaces())) {
     if (VIRTUAL.test(name)) continue;
     const metric = metrics.get(name) ?? Number.MAX_SAFE_INTEGER;
-    const tailscale = /tailscale/i.test(name);
     for (const a of list ?? []) {
       if (a.family !== 'IPv4' || a.internal || a.address.startsWith('169.254.')) continue;
+      const tailscale = isTailscaleAdapter(name, a.address);
       const route = { address: a.address, tailscale, metric };
       if (tailscale || isCgnat(a.address)) {
         out.push({ ...route, label: tailscale ? 'Tailscale' : `VPN (${name})`, rank: 1 });
@@ -40,9 +47,16 @@ export function networkAddresses(): NetAddress[] {
   return out.sort((a, b) => a.rank - b.rank || a.metric - b.metric).map(({ address, label, tailscale }) => ({ address, label, tailscale }));
 }
 
-/** On Linux, prefer networks in the order the kernel uses their IPv4 default routes. */
+/** Prefer primary network interfaces: kernel IPv4 route metric on Linux, en0/en1/... order on macOS. */
 function defaultRouteMetrics(): Map<string, number> {
   const metrics = new Map<string, number>();
+  if (process.platform === 'darwin') {
+    for (const name of Object.keys(os.networkInterfaces())) {
+      const m = /^en(\d+)$/.exec(name);
+      if (m) metrics.set(name, Number(m[1]));
+    }
+    return metrics;
+  }
   if (process.platform !== 'linux') return metrics;
   try {
     const rows = fs.readFileSync('/proc/net/route', 'utf8').trim().split('\n').slice(1);
@@ -95,10 +109,9 @@ function cachedInterfaceSets() {
   const own = new Set<string>();
   const tailscale = new Set<string>();
   for (const [name, list] of Object.entries(fn())) {
-    const isTs = /tailscale/i.test(name);
     for (const a of list ?? []) {
       own.add(a.address.toLowerCase());
-      if (isTs && a.family === 'IPv4' && isCgnat(a.address)) tailscale.add(a.address);
+      if (a.family === 'IPv4' && isCgnat(a.address) && isTailscaleAdapter(name, a.address)) tailscale.add(a.address);
     }
   }
   ifaceCache = { at: nowMs, fn, own, tailscale };

@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { opendir, readdir, realpath, stat } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { HttpError } from './http.ts';
@@ -30,7 +31,7 @@ export function storagePath(value: unknown, platform = process.platform): string
 }
 
 export function storageKey(folder: string, platform = process.platform) {
-  return platform === 'win32' ? folder.toLowerCase() : folder;
+  return platform === 'win32' || platform === 'darwin' ? folder.toLowerCase() : folder;
 }
 
 /** Resolves symlinks for a validated storage path, falling back to `storagePath(p)` if `realpath` fails. */
@@ -59,7 +60,19 @@ export async function systemLocations() {
     }
     return drives.sort(compareNames).map((root) => ({ name: root, path: root }));
   }
-  const candidates = process.platform === 'darwin' ? ['/Volumes'] : ['/mnt', '/media', '/run/media'];
+  if (process.platform === 'darwin') {
+    const candidates = [
+      { name: 'Home', path: os.homedir() },
+      { name: 'Volumes', path: '/Volumes' },
+      { name: 'Filesystem', path: '/' },
+    ];
+    const existing = await Promise.all(candidates.map(async (entry) => {
+      const info = await stat(entry.path).catch(() => null);
+      return info?.isDirectory() ? entry : null;
+    }));
+    return existing.filter((entry) => entry !== null);
+  }
+  const candidates = ['/mnt', '/media', '/run/media'];
   const mounted = await Promise.all(candidates.map(async (folder) => {
     const info = await stat(folder).catch(() => null);
     return info?.isDirectory() ? { name: folder, path: folder } : null;

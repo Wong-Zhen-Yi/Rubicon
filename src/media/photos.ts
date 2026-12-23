@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { ConfigStore } from '../config.ts';
 import type { PhotoRow } from '../db.ts';
-import { run, type FFmpeg } from '../ffmpeg.ts';
+import { resolveHomebrewBinary, run, type FFmpeg } from '../ffmpeg.ts';
 import { HttpError, sendFile } from '../http.ts';
 import { BROWSER_PHOTO_FORMATS, RAW_PHOTO_FORMATS } from '../photo-meta.ts';
 import { JobPool } from './artwork.ts';
@@ -132,14 +132,30 @@ export class PhotoArt {
       }
       fs.rmSync(tmp, { force: true });
       const magick = await this.findMagick();
-      if (!magick || preview) throw new Error('ffmpeg could not read the picture');
-      // ImageMagick reads HEIC, RAW and others through its delegates, and turns the picture itself.
-      const m = await run(magick, [
-        `${photo.path}[0]`, '-auto-orient', '-resize', side === THUMB.s ? `${side}x${side}^>` : `${side}x${side}>`,
-        '-quality', '88', `jpg:${tmp}`,
-      ], { timeoutMs: 120000, lowPriority: true });
-      if (m.code !== 0 || !fs.existsSync(tmp)) throw new Error('ImageMagick could not read the picture');
-      fs.renameSync(tmp, out);
+      if (magick && !preview) {
+        // ImageMagick reads HEIC, RAW and others through its delegates, and turns the picture itself.
+        const m = await run(magick, [
+          `${photo.path}[0]`, '-auto-orient', '-resize', side === THUMB.s ? `${side}x${side}^>` : `${side}x${side}>`,
+          '-quality', '88', `jpg:${tmp}`,
+        ], { timeoutMs: 120000, lowPriority: true });
+        if (m.code === 0 && fs.existsSync(tmp)) {
+          fs.renameSync(tmp, out);
+          return;
+        }
+        fs.rmSync(tmp, { force: true });
+      }
+      // On macOS, fall back to built-in sips (Apple ImageIO), which natively decodes HEIC and RAW with hardware acceleration.
+      if (process.platform === 'darwin' && !preview) {
+        const sipsArgs = sipsResizeArgs(photo, side);
+        const s = await run('/usr/bin/sips', [
+          '-s', 'format', 'jpeg', '-s', 'formatOptions', '88', ...sipsArgs, photo.path, '--out', tmp,
+        ], { timeoutMs: 120000, lowPriority: true });
+        if (s.code === 0 && fs.existsSync(tmp)) {
+          fs.renameSync(tmp, out);
+          return;
+        }
+      }
+      throw new Error('could not convert the picture');
     } finally {
       fs.rmSync(tmp, { force: true });
       if (preview) fs.rmSync(preview, { force: true });
@@ -148,10 +164,28 @@ export class PhotoArt {
 
   /** ImageMagick 7's `magick`, when it is installed. Looked for once. */
   private findMagick() {
-    this.magick ??= run('magick', ['-version'], { timeoutMs: 5000 })
-      .then((r) => (r.code === 0 ? 'magick' : null), () => null);
+    const bin = resolveHomebrewBinary('magick');
+    this.magick ??= run(bin, ['-version'], { timeoutMs: 5000 })
+      .then((r) => (r.code === 0 ? bin : null), () => null);
     return this.magick;
   }
+}
+
+/** Build macOS `sips` resize arguments that match short-side (THUMB.s) or long-side limits without enlarging. */
+export function sipsResizeArgs(photo: Pick<PhotoRow, 'width' | 'height'>, side: number): string[] {
+  const w = photo.width ?? 0;
+  const h = photo.height ?? 0;
+  if (w > 0 && h > 0) {
+    const short = Math.min(w, h);
+    const long = Math.max(w, h);
+    if (side === THUMB.s) {
+      if (short <= side) return [];
+      return ['-Z', String(Math.max(side, Math.round((long * side) / short)))];
+    }
+    if (long <= side) return [];
+    return ['-Z', String(side)];
+  }
+  return ['-Z', String(side)];
 }
 
 async function copyRange(from: string, to: string, offset: number, length: number) {

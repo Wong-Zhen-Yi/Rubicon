@@ -53,7 +53,9 @@ function blenderCandidates(): string[] {
     }
     return ['blender', ...out];
   }
-  if (process.platform === 'darwin') return ['blender', '/Applications/Blender.app/Contents/MacOS/Blender'];
+  if (process.platform === 'darwin') {
+    return ['blender', '/Applications/Blender.app/Contents/MacOS/Blender', '/opt/homebrew/bin/blender', '/usr/local/bin/blender'];
+  }
   return ['blender', '/snap/bin/blender', '/usr/local/bin/blender'];
 }
 

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { ConfigStore, HW_ACCELS, UPSCALE_PRESETS, UPSCALE_TARGETS, adoptLegacyDataDir } from '../src/config.ts';
+import { ConfigStore, HW_ACCELS, UPSCALE_PRESETS, UPSCALE_TARGETS, adoptLegacyDataDir, defaultHwAccel, hwAccelOptions } from '../src/config.ts';
 
 function scratch(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-config-'));
@@ -37,9 +37,15 @@ test('uses the new name when there is no old folder', () => {
   assert.ok(!fs.existsSync(dir));
 });
 
-test('new installs convert with NVIDIA graphics first, and list it first', () => {
-  assert.equal(new ConfigStore(scratch()).config.hwAccel, 'nvenc');
-  assert.equal(HW_ACCELS[0], 'nvenc');
+test('new installs prefer VideoToolbox on macOS and NVIDIA elsewhere', () => {
+  assert.equal(defaultHwAccel('darwin'), 'videotoolbox');
+  assert.equal(hwAccelOptions('darwin')[0], 'videotoolbox');
+  assert.equal(defaultHwAccel('linux'), 'nvenc');
+  assert.equal(defaultHwAccel('win32'), 'nvenc');
+  assert.equal(hwAccelOptions('linux')[0], 'nvenc');
+  const expected = process.platform === 'darwin' ? 'videotoolbox' : 'nvenc';
+  assert.equal(new ConfigStore(scratch()).config.hwAccel, expected);
+  assert.equal(HW_ACCELS[0], expected);
 });
 
 test('upscaling starts off and only accepts booleans', () => {

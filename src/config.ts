@@ -52,8 +52,18 @@ export interface Config {
   blenderPath: string;
 }
 
-/** NVIDIA comes first: it's the default, and conversions fall back to the processor when it isn't there. */
-export const HW_ACCELS: HwAccel[] = ['nvenc', 'none', 'qsv', 'vaapi', 'amf', 'videotoolbox'];
+export function defaultHwAccel(platform: NodeJS.Platform = process.platform): HwAccel {
+  return platform === 'darwin' ? 'videotoolbox' : 'nvenc';
+}
+
+export function hwAccelOptions(platform: NodeJS.Platform = process.platform): HwAccel[] {
+  return platform === 'darwin'
+    ? ['videotoolbox', 'none', 'nvenc', 'qsv', 'vaapi', 'amf']
+    : ['nvenc', 'none', 'qsv', 'vaapi', 'amf', 'videotoolbox'];
+}
+
+/** Platform-preferred hardware encoder comes first: VideoToolbox on macOS, NVIDIA elsewhere. */
+export const HW_ACCELS: HwAccel[] = hwAccelOptions();
 export const UPSCALE_PRESETS: UpscalePreset[] = ['balanced', 'sharp', 'cinematic', 'anime'];
 export const UPSCALE_TARGETS: UpscaleTarget[] = [1080, 1440, 2160];
 
@@ -62,7 +72,7 @@ const DEFAULTS: Config = {
   port: 8420,
   ffmpegPath: '',
   ffprobePath: '',
-  hwAccel: 'nvenc',
+  hwAccel: defaultHwAccel(),
   vaapiDevice: '/dev/dri/renderD128',
   maxTranscodes: 4,
   maxHlsCacheBytes: 4 * 1024 ** 3,

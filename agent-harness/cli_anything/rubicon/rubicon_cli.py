@@ -10,7 +10,14 @@ from urllib.parse import urlencode
 
 import click
 
-from cli_anything.rubicon.core.media import download_model, export_original, export_photo
+from cli_anything.rubicon.core.media import (
+    download_model,
+    export_model_thumb,
+    export_original,
+    export_photo,
+    inspect_local_model,
+    render_local_model,
+)
 from cli_anything.rubicon.utils.repl_skin import ReplSkin, format_result
 from cli_anything.rubicon.utils.rubicon_backend import BackendError, RubiconBackend
 
@@ -539,6 +546,81 @@ def model_download(session, model_id, output):
         session.emit({"dryRun": True, "modelId": model_id, "output": str(output)})
     else:
         session.emit(download_model(backend, model_id, output))
+
+
+@model.command("thumb")
+@click.argument("model_id", type=ID)
+@click.argument("output", type=OUTPUT)
+@click.option("--animated", is_flag=True, help="Download the animated 360-degree turntable GIF instead of a static JPEG.")
+@click.pass_obj
+def model_thumb(session, model_id, output, animated):
+    """Save a 3D model's cached thumbnail or animated turntable GIF."""
+    backend = session.backend()
+    if session.dry_run:
+        session.emit({"dryRun": True, "modelId": model_id, "output": str(output), "animated": animated})
+    else:
+        session.emit(export_model_thumb(backend, model_id, output, animated=animated))
+
+
+@model.command("render")
+@click.argument("model_file", type=click.Path(exists=True, dir_okay=False, resolve_path=True))
+@click.option("-o", "--out", "output_path", type=click.Path(dir_okay=False, resolve_path=True), help="Output image or turntable GIF path.")
+@click.option("--out-dir", type=click.Path(file_okay=False, resolve_path=True), help="Output directory when rendering multiple views.")
+@click.option("--views", help="Comma-separated camera views: iso,front,back,left,right,top,bottom,iso-back.")
+@click.option("--sheet", is_flag=True, help="Composite multiple views into a labeled contact sheet image.")
+@click.option("--size", type=click.IntRange(128, 4096), help="Square output size in pixels (default 1024).")
+@click.option("--width", type=click.IntRange(128, 4096), help="Output width in pixels.")
+@click.option("--height", type=click.IntRange(128, 4096), help="Output height in pixels.")
+@click.option("--azimuth", type=float, help="Custom horizontal camera angle in degrees.")
+@click.option("--elevation", type=float, help="Custom vertical camera angle in degrees (-89 to 89).")
+@click.option("--format", "fmt", type=click.Choice(["png", "jpeg"]), help="Image format (default png).")
+@click.option("--wireframe", is_flag=True, help="Draw wireframe mesh overlay.")
+@click.option("--rig", is_flag=True, help="Show X-ray armature/bone overlay.")
+@click.option("--grid", is_flag=True, help="Show studio floor grid.")
+@click.option("--bg", "background", help="Background hex color (e.g. #ffffff) or 'transparent' (PNG only).")
+@click.option("--animation-time", type=float, help="Seek animation clip to timestamp in seconds.")
+@click.option("--turntable", is_flag=True, help="Render a looping 360-degree turntable GIF instead of still shots.")
+@click.option("--frames", type=click.IntRange(8, 72), help="Turntable frame count (8-72, default 30).")
+@click.pass_obj
+def model_render(
+    session, model_file, output_path, out_dir, views, sheet, size, width, height,
+    azimuth, elevation, fmt, wireframe, rig, grid, background, animation_time, turntable, frames,
+):
+    """Photograph any local 3D model file directly (no Rubicon server required)."""
+    if session.dry_run:
+        session.emit({
+            "dryRun": True, "file": model_file, "out": output_path, "outDir": out_dir,
+            "views": views, "sheet": sheet, "turntable": turntable,
+        })
+        return
+    session.emit(render_local_model(
+        model_file,
+        output_path=output_path,
+        output_dir=out_dir,
+        views=views,
+        sheet=sheet,
+        size=size,
+        width=width,
+        height=height,
+        azimuth=azimuth,
+        elevation=elevation,
+        fmt=fmt,
+        wireframe=wireframe,
+        rig=rig,
+        grid=grid,
+        background=background,
+        animation_time=animation_time,
+        turntable=turntable,
+        frames=frames,
+    ))
+
+
+@model.command("inspect")
+@click.argument("model_file", type=click.Path(exists=True, dir_okay=False, resolve_path=True))
+@click.pass_obj
+def model_inspect(session, model_file):
+    """Inspect a local 3D model's bounds, triangles, rig, and animations (no server required)."""
+    session.emit(inspect_local_model(model_file))
 
 
 # ---- Playback sessions -----------------------------------------------------------------

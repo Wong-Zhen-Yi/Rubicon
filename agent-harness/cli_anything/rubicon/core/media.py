@@ -2,7 +2,10 @@
 
 import contextlib
 from http.client import HTTPException
+import json
 import os
+from pathlib import Path
+import subprocess
 import tempfile
 
 from cli_anything.rubicon.utils.rubicon_backend import TRANSFER_FAILED, BackendError
@@ -61,6 +64,109 @@ def export_photo(backend, photo_id: int, destination, *, thumb: str | None = Non
 def download_model(backend, model_id: int, destination):
     """Save the original 3D model file to a new local path."""
     return download_file(backend, f"/api/models/{model_id}/download", destination)
+
+
+def export_model_thumb(backend, model_id: int, destination, *, animated: bool = False):
+    """Save a 3D model's cached static JPEG thumbnail or animated GIF turntable."""
+    query = "?animated=1" if animated else ""
+    return download_file(backend, f"/api/models/{model_id}/thumb{query}", destination)
+
+
+def _find_render_script() -> Path:
+    env_home = os.environ.get("RUBICON_HOME", "").strip()
+    candidates = []
+    if env_home:
+        candidates.append(Path(env_home) / "src" / "model-render.ts")
+    # Walk up from agent-harness/cli_anything/rubicon/core/media.py to repo root.
+    candidates.append(Path(__file__).resolve().parents[4] / "src" / "model-render.ts")
+    candidates.append(Path.cwd() / "src" / "model-render.ts")
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise BackendError("Could not locate Rubicon's src/model-render.ts. Set RUBICON_HOME to the Rubicon checkout.")
+
+
+def _run_model_render(args: list[str], *, timeout: float = 180.0):
+    script = _find_render_script()
+    cmd = ["node", str(script), *args, "--json"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except FileNotFoundError as exc:
+        raise BackendError("Node.js (node) is required on PATH to render 3D models.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise BackendError("3D model render timed out.") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip() or f"Render exited with status {proc.returncode}."
+        raise BackendError(detail)
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise BackendError(f"Unexpected output from Rubicon 3D renderer: {proc.stdout.strip()[:200]}") from exc
+
+
+def render_local_model(
+    model_file,
+    *,
+    output_path=None,
+    output_dir=None,
+    views: str | None = None,
+    sheet: bool = False,
+    size: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    azimuth: float | None = None,
+    elevation: float | None = None,
+    fmt: str | None = None,
+    wireframe: bool = False,
+    rig: bool = False,
+    grid: bool = False,
+    background: str | None = None,
+    animation_time: float | None = None,
+    turntable: bool = False,
+    frames: int | None = None,
+):
+    """Render studio-lit pictures or a 360-degree turntable GIF of a local 3D model file."""
+    args = [str(model_file)]
+    if output_path is not None:
+        args += ["--out", str(output_path)]
+    if output_dir is not None:
+        args += ["--out-dir", str(output_dir)]
+    if views:
+        args += ["--views", views]
+    if sheet:
+        args.append("--sheet")
+    if size is not None:
+        args += ["--size", str(size)]
+    if width is not None:
+        args += ["--width", str(width)]
+    if height is not None:
+        args += ["--height", str(height)]
+    if azimuth is not None:
+        args += ["--azimuth", str(azimuth)]
+    if elevation is not None:
+        args += ["--elevation", str(elevation)]
+    if fmt:
+        args += ["--format", fmt]
+    if wireframe:
+        args.append("--wireframe")
+    if rig:
+        args.append("--rig")
+    if grid:
+        args.append("--grid")
+    if background:
+        args += ["--bg", background]
+    if animation_time is not None:
+        args += ["--animation-time", str(animation_time)]
+    if turntable:
+        args.append("--turntable")
+    if frames is not None:
+        args += ["--frames", str(frames)]
+    return _run_model_render(args)
+
+
+def inspect_local_model(model_file):
+    """Inspect geometry, bounding box, rig, and animations of a local 3D model file."""
+    return _run_model_render([str(model_file), "--inspect"])
 
 
 def _read(response):

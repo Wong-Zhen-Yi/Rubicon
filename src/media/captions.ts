@@ -5,7 +5,7 @@ import path from 'node:path';
 import { mediaInfo, type Catalog, type MediaInfo, type SubtitleTrack } from '../catalog.ts';
 import type { ConfigStore } from '../config.ts';
 import type { ItemRow } from '../db.ts';
-import { run, type FFmpeg } from '../ffmpeg.ts';
+import { resolveHomebrewBinary, run, type FFmpeg } from '../ffmpeg.ts';
 import type { Locks } from '../lock.ts';
 
 export type CaptionLocks = Pick<Locks, 'isLocked' | 'unscoped'>;
@@ -110,7 +110,7 @@ export class Captions {
     this.problem = false;
     try {
       if (!fs.statSync(captionModelPath).isFile()) throw new Error('Expected a model file.');
-      const bin = whisperPath || 'whisper-cli';
+      const bin = whisperPath || resolveHomebrewBinary('whisper-cli');
       this.total = this.countUnlockedMovies();
       let afterId = 0;
       for (;;) {
@@ -150,10 +150,13 @@ export class Captions {
         '-af', 'aresample=16000:async=1:first_pts=0', '-ac', '1', '-c:a', 'pcm_s16le', wav,
       ], { timeoutMs: JOB_TIMEOUT, signal });
       if (extract.code !== 0 || signal.aborted) throw new Error('Audio extraction failed.');
-      const result = await run(bin, [
-        '-m', model, '-f', wav, '-l', 'auto', '-tr', '-ovtt', '-of', output, '-np', '-ng',
+      const whisperArgs = [
+        '-m', model, '-f', wav, '-l', 'auto', '-tr', '-ovtt', '-of', output, '-np',
+        // On macOS, let whisper.cpp use Apple Metal GPU acceleration; disable GPU elsewhere to avoid driver/VRAM contention.
+        ...(process.platform === 'darwin' ? [] : ['-ng']),
         '-t', String(Math.min(4, Math.max(1, availableParallelism() - 1))),
-      ], { timeoutMs: JOB_TIMEOUT, signal });
+      ];
+      const result = await run(bin, whisperArgs, { timeoutMs: JOB_TIMEOUT, signal });
       if (result.code !== 0 || signal.aborted) throw new Error('Caption generation failed.');
       const vtt = await fs.promises.readFile(output + '.vtt', 'utf8').catch(() => '');
       if (!/^WEBVTT(?:\s|$)/.test(vtt)) throw new Error('Invalid caption output.');

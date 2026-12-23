@@ -176,7 +176,7 @@ function handleShortcut(input) {
     win.setFullScreen(!win.isFullScreen());
     return true;
   }
-  if (input.key === 'F12' || (mod && input.shift && input.key.toLowerCase() === 'i')) {
+  if (input.key === 'F12' || (mod && (input.shift || (process.platform === 'darwin' && input.alt)) && input.key.toLowerCase() === 'i')) {
     contents.toggleDevTools();
     return true;
   }

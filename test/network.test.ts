@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import { test } from 'node:test';
-import { isPairingAddress, isTailnetPeer, networkAddresses, tailscaleAddresses } from '../src/network.ts';
+import { clearNetworkCache, isPairingAddress, isTailnetPeer, networkAddresses, tailscaleAddresses } from '../src/network.ts';
 
 test('Linux network addresses prefer local adapters in route metric order', { skip: process.platform !== 'linux' }, (t) => {
   const address = (address: string): os.NetworkInterfaceInfoIPv4 => ({
@@ -44,5 +44,27 @@ test('tailnet trust only accepts Tailscale IPv4 peers and this computer\'s Tails
     address, family: 'IPv4', internal: false, netmask: '255.255.255.255', mac: '', cidr: null,
   });
   t.mock.method(os, 'networkInterfaces', () => ({ tailscale0: [v4('100.64.0.10')], eth0: [v4('100.64.0.11'), v4('10.0.0.2')] }));
+  clearNetworkCache();
   assert.deepEqual([...tailscaleAddresses()], ['100.64.0.10']);
+});
+
+test('macOS network detection recognizes utun Tailscale, filters Apple virtual adapters, and orders en0 first', { skip: process.platform !== 'darwin' }, (t) => {
+  const v4 = (address: string): os.NetworkInterfaceInfoIPv4 => ({
+    address, family: 'IPv4', internal: false, netmask: '255.255.255.0', mac: '', cidr: null,
+  });
+  t.mock.method(os, 'networkInterfaces', () => ({
+    awdl0: [v4('10.0.0.99')],
+    bridge100: [v4('192.168.64.1')],
+    en2: [v4('10.0.0.5')],
+    en0: [v4('192.168.1.20')],
+    utun4: [v4('100.90.12.34')],
+  }));
+  clearNetworkCache();
+  assert.deepEqual([...tailscaleAddresses()], ['100.90.12.34']);
+  const addrs = networkAddresses();
+  assert.deepEqual(addrs, [
+    { address: '192.168.1.20', label: 'Local network (en0)', tailscale: false },
+    { address: '10.0.0.5', label: 'Local network (en2)', tailscale: false },
+    { address: '100.90.12.34', label: 'Tailscale', tailscale: true },
+  ]);
 });

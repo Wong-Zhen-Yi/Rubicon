@@ -110,7 +110,10 @@ const ADAPTERS: Record<HwAccel, EncoderAdapter> = {
     uploadFilters: ['format=nv12', 'hwupload'],
   }),
   amf: hardware('amf', ['h264_amf', '-quality', 'speed'], { maxHeight: 2304 }),
-  videotoolbox: hardware('videotoolbox', ['h264_videotoolbox'], { maxHeight: 2304 }),
+  videotoolbox: hardware('videotoolbox', ['h264_videotoolbox', '-realtime', '1'], {
+    maxHeight: 2304,
+    upscaleArgs: ['-spatial_aq', '1'],
+  }),
 };
 
 export function encoderFor(id: HwAccel): EncoderAdapter {
@@ -119,10 +122,13 @@ export function encoderFor(id: HwAccel): EncoderAdapter {
 
 /** Graphics encoders, in the order they are tried when the chosen one can't be used. */
 const AUTO: readonly HwAccel[] = ['nvenc', 'qsv', 'vaapi', 'amf', 'videotoolbox'];
+const AUTO_DARWIN: readonly HwAccel[] = ['videotoolbox', 'nvenc', 'qsv', 'vaapi', 'amf'];
 
 /** The encoders to try for a setting: the chosen one, then any other. Choosing the processor means only that. */
-export function encoderOrder(chosen: HwAccel): HwAccel[] {
-  return chosen === 'none' ? ['none'] : [chosen, ...AUTO.filter((id) => id !== chosen)];
+export function encoderOrder(chosen: HwAccel, platform: NodeJS.Platform = process.platform): HwAccel[] {
+  if (chosen === 'none') return ['none'];
+  const auto = platform === 'darwin' ? AUTO_DARWIN : AUTO;
+  return [chosen, ...auto.filter((id) => id !== chosen)];
 }
 
 /** Whether an encoder with these capabilities can do a conversion. */

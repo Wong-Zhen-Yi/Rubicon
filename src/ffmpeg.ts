@@ -9,12 +9,25 @@ import { encoderFor, encoderOrder, EncoderRegistry, SOFTWARE, type EncoderAdapte
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EXE = process.platform === 'win32' ? '.exe' : '';
 
-/** Configured path, then a copy in ./bin (handy for portable Windows installs), then PATH. */
+const MAC_BIN_DIRS = ['/opt/homebrew/bin', '/usr/local/bin'];
+
+/** On macOS, also check Homebrew paths so LaunchAgents and GUI launches find installed tools without shell PATH. */
+export function resolveHomebrewBinary(name: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'darwin') {
+    for (const dir of MAC_BIN_DIRS) {
+      const candidate = path.join(dir, name);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return name;
+}
+
+/** Configured path, then a copy in ./bin (handy for portable Windows installs), then Homebrew on macOS, then PATH. */
 export function resolveBinary(configured: string, name: 'ffmpeg' | 'ffprobe'): string {
   if (configured) return configured;
   const bundled = path.join(APP_ROOT, 'bin', name + EXE);
   if (fs.existsSync(bundled)) return bundled;
-  return name;
+  return resolveHomebrewBinary(name);
 }
 
 export interface RunResult {

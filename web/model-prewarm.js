@@ -1,5 +1,5 @@
-// Entry point for server-side headless cover pre-warming (loaded by web/model-prewarm.html).
-import { drawTurntable } from './model-3d.js';
+// Entry point for server-side headless cover pre-warming and agent 3D snapshots (loaded by web/model-prewarm.html).
+import { drawTurntable, inspectModel, renderModelShots } from './model-3d.js';
 
 window.__renderModel = async (model) => {
   try {
@@ -15,5 +15,42 @@ window.__renderModel = async (model) => {
     const msg = String(err?.message ?? err ?? '');
     const transient = err instanceof TypeError || /\b(401|403|404|413|429|5\d\d)\b/.test(msg);
     return { ok: false, permanent: !transient };
+  }
+};
+
+window.__captureModel = async (model, opts = {}) => {
+  try {
+    const result = await renderModelShots(model, opts);
+    return { ok: true, ...result };
+  } catch (err) {
+    return { ok: false, error: String(err?.message ?? err ?? 'Render failed.') };
+  }
+};
+
+window.__inspectModel = async (model) => {
+  try {
+    const meta = await inspectModel(model);
+    return { ok: true, meta };
+  } catch (err) {
+    return { ok: false, error: String(err?.message ?? err ?? 'Inspect failed.') };
+  }
+};
+
+window.__captureTurntable = async (model, opts = {}) => {
+  try {
+    const blob = await drawTurntable(model, {
+      side: Math.max(128, Math.min(1024, Math.round(Number(opts.size ?? 480)))),
+      frames: Math.max(8, Math.min(72, Math.round(Number(opts.frames ?? 30)))),
+      yieldMs: 0,
+    });
+    if (!blob) return { ok: false, error: 'Model has no visible geometry to render.' };
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return { ok: true, base64: btoa(binary) };
+  } catch (err) {
+    return { ok: false, error: String(err?.message ?? err ?? 'Turntable render failed.') };
   }
 };

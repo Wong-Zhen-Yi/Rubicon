@@ -1,7 +1,7 @@
 {
   "name": "rubicon",
   "version": "0.1.0",
-  "description": "Self-hosted media server for streaming your own video library (Windows and Linux).",
+  "description": "Self-hosted media server for streaming your own video library (Windows, macOS, and Linux).",
   "type": "module",
   "private": true,
   "engines": {
@@ -15,6 +15,8 @@
     "check": "node scripts/check-repo.ts",
     "fixture": "node scripts/fixture-server.ts",
     "describe-api": "node scripts/describe-api.ts",
-    "reset-locks": "node scripts/reset-locks.ts"
+    "reset-locks": "node scripts/reset-locks.ts",
+    "render": "node src/model-render.ts",
+    "mcp": "node src/mcp.ts"
   }
 }

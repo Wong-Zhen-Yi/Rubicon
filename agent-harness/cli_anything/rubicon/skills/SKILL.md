@@ -57,7 +57,8 @@ Without `--json`, output is formatted as readable tables and key-value summaries
 | `item watched ID yes\|no`, `series show ID`, `series watched ID yes\|no [--season N]` | Inspect series and update watch state |
 | `album show ID [--offset N] [--limit N]` | Browse photos or 3D models inside an album |
 | `photo list LIB_ID [--offset N] [--limit N]`, `photo show ID [--in album\|all]`, `photo export ID OUTPUT [--full \| --thumb s\|m]` | Browse and export synthetic photos |
-| `model list LIB_ID [--offset N] [--limit N]`, `model show ID [--in album\|all]`, `model download ID OUTPUT` | Browse and download synthetic 3D models |
+| `model list LIB_ID [--offset N] [--limit N]`, `model show ID [--in album\|all]`, `model download ID OUTPUT`, `model thumb ID OUTPUT [--animated]` | Browse and download synthetic 3D models and thumbnails |
+| `model render FILE [-o OUT] [--views iso,front,right,top] [--sheet] [--size N] [--wireframe] [--rig] [--grid] [--bg COLOR] [--turntable]`, `model inspect FILE` | Photograph or inspect any local 3D model directly (no server needed) |
 | `play start ITEM_ID [--transport] [--format] [--max-height] [--start] [--upscale/--no-upscale] [--upscale-preset] [--upscale-target]`, `play status SID`, `play stop SID` | Start, inspect, and stop playback sessions |
 | `activity status`, `activity pause`, `activity resume`, `activity retry` | Inspect or control background scans, captions, and translation |
 | `settings get`, `settings set KEY VALUE` | Inspect or update server settings (typed bool/int/JSON/string) |
@@ -66,6 +67,23 @@ Without `--json`, output is formatted as readable tables and key-value summaries
 | `devices list`, `devices remove ID` | List or unpair paired devices |
 | `lock status`, `lock lock [FOLDER_ID] [--library LIB_ID]` | Inspect lock status or re-lock folders/libraries (never unlocks) |
 | `repl [--fail-fast]` | Run commands interactively or piped (exits `1` if any piped command fails) |
+
+## Direct 3D model photography (CLI & MCP)
+
+Agents can photograph any local 3D model (`.glb`, `.gltf`, `.obj`, `.stl`, `.ply`, `.fbx`, `.dae`, `.3mf`, `.usdz`, `.blend`, etc.) directly using Rubicon's studio-lit Three.js renderer without starting a library server:
+
+```sh
+# Node CLI (zero Python deps)
+npm run render -- /path/to/model.glb --views iso,front,right,top --sheet -o /tmp/sheet.png
+npm run render -- /path/to/model.glb --turntable -o /tmp/spin.gif
+
+# Python CLI (no --port or --fixture-dir needed)
+cli-anything-rubicon --json model render /path/to/model.glb --views iso,front,right,top --sheet -o /tmp/sheet.png
+cli-anything-rubicon --json model inspect /path/to/model.glb
+
+# MCP stdio server (tools: render_3d_model, render_3d_turntable, inspect_3d_model)
+node src/mcp.ts
+```
 
 ## Examples
 

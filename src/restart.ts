@@ -68,7 +68,10 @@ export async function listenForRestart(
 
 export async function stopDetachedServer(dataDir: string) {
   if (!(await stopUnmanagedServer(dataDir))) {
-    throw new Error('A service manager runs the Rubicon server. Restart it there, for example with systemctl --user restart rubicon.');
+    const hint = process.platform === 'darwin'
+      ? 'launchctl kickstart -k gui/$(id -u)/com.rubicon.server'
+      : 'systemctl --user restart rubicon';
+    throw new Error(`A service manager runs the Rubicon server. Restart it there, for example with ${hint}.`);
   }
 }
 

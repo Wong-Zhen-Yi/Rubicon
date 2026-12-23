@@ -393,7 +393,7 @@ function canvasJpegBlob(canvas, quality = 0.85) {
  * fitted to it. It draws only when something changes, so a still model costs nothing.
  */
 export function createStage(canvas, { interactive = true, keepPixels = false } = {}) {
-  const renderer = new T.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: keepPixels, powerPreference: 'high-performance' });
+  const renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: true, preserveDrawingBuffer: keepPixels, powerPreference: 'high-performance' });
   renderer.outputColorSpace = T.SRGBColorSpace;
   renderer.toneMapping = T.NeutralToneMapping;
   const scene = new T.Scene();
@@ -797,6 +797,139 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       if (aborted) return null;
       return new Blob(parts, { type: 'video/x-motion-jpeg' });
     },
+    /**
+     * Captures a single studio-lit shot of the loaded model from a named preset or custom (azimuth, elevation)
+     * angle in degrees, at arbitrary width x height, as a PNG or JPEG data URL.
+     */
+    async captureShot({
+      width = 1024,
+      height = width,
+      azimuth = 38,
+      elevation = 24,
+      format = 'png',
+      quality = 0.92,
+      wireframe = false,
+      rig = false,
+      grid: showGrid = false,
+      background = null,
+      animationTime = null,
+    } = {}) {
+      const size = renderer.getSize(new T.Vector2());
+      const ratio = renderer.getPixelRatio();
+      const saved = {
+        position: camera.position.clone(),
+        target: controls?.target.clone(),
+        aspect: camera.aspect,
+        near: camera.near,
+        far: camera.far,
+        grid: grid?.visible,
+        wire,
+        rig: rigOverlay?.group.visible,
+        bg: scene.background,
+        mixerTime: mixer?.time ?? 0,
+      };
+      try {
+        renderer.setPixelRatio(1);
+        renderer.setSize(width, height, false);
+        const aspect = width / height;
+        camera.aspect = aspect;
+        if (grid) grid.visible = !!showGrid;
+        if (rigOverlay) {
+          const wantRig = !!rig || !hasMeshes;
+          if (wantRig) rigOverlay.update();
+          rigOverlay.group.visible = wantRig;
+        }
+        applyWireframe(!!wireframe);
+        if (background === 'transparent' && format === 'png') {
+          scene.background = null;
+          renderer.setClearColor(0x000000, 0);
+        } else if (typeof background === 'string' && background.trim()) {
+          scene.background = new T.Color(background.trim());
+        } else {
+          scene.background = new T.Color(BACKDROP);
+        }
+        if (mixer && animationTime != null && Number.isFinite(animationTime)) {
+          mixer.setTime(animationTime);
+          if (rigOverlay && rigOverlay.group.visible) rigOverlay.update();
+        }
+        const orbit = computeOrbit(aspect, { tight: true });
+        if (!orbit) return null;
+        const az = (azimuth * Math.PI) / 180;
+        const el = (Math.max(-89, Math.min(89, elevation)) * Math.PI) / 180;
+        const cosEl = Math.cos(el);
+        const dir = new T.Vector3(Math.sin(az) * cosEl, Math.sin(el), Math.cos(az) * cosEl).normalize();
+        camera.position.copy(orbit.center).addScaledVector(dir, orbit.distance);
+        camera.near = orbit.distance / 200;
+        camera.far = orbit.distance * 50;
+        camera.lookAt(orbit.center);
+        camera.updateProjectionMatrix();
+        renderer.render(scene, camera);
+        const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+        return format === 'jpeg'
+          ? renderer.domElement.toDataURL(mime, quality)
+          : renderer.domElement.toDataURL(mime);
+      } finally {
+        renderer.setPixelRatio(ratio);
+        renderer.setSize(size.x || width, size.y || height, false);
+        scene.background = saved.bg;
+        camera.aspect = saved.aspect;
+        camera.near = saved.near;
+        camera.far = saved.far;
+        camera.position.copy(saved.position);
+        if (controls && saved.target) controls.target.copy(saved.target);
+        if (grid && saved.grid !== undefined) grid.visible = saved.grid;
+        if (rigOverlay && saved.rig !== undefined) rigOverlay.group.visible = saved.rig;
+        applyWireframe(saved.wire);
+        if (mixer) {
+          mixer.setTime(saved.mixerTime);
+          if (rigOverlay && saved.rig) rigOverlay.update();
+        }
+        camera.updateProjectionMatrix();
+        controls?.update();
+        if (interactive) renderer.render(scene, camera);
+        else request();
+      }
+    },
+    /** Geometry, bounding box, rig, and animation summary of the loaded model. */
+    metadata() {
+      if (!model) return null;
+      const box = objectBounds(model);
+      const size = new T.Vector3();
+      const center = new T.Vector3();
+      if (!box.isEmpty()) {
+        box.getSize(size);
+        box.getCenter(center);
+      }
+      let meshes = 0;
+      let triangles = 0;
+      let vertices = 0;
+      model.traverse((o) => {
+        if (!o.isMesh || !o.geometry) return;
+        meshes++;
+        const pos = o.geometry.attributes?.position;
+        if (pos) vertices += pos.count;
+        if (o.geometry.index) triangles += Math.floor(o.geometry.index.count / 3);
+        else if (pos) triangles += Math.floor(pos.count / 3);
+      });
+      const round = (n) => Math.round(n * 10000) / 10000;
+      return {
+        bounds: {
+          width: round(size.x),
+          height: round(size.y),
+          depth: round(size.z),
+          center: [round(center.x), round(center.y), round(center.z)],
+        },
+        meshes,
+        triangles,
+        vertices,
+        hasRig: !!rigOverlay,
+        boneCount: rigOverlay?.boneCount ?? 0,
+        animations: clips.map((c, i) => ({
+          name: c.name || `Animation ${i + 1}`,
+          duration: round(c.duration || 0),
+        })),
+      };
+    },
     dispose() {
       cancelAnimationFrame(frame);
       this.clear();
@@ -857,6 +990,140 @@ export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 
     stage.resize(side, side);
     stage.show(object, animations);
     return await stage.turntable({ side, frames, yieldMs, shouldStop });
+  } finally {
+    releaseThumbStage();
+  }
+}
+
+/** Named camera angles (azimuth, elevation in degrees) for agent snapshots. */
+const VIEW_PRESETS = {
+  iso: { azimuth: 38, elevation: 24 },
+  front: { azimuth: 0, elevation: 8 },
+  back: { azimuth: 180, elevation: 8 },
+  left: { azimuth: -90, elevation: 8 },
+  right: { azimuth: 90, elevation: 8 },
+  top: { azimuth: 0, elevation: 85 },
+  bottom: { azimuth: 0, elevation: -85 },
+  'iso-back': { azimuth: -142, elevation: 24 },
+};
+
+function resolveViewSpec(v) {
+  if (typeof v === 'string') {
+    const key = v.trim().toLowerCase();
+    const preset = VIEW_PRESETS[key];
+    if (!preset) throw new Error(`Unknown view "${v}". Valid views: ${Object.keys(VIEW_PRESETS).join(', ')}.`);
+    return { name: key, ...preset };
+  }
+  if (v && typeof v === 'object') {
+    const azimuth = Number(v.azimuth ?? 38);
+    const elevation = Number(v.elevation ?? 24);
+    const name = typeof v.name === 'string' && v.name.trim() ? v.name.trim() : `az${Math.round(azimuth)}_el${Math.round(elevation)}`;
+    return { name, azimuth, elevation };
+  }
+  return { name: 'iso', ...VIEW_PRESETS.iso };
+}
+
+function loadImage(dataUrl) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Could not decode rendered shot.'));
+    img.src = dataUrl;
+  });
+}
+
+async function buildContactSheet(shots, { format = 'png', quality = 0.92, background = null } = {}) {
+  const count = shots.length;
+  if (!count) return null;
+  const cols = count <= 2 ? count : count <= 4 ? 2 : 3;
+  const rows = Math.ceil(count / cols);
+  const tileW = shots[0].width;
+  const tileH = shots[0].height;
+  const pad = Math.max(8, Math.round(Math.min(tileW, tileH) * 0.015));
+  const canvas = document.createElement('canvas');
+  canvas.width = cols * tileW + (cols + 1) * pad;
+  canvas.height = rows * tileH + (rows + 1) * pad;
+  const ctx = canvas.getContext('2d');
+  if (background !== 'transparent' || format !== 'png') {
+    ctx.fillStyle = background && background !== 'transparent' ? background : '#14171d';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  const fontSize = Math.max(14, Math.round(Math.min(tileW, tileH) * 0.032));
+  ctx.font = `600 ${fontSize}px system-ui, -apple-system, sans-serif`;
+  ctx.textBaseline = 'top';
+  for (let i = 0; i < count; i++) {
+    const shot = shots[i];
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    const x = pad + col * (tileW + pad);
+    const y = pad + row * (tileH + pad);
+    const img = await loadImage(shot.dataUrl);
+    ctx.drawImage(img, x, y, tileW, tileH);
+    const label = shot.view.toUpperCase();
+    const labelPadX = Math.round(fontSize * 0.55);
+    const labelPadY = Math.round(fontSize * 0.3);
+    const textW = ctx.measureText(label).width;
+    ctx.fillStyle = 'rgba(15, 18, 24, 0.72)';
+    ctx.fillRect(x + pad, y + pad, textW + labelPadX * 2, fontSize + labelPadY * 2);
+    ctx.fillStyle = '#f2f4f8';
+    ctx.fillText(label, x + pad + labelPadX, y + pad + labelPadY);
+  }
+  const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+  const dataUrl = format === 'jpeg' ? canvas.toDataURL(mime, quality) : canvas.toDataURL(mime);
+  return { dataUrl, width: canvas.width, height: canvas.height };
+}
+
+/**
+ * Renders one or more studio-lit shots of a 3D model off screen, returning data URLs, optional labeled
+ * contact sheet, and geometry/rig/animation metadata.
+ */
+export async function renderModelShots(model, opts = {}) {
+  const width = Math.max(128, Math.min(4096, Math.round(Number(opts.width ?? opts.size ?? 1024))));
+  const height = Math.max(128, Math.min(4096, Math.round(Number(opts.height ?? opts.size ?? width))));
+  const format = opts.format === 'jpeg' ? 'jpeg' : 'png';
+  const quality = Math.max(0.1, Math.min(1, Number(opts.quality ?? 0.92)));
+  const rawViews = Array.isArray(opts.views) && opts.views.length ? opts.views : ['iso'];
+  const views = rawViews.map(resolveViewSpec);
+  const { object, animations } = await loadModel(model, { full: opts.full !== false });
+  const stage = acquireThumbStage(Math.max(width, height));
+  try {
+    stage.resize(width, height);
+    stage.show(object, animations);
+    const meta = stage.metadata();
+    const shots = [];
+    for (const view of views) {
+      const dataUrl = await stage.captureShot({
+        width,
+        height,
+        azimuth: view.azimuth,
+        elevation: view.elevation,
+        format,
+        quality,
+        wireframe: !!opts.wireframe,
+        rig: !!opts.rig,
+        grid: !!opts.grid,
+        background: opts.background ?? null,
+        animationTime: opts.animationTime ?? null,
+      });
+      if (!dataUrl) throw new Error('Model has no visible geometry to render.');
+      shots.push({ view: view.name, dataUrl, width, height });
+    }
+    const sheet = opts.contactSheet && shots.length > 1
+      ? await buildContactSheet(shots, { format, quality, background: opts.background ?? null })
+      : null;
+    return { shots, sheet, meta };
+  } finally {
+    releaseThumbStage();
+  }
+}
+
+/** Loads a 3D model off screen and returns its bounding box, mesh/triangle count, rig, and animations. */
+export async function inspectModel(model) {
+  const { object, animations } = await loadModel(model, { full: false, quick: true });
+  const stage = acquireThumbStage(128);
+  try {
+    stage.show(object, animations);
+    return stage.metadata();
   } finally {
     releaseThumbStage();
   }

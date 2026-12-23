@@ -186,10 +186,15 @@ async function supervise(background: boolean) {
 }
 
 /**
- * Whether systemd runs this process as a service's main process. INVOCATION_ID alone isn't enough: programs
- * started from a terminal or desktop session inherit it from their own unit.
+ * Whether systemd (Linux) or launchd (macOS) runs this process as a managed service.
+ * On Linux, INVOCATION_ID alone isn't enough because terminal/desktop sessions inherit it.
+ * On macOS, launchd jobs have ppid 1 and a non-'0' XPC_SERVICE_NAME (e.g. com.rubicon.server).
  */
-async function startedBySystemd() {
+async function startedByServiceManager() {
+  if (process.platform === 'darwin') {
+    const label = process.env.XPC_SERVICE_NAME;
+    return process.ppid === 1 && Boolean(label && label !== '0');
+  }
   if (process.platform !== 'linux' || !process.env.INVOCATION_ID) return false;
   const { readFile } = await import('node:fs/promises');
   const parent = await readFile(`/proc/${process.ppid}/comm`, 'utf8').catch(() => '');
@@ -255,7 +260,7 @@ async function serve({ background, port }: WorkerSettings, flags: CliFlags) {
         if (stopping) throw new Error('Rubicon is already shutting down.');
         stopping = true;
         await close();
-      }, desktopUrl, { managed: !background && await startedBySystemd() });
+      }, desktopUrl, { managed: !background && await startedByServiceManager() });
     } catch (err) {
       await close();
       const message = err instanceof Error ? err.message : '';

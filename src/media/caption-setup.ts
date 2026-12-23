@@ -5,7 +5,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ConfigStore } from '../config.ts';
 import type { CaptionSetupStatus } from '../contracts/index.ts';
-import { run } from '../ffmpeg.ts';
+import { resolveHomebrewBinary, run } from '../ffmpeg.ts';
 
 const RELEASE = 'b5907';
 const RELEASE_URL = `https://github.com/ggml-org/whisper.cpp/releases/download/${RELEASE}`;
@@ -124,11 +124,14 @@ export class CaptionSetup {
   }
 
   private async installRuntime(staging: string, configured: string, signal: AbortSignal) {
-    if (await canRunWhisper(configured || 'whisper-cli', signal)) return configured;
+    const existing = configured || resolveHomebrewBinary('whisper-cli');
+    if (await canRunWhisper(existing, signal)) return configured || (existing === 'whisper-cli' ? '' : existing);
     const platform = `${process.platform}-${process.arch}`;
     const archive = ARCHIVES[platform];
     if (!archive) {
-      throw new SetupError('A bundled whisper.cpp build is unavailable on this platform. Install whisper-cli and enter its path in advanced settings.');
+      throw new SetupError(process.platform === 'darwin'
+        ? 'Install whisper.cpp with Homebrew (brew install whisper-cpp), then retry, or enter the path to whisper-cli in advanced settings.'
+        : 'A bundled whisper.cpp build is unavailable on this platform. Install whisper-cli and enter its path in advanced settings.');
     }
     const directory = this.store.path('captions', `whisper-${RELEASE}-${platform}`);
     const cached = path.join(directory, archive.executable);

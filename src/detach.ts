@@ -14,6 +14,8 @@ const HELP_TEXT = `Usage:
   rubicon restart [options]        Restart the unmanaged background server
   rubicon status [--json]          Check whether Rubicon is running for the current data folder
   rubicon open <url>               Open the desktop window at an existing http(s) server URL
+  rubicon render <file> [options]  Render PNG/JPEG snapshots or turntable GIFs of a local 3D model
+  rubicon mcp                      Start the Rubicon stdio MCP server for AI agents
 
 Server options (forwarded to rubicon / serve / restart):
   --port <1-65535>                 Override listen port (overrides RUBICON_PORT)
@@ -134,6 +136,20 @@ if (first === 'status') {
     console.log(`  Data folder: ${dataDir}`);
   }
   process.exit(0);
+}
+
+if (first === 'render' || first === 'mcp') {
+  const script = fileURLToPath(new URL(first === 'render' ? './model-render.ts' : './mcp.ts', import.meta.url));
+  const sub = spawn(process.execPath, [script, ...args.slice(1)], { stdio: 'inherit' });
+  sub.on('exit', (code, signal) => {
+    if (signal) process.kill(process.pid, signal);
+    process.exit(code ?? 1);
+  });
+  sub.on('error', (err) => {
+    console.error(err.message);
+    process.exit(1);
+  });
+  await new Promise(() => {});
 }
 
 const open = first === 'open';

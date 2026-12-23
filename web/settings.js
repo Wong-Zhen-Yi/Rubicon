@@ -1080,6 +1080,7 @@ function serverSettings(initial) {
   const saving = new Map();
   const listeners = [];
   let queue = Promise.resolve();
+  const defaultFor = (key) => (key === 'hwAccel' && self.settings.platform === 'darwin' ? 'videotoolbox' : SERVER_DEFAULTS[key]);
   const self = {
     settings: initial,
     /** `fn` runs whenever the settings were read again. */
@@ -1105,8 +1106,8 @@ function serverSettings(initial) {
       return queue;
     },
     reset: (key, disabled = false) => ({
-      isDefault: () => disabled || self.settings.config[key] === SERVER_DEFAULTS[key],
-      run: () => self.save(key, SERVER_DEFAULTS[key]),
+      isDefault: () => disabled || self.settings.config[key] === defaultFor(key),
+      run: () => self.save(key, defaultFor(key)),
     }),
     /** An on/off setting. `confirmOn` is asked before turning it on. */
     toggle(key, { disabled, confirmOn, ...row }) {
