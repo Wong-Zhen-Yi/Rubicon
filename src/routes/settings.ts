@@ -39,12 +39,13 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
     const s = scanner.status;
     const hideLib = s.libraryId != null && !catalog.getLibrary(s.libraryId);
     const scan = hideLib
-      ? { running: s.running, found: 0, processed: 0, errors: 0 }
-      : { running: s.running, found: s.found, processed: s.processed, errors: s.errors.length };
+      ? { running: s.running, waitingForIdle: false, found: 0, processed: 0, errors: 0 }
+      : { running: s.running, waitingForIdle: Boolean(s.waitingForIdle), found: s.found, processed: s.processed, errors: s.errors.length };
     const translation = d.translator?.status;
     return {
       ...media.activity(auth), paused: scanner.paused, canManage: ctx.local,
       scan,
+      idleReason: d.idleMonitor?.lastSnapshot?.reason ?? null,
       translation: translation && { running: translation.running, done: translation.done, total: translation.total, failed: !!translation.error },
     };
   });
@@ -139,7 +140,8 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
   route(r, 'PUT /api/settings', async (ctx) => {
     const body = await ctx.body();
     const allowed: (keyof Config)[] = [
-      'ffmpegPath', 'ffprobePath', 'hwAccel', 'vaapiDevice', 'maxTranscodes', 'maxHlsCacheBytes', 'scanIntervalMinutes',
+      'ffmpegPath', 'ffprobePath', 'hwAccel', 'vaapiDevice', 'maxTranscodes', 'maxHlsCacheBytes',
+      'scanIntervalMinutes', 'scanOnlyWhenIdle', 'scanIdleMinutes',
       'translateTitles', 'ollamaUrl', 'translateModel', 'upscale', 'upscalePreset', 'upscaleTarget',
       'autoCaptions', 'whisperPath', 'captionModelPath', 'organizeShows', 'blenderPath',
     ];

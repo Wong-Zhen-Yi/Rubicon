@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveBinary, run } from './ffmpeg.ts';
+import { markExternalToolActive } from './idle.ts';
 import { BLENDER_MODEL_FORMATS, BROWSER_MODEL_FORMATS, MODEL_RESOURCE_EXTENSIONS, modelFormat } from './model-meta.ts';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -495,7 +496,16 @@ export class ModelRenderSession {
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
-    const p = this.queue.then(fn, fn);
+    const runWithActivity = async () => {
+      // Signal to any running Rubicon server that 3D render/inspect tools are active so it defers auto-scans.
+      void markExternalToolActive();
+      try {
+        return await fn();
+      } finally {
+        void markExternalToolActive();
+      }
+    };
+    const p = this.queue.then(runWithActivity, runWithActivity);
     this.queue = p.then(() => undefined, () => undefined);
     return p;
   }

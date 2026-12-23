@@ -5,6 +5,7 @@ import type { Config, ConfigStore } from '../config.ts';
 import { checkResponse, ContractError, readRequest, type RequestOf, type ResponseOf, type RouteKey } from '../contracts/index.ts';
 import type { FFmpeg } from '../ffmpeg.ts';
 import { HttpError, type Ctx, type Router } from '../http.ts';
+import type { PcIdleMonitor } from '../idle.ts';
 import type { Locks } from '../lock.ts';
 import type { MediaService } from '../media.ts';
 import type { Pairing } from '../pairing.ts';
@@ -24,6 +25,7 @@ export interface Deps {
   scanner: Scanner;
   media: MediaService;
   locks: Locks;
+  idleMonitor?: PcIdleMonitor;
   /** Missing only in a server started before titles could be translated, until it restarts. */
   translator?: TitleTranslator;
   updater?: () => Updater | undefined;
@@ -78,7 +80,7 @@ export function scanStatusFor(d: Pick<Deps, 'catalog' | 'scanner' | 'locks'>, ct
   const roots = catalog.listRootScans().filter((r) => !locks.hidden(r.root) && !locks.hiddenLibrary(r.libraryId));
   return {
     ...s,
-    ...(hideLib ? { libraryId: null, libraryName: null, found: 0, processed: 0, added: 0, removed: 0, errors: [] } : {}),
+    ...(hideLib ? { waitingForIdle: false, libraryId: null, libraryName: null, found: 0, processed: 0, added: 0, removed: 0, errors: [] } : {}),
     roots: ctx.local ? roots : roots.map((r) => ({ ...r, root: path.basename(r.root) || 'Folder' })),
   };
 }

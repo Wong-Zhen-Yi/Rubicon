@@ -14,6 +14,8 @@ export const config = object({
   maxTranscodes: number,
   maxHlsCacheBytes: number,
   scanIntervalMinutes: number,
+  scanOnlyWhenIdle: boolean,
+  scanIdleMinutes: number,
   autoUpdate: boolean,
   trustLocal: boolean,
   translateTitles: boolean,
