@@ -198,14 +198,14 @@ export class ModelArt {
       const tmpJpg = `${jpgOut}.${stamp}.tmp.jpg`;
       const needJpg = !fs.existsSync(jpgOut);
       const filter = [
-        `[0:v]scale=w='min(iw,${ANIMATED_THUMB_SIDE})':h='min(ih,${ANIMATED_THUMB_SIDE})':force_original_aspect_ratio=decrease:flags=lanczos,split[frames][colors]`,
-        '[colors]palettegen=max_colors=256[palette]',
+        `[0:v]scale=w='min(iw,${ANIMATED_THUMB_SIDE})':h='min(ih,${ANIMATED_THUMB_SIDE})':force_original_aspect_ratio=decrease:flags=area,split[frames][colors]`,
+        '[colors]palettegen=max_colors=256:stats_mode=diff[palette]',
         '[frames][palette]paletteuse=dither=sierra2_4a:diff_mode=rectangle[out]',
       ].join(';');
       try {
         await fs.promises.writeFile(input, body);
         const args = [
-          '-hide_banner', '-loglevel', 'error', '-y', '-filter_complex_threads', '1',
+          '-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-threads', '1', '-filter_complex_threads', '1',
           '-f', 'mjpeg', '-framerate', String(TURNTABLE_FPS), '-i', input,
           '-filter_complex', filter,
           '-map', '[out]', '-frames:v', String(MAX_TURNTABLE_FRAMES), '-loop', '0', tmpGif,
@@ -386,7 +386,7 @@ export class ModelArt {
       // Transparent previews are laid on the tile colour; a JPEG has no transparency.
       const scale = `scale='if(gte(iw,ih),min(iw,${THUMB_SIDE}),-2)':'if(gte(iw,ih),-2,min(ih,${THUMB_SIDE}))'`;
       const r = await run(this.ff.ffmpeg, [
-        '-hide_banner', '-loglevel', 'error', '-y', ...args, '-frames:v', '1',
+        '-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-threads', '1', '-filter_complex_threads', '1', ...args, '-frames:v', '1',
         '-filter_complex', `[0:v]format=rgba,split[a][b];[a]drawbox=c=${BACKDROP}@1:t=fill[bg];[bg][b]overlay=format=auto,${scale},format=yuvj420p`,
         '-q:v', '3', '-f', 'image2', '-c:v', 'mjpeg', tmp,
       ], { timeoutMs: 60000, lowPriority: true });

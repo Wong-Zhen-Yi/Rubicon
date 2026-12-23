@@ -49,6 +49,15 @@ export class JobPool {
 const POSTER_WIDTH = 600;
 const POSTER_KEEP_BYTES = 150 * 1024;
 
+async function fileExists(p: string): Promise<boolean> {
+  try {
+    await fs.promises.access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Subtitles, thumbnails and posters, made with ffmpeg the first time they're asked for and then kept. */
 export class Artwork {
   private catalog: Catalog;
@@ -91,9 +100,11 @@ export class Artwork {
       }
     }
     const out = this.store.path('cache', 'subs', `${item.id}-${key}-${item.mtime}.vtt`);
-    if (!fs.existsSync(out)) {
+    if (!(await fileExists(out))) {
       try {
-        await this.jobs.run(out, () => this.ff.toWebVtt(input, stream, out));
+        await this.jobs.run(out, async () => {
+          if (!(await fileExists(out))) await this.ff.toWebVtt(input, stream, out);
+        });
       } catch (err) {
         throw new HttpError(500, (err as Error).message);
       }
@@ -105,11 +116,11 @@ export class Artwork {
     if (!Number.isInteger(slot) || slot < 0 || slot >= 120 || !item.duration) throw new HttpError(400, 'Invalid frame.');
     const out = this.store.path('cache', 'thumbs', `seek-${item.id}-${item.mtime}-${slot}.jpg`);
     const time = item.duration * slot / 120;
-    if (!fs.existsSync(out)) {
+    if (!(await fileExists(out))) {
       if (res.destroyed) return;
       try {
         await this.jobs.run(out, async () => {
-          if (!fs.existsSync(out)) await this.ff.thumbnail(item.path, time, out, 192);
+          if (!(await fileExists(out))) await this.ff.thumbnail(item.path, time, out, 192);
         });
       } catch {
         throw new HttpError(404, 'Preview unavailable.');
@@ -121,13 +132,15 @@ export class Artwork {
   async itemImage(req: IncomingMessage, res: ServerResponse, item: ImageSource, animated = false) {
     if (animated && await this.preview(req, res, item)) return;
     const cache = animated ? 'private, max-age=60' : 'private, max-age=86400';
-    if (item.poster_path && this.poster(req, res, item.poster_path, cache)) return;
+    if (item.poster_path && await this.poster(req, res, item.poster_path, cache)) return;
     const out = this.store.path('cache', 'thumbs', `item-${item.id}-${item.mtime}.jpg`);
-    if (!fs.existsSync(out)) {
-      if (!fs.existsSync(item.path)) throw new HttpError(404, 'No image for this item.');
+    if (!(await fileExists(out))) {
+      if (!(await fileExists(item.path))) throw new HttpError(404, 'No image for this item.');
       const at = item.duration ? Math.min(item.duration * 0.2, 600) : 5;
       try {
-        await this.jobs.run(out, () => this.ff.thumbnail(item.path, at, out));
+        await this.jobs.run(out, async () => {
+          if (!(await fileExists(out))) await this.ff.thumbnail(item.path, at, out);
+        });
       } catch (err) {
         console.error(`[thumbnail] item ${item.id}: ${(err as Error).message.replaceAll(item.path, '<file>')}`);
         throw new HttpError(404, 'No image for this item.');
@@ -140,7 +153,7 @@ export class Artwork {
     const s = this.catalog.findSeriesImageSource(seriesId);
     if (!s) throw new HttpError(404, 'Series not found.');
     if (animated && s.firstEpisode && await this.preview(req, res, s.firstEpisode)) return;
-    if (s.posterPath && this.poster(req, res, s.posterPath, animated ? 'private, max-age=60' : 'private, max-age=86400')) return;
+    if (s.posterPath && await this.poster(req, res, s.posterPath, animated ? 'private, max-age=60' : 'private, max-age=86400')) return;
     const first = s.firstEpisode;
     if (!first) throw new HttpError(404, 'No image for this series.');
     return this.itemImage(req, res, first);
@@ -148,13 +161,13 @@ export class Artwork {
 
   private async preview(req: IncomingMessage, res: ServerResponse, item: ImageSource) {
     const out = this.store.path('cache', 'thumbs', `preview-v2-${item.id}-${item.mtime}.gif`);
-    if (!fs.existsSync(out)) {
-      if (this.paused || !fs.existsSync(item.path)) return false;
+    if (!(await fileExists(out))) {
+      if (this.paused || !(await fileExists(item.path))) return false;
       try {
         await this.previewJobs.run(out, async () => {
-          if (!this.paused) await this.ff.animatedThumbnail(item.path, item.duration, out);
+          if (!this.paused && !(await fileExists(out))) await this.ff.animatedThumbnail(item.path, item.duration, out);
         });
-        if (!fs.existsSync(out)) return false;
+        if (!(await fileExists(out))) return false;
       } catch {
         return false;
       }
@@ -168,13 +181,13 @@ export class Artwork {
    * which makes a page of cards slow on phones and remote connections. The first request gets the original
    * while the small copy is made in the background. Returns false when the file is gone or hidden.
    */
-  private poster(req: IncomingMessage, res: ServerResponse, file: string, cache: string): boolean {
+  private async poster(req: IncomingMessage, res: ServerResponse, file: string, cache: string): Promise<boolean> {
     if (this.locks?.hidden(file)) return false;
     let st: fs.Stats;
     try {
-      const real = fs.realpathSync(file);
+      const real = await fs.promises.realpath(file);
       if (real !== file && this.locks?.hidden(real)) return false;
-      st = fs.statSync(real);
+      st = await fs.promises.stat(real);
       if (!st.isFile()) return false;
     } catch {
       return false;
@@ -186,7 +199,7 @@ export class Artwork {
     // Named by a hash so cache file names don't reveal the library's folder names.
     const key = createHash('sha1').update(file).digest('hex').slice(0, 16);
     const out = this.store.path('cache', 'posters', `${key}-${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}.jpg`);
-    if (fs.existsSync(out)) {
+    if (await fileExists(out)) {
       sendFile(req, res, out, { cache });
       return true;
     }

@@ -79,21 +79,39 @@ async function loadLibrary(core: {
   };
   let scanTimer: NodeJS.Timeout | undefined;
   let connectionTimer: NodeJS.Timeout | undefined;
+  let closed = false;
   let organizingShows = store.config.organizeShows;
   let blenderPath = store.config.blenderPath;
+  let ffmpegPath = store.config.ffmpegPath;
+  let ffprobePath = store.config.ffprobePath;
   const scheduleScans = () => {
     clearInterval(scanTimer);
     const minutes = store.config.scanIntervalMinutes;
     if (minutes > 0) scanTimer = setInterval(() => scanner.enqueueAll({ automatic: true }), minutes * 60_000).unref();
   };
+  const scheduleConnectionCheck = () => {
+    clearTimeout(connectionTimer);
+    if (closed) return;
+    // Check frequently while a drive is offline; back off to 60s when every root is online to avoid idle disk wakeups.
+    const delay = scanner.hasOfflineRoots() ? 15_000 : 60_000;
+    connectionTimer = setTimeout(() => {
+      void scanner.checkConnections().catch(() => {}).finally(scheduleConnectionCheck);
+    }, delay).unref();
+  };
   const router = new Router();
   registerRoutes(router, {
     catalog, auth, pairing, store, ff, scanner, media, locks, host, translator, updater: core.updater,
     onConfigChange: (config) => {
-      ff.refreshPaths();
+      const ffChanged = config.ffmpegPath !== ffmpegPath || config.ffprobePath !== ffprobePath;
+      if (ffChanged) {
+        ffmpegPath = config.ffmpegPath;
+        ffprobePath = config.ffprobePath;
+        ff.refreshPaths();
+        media.resetUpscale();
+      }
       media.models.refreshPaths();
-      void ff.pickEncoder();
-      void media.refreshUpscale();
+      if (config.hwAccel !== 'none') void ff.pickEncoder();
+      if (config.upscale) void media.refreshUpscale();
       scheduleScans();
       catalog.englishTitles = store.config.translateTitles;
       translator.schedule();
@@ -108,19 +126,18 @@ async function loadLibrary(core: {
     },
   });
   const start = () => {
-    void ff.pickEncoder(); // Test the graphics encoder now, so the first conversion doesn't wait for it.
+    if (store.config.hwAccel !== 'none') void ff.pickEncoder(); // Warm hardware encoder probe without blocking first playback.
     scheduleScans();
     scanner.enqueueAll({ automatic: true });
-    connectionTimer = setInterval(() => {
-      void scanner.checkConnections().catch(() => {});
-    }, 15_000).unref();
+    scheduleConnectionCheck();
   };
   const onListening = () => {
     media.modelThumbs.schedule();
   };
   const close = async () => {
+    closed = true;
     clearInterval(scanTimer);
-    clearInterval(connectionTimer);
+    clearTimeout(connectionTimer);
     translator.stop();
     await Promise.all([scanner.stop(), media.stopAll()]);
   };

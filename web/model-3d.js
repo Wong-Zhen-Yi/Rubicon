@@ -393,7 +393,10 @@ function canvasJpegBlob(canvas, quality = 0.85) {
  * fitted to it. It draws only when something changes, so a still model costs nothing.
  */
 export function createStage(canvas, { interactive = true, keepPixels = false } = {}) {
-  const renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: true, preserveDrawingBuffer: keepPixels, powerPreference: 'high-performance' });
+  const renderer = new T.WebGLRenderer({
+    canvas, antialias: true, alpha: true, preserveDrawingBuffer: keepPixels,
+    powerPreference: interactive ? 'high-performance' : 'default',
+  });
   renderer.outputColorSpace = T.SRGBColorSpace;
   renderer.toneMapping = T.NeutralToneMapping;
   const scene = new T.Scene();
@@ -753,6 +756,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         camera.far = orbit.distance * 50;
         camera.updateProjectionMatrix();
         const count = frames;
+        const orbitDir = new T.Vector3();
         let slice = performance.now();
         for (let i = 0; i < count; i++) {
           if (shouldStop?.()) {
@@ -763,8 +767,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
             const angle = (i / count) * Math.PI * 2;
             const cos = Math.cos(angle);
             const sin = Math.sin(angle);
-            const dir = new T.Vector3(orbit.dir.x * cos + orbit.dir.z * sin, orbit.dir.y, -orbit.dir.x * sin + orbit.dir.z * cos);
-            camera.position.copy(orbit.center).addScaledVector(dir, orbit.distance);
+            orbitDir.set(orbit.dir.x * cos + orbit.dir.z * sin, orbit.dir.y, -orbit.dir.x * sin + orbit.dir.z * cos);
+            camera.position.copy(orbit.center).addScaledVector(orbitDir, orbit.distance);
             camera.lookAt(orbit.center);
           }
           if (mixer && clipDuration > 0) {

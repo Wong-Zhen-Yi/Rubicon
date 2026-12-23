@@ -31,7 +31,7 @@ export function noisePng(width: number, height: number, alpha = false): Buffer {
 }
 
 /** A textured triangle as a GLB, with `clips` animations that slide it along. */
-export function glbTextured(texture: Buffer, { alphaMode = 'OPAQUE', clips = [] as string[] } = {}): Buffer {
+export function glbTextured(texture: Buffer, { alphaMode = 'OPAQUE', clips = [] as string[], mimeType = 'image/png' } = {}): Buffer {
   const parts = [
     Buffer.from(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]).buffer), texture,
     Buffer.from(new Float32Array([0, 0, 1, 0, 0, 1]).buffer),
@@ -53,7 +53,7 @@ export function glbTextured(texture: Buffer, { alphaMode = 'OPAQUE', clips = [] 
     meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, material: 0 }] }],
     materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 }, metallicFactor: 0 }, doubleSided: true, alphaMode }],
     textures: [{ source: 0 }],
-    images: [{ bufferView: 1, mimeType: 'image/png' }],
+    images: [{ bufferView: 1, mimeType }],
     accessors: [
       { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
       { bufferView: 2, componentType: 5126, count: 3, type: 'VEC2' },

@@ -29,8 +29,19 @@ function capabilities(hasAudio = true) {
       return false;
     }
   };
-  const vc = [['h264', 'avc1.640028'], ['hevc', 'hvc1.1.6.L120.90'], ['vp9', 'vp09.00.40.08'], ['av1', 'av01.0.08M.08']]
+  const canMse = (t) => {
+    try {
+      return typeof MediaSource !== 'undefined' && typeof MediaSource.isTypeSupported === 'function' && MediaSource.isTypeSupported(t);
+    } catch {
+      return false;
+    }
+  };
+  const mp4VideoCandidates = [['h264', 'avc1.640028'], ['hevc', 'hvc1.1.6.L120.90'], ['vp9', 'vp09.00.40.08'], ['av1', 'av01.0.08M.08']];
+  const vc = mp4VideoCandidates
     .filter(([, c]) => can(`video/mp4; codecs="${c}"`))
+    .map(([n]) => n);
+  const mseVc = mp4VideoCandidates
+    .filter(([, c]) => canMse(`video/mp4; codecs="${c}"`))
     .map(([n]) => n);
   const ac = [['aac', 'mp4a.40.2'], ['mp3', 'mp4a.6B'], ['opus', 'opus'], ['flac', 'flac'], ['ac3', 'ac-3'], ['eac3', 'ec-3']]
     .filter(([, c]) => can(`audio/mp4; codecs="${c}"`))
@@ -51,7 +62,7 @@ function capabilities(hasAudio = true) {
   const canNativeHls = can('application/vnd.apple.mpegurl');
   const canMseHls = supportsMseHls(hasAudio);
   return {
-    mp4: { vc, ac, containers },
+    mp4: { vc, mseVc, ac, containers },
     webm,
     isApple,
     canNativeHls,
@@ -361,10 +372,15 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     errorBox.hidden = true;
 
     const codecSet = opts.format === 'webm' && caps.webm ? caps.webm : caps.mp4;
+    const vc = opts.transport === 'hls-mse' && opts.noDirect && codecSet.mseVc?.length
+      ? codecSet.mseVc
+      : opts.transport === 'hls-mse' && codecSet.mseVc?.length
+        ? codecSet.vc.filter((c) => c !== 'hevc' || codecSet.mseVc.includes('hevc'))
+        : codecSet.vc;
     const body = {
       transport: opts.transport,
       format: opts.format,
-      vc: codecSet.vc,
+      vc,
       ac: codecSet.ac,
       containers: opts.noDirect ? [] : codecSet.containers,
       maxHeight: opts.maxHeight || 4320,
@@ -812,13 +828,18 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     }
     if (!video.paused && Date.now() - lastReport > 10000) report();
   }
+  let lastTick = 0;
   function needsRaf() {
-    return !destroyed && !video.paused && (!root.classList.contains('idle') || mini);
+    // Mini-player progress updates via native timeupdate (~4 Hz), avoiding continuous 60-120 FPS RAF wakeups.
+    return !destroyed && !video.paused && !mini && !root.classList.contains('idle');
   }
-  function tick() {
+  function tick(now) {
     raf = 0;
     if (!needsRaf()) return;
-    syncUi(false);
+    if (now - lastTick >= 100) {
+      lastTick = now;
+      syncUi(false);
+    }
     raf = requestAnimationFrame(tick);
   }
   function startRaf() {
