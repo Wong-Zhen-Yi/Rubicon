@@ -175,8 +175,15 @@ export async function activityView() {
           : modelThumbs?.failed
             ? `Idle · ${modelThumbs.completed} cached · ${modelThumbs.failed} failed`
             : 'Idle';
+      const scanState = scan.waitingForIdle
+        ? (data.idleReason === 'playbackActive' || data.idleReason === 'rubiconActive'
+          ? 'Waiting — Rubicon is in use'
+          : data.idleReason === 'cpuBusy'
+            ? 'Waiting — PC is busy'
+            : 'Waiting for PC to be idle')
+        : scan.running ? 'Scanning' : 'Idle';
       fill(jobs,
-        task('Library scan', (scan.running ? 'Scanning' : 'Idle') + ' · ' + scan.processed + ' of ' + scan.found + ' checked · ' + scan.errors + ' errors', scan.running && !paused, scan.processed, scan.found),
+        task('Library scan', scanState + ' · ' + scan.processed + ' of ' + scan.found + ' checked · ' + scan.errors + ' errors', scan.running && !paused && !scan.waitingForIdle, scan.processed, scan.found),
         task('Movie captions', (captions.problem ? 'Check caption settings' : captions.running ? 'Generating' : 'Idle') + ' · ' + captions.completed + ' generated · ' + captions.failed + ' failed', captions.running, captions.checked, captions.total),
         task('Animated previews', previews ? previews + ' active or queued' : 'Idle', previews > 0),
         task('Photo thumbnails', photos ? photos + ' being made' : 'Idle', photos > 0),

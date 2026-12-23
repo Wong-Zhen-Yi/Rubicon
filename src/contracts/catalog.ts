@@ -327,6 +327,7 @@ export const rootScan = object({
 
 export const scanStatus = object({
   running: boolean,
+  waitingForIdle: optional(boolean),
   libraryId: nullable(number),
   libraryName: nullable(string),
   found: number,

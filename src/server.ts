@@ -43,12 +43,15 @@ async function loadLibrary(core: {
   db: DatabaseSync; store: ConfigStore; auth: Auth; pairing: Pairing; host: string;
   updater: () => Updater | undefined;
   prewarm?: { origin: () => string | null; token: string };
+  isRubiconActive: (cooldownMs: number) => boolean;
 }) {
   const [
-    { registerRoutes }, { Catalog }, { FFmpeg }, { MediaService, isHlsMediaFile, isPlayMediaFile }, { Scanner }, { TitleTranslator },
+    { registerRoutes }, { Catalog }, { FFmpeg }, { DEFAULT_APP_COOLDOWN_MS, PcIdleMonitor },
+    { MediaService, isHlsMediaFile, isPlayMediaFile }, { Scanner }, { TitleTranslator },
     { computerRoots, computerFolderFilter },
   ] = await Promise.all([
-    import('./api.ts'), import('./catalog.ts'), import('./ffmpeg.ts'), import('./media.ts'), import('./scanner.ts'), import('./translate.ts'),
+    import('./api.ts'), import('./catalog.ts'), import('./ffmpeg.ts'), import('./idle.ts'),
+    import('./media.ts'), import('./scanner.ts'), import('./translate.ts'),
     import('./photo-roots.ts'),
   ]);
   const { db, store, auth, pairing, host } = core;
@@ -57,6 +60,12 @@ async function loadLibrary(core: {
   // Folders locked with a PIN are hidden from requests that haven't unlocked them; the files on disk never change.
   const locks = new Locks(db);
   catalog.rowFilter = locks.filter;
+  const media = new MediaService(catalog, ff, store, locks, core.prewarm);
+  const idleMonitor = new PcIdleMonitor({
+    thresholdSeconds: () => store.config.scanIdleMinutes * 60,
+    isPlaybackBusy: () => media.busy,
+    isRubiconActive: () => core.isRubiconActive(DEFAULT_APP_COOLDOWN_MS),
+  });
   const scanner = new Scanner(catalog, ff, () => store.config.organizeShows, {
     computerRoots: () => computerRoots(),
     // A whole-computer search for photos or 3D models stays out of Rubicon's own data (cached thumbnails) and the
@@ -65,8 +74,11 @@ async function loadLibrary(core: {
       store.dataDir,
       ...catalog.listLibraries().filter((l) => l.type === 'movies' || l.type === 'shows').flatMap((l) => l.paths),
     ]),
+    idle: {
+      enabled: () => store.config.scanOnlyWhenIdle,
+      check: async () => (await idleMonitor.check()).idle,
+    },
   }, locks);
-  const media = new MediaService(catalog, ff, store, locks, core.prewarm);
   const translator = new TitleTranslator(db, () => store.config, fetch, locks);
   catalog.englishTitles = store.config.translateTitles;
   scanner.onIdle = () => {
@@ -81,6 +93,8 @@ async function loadLibrary(core: {
   let connectionTimer: NodeJS.Timeout | undefined;
   let closed = false;
   let organizingShows = store.config.organizeShows;
+  let scanOnlyWhenIdle = store.config.scanOnlyWhenIdle;
+  let scanIdleMinutes = store.config.scanIdleMinutes;
   let blenderPath = store.config.blenderPath;
   let ffmpegPath = store.config.ffmpegPath;
   let ffprobePath = store.config.ffprobePath;
@@ -100,7 +114,7 @@ async function loadLibrary(core: {
   };
   const router = new Router();
   registerRoutes(router, {
-    catalog, auth, pairing, store, ff, scanner, media, locks, host, translator, updater: core.updater,
+    catalog, auth, pairing, store, ff, scanner, media, locks, host, translator, idleMonitor, updater: core.updater,
     onConfigChange: (config) => {
       const ffChanged = config.ffmpegPath !== ffmpegPath || config.ffprobePath !== ffprobePath;
       if (ffChanged) {
@@ -113,6 +127,11 @@ async function loadLibrary(core: {
       if (config.hwAccel !== 'none') void ff.pickEncoder();
       if (config.upscale) void media.refreshUpscale();
       scheduleScans();
+      if (config.scanOnlyWhenIdle !== scanOnlyWhenIdle || config.scanIdleMinutes !== scanIdleMinutes) {
+        scanOnlyWhenIdle = config.scanOnlyWhenIdle;
+        scanIdleMinutes = config.scanIdleMinutes;
+        scanner.onIdlePolicyChange();
+      }
       catalog.englishTitles = store.config.translateTitles;
       translator.schedule();
       media.captions.schedule();
@@ -173,11 +192,19 @@ export async function startServer(opts: StartOptions = {}) {
     const h = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '[::1]' : host.includes(':') ? `[${host}]` : host;
     return `http://${h}:${actualPort}`;
   };
+  let activeRequests = 0;
+  let lastActivity = Date.now();
+  let activeUserRequests = 0;
+  let lastUserActivity = 0;
+  const isRubiconActive = (cooldownMs: number) =>
+    activeUserRequests > 0 || (lastUserActivity > 0 && Date.now() - lastUserActivity < cooldownMs);
+
   /** Loads the library stack once, checks ffmpeg and starts scans. A failed load is retried by the next request. */
   const loadOnce = () => loading ??= (async () => {
     const lib = await loadLibrary({
       db, store, auth, pairing, host, updater: () => updater,
       prewarm: prewarmToken ? { origin: prewarmOrigin, token: prewarmToken } : undefined,
+      isRubiconActive,
     });
     const notes = await ffmpegNotes(lib.ff, store);
     if (closed) {
@@ -197,20 +224,25 @@ export async function startServer(opts: StartOptions = {}) {
   });
   if (!opts.lazy) await loadOnce();
 
-  let activeRequests = 0;
-  let lastActivity = Date.now();
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const method = req.method ?? 'GET';
     // Status polling during an update must leave the server free to restart.
     const polling = url.pathname === '/api/updates' || url.pathname === '/api/activity';
     let counted = !polling || (method !== 'GET' && method !== 'HEAD');
+    let userCounted = false;
     if (counted) activeRequests++;
     const finished = () => {
-      if (!counted) return;
-      counted = false;
-      activeRequests--;
-      lastActivity = Date.now();
+      if (counted) {
+        counted = false;
+        activeRequests--;
+        lastActivity = Date.now();
+      }
+      if (userCounted) {
+        userCounted = false;
+        activeUserRequests--;
+        lastUserActivity = Date.now();
+      }
     };
     const complete = new Promise<void>((resolve) => res.once('close', resolve));
     for (const [name, value] of SECURITY_HEADERS) res.setHeader(name, value);
@@ -287,6 +319,17 @@ export async function startServer(opts: StartOptions = {}) {
       // Each request sees only the locked folders its device has unlocked (src/lock.ts). Status polling and the
       // event stream don't count as using the device, so an open page alone doesn't keep folders unlocked.
       const renew = !polling && !prewarm && routeKey !== 'GET /api/lock' && url.pathname !== '/api/events';
+      // Real user/CLI/agent activity immediately pauses any running automatic background scan.
+      const passiveRead = (method === 'GET' || method === 'HEAD') && (
+        polling || url.pathname === '/api/scan' || url.pathname === '/api/lock'
+        || url.pathname === '/api/events' || control
+      );
+      if (!prewarm && !passiveRead) {
+        userCounted = true;
+        activeUserRequests++;
+        lastUserActivity = Date.now();
+        lib.scanner.notifyActivity();
+      }
       const result = await lib.locks.run(
         res,
         unlockToken(req),

@@ -33,6 +33,17 @@ const WALK_IO_CONCURRENCY = 8;
 
 export type ScannerLocks = Pick<Locks, 'isLocked' | 'unscoped'>;
 
+export interface IdleScanOptions {
+  /** Whether automatic scans should wait until the PC is idle. */
+  enabled: () => boolean;
+  /** Returns true when the PC is currently idle. */
+  check: () => Promise<boolean>;
+  /** Milliseconds between PC idle polls while automatic scans are waiting. Defaults to 15_000. */
+  pollMs?: number;
+  /** Milliseconds between mid-scan busy checks during an automatic scan. Defaults to 10_000. */
+  yieldCheckMs?: number;
+}
+
 /** Options for photos and 3D model libraries. Tests pass their own roots so a test never walks the real disk. */
 export interface PhotoScanOptions {
   /** The places a whole-computer library searches. */
@@ -41,6 +52,8 @@ export interface PhotoScanOptions {
   computerFolders?: () => (dir: string, name: string) => boolean;
   /** Milliseconds of work before a rest, and the rest, for photo and model scans. */
   pace?: { workMs: number; restMs: number };
+  /** Optional PC idle monitor: when enabled, automatic scans only run while the PC is idle. */
+  idle?: IdleScanOptions;
 }
 
 /** Keeps a photo or model scan light: after each short burst of work it rests, so it never takes over the processor or disk. */
@@ -83,6 +96,8 @@ class Concurrency {
 
 export interface ScanStatus {
   running: boolean;
+  /** True when automatic scans are queued or paused waiting for the PC to become idle. */
+  waitingForIdle?: boolean;
   libraryId: number | null;
   libraryName: string | null;
   found: number;
@@ -110,6 +125,8 @@ type SeriesCache = Map<string, { id: number; poster: string | null }>;
 export class Scanner {
   status: ScanStatus = blankStatus();
   private queue: number[] = [];
+  /** Automatic scans deferred until the PC is idle. */
+  private idleQueue: number[] = [];
   private confirmEmpty = new Set<number>();
   private catalog: CatalogStore;
   private ff: Pick<FFmpeg, 'probe'>;
@@ -118,6 +135,13 @@ export class Scanner {
   private stopped = false;
   private gate?: Promise<void>;
   private resume?: () => void;
+  private idleGate?: Promise<void>;
+  private resumeIdle?: () => void;
+  private idleTimer?: NodeJS.Timeout;
+  private checkingIdle = false;
+  private currentAutomatic = false;
+  private lastIdleCheck = 0;
+  private preemptedByActivity = false;
   private photoOptions: PhotoScanOptions;
   private locks?: ScannerLocks;
 
@@ -128,6 +152,7 @@ export class Scanner {
     if (!paused) {
       this.resume?.();
       this.gate = this.resume = undefined;
+      if (this.idleQueue.length && !this.status.running) this.scheduleIdleCheck(0);
     }
   }
   /** Called each time the queue empties, so new titles can be translated. */
@@ -147,18 +172,122 @@ export class Scanner {
     this.locks = locks;
   }
 
-  /** Queue libraries for scanning; returns immediately. */
-  enqueue(libraryIds: number[], opts: { confirmEmpty?: boolean } = {}) {
+  private idleOnly(): boolean {
+    return Boolean(this.photoOptions.idle?.enabled());
+  }
+
+  private wakeIdleGate() {
+    this.resumeIdle?.();
+    this.idleGate = this.resumeIdle = undefined;
+  }
+
+  private clearIdleTimer() {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+
+  private scheduleIdleCheck(delayMs = this.photoOptions.idle?.pollMs ?? 15_000) {
+    if (this.stopped || this.checkingIdle || !this.photoOptions.idle) return;
+    if (!this.idleQueue.length && !this.idleGate) return;
+    this.clearIdleTimer();
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      void this.pollIdle();
+    }, delayMs).unref();
+  }
+
+  private async pollIdle() {
+    if (this.stopped || this.checkingIdle) return;
+    const idleOpts = this.photoOptions.idle;
+    if (!idleOpts) return;
+    if (!this.idleQueue.length && !this.idleGate) {
+      this.status.waitingForIdle = false;
+      return;
+    }
+    if (this.gate) {
+      this.scheduleIdleCheck();
+      return;
+    }
+    this.checkingIdle = true;
+    try {
+      const canRun = !idleOpts.enabled() || await idleOpts.check().catch(() => false);
+      if (this.stopped) return;
+      if (!canRun) {
+        this.status.waitingForIdle = Boolean(this.idleQueue.length || this.idleGate);
+        return;
+      }
+      this.lastIdleCheck = Date.now();
+      this.status.waitingForIdle = false;
+      if (this.idleGate) {
+        this.wakeIdleGate();
+      } else if (!this.status.running && this.idleQueue.length) {
+        this.startDrain();
+      }
+    } finally {
+      this.checkingIdle = false;
+      if (!this.stopped && !this.idleTimer && (this.idleGate || (!this.status.running && this.idleQueue.length))) {
+        this.scheduleIdleCheck();
+      }
+    }
+  }
+
+  /** Re-evaluate waiting automatic scans after scanOnlyWhenIdle / scanIdleMinutes settings change. */
+  onIdlePolicyChange() {
     if (this.stopped) return;
+    if (!this.idleOnly()) {
+      this.clearIdleTimer();
+      this.status.waitingForIdle = false;
+      if (this.idleGate) this.wakeIdleGate();
+      if (this.idleQueue.length) {
+        for (const id of this.idleQueue.splice(0)) {
+          if (!this.queue.includes(id) && this.status.libraryId !== id) this.queue.push(id);
+        }
+        if (!this.status.running && this.queue.length) this.startDrain();
+      }
+      return;
+    }
+    if (this.idleQueue.length || this.idleGate) this.scheduleIdleCheck(0);
+  }
+
+  private startDrain() {
+    const start = () => { void this.drain(); };
+    if (this.locks) this.locks.unscoped(start);
+    else start();
+  }
+
+  /** Queue libraries for scanning; returns immediately. Automatic scans wait for PC idle when configured. */
+  enqueue(libraryIds: number[], opts: { confirmEmpty?: boolean; automatic?: boolean } = {}) {
+    if (this.stopped) return;
+    if (opts.automatic && this.idleOnly()) {
+      let added = false;
+      for (const id of libraryIds) {
+        if (opts.confirmEmpty) this.confirmEmpty.add(id);
+        if (!this.queue.includes(id) && !this.idleQueue.includes(id) && this.status.libraryId !== id) {
+          this.idleQueue.push(id);
+          added = true;
+        }
+      }
+      if (added || this.idleQueue.length) {
+        if (!this.status.running) this.status.waitingForIdle = true;
+        this.scheduleIdleCheck(0);
+      }
+      return;
+    }
     for (const id of libraryIds) {
       if (opts.confirmEmpty) this.confirmEmpty.add(id);
+      const idleIdx = this.idleQueue.indexOf(id);
+      if (idleIdx >= 0) this.idleQueue.splice(idleIdx, 1);
       if (!this.queue.includes(id) && this.status.libraryId !== id) this.queue.push(id);
+    }
+    if (this.queue.length && this.idleGate) {
+      // A manual scan was requested while an automatic scan was paused for idle: let the manual scan proceed.
+      this.currentAutomatic = false;
+      this.status.waitingForIdle = false;
+      this.wakeIdleGate();
     }
     // An empty queue (startup or Scan all with no libraries) must not invent a finished scan.
     if (!this.status.running && this.queue.length) {
-      const start = () => { void this.drain(); };
-      if (this.locks) this.locks.unscoped(start);
-      else start();
+      this.startDrain();
     }
   }
 
@@ -173,7 +302,8 @@ export class Scanner {
       return !lib?.wholeComputer || !lib.lastScanAt || now() - lib.lastScanAt >= COMPUTER_RESCAN_SECONDS;
     });
     const ids = this.locks ? this.locks.unscoped(collect) : collect();
-    this.enqueue(ids);
+    if (opts.automatic) this.enqueue(ids, { automatic: true });
+    else this.enqueue(ids);
   }
 
   /** Whether any tracked library root is currently offline or awaiting confirmation. */
@@ -205,8 +335,12 @@ export class Scanner {
 
   async stop() {
     this.stopped = true;
+    this.clearIdleTimer();
     this.setPaused(false);
     this.queue.length = 0;
+    this.idleQueue.length = 0;
+    this.status.waitingForIdle = false;
+    this.wakeIdleGate();
     await this.idle();
   }
 
@@ -215,16 +349,78 @@ export class Scanner {
     while (this.status.running) await new Promise((r) => setTimeout(r, 50));
   }
 
+  /**
+   * Called immediately when Rubicon starts being used (API/CLI/agent request, playback, 3D rendering).
+   * Preempts any running automatic scan at the next file/folder boundary without waiting for the poll interval.
+   */
+  notifyActivity() {
+    if (this.stopped || !this.currentAutomatic || !this.idleOnly()) return;
+    this.preemptedByActivity = true;
+    this.lastIdleCheck = 0;
+  }
+
+  /** Pause an automatic scan mid-flight if the user returns, Rubicon becomes active, or CPU spikes; resume once idle again. */
+  private async yieldIfBusy(flush?: () => void) {
+    if (this.gate) {
+      flush?.();
+      while (this.gate) await this.gate;
+    }
+    if (this.stopped || !this.currentAutomatic || !this.idleOnly()) return;
+    if (this.idleGate) {
+      flush?.();
+      while (this.idleGate && !this.stopped) await this.idleGate;
+      return;
+    }
+    const idleOpts = this.photoOptions.idle!;
+    const yieldEvery = idleOpts.yieldCheckMs ?? 10_000;
+    const preempted = this.preemptedByActivity;
+    if (!preempted && Date.now() - this.lastIdleCheck < yieldEvery) return;
+    this.preemptedByActivity = false;
+    this.lastIdleCheck = Date.now();
+    const stillIdle = preempted ? false : await idleOpts.check().catch(() => true);
+    if (stillIdle || this.stopped || !this.currentAutomatic || !this.idleOnly()) return;
+    flush?.();
+    this.status.waitingForIdle = true;
+    if (!this.idleGate) {
+      this.idleGate = new Promise((resolve) => { this.resumeIdle = resolve; });
+    }
+    this.scheduleIdleCheck();
+    while (this.idleGate && !this.stopped) await this.idleGate;
+    this.status.waitingForIdle = false;
+  }
+
   private drain(): Promise<void> {
     return this.locks ? this.locks.unscoped(() => this.runDrain()) : this.runDrain();
   }
 
   private async runDrain() {
     this.status = { ...blankStatus(), running: true, startedAt: now() };
-    while (this.queue.length) {
+    while (this.queue.length || this.idleQueue.length) {
       while (this.gate) await this.gate;
       if (this.stopped) break;
-      const id = this.queue.shift()!;
+      let id: number;
+      if (this.queue.length) {
+        this.currentAutomatic = false;
+        id = this.queue.shift()!;
+      } else {
+        if (this.idleOnly()) {
+          const idleOpts = this.photoOptions.idle!;
+          const yieldEvery = idleOpts.yieldCheckMs ?? 10_000;
+          const stale = this.preemptedByActivity || Date.now() - this.lastIdleCheck >= yieldEvery;
+          if (stale) {
+            this.preemptedByActivity = false;
+            const pcIdle = await idleOpts.check().catch(() => false);
+            if (!pcIdle && !this.stopped && !this.queue.length && this.idleOnly()) {
+              // PC became busy before starting the next queued automatic library: stop draining and wait for idle.
+              break;
+            }
+            this.lastIdleCheck = Date.now();
+            if (this.queue.length) continue;
+          }
+        }
+        this.currentAutomatic = true;
+        id = this.idleQueue.shift()!;
+      }
       const lib = this.catalog.getLibrary(id);
       if (!lib) continue;
       this.status.libraryId = lib.id;
@@ -235,11 +431,14 @@ export class Scanner {
         this.status.errors.push('A library scan could not finish.');
       }
     }
+    this.currentAutomatic = false;
     this.status.running = false;
     this.status.libraryId = null;
     this.status.libraryName = null;
     this.status.finishedAt = now();
-    this.onIdle?.();
+    this.status.waitingForIdle = !this.stopped && this.idleQueue.length > 0 && this.idleOnly();
+    if (this.status.waitingForIdle) this.scheduleIdleCheck();
+    else if (!this.stopped) this.onIdle?.();
   }
 
   private inTransaction<T>(fn: () => T): T {
@@ -313,9 +512,14 @@ export class Scanner {
             extensions: models ? MODEL_EXTENSIONS : PHOTO_EXTENSIONS,
             enter,
             pace: () => pacer.step(),
-            gate: () => this.gate,
+            gate: () => this.yieldIfBusy(),
+            stopped: () => this.stopped,
           })
-          : await walk(root, root, found, this.status.errors, unreadableDirs, seen, seriesPoster, walkIo);
+          : await walk(root, root, found, this.status.errors, unreadableDirs, seen, seriesPoster, walkIo, {
+            gate: () => this.yieldIfBusy(),
+            stopped: () => this.stopped,
+          });
+        if (this.stopped) return;
         if (entryCount < 0 || !sameFolder(stat, (await readRoot(root, mount)).stat)) throw new Error('Root changed.');
       } catch {
         found.length = before;
@@ -340,7 +544,7 @@ export class Scanner {
         info.reason = `${walkErrors} folder or file error(s) during scan.`;
       }
     }
-    while (this.gate) await this.gate;
+    await this.yieldIfBusy();
     if (!this.checkFolders(lib)) return;
     if (lib.type === 'shows' && this.organizeShows()) this.organizeLooseEpisodes(lib, found, existing, rootStats);
     this.status.found += found.length;
@@ -373,11 +577,8 @@ export class Scanner {
     const work = found.slice();
     const worker = async () => {
       for (let f = work.shift(); f; f = work.shift()) {
-        if (this.gate) {
-          flushWrites();
-          while (this.gate) await this.gate;
-          if (!this.checkFolders(lib)) return;
-        }
+        await this.yieldIfBusy(flushWrites);
+        if (!this.checkFolders(lib)) return;
         if (this.stopped) return;
         seen.add(f.file);
         const prev = existing.get(f.file);
@@ -747,14 +948,19 @@ function itemSortTitle(meta: Described, f: FoundFile) {
 }
 
 function blankStatus(): ScanStatus {
-  return { running: false, libraryId: null, libraryName: null, found: 0, processed: 0, added: 0, removed: 0, errors: [], roots: [], startedAt: null, finishedAt: null };
+  return { running: false, waitingForIdle: false, libraryId: null, libraryName: null, found: 0, processed: 0, added: 0, removed: 0, errors: [], roots: [], startedAt: null, finishedAt: null };
 }
 
 async function walk(
   root: string, dir: string, out: FoundFile[], errors: string[], unreadableDirs: string[], seen: Set<string>,
   seriesPoster: string | null | undefined,
   io: Concurrency,
+  control?: { gate: () => Promise<void> | undefined; stopped: () => boolean },
 ): Promise<number> {
+  if (control?.stopped()) return -1;
+  const gate = control?.gate();
+  if (gate) await gate;
+  if (control?.stopped()) return -1;
   let entries: fs.Dirent[];
   try {
     entries = await io.run(() => fs.promises.readdir(dir, { withFileTypes: true }));
@@ -803,7 +1009,7 @@ async function walk(
     }
   })));
   if (subtitlesByVideo.size) assignSubtitles(dir, names, subtitlesByVideo);
-  await Promise.all(subDirs.map((full) => walk(root, full, out, errors, unreadableDirs, seen, seriesPoster, io)));
+  await Promise.all(subDirs.map((full) => walk(root, full, out, errors, unreadableDirs, seen, seriesPoster, io, control)));
   return entries.length;
 }
 
@@ -816,19 +1022,18 @@ async function walkGallery(
   root: string, rootStat: fs.Stats, out: FoundFile[], errors: string[], unreadableDirs: string[], seen: Set<string>,
   opts: {
     extensions: Set<string>; enter?: (dir: string, name: string) => boolean; pace: () => Promise<void>;
-    gate: () => Promise<void> | undefined;
+    gate: () => Promise<void> | undefined; stopped?: () => boolean;
   },
 ): Promise<number> {
   const noImages = new Map<string, string>();
   const stack = [root];
   let rootEntries = -1;
   while (stack.length) {
+    if (opts.stopped?.()) return -1;
     const dir = stack.pop()!;
-    let gate = opts.gate();
-    while (gate) {
-      await gate;
-      gate = opts.gate();
-    }
+    const gate = opts.gate();
+    if (gate) await gate;
+    if (opts.stopped?.()) return -1;
     await opts.pace();
     let entries: fs.Dirent[];
     try {

@@ -20,6 +20,10 @@ export interface Config {
   maxHlsCacheBytes: number;
   /** Minutes between automatic library scans. 0 disables them. */
   scanIntervalMinutes: number;
+  /** Only run automatic background scans while this computer is idle (manual scans always run immediately). */
+  scanOnlyWhenIdle: boolean;
+  /** Minutes of PC inactivity required before automatic scans run when `scanOnlyWhenIdle` is enabled. */
+  scanIdleMinutes: number;
   /** Fetch and install updates in the background on a supported checkout. */
   autoUpdate: boolean;
   /**
@@ -77,6 +81,8 @@ const DEFAULTS: Config = {
   maxTranscodes: 4,
   maxHlsCacheBytes: 4 * 1024 ** 3,
   scanIntervalMinutes: 60,
+  scanOnlyWhenIdle: true,
+  scanIdleMinutes: 5,
   autoUpdate: true,
   trustLocal: true,
   translateTitles: false,
@@ -207,6 +213,8 @@ function sanitize(c: Config): Config {
   const target = Number(out.upscaleTarget);
   out.upscaleTarget = UPSCALE_TARGETS.includes(target as UpscaleTarget) ? (target as UpscaleTarget) : DEFAULTS.upscaleTarget;
   out.scanIntervalMinutes = clampInt(out.scanIntervalMinutes, 0, 7 * 24 * 60, DEFAULTS.scanIntervalMinutes);
+  out.scanOnlyWhenIdle = typeof out.scanOnlyWhenIdle === 'boolean' ? out.scanOnlyWhenIdle : DEFAULTS.scanOnlyWhenIdle;
+  out.scanIdleMinutes = clampInt(out.scanIdleMinutes, 1, 240, DEFAULTS.scanIdleMinutes);
   for (const k of ['host', 'ffmpegPath', 'ffprobePath', 'vaapiDevice', 'whisperPath', 'captionModelPath', 'blenderPath'] as const) {
     out[k] = typeof out[k] === 'string' ? out[k] : DEFAULTS[k];
   }

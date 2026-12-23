@@ -65,6 +65,7 @@ const SEARCH_INDEX = [
   { tab: 'language', target: 'set-model', title: 'Local model', keywords: 'local model llama llama.cpp hermes llm endpoint openai translate translation' },
   { tab: 'server', target: 'set-updates', title: 'Software updates', keywords: 'version git commit automatic reload' },
   { tab: 'server', target: 'set-scan', title: 'Rescan libraries', keywords: 'scan interval minutes schedule automatic' },
+  { tab: 'server', target: 'set-scan-idle', title: 'Scan only when PC is idle', keywords: 'idle scan automatic background cpu busy activity 3d' },
   { tab: 'server', target: 'set-organize', title: 'Organize show folders', keywords: 'episodes tv shows subfolders move' },
   { tab: 'server', target: 'set-programs', title: 'Program paths', keywords: 'ffmpeg ffprobe blender executable binary advanced' },
   { tab: 'server', target: 'set-system', title: 'System', keywords: 'ffmpeg ffprobe status health node platform data folder port address' },
@@ -1049,6 +1050,15 @@ const SCAN_PRESETS = [
   [1440, 'Every day'],
 ];
 
+const IDLE_WAIT_PRESETS = [
+  [1, '1 minute'],
+  [5, '5 minutes'],
+  [10, '10 minutes'],
+  [15, '15 minutes'],
+  [30, '30 minutes'],
+  [60, '1 hour'],
+];
+
 /** What a new server starts with (DEFAULTS in src/config.ts). A setting away from this can be reset. */
 const SERVER_DEFAULTS = {
   hwAccel: 'nvenc',
@@ -1061,6 +1071,8 @@ const SERVER_DEFAULTS = {
   ollamaUrl: 'http://127.0.0.1:18434/v1',
   translateModel: 'gemma-4-E4B-it-Q4_K_M',
   scanIntervalMinutes: 60,
+  scanOnlyWhenIdle: true,
+  scanIdleMinutes: 5,
   organizeShows: false,
   ffmpegPath: '',
   ffprobePath: '',
@@ -1405,6 +1417,40 @@ async function systemTab(server) {
     scanRow.sync();
   });
 
+  const idleOnly = server.toggle('scanOnlyWhenIdle', {
+    id: 'set-scan-idle',
+    label: 'Scan only when PC is idle',
+    description: 'Wait until this computer is idle (no input, low CPU, and no active playback or 3D tools) before running automatic scans. Manual scans still run right away.',
+  });
+
+  const idleWaitOptions = IDLE_WAIT_PRESETS.some(([m]) => m === config.scanIdleMinutes)
+    ? IDLE_WAIT_PRESETS
+    : [...IDLE_WAIT_PRESETS, [config.scanIdleMinutes, `${config.scanIdleMinutes} minutes`]].sort((a, b) => a[0] - b[0]);
+  const idleWait = selectControl({
+    label: 'Wait for PC idle',
+    options: idleWaitOptions,
+    value: config.scanIdleMinutes,
+    disabled: !config.scanOnlyWhenIdle,
+    onchange: (v) => server.save('scanIdleMinutes', Number(v)),
+  });
+  const idleWaitRow = settingRow({
+    id: 'set-scan-idle-minutes',
+    title: 'Wait for PC idle',
+    description: 'How long this computer should be idle before an automatic scan starts.',
+    control: idleWait.el,
+    reset: server.reset('scanIdleMinutes'),
+  });
+  server.show('scanIdleMinutes', (n) => {
+    if (![...idleWait.select.options].some((o) => Number(o.value) === n)) {
+      idleWait.select.append(h('option', { value: n }, `${n} minutes`));
+    }
+    idleWait.select.value = String(n);
+    idleWaitRow.sync();
+  });
+  server.onRead(() => {
+    idleWait.select.disabled = !server.settings.config.scanOnlyWhenIdle;
+  });
+
   const organize = server.toggle('organizeShows', {
     id: 'set-organize',
     label: 'Organize show folders',
@@ -1430,7 +1476,7 @@ async function systemTab(server) {
     el: h('div.panel',
       sectionHeader({ title: 'Server', subtitle: 'Updates, scanning and the programs Rubicon runs.', scope: 'server' }),
       updates.el,
-      settingCard({ title: 'Scanning' }, scanRow.row, organize.row),
+      settingCard({ title: 'Scanning' }, scanRow.row, idleOnly.row, idleWaitRow.row, organize.row),
       settingCard({ id: 'set-programs', title: 'Program paths' },
         local ? null : localNote('Program paths can only be changed on the computer running Rubicon.'),
         program('ffmpegPath', 'ffmpeg', 'Leave empty to use Rubicon’s own copy, or the one on PATH.', ffmpegResolved.ffmpeg),
