@@ -91,6 +91,10 @@ export const MCP_TOOLS = [
           type: 'string',
           description: 'Background hex color (e.g. "#1d2027", "#ffffff") or "transparent" (PNG only).',
         },
+        animation: {
+          oneOf: [{ type: 'string' }, { type: 'integer', minimum: 0 }],
+          description: 'Optional animation or pose clip name or 0-based index to select before capturing.',
+        },
         animation_time: {
           type: 'number',
           description: 'Seek animation clip to this timestamp in seconds before capturing.',
@@ -140,6 +144,10 @@ export const MCP_TOOLS = [
           minimum: 8,
           maximum: 72,
           default: 30,
+        },
+        animation: {
+          oneOf: [{ type: 'string' }, { type: 'integer', minimum: 0 }],
+          description: 'Optional animation or pose clip name or 0-based index to play during the turntable.',
         },
       },
       required: ['path'],
@@ -246,6 +254,7 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
         rig: Boolean(args.rig),
         grid: Boolean(args.grid),
         background: typeof args.background === 'string' ? args.background : undefined,
+        animation: (typeof args.animation === 'string' || typeof args.animation === 'number') ? args.animation : undefined,
         animationTime: typeof args.animation_time === 'number' ? args.animation_time : undefined,
         outputPath: typeof args.output_path === 'string' ? args.output_path : undefined,
         outputDir: typeof args.output_dir === 'string' ? args.output_dir : undefined,
@@ -283,6 +292,7 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
         outputPath: typeof args.output_path === 'string' ? args.output_path : undefined,
         size: typeof args.size === 'number' ? args.size : undefined,
         frames: typeof args.frames === 'number' ? args.frames : undefined,
+        animation: (typeof args.animation === 'string' || typeof args.animation === 'number') ? args.animation : undefined,
       });
       return {
         content: [{ type: 'text', text: JSON.stringify(out, null, 2) }],

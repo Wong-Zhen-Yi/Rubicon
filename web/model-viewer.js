@@ -265,6 +265,7 @@ function togglePlay(s) {
 
 function pickClip(s, index) {
   s.view?.setClip(index);
+  s.playBtn.hidden = !s.view?.hasAnimation;
   syncPlay(s);
 }
 
