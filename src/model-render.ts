@@ -11,7 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveBinary, run } from './ffmpeg.ts';
 import { markExternalToolActive } from './idle.ts';
-import { BLENDER_MODEL_FORMATS, BROWSER_MODEL_FORMATS, MODEL_RESOURCE_EXTENSIONS, modelFormat } from './model-meta.ts';
+import { BLENDER_MODEL_FORMATS, blenderToGlbScript, BROWSER_MODEL_FORMATS, MODEL_RESOURCE_EXTENSIONS, modelFormat } from './model-meta.ts';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WEB_DIR = path.join(APP_ROOT, 'web');
@@ -51,6 +51,8 @@ export interface RenderModelOptions {
   grid?: boolean;
   /** CSS hex background (e.g. '#1d2027', '#ffffff') or 'transparent' (PNG only). */
   background?: string;
+  /** Optional animation/pose clip index or name to select before capturing. */
+  animation?: string | number;
   /** Optional animation timestamp in seconds. */
   animationTime?: number;
   /** Include base64 image payloads in the returned result (useful for MCP image responses). */
@@ -90,6 +92,8 @@ export interface RenderTurntableOptions {
   outputPath?: string;
   size?: number;
   frames?: number;
+  /** Optional animation/pose clip index or name to play during the turntable. */
+  animation?: string | number;
 }
 
 export interface RenderTurntableResult {
@@ -176,12 +180,7 @@ async function findExecutable(candidates: string[]): Promise<string | null> {
   return null;
 }
 
-const BLEND_TO_GLB_PY = `
-import bpy, sys
-argv = sys.argv[sys.argv.index('--') + 1:]
-bpy.ops.wm.open_mainfile(filepath=argv[0])
-bpy.ops.export_scene.gltf(filepath=argv[1], export_format='GLB', export_apply=True)
-`.trim();
+const BLEND_TO_GLB_PY = blenderToGlbScript();
 
 function decodeDataUrl(dataUrl: string): Buffer {
   const idx = dataUrl.indexOf(',');
@@ -473,7 +472,11 @@ export class ModelRenderSession {
       if (!blender) throw new Error('Blender is required to render .blend files. Install Blender or set RUBICON_BLENDER.');
       this.tempDir ??= await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-work-'));
       const outGlb = path.join(this.tempDir, `blend-${id}.glb`);
-      const conv = await run(blender, ['-b', '--python-expr', BLEND_TO_GLB_PY, '--', abs, outGlb], { timeoutMs: 120_000 });
+      const conv = await run(
+        blender,
+        ['--background', '--factory-startup', '--disable-autoexec', '-noaudio', '--python-exit-code', '1', '--python-expr', BLEND_TO_GLB_PY, '--', abs, outGlb],
+        { timeoutMs: 120_000 },
+      );
       if (conv.code !== 0 || !fs.existsSync(outGlb)) {
         throw new Error(`Blender could not convert ${slot.name} to glTF.`);
       }
@@ -531,6 +534,7 @@ export class ModelRenderSession {
             rig: !!opts.rig,
             grid: !!opts.grid,
             background: opts.background ?? null,
+            animation: opts.animation ?? null,
             animationTime: opts.animationTime ?? null,
             contactSheet: !!opts.contactSheet,
             full: true,
@@ -600,7 +604,7 @@ export class ModelRenderSession {
         const size = Math.max(128, Math.min(1024, Math.round(opts.size ?? 480)));
         const frames = Math.max(8, Math.min(72, Math.round(opts.frames ?? 30)));
         const res = await this.evalJs(
-          `window.__captureTurntable(${JSON.stringify(summary)}, ${JSON.stringify({ size, frames })})`,
+          `window.__captureTurntable(${JSON.stringify(summary)}, ${JSON.stringify({ size, frames, animation: opts.animation ?? null })})`,
         );
         if (!res?.ok || !res.base64) throw new Error(res?.error || 'Turntable render failed.');
         const mjpeg = Buffer.from(res.base64, 'base64');
@@ -733,6 +737,7 @@ Options:
       --rig                 Show X-ray armature/bone overlay
       --grid                Show studio floor grid
       --bg <color>          Background hex color (e.g. #ffffff) or "transparent" (PNG)
+      --animation <name|i>  Select an animation or pose clip by name or 0-based index
       --animation-time <s>  Seek animation clip to timestamp in seconds
       --turntable           Render an animated 360° turntable GIF instead of still shots
       --frames <n>          Turntable frame count (8-72, default: 30)
@@ -760,6 +765,7 @@ async function runCli(argv: string[]) {
   let rig = false;
   let grid = false;
   let background: string | undefined;
+  let animation: string | number | undefined;
   let animationTime: number | undefined;
   let turntable = false;
   let frames: number | undefined;
@@ -793,6 +799,7 @@ async function runCli(argv: string[]) {
     if (a === '--rig') { rig = true; continue; }
     if (a === '--grid') { grid = true; continue; }
     if (a === '--bg' || a === '--background') { background = nextVal(i++, a); continue; }
+    if (a === '--animation' || a === '--pose') { animation = nextVal(i++, a); continue; }
     if (a === '--animation-time') { animationTime = Number(nextVal(i++, a)); continue; }
     if (a === '--turntable') { turntable = true; continue; }
     if (a === '--frames') { frames = Number(nextVal(i++, a)); continue; }
@@ -821,7 +828,7 @@ async function runCli(argv: string[]) {
   }
 
   if (turntable) {
-    const out = await renderModelTurntable({ file, outputPath, size: width, frames });
+    const out = await renderModelTurntable({ file, outputPath, size: width, frames, animation });
     if (json) console.log(JSON.stringify(out));
     else console.log(`Saved turntable GIF (${out.size}px, ${out.frames} frames, ${out.bytes} bytes): ${out.output}`);
     return;
@@ -831,7 +838,7 @@ async function runCli(argv: string[]) {
     views = [{ name: 'custom', azimuth: azimuth ?? 38, elevation: elevation ?? 24 }];
   }
   const out = await renderModelFile({
-    file, outputPath, outputDir, views, contactSheet, width, height, format, wireframe, rig, grid, background, animationTime,
+    file, outputPath, outputDir, views, contactSheet, width, height, format, wireframe, rig, grid, background, animation, animationTime,
   });
   if (json) {
     console.log(JSON.stringify(out));

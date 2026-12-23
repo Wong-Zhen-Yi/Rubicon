@@ -314,14 +314,6 @@ export class Scanner {
     return this.locks ? this.locks.unscoped(check) : check();
   }
 
-  /** Whether any tracked library root is currently offline or awaiting confirmation. */
-  hasOfflineRoots(): boolean {
-    const check = () => (this.catalog.listRootScans?.() ?? []).some(
-      (r) => r.state === 'offline' || r.state === 'confirmationRequired',
-    );
-    return this.locks ? this.locks.unscoped(check) : check();
-  }
-
   /** Check for connection changes separately from full scans. */
   async checkConnections() {
     if (this.checkingRoots || this.status.running || this.stopped) return;

@@ -24,6 +24,43 @@ export function modelFormat(file: string) {
   return path.extname(file).slice(1).toLowerCase();
 }
 
+/**
+ * Blender Python script that converts the opened (or first CLI arg) .blend file to GLB while preserving
+ * Pose Mode armature poses, constraints/IK at the current frame, multi-armature scenes, and shape keys.
+ * Filters kwargs against the installed Blender version's glTF exporter RNA properties (Blender 3.x-5.x).
+ */
+export function blenderToGlbScript(): string {
+  return [
+    'import bpy, sys',
+    'args = sys.argv[sys.argv.index("--") + 1:]',
+    'if len(args) >= 2:',
+    '  bpy.ops.wm.open_mainfile(filepath=args[0])',
+    '  out = args[1]',
+    'else:',
+    '  out = args[0]',
+    'try:',
+    '  if bpy.context.mode != "OBJECT":',
+    '    bpy.ops.object.mode_set(mode="OBJECT")',
+    'except Exception:',
+    '  pass',
+    'bpy.context.view_layer.update()',
+    'has_shape_keys = any(o.type == "MESH" and o.data and o.data.shape_keys and len(o.data.shape_keys.key_blocks) > 1 for o in bpy.data.objects)',
+    'props = set(bpy.ops.export_scene.gltf.get_rna_type().properties.keys())',
+    'opts = {',
+    '  "filepath": out,',
+    '  "export_format": "GLB",',
+    '  "use_selection": False,',
+    '  "export_apply": not has_shape_keys,',
+    '  "export_animations": True,',
+    '  "export_rest_position_armature": False,',
+    '  "export_current_frame": True,',
+    '  "export_anim_single_armature": False,',
+    '  "export_morph": True,',
+    '}',
+    'bpy.ops.export_scene.gltf(**{k: v for k, v in opts.items() if k in props})',
+  ].join('\n');
+}
+
 async function readHead(file: string, length: number) {
   const fh = await fs.promises.open(file, 'r');
   try {

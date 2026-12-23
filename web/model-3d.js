@@ -168,13 +168,31 @@ function collectRig(object) {
   return { bones, links, parents, boneSet, skinnedMeshes };
 }
 
-/** Bounding box of a model's meshes, falling back to bone world positions for armature-only files. */
+/** Updates world matrices, skeleton bone matrices, and posed SkinnedMesh bounds so poses never clip or cull. */
+function updatePoseMatrices(object) {
+  if (!object) return;
+  object.updateMatrixWorld(true);
+  object.traverse((o) => {
+    if (o.isSkinnedMesh) {
+      o.frustumCulled = false;
+      if (o.skeleton) {
+        o.skeleton.update();
+        o.computeBoundingBox?.();
+        o.computeBoundingSphere?.();
+      }
+    } else if (o.isMesh && o.morphTargetInfluences?.length) {
+      o.frustumCulled = false;
+    }
+  });
+}
+
+/** Bounding box of a model's meshes in their current pose, falling back to bone world positions for armature-only files. */
 function objectBounds(object, bones = null) {
+  updatePoseMatrices(object);
   const box = new T.Box3().setFromObject(object);
   if (!box.isEmpty()) return box;
   const list = bones ?? collectRig(object).bones;
   if (!list.length) return box;
-  object.updateMatrixWorld(true);
   const p = new T.Vector3();
   for (const b of list) box.expandByPoint(b.getWorldPosition(p));
   if (!box.isEmpty() && box.min.equals(box.max)) box.expandByScalar(0.5);
@@ -452,14 +470,14 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
   };
   controls?.addEventListener('change', request);
 
-  const computeOrbit = (aspect, { tight = false } = {}) => {
+  const computeOrbit = (aspect, { tight = false, box: precomputedBox = null } = {}) => {
     if (!model) return null;
-    const box = objectBounds(model);
+    const box = precomputedBox ?? objectBounds(model);
     if (box.isEmpty()) return null;
     const center = box.getCenter(new T.Vector3());
     let r = 0;
-    if (tight) {
-      model.updateMatrixWorld(true);
+    if (tight && !precomputedBox) {
+      updatePoseMatrices(model);
       const v = new T.Vector3();
       let exact = true;
       let total = 0;
@@ -467,13 +485,16 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         if (!exact) return;
         const pos = o.geometry?.attributes?.position;
         if (!pos) return;
-        if (o.isSkinnedMesh || o.morphTargetInfluences?.length || total + pos.count > 200_000) {
+        if (total + pos.count > 120_000) {
           exact = false;
           return;
         }
         total += pos.count;
+        const deform = (o.isSkinnedMesh && o.skeleton) || (o.isMesh && o.morphTargetInfluences?.length > 0);
         for (let i = 0; i < pos.count; i++) {
-          v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld);
+          if (deform && o.getVertexPosition) o.getVertexPosition(i, v);
+          else v.fromBufferAttribute(pos, i);
+          v.applyMatrix4(o.matrixWorld);
           const d = v.distanceToSquared(center);
           if (d > r) r = d;
         }
@@ -488,6 +509,34 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     const distance = Math.max(fitHeight, fitWidth) * (tight ? 1.04 : 1.08);
     const dir = new T.Vector3(0.9, 0.55, 1.2).normalize();
     return { center, radius: r, distance, dir };
+  };
+
+  /** Resolves an animation clip specifier (numeric index or name) to a valid clip index, or -1 if not found. */
+  const resolveClipIndex = (spec) => {
+    if (!clips.length || spec === null || spec === undefined || spec === '') return -1;
+    if (typeof spec === 'number' && Number.isInteger(spec)) {
+      return spec >= 0 && spec < clips.length ? spec : -1;
+    }
+    const raw = String(spec).trim();
+    if (/^\d+$/.test(raw)) {
+      const idx = Number(raw);
+      if (idx >= 0 && idx < clips.length) return idx;
+    }
+    const lower = raw.toLowerCase();
+    const exact = clips.findIndex((c, i) => (c.name || `Animation ${i + 1}`).toLowerCase() === lower);
+    if (exact >= 0) return exact;
+    return clips.findIndex((c, i) => (c.name || `Animation ${i + 1}`).toLowerCase().includes(lower));
+  };
+
+  const activateClip = (index, time = 0) => {
+    if (!mixer || !clips[index]) return;
+    mixer.stopAllAction();
+    clip = index;
+    clipDuration = clips[index].duration || 0;
+    mixer.clipAction(clips[index]).reset().play();
+    if (time > 0 && clipDuration > 0) mixer.setTime(time);
+    else mixer.update(0);
+    updatePoseMatrices(model);
   };
 
   /** Puts the camera where it sees the whole model, from the front and a little above. */
@@ -519,19 +568,35 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
 
   return {
     renderer, scene, camera, controls,
-    /** Shows `object`, replacing the model shown before, standing on a grid sized to it. */
+    /** Shows `object`, replacing the model shown before, standing on a grid sized to its active pose. */
     show(object, animations = []) {
       this.clear();
       model = object;
       hasMeshes = false;
-      object.traverse((o) => { if (o.isMesh || o.isPoints || o.isLine) hasMeshes = true; });
+      object.traverse((o) => {
+        if (o.isMesh || o.isPoints || o.isLine) hasMeshes = true;
+        if (o.isSkinnedMesh) o.frustumCulled = false;
+      });
+      scene.add(object);
+      if (animations.length) {
+        mixer = new T.AnimationMixer(object);
+        clips = animations;
+        clip = 0;
+        mixer.clipAction(clips[0]).reset().play();
+        clipDuration = clips[0].duration || 0;
+        // Apply frame 0 of the initial pose/clip BEFORE measuring bounds, grounding, and fitting the camera.
+        mixer.update(0);
+        playing = clipDuration > 0;
+        clock.getDelta();
+      }
       const rig = collectRig(object);
       const box = objectBounds(object, rig.bones);
       let rigSpan = 1;
       if (!box.isEmpty()) {
         const center = box.getCenter(new T.Vector3());
-        // Centred, standing on the floor.
+        // Centred, standing on the floor in its active pose.
         object.position.sub(new T.Vector3(center.x, box.min.y, center.z));
+        updatePoseMatrices(object);
         const size = box.getSize(new T.Vector3());
         rigSpan = Math.max(size.x, size.y, size.z, 1e-4);
         const span = Math.max(size.x, size.z, size.y * 0.5) * 2;
@@ -542,19 +607,9 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         grid.material.opacity = 0.7;
         scene.add(grid);
       }
-      scene.add(object);
       if (rig.bones.length) {
         rigOverlay = createRigOverlay(object, rig, rigSpan);
         scene.add(rigOverlay.group);
-      }
-      if (animations.length) {
-        mixer = new T.AnimationMixer(object);
-        clips = animations;
-        clip = 0;
-        mixer.clipAction(clips[0]).play();
-        clipDuration = clips[0].duration || 0;
-        playing = true;
-        clock.getDelta();
       }
       if (wire) this.setWireframe(true);
       if (showRig && rigOverlay) {
@@ -626,27 +681,21 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       request();
     },
     get hasAnimation() {
-      return !!mixer;
+      return !!mixer && clipDuration > 0;
     },
-    /** The names of the model's animations, in file order. */
+    /** The names of the model's animations/poses, in file order. */
     get clipNames() {
       return clips.map((c, i) => c.name || `Animation ${i + 1}`);
     },
     get clip() {
       return clip;
     },
-    /** Plays another of the model's animations, from its start. */
+    /** Plays another of the model's animations/poses, from its start. */
     setClip(index) {
       if (!mixer || !clips[index]) return;
-      mixer.stopAllAction();
-      clip = index;
-      clipDuration = clips[index].duration || 0;
-      mixer.clipAction(clips[index]).reset().play();
-      if (showRig && rigOverlay) {
-        mixer.update(0);
-        rigOverlay.update();
-      }
-      this.setPlaying(true);
+      activateClip(index, 0);
+      if (showRig && rigOverlay) rigOverlay.update();
+      this.setPlaying(clipDuration > 0);
     },
     /** Where the camera is, to come back to with `lookFrom` after the same model is loaded again. */
     viewpoint() {
@@ -662,7 +711,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       return playing;
     },
     setPlaying(on) {
-      playing = on && !!mixer;
+      playing = on && !!mixer && clipDuration > 0;
       clock.getDelta();
       request();
     },
@@ -729,13 +778,13 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
      * encode a looping GIF poster. Frame 0 matches the starting view; the floor grid, wireframe and rig overlay are
      * hidden for a clean, shimmer-free poster, and the stage is restored afterwards.
      */
-    async turntable({ side = 320, frames = 30, yieldMs = 0, shouldStop = null } = {}) {
+    async turntable({ side = 320, frames = 30, yieldMs = 0, shouldStop = null, animation = null } = {}) {
       const size = renderer.getSize(new T.Vector2());
       const ratio = renderer.getPixelRatio();
       const saved = {
         position: camera.position.clone(), target: controls?.target.clone(),
         aspect: camera.aspect, near: camera.near, far: camera.far, grid: grid?.visible, wire,
-        mixerTime: mixer?.time ?? 0,
+        clip, mixerTime: mixer?.time ?? 0,
       };
       const parts = [];
       let aborted = false;
@@ -745,12 +794,30 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         renderer.setSize(side, side, false);
         camera.aspect = 1;
         if (grid) grid.visible = false;
+        if (mixer && animation !== null && animation !== undefined) {
+          const targetIdx = resolveClipIndex(animation);
+          if (targetIdx >= 0) activateClip(targetIdx, 0);
+        } else if (mixer) {
+          mixer.update(0);
+          updatePoseMatrices(model);
+        }
         if (rigOverlay) {
           if (hasMeshes) rigOverlay.group.visible = false;
           else { rigOverlay.update(); rigOverlay.group.visible = true; }
         }
         if (saved.wire) applyWireframe(false);
-        const orbit = computeOrbit(1, { tight: true });
+        // For animated clips, union bounds across a few key timestamps so moving poses never swing out of frame.
+        let orbitBox = null;
+        if (mixer && clipDuration > 0) {
+          orbitBox = new T.Box3();
+          for (const frac of [0, 0.25, 0.5, 0.75]) {
+            mixer.setTime(frac * clipDuration);
+            orbitBox.union(objectBounds(model));
+          }
+          mixer.setTime(0);
+          updatePoseMatrices(model);
+        }
+        const orbit = computeOrbit(1, { tight: !orbitBox, box: orbitBox });
         if (!orbit) return null;
         camera.near = orbit.distance / 200;
         camera.far = orbit.distance * 50;
@@ -799,7 +866,11 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         }
         applyWireframe(wire);
         if (mixer) {
-          mixer.setTime(saved.mixerTime);
+          if (saved.clip !== clip) activateClip(saved.clip, saved.mixerTime);
+          else {
+            mixer.setTime(saved.mixerTime);
+            updatePoseMatrices(model);
+          }
           if (rigOverlay && showRig) rigOverlay.update();
         }
         camera.updateProjectionMatrix();
@@ -825,6 +896,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       rig = false,
       grid: showGrid = false,
       background = null,
+      animation = null,
       animationTime = null,
     } = {}) {
       const size = renderer.getSize(new T.Vector2());
@@ -839,6 +911,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         wire,
         rig: rigOverlay?.group.visible,
         bg: scene.background,
+        clip,
         mixerTime: mixer?.time ?? 0,
       };
       try {
@@ -847,11 +920,6 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         const aspect = width / height;
         camera.aspect = aspect;
         if (grid) grid.visible = !!showGrid;
-        if (rigOverlay) {
-          const wantRig = !!rig || !hasMeshes;
-          if (wantRig) rigOverlay.update();
-          rigOverlay.group.visible = wantRig;
-        }
         applyWireframe(!!wireframe);
         if (background === 'transparent' && format === 'png') {
           scene.background = null;
@@ -861,9 +929,22 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         } else {
           scene.background = new T.Color(BACKDROP);
         }
-        if (mixer && animationTime != null && Number.isFinite(animationTime)) {
-          mixer.setTime(animationTime);
-          if (rigOverlay && rigOverlay.group.visible) rigOverlay.update();
+        if (mixer) {
+          if (animation !== null && animation !== undefined) {
+            const targetIdx = resolveClipIndex(animation);
+            if (targetIdx >= 0) activateClip(targetIdx, animationTime ?? 0);
+          } else if (animationTime != null && Number.isFinite(animationTime)) {
+            mixer.setTime(animationTime);
+            updatePoseMatrices(model);
+          } else {
+            mixer.update(0);
+            updatePoseMatrices(model);
+          }
+        }
+        if (rigOverlay) {
+          const wantRig = !!rig || !hasMeshes;
+          if (wantRig) rigOverlay.update();
+          rigOverlay.group.visible = wantRig;
         }
         const orbit = computeOrbit(aspect, { tight: true });
         if (!orbit) return null;
@@ -894,7 +975,11 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         if (rigOverlay && saved.rig !== undefined) rigOverlay.group.visible = saved.rig;
         applyWireframe(saved.wire);
         if (mixer) {
-          mixer.setTime(saved.mixerTime);
+          if (saved.clip !== clip) activateClip(saved.clip, saved.mixerTime);
+          else {
+            mixer.setTime(saved.mixerTime);
+            updatePoseMatrices(model);
+          }
           if (rigOverlay && saved.rig) rigOverlay.update();
         }
         camera.updateProjectionMatrix();
@@ -992,7 +1077,7 @@ function releaseThumbStage() {
  * the server to turn into a looping GIF poster. Yields periodically so scrolling stays smooth, and returns null if
  * `shouldStop` becomes true before it finishes.
  */
-export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 12, shouldStop = null, compact = false } = {}) {
+export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 12, shouldStop = null, compact = false, animation = null } = {}) {
   const { object, animations } = await loadModel(model, { quick: true, compact });
   if (shouldStop?.()) {
     dispose(object);
@@ -1002,7 +1087,7 @@ export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 
   try {
     stage.resize(side, side);
     stage.show(object, animations);
-    return await stage.turntable({ side, frames, yieldMs, shouldStop });
+    return await stage.turntable({ side, frames, yieldMs, shouldStop, animation });
   } finally {
     releaseThumbStage();
   }
@@ -1116,6 +1201,7 @@ export async function renderModelShots(model, opts = {}) {
         rig: !!opts.rig,
         grid: !!opts.grid,
         background: opts.background ?? null,
+        animation: opts.animation ?? null,
         animationTime: opts.animationTime ?? null,
       });
       if (!dataUrl) throw new Error('Model has no visible geometry to render.');
@@ -1148,11 +1234,11 @@ export async function inspectModel(model) {
  */
 export async function drawThumbnail(model, opts = 512) {
   const { side = 512, compact = false } = typeof opts === 'number' ? { side: opts } : opts;
-  const { object } = await loadModel(model, { quick: true, compact });
+  const { object, animations } = await loadModel(model, { quick: true, compact });
   const stage = acquireThumbStage(side);
   try {
     stage.resize(side, side);
-    stage.show(object);
+    stage.show(object, animations);
     return await stage.snapshot(side);
   } finally {
     releaseThumbStage();

@@ -41,6 +41,7 @@ window.__captureTurntable = async (model, opts = {}) => {
     const blob = await drawTurntable(model, {
       side: Math.max(128, Math.min(1024, Math.round(Number(opts.size ?? 480)))),
       frames: Math.max(8, Math.min(72, Math.round(Number(opts.frames ?? 30)))),
+      animation: opts.animation ?? null,
       yieldMs: 0,
     });
     if (!blob) return { ok: false, error: 'Model has no visible geometry to render.' };

@@ -6,7 +6,7 @@ import type { ModelRow } from '../db.ts';
 import { run, type FFmpeg } from '../ffmpeg.ts';
 import { HttpError, sendFile } from '../http.ts';
 import type { Locks } from '../lock.ts';
-import { BLENDER_MODEL_FORMATS, findModelResource, read3mfThumbnail, readBlendThumbnail } from '../model-meta.ts';
+import { BLENDER_MODEL_FORMATS, blenderToGlbScript, findModelResource, read3mfThumbnail, readBlendThumbnail } from '../model-meta.ts';
 import { JobPool } from './artwork.ts';
 import { writeLightGlb } from './glb-light.ts';
 
@@ -93,7 +93,8 @@ export class ModelArt {
   }
 
   private cached(model: ModelRow, ext: 'jpg' | 'gif' | 'glb') {
-    return this.store.path('cache', 'models', `${model.id}-${model.mtime}.${ext}`);
+    const suffix = ext === 'glb' ? '-b2.glb' : `.${ext}`;
+    return this.store.path('cache', 'models', `${model.id}-${model.mtime}${suffix}`);
   }
 
   /**
@@ -357,8 +358,8 @@ export class ModelArt {
     for (const name of names) {
       // Still being written.
       if (this.busy && name.includes('.tmp')) continue;
-      const m = name.match(/^(\d+)-(\d+)(?:-light-\d+)?\.(jpg|gif|glb)$/);
-      if (m && current.get(Number(m[1])) === Number(m[2])) continue;
+      const m = name.match(/^(\d+)-(\d+)(?:-b2)?(?:-light-\d+)?\.(jpg|gif|glb)$/);
+      if (m && current.get(Number(m[1])) === Number(m[2]) && !(m[3] === 'glb' && !name.includes('-b2') && !name.includes('-light-'))) continue;
       await fs.promises.rm(path.join(dir, name), { force: true }).catch(() => {});
     }
     for (const id of this.noPreview.keys()) if (!current.has(id)) this.noPreview.delete(id);
@@ -400,12 +401,8 @@ export class ModelArt {
   private async convert(blender: string, model: ModelRow, out: string) {
     fs.mkdirSync(path.dirname(out), { recursive: true });
     const tmp = `${out}.tmp.glb`;
-    // Scripts saved in the file never run (--disable-autoexec): only this export does.
-    const script = [
-      'import bpy, sys',
-      'out = sys.argv[sys.argv.index("--") + 1]',
-      'bpy.ops.export_scene.gltf(filepath=out, export_format="GLB", use_selection=False, export_apply=True, export_animations=True)',
-    ].join('\n');
+    // Scripts saved in the file never run (--disable-autoexec): only this pose-preserving export runs.
+    const script = blenderToGlbScript();
     try {
       const r = await run(blender, [
         '--background', '--factory-startup', '--disable-autoexec', '-noaudio', model.path, '--python-exit-code', '1', '--python-expr', script, '--', tmp,
