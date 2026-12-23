@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import zlib from 'node:zlib';
 import { startServer } from '../src/main.ts';
 import { chrome, openChrome, PRELUDE, SOFTWARE_WEBGL } from './chrome.ts';
-import { asciiStl, blendFile, glbEmpty, glbTriangle, gltfWithSidecars, objWithMaterial, png, threeMf } from './model-fixtures.ts';
+import { asciiStl, blendFile, glbEmpty, glbRigged, glbTriangle, gltfWithSidecars, objWithMaterial, png, threeMf } from './model-fixtures.ts';
 import { hasFfmpeg } from './photo-fixtures.ts';
 
 const hasBlender = spawnSync('blender', ['--background', '--factory-startup', '--version'], { stdio: 'ignore', timeout: 60000 }).status === 0;
@@ -20,6 +20,18 @@ function redPixels(file: string) {
   assert.equal(r.status, 0, r.stderr.toString());
   let n = 0;
   for (let i = 0; i + 2 < r.stdout.length; i += 3) if (r.stdout[i] > 120 && r.stdout[i] > r.stdout[i + 1] + 50 && r.stdout[i] > r.stdout[i + 2] + 50) n++;
+  return n;
+}
+
+/** How many pixels of a PNG are clearly cyan/gold from the armature and rigging overlay. */
+function rigPixels(file: string) {
+  const r = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', file, '-vf', 'scale=320:-2', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']);
+  assert.equal(r.status, 0, r.stderr.toString());
+  let n = 0;
+  for (let i = 0; i + 2 < r.stdout.length; i += 3) {
+    const R = r.stdout[i], G = r.stdout[i + 1], B = r.stdout[i + 2];
+    if (B > 150 && G > 140 && B - R > 40) n++;
+  }
   return n;
 }
 
@@ -397,5 +409,120 @@ test('3D model organization: project grouping, smart shelves, format/pin/helper 
     assert.equal(units.hidden, true);
   } finally {
     await page.close();
+  }
+});
+
+test('armature and rigging toggle works on desktop and mobile', { skip: (!chrome || !hasFfmpeg) && 'needs Chrome and ffmpeg' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-models-rig-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const models = path.join(root, 'Models');
+  const write = (rel: string, data: Buffer) => {
+    const file = path.join(models, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, data);
+  };
+  write('Characters/hero.glb', glbRigged());
+  write('Characters/prop.glb', glbTriangle([0.85, 0.05, 0.05]));
+
+  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true });
+  t.after(() => app.close());
+  const base = `http://127.0.0.1:${app.port}`;
+  const lib = await (await fetch(base + '/api/libraries', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'test' },
+    body: JSON.stringify({ name: 'Models', type: 'models', paths: [models] }),
+  })).json();
+  await app.scanner.idle();
+  const all = (await (await fetch(`${base}/api/libraries/${lib.id}/models`)).json()).models;
+  const id = (name: string) => all.find((m: any) => m.name === name).id;
+
+  for (const [size, phone] of [['1280,800', false], ['390,844', true]] as const) {
+    const page = await openChrome(`${base}/#/model/${id('hero.glb')}?in=all`, size, path.join(root, `profile-${phone}`), SOFTWARE_WEBGL);
+    try {
+      const initial = await page.run(`${PRELUDE}
+        const el = await wait(() => document.querySelector('.model-viewer[data-loaded="${id('hero.glb')}"]'), 'rigged model', 30000);
+        await settle();
+        const rigBtn = document.querySelector('[aria-label="Armature and rigging"]');
+        const title = document.querySelector('.pv-title');
+        const btnRect = rigBtn.getBoundingClientRect();
+        const actions = [...document.querySelectorAll('.pv-actions .pv-btn:not([hidden])')].filter((b) => getComputedStyle(b).display !== 'none');
+        return {
+          hidden: rigBtn.hidden,
+          pressed: rigBtn.getAttribute('aria-pressed'),
+          inView: inView(rigBtn),
+          touchSize: [Math.round(btnRect.width), Math.round(btnRect.height)],
+          titleWidth: Math.round(title.getBoundingClientRect().width),
+          allActionsInView: actions.every((b) => inView(b)),
+          noSideScroll: document.documentElement.scrollWidth <= innerWidth,
+        };
+      `);
+      assert.equal(initial.hidden, false, `rig button visible (${phone ? 'mobile' : 'desktop'})`);
+      assert.equal(initial.pressed, 'false', 'rig starts off');
+      assert.ok(initial.inView, `rig button in viewport (${phone ? 'mobile' : 'desktop'})`);
+      assert.ok(initial.touchSize[0] >= 44 && initial.touchSize[1] >= 44, `rig button >= 44px touch target: ${initial.touchSize}`);
+      assert.ok(initial.titleWidth >= 120, `title not crushed (${phone ? 'mobile' : 'desktop'}): ${initial.titleWidth}px`);
+      assert.ok(initial.allActionsInView, `all viewer action buttons fit on screen (${phone ? 'mobile' : 'desktop'})`);
+      assert.ok(initial.noSideScroll, `no horizontal overflow (${phone ? 'mobile' : 'desktop'})`);
+
+      const offShot = path.join(root, `rig-off-${phone}.png`);
+      await page.screenshot(offShot);
+      assert.equal(rigPixels(offShot), 0, 'no rig pixels before toggling on');
+
+      // Toggle rig on via toolbar button and verify overlay draws + Details panel syncs.
+      const turnedOn = await page.run(`${PRELUDE}
+        const rigBtn = document.querySelector('[aria-label="Armature and rigging"]');
+        rigBtn.click();
+        await wait(() => rigBtn.getAttribute('aria-pressed') === 'true', 'rig pressed');
+        await new Promise((r) => setTimeout(r, 250));
+        return { pressed: rigBtn.getAttribute('aria-pressed') };
+      `);
+      assert.equal(turnedOn.pressed, 'true');
+      const onShot = path.join(root, `rig-on-${phone}.png`);
+      await page.screenshot(onShot);
+      assert.ok(rigPixels(onShot) > 40, `rig overlay drawn (${phone ? 'mobile' : 'desktop'}): got ${rigPixels(onShot)} pixels`);
+
+      // Details panel reports Bone count and has a synced toggle button; toggling via Details or B turns it back off.
+      const toggledOff = await page.run(`${PRELUDE}
+        document.querySelector('[aria-label="Model details"]').click();
+        const info = document.querySelector('.pv-info');
+        await wait(() => info.textContent.includes('Bones'), 'bone count in details');
+        const infoToggle = info.querySelector('.mv-rig-toggle');
+        const beforeInfo = {
+          bones: info.textContent.match(/Bones(\\d+)/)?.[1],
+          pressed: infoToggle.getAttribute('aria-pressed'),
+          label: infoToggle.textContent,
+        };
+        if (${phone}) {
+          infoToggle.click();
+        } else {
+          document.querySelector('.model-viewer').dispatchEvent(new KeyboardEvent('keydown', { key: 'b', bubbles: true }));
+        }
+        await wait(() => document.querySelector('[aria-label="Armature and rigging"]').getAttribute('aria-pressed') === 'false', 'rig toggled off');
+        const afterInfo = {
+          toolbarPressed: document.querySelector('[aria-label="Armature and rigging"]').getAttribute('aria-pressed'),
+          infoPressed: info.querySelector('.mv-rig-toggle').getAttribute('aria-pressed'),
+          infoLabel: info.querySelector('.mv-rig-toggle').textContent,
+        };
+        // Stepping to an unrigged model hides the rig toggle and Bones detail.
+        location.hash = '#/model/${id('prop.glb')}?in=all';
+        await wait(() => document.querySelector('.model-viewer')?.dataset.loaded === '${id('prop.glb')}', 'unrigged model', 30000);
+        const propState = {
+          rigHidden: document.querySelector('[aria-label="Armature and rigging"]').hidden,
+          hasInfoToggle: !!info.querySelector('.mv-rig-toggle'),
+          hasBones: info.textContent.includes('Bones'),
+        };
+        return { beforeInfo, afterInfo, propState };
+      `);
+      assert.equal(toggledOff.beforeInfo.bones, '3');
+      assert.equal(toggledOff.beforeInfo.pressed, 'true');
+      assert.match(toggledOff.beforeInfo.label, /Hide armature/);
+      assert.equal(toggledOff.afterInfo.toolbarPressed, 'false');
+      assert.equal(toggledOff.afterInfo.infoPressed, 'false');
+      assert.match(toggledOff.afterInfo.infoLabel, /Show armature/);
+      assert.equal(toggledOff.propState.rigHidden, true, 'rig button hidden on unrigged model');
+      assert.equal(toggledOff.propState.hasInfoToggle, false, 'details rig toggle absent on unrigged model');
+      assert.equal(toggledOff.propState.hasBones, false, 'Bones row absent on unrigged model');
+    } finally {
+      await page.close();
+    }
   }
 });

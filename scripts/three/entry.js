@@ -1,9 +1,10 @@
 // What web/model-3d.js uses from three.js. scripts/three/build.sh bundles this into web/vendor/three.js; only what is
 // named here is kept.
 export {
-  AnimationMixer, Box3, Clock, Color, DirectionalLight, DoubleSide, GridHelper, Group, HemisphereLight, LoadingManager,
-  Mesh, MeshStandardMaterial, NeutralToneMapping, PerspectiveCamera, PMREMGenerator, Points, PointsMaterial, Scene,
-  Sphere, SRGBColorSpace, Vector2, Vector3, WebGLRenderer,
+  AnimationMixer, Box3, BufferGeometry, Clock, Color, DirectionalLight, DoubleSide, Float32BufferAttribute, GridHelper,
+  Group, HemisphereLight, InstancedMesh, LineBasicMaterial, LineSegments, LoadingManager, Matrix4, Mesh,
+  MeshBasicMaterial, MeshStandardMaterial, NeutralToneMapping, PerspectiveCamera, PMREMGenerator, Points,
+  PointsMaterial, Quaternion, Scene, Sphere, SphereGeometry, SRGBColorSpace, Vector2, Vector3, WebGLRenderer,
 } from 'three';
 export { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 export { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';

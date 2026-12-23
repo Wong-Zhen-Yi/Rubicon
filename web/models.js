@@ -1238,6 +1238,7 @@ export function modelFacts(m, stats) {
     ['Vertices', stats ? n(stats.vertices) : null],
     ['Meshes', stats ? n(stats.meshes) : null],
     ['Materials', stats ? n(stats.materials) : null],
+    ['Bones', stats?.bones ? n(stats.bones) : null],
     ['Size', dims ? `${dims} (model units)` : null],
     ['Folder', m.albumName],
     ['Location', m.path ?? null],

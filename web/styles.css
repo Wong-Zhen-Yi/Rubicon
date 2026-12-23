@@ -1101,7 +1101,7 @@ html.photo-open { overflow: hidden; }
 .pv-actions { display: flex; gap: 6px; }
 .pv-btn {
   display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; border: 1px solid rgba(255,255,255,.14);
-  background: rgba(20,24,35,.6); color: var(--screen); cursor: pointer; transition: opacity .25s, background .15s;
+  background: rgba(20,24,35,.6); color: var(--screen); cursor: pointer; touch-action: manipulation; transition: opacity .25s, background .15s;
 }
 .pv-btn:hover { background: rgba(38,44,63,.9); }
 .pv-btn svg { width: 20px; height: 20px; }
@@ -1247,7 +1247,8 @@ html.photo-open { overflow: hidden; }
 .mi-cover-badge { font-size: 11.5px; font-weight: 700; color: var(--lamp); white-space: nowrap; }
 .mi-helper-toggle { border: 0; background: none; color: var(--dim); font-size: 12px; cursor: pointer; text-align: left; padding: 4px 0; }
 .mi-helper-toggle:hover { color: var(--screen); }
-.mv-info-actions { margin-bottom: 12px; }
+.mv-info-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.mv-rig-toggle[aria-pressed="true"] { border-color: var(--lamp); color: var(--lamp); }
 
 @media (max-width: 1020px) {
   .model-workspace.has-inspector { grid-template-columns: 1fr; }
@@ -1290,6 +1291,18 @@ html.photo-open { overflow: hidden; }
 .pv-idle .mv-clips:not(:focus-within) { opacity: 0; }
 .mv-preview { max-width: 240px; border-radius: 6px; }
 @media (max-width: 760px) {
+  /* Put viewer actions on a tidy second row on phones so titles aren't crushed and every toggle stays reachable. */
+  .model-viewer .pv-top {
+    flex-wrap: wrap; row-gap: 8px;
+    padding: max(10px, env(safe-area-inset-top)) 12px 16px;
+  }
+  .model-viewer .pv-title { flex: 1 1 calc(100% - 60px); }
+  .model-viewer .pv-actions {
+    flex: 1 0 100%; justify-content: flex-start; gap: 8px;
+    overflow-x: auto; scrollbar-width: none; padding-bottom: 2px;
+  }
+  .model-viewer .pv-actions::-webkit-scrollbar { display: none; }
+  .model-viewer .pv-actions .pv-btn { flex: 0 0 auto; }
   /* Dragging turns the model, so stepping is by buttons, low in the corners where thumbs reach. */
   .model-viewer .pv-side { display: grid; top: auto; bottom: max(20px, env(safe-area-inset-bottom)); translate: none; width: 46px; height: 46px; }
 }

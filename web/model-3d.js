@@ -145,7 +145,203 @@ export async function loadModel(model, { onProgress, full = false, quick = false
   return { object: root, animations, light };
 }
 
-/** Triangles, points, meshes and materials in an object, for the details panel. */
+/** Collects all armature bones and skinned meshes in a loaded model. */
+function collectRig(object) {
+  const boneSet = new Set();
+  let skinnedMeshes = 0;
+  object.traverse((o) => {
+    if (o.isBone) boneSet.add(o);
+    if (o.isSkinnedMesh) {
+      skinnedMeshes++;
+      for (const b of o.skeleton?.bones ?? []) if (b) boneSet.add(b);
+    }
+  });
+  const bones = [...boneSet];
+  const links = [];
+  const parents = new Set();
+  for (const bone of bones) {
+    if (bone.parent && boneSet.has(bone.parent)) {
+      links.push([bone.parent, bone]);
+      parents.add(bone.parent);
+    }
+  }
+  return { bones, links, parents, boneSet, skinnedMeshes };
+}
+
+/** Bounding box of a model's meshes, falling back to bone world positions for armature-only files. */
+function objectBounds(object, bones = null) {
+  const box = new T.Box3().setFromObject(object);
+  if (!box.isEmpty()) return box;
+  const list = bones ?? collectRig(object).bones;
+  if (!list.length) return box;
+  object.updateMatrixWorld(true);
+  const p = new T.Vector3();
+  for (const b of list) box.expandByPoint(b.getWorldPosition(p));
+  if (!box.isEmpty() && box.min.equals(box.max)) box.expandByScalar(0.5);
+  return box;
+}
+
+/** A unit octahedral bone prism from (0, 0, 0) to (0, 1, 0), widest at y = 0.16 with diameter 1. */
+function createOctaBoneGeometry() {
+  const w = 0.5;
+  const y = 0.16;
+  const verts = new Float32Array([
+    0, 0, 0,
+    w, y, 0,
+    0, y, w,
+    -w, y, 0,
+    0, y, -w,
+    0, 1, 0,
+  ]);
+  const indices = [
+    0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1,
+    5, 2, 1, 5, 3, 2, 5, 4, 3, 5, 1, 4,
+  ];
+  const geo = new T.BufferGeometry();
+  geo.setAttribute('position', new T.Float32BufferAttribute(verts, 3));
+  geo.setIndex(indices);
+  return geo;
+}
+
+/**
+ * X-ray armature and rigging overlay: octahedral bone prisms (translucent fill + crisp edges) between parent and
+ * child bones, plus colour-coded joint markers at every bone (root, interior, leaf) so rigs remain readable through
+ * solid meshes and stay lightweight on mobile.
+ */
+function createRigOverlay(object, rig, span) {
+  const { bones, links, parents, boneSet } = rig;
+  const group = new T.Group();
+  group.visible = false;
+
+  const sphereGeo = new T.SphereGeometry(1, 10, 8);
+  const jointMat = new T.MeshBasicMaterial({
+    color: 0xffffff, transparent: true, opacity: 0.95, depthTest: false, depthWrite: false, toneMapped: false,
+  });
+  const joints = new T.InstancedMesh(sphereGeo, jointMat, bones.length);
+  joints.frustumCulled = false;
+  joints.renderOrder = 1000;
+
+  const rootColor = new T.Color(0xff9f43);
+  const jointColor = new T.Color(0xf2b544);
+  const leafColor = new T.Color(0x7ce8ff);
+  const jointScales = new Float32Array(bones.length);
+  for (let i = 0; i < bones.length; i++) {
+    const b = bones[i];
+    const isRoot = !b.parent || !boneSet.has(b.parent);
+    const isParent = parents.has(b);
+    if (isRoot) {
+      joints.setColorAt(i, rootColor);
+      jointScales[i] = 1.35;
+    } else if (isParent) {
+      joints.setColorAt(i, jointColor);
+      jointScales[i] = 1.0;
+    } else {
+      joints.setColorAt(i, leafColor);
+      jointScales[i] = 0.85;
+    }
+  }
+  if (joints.instanceColor) joints.instanceColor.needsUpdate = true;
+  group.add(joints);
+
+  let octaGeo = null;
+  let fillMat = null;
+  let wireMat = null;
+  let boneFill = null;
+  let boneWire = null;
+  if (links.length) {
+    octaGeo = createOctaBoneGeometry();
+    fillMat = new T.MeshBasicMaterial({
+      color: 0x38d9ff, transparent: true, opacity: 0.28, depthTest: false, depthWrite: false, side: T.DoubleSide, toneMapped: false,
+    });
+    wireMat = new T.MeshBasicMaterial({
+      color: 0x7ce8ff, wireframe: true, transparent: true, opacity: 0.92, depthTest: false, depthWrite: false, toneMapped: false,
+    });
+    boneFill = new T.InstancedMesh(octaGeo, fillMat, links.length);
+    boneWire = new T.InstancedMesh(octaGeo, wireMat, links.length);
+    boneFill.frustumCulled = boneWire.frustumCulled = false;
+    boneFill.renderOrder = 998;
+    boneWire.renderOrder = 999;
+    group.add(boneFill, boneWire);
+  }
+
+  const refSpan = Math.max(span || 1, 1e-4);
+  const posA = new T.Vector3();
+  const posB = new T.Vector3();
+  const dir = new T.Vector3();
+  const up = new T.Vector3(0, 1, 0);
+  const quat = new T.Quaternion();
+  const scale = new T.Vector3();
+  const mat = new T.Matrix4();
+  const zeroMat = new T.Matrix4().makeScale(0, 0, 0);
+  let jointRadius = null;
+
+  const computeJointRadius = () => {
+    if (!links.length) return refSpan * 0.024;
+    const lengths = [];
+    for (const [parent, child] of links) {
+      const len = parent.getWorldPosition(posA).distanceTo(child.getWorldPosition(posB));
+      if (len > 1e-6) lengths.push(len);
+    }
+    if (!lengths.length) return refSpan * 0.024;
+    lengths.sort((a, b) => a - b);
+    const median = lengths[Math.floor(lengths.length / 2)];
+    return Math.min(refSpan * 0.018, Math.max(refSpan * 0.008, median * 0.14));
+  };
+
+  const update = () => {
+    object.updateMatrixWorld(true);
+    if (jointRadius === null) jointRadius = computeJointRadius();
+    for (let i = 0; i < bones.length; i++) {
+      bones[i].getWorldPosition(posA);
+      const r = jointRadius * jointScales[i];
+      mat.makeScale(r, r, r);
+      mat.setPosition(posA);
+      joints.setMatrixAt(i, mat);
+    }
+    joints.instanceMatrix.needsUpdate = true;
+    if (boneFill && boneWire) {
+      const maxWidth = refSpan * 0.048;
+      for (let i = 0; i < links.length; i++) {
+        links[i][0].getWorldPosition(posA);
+        links[i][1].getWorldPosition(posB);
+        dir.subVectors(posB, posA);
+        const len = dir.length();
+        if (len < 1e-6) {
+          boneFill.setMatrixAt(i, zeroMat);
+          boneWire.setMatrixAt(i, zeroMat);
+          continue;
+        }
+        dir.divideScalar(len);
+        quat.setFromUnitVectors(up, dir);
+        const width = Math.min(len * 0.18, maxWidth);
+        scale.set(width, len, width);
+        mat.compose(posA, quat, scale);
+        boneFill.setMatrixAt(i, mat);
+        boneWire.setMatrixAt(i, mat);
+      }
+      boneFill.instanceMatrix.needsUpdate = true;
+      boneWire.instanceMatrix.needsUpdate = true;
+    }
+  };
+
+  return {
+    group,
+    boneCount: bones.length,
+    update,
+    dispose() {
+      sphereGeo.dispose();
+      jointMat.dispose();
+      joints.dispose();
+      octaGeo?.dispose();
+      fillMat?.dispose();
+      wireMat?.dispose();
+      boneFill?.dispose();
+      boneWire?.dispose();
+    },
+  };
+}
+
+/** Triangles, points, meshes, materials and bones in an object, for the details panel. */
 export function modelStats(object) {
   let triangles = 0;
   let vertices = 0;
@@ -162,9 +358,14 @@ export function modelStats(object) {
     }
     for (const m of [o.material].flat()) if (m) materials.add(m);
   });
-  const box = new T.Box3().setFromObject(object);
+  const rig = collectRig(object);
+  const box = objectBounds(object, rig.bones);
   const size = box.isEmpty() ? null : box.getSize(new T.Vector3());
-  return { triangles: Math.round(triangles), vertices, meshes, materials: materials.size, size: size && [size.x, size.y, size.z] };
+  return {
+    triangles: Math.round(triangles), vertices, meshes, materials: materials.size,
+    bones: rig.bones.length, skinnedMeshes: rig.skinnedMeshes,
+    size: size && [size.x, size.y, size.z],
+  };
 }
 
 function dispose(object) {
@@ -219,12 +420,15 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
   const clock = new T.Clock();
   let model = null;
   let grid = null;
+  let rigOverlay = null;
+  let hasMeshes = false;
   let mixer = null;
   let clips = [];
   let clip = 0;
   let clipDuration = 0;
   let playing = false;
   let wire = false;
+  let showRig = false;
   let frame = 0;
   let home = null;
 
@@ -232,7 +436,10 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     frame = 0;
     const moving = controls ? controls.update() : false;
     const dt = clock.getDelta();
-    if (mixer && playing) mixer.update(dt);
+    if (mixer && playing) {
+      mixer.update(dt);
+      if (showRig && rigOverlay) rigOverlay.update();
+    }
     renderer.render(scene, camera);
     if (moving || (mixer && playing)) request();
   };
@@ -243,7 +450,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
 
   const computeOrbit = (aspect, { tight = false } = {}) => {
     if (!model) return null;
-    const box = new T.Box3().setFromObject(model);
+    const box = objectBounds(model);
     if (box.isEmpty()) return null;
     const center = box.getCenter(new T.Vector3());
     let r = 0;
@@ -312,12 +519,17 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     show(object, animations = []) {
       this.clear();
       model = object;
-      const box = new T.Box3().setFromObject(object);
+      hasMeshes = false;
+      object.traverse((o) => { if (o.isMesh || o.isPoints || o.isLine) hasMeshes = true; });
+      const rig = collectRig(object);
+      const box = objectBounds(object, rig.bones);
+      let rigSpan = 1;
       if (!box.isEmpty()) {
         const center = box.getCenter(new T.Vector3());
         // Centred, standing on the floor.
         object.position.sub(new T.Vector3(center.x, box.min.y, center.z));
         const size = box.getSize(new T.Vector3());
+        rigSpan = Math.max(size.x, size.y, size.z, 1e-4);
         const span = Math.max(size.x, size.z, size.y * 0.5) * 2;
         const step = 10 ** Math.floor(Math.log10(span / 2 || 1));
         const cells = Math.max(2, Math.min(40, Math.round(span / step)));
@@ -327,6 +539,10 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         scene.add(grid);
       }
       scene.add(object);
+      if (rig.bones.length) {
+        rigOverlay = createRigOverlay(object, rig, rigSpan);
+        scene.add(rigOverlay.group);
+      }
       if (animations.length) {
         mixer = new T.AnimationMixer(object);
         clips = animations;
@@ -337,6 +553,10 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         clock.getDelta();
       }
       if (wire) this.setWireframe(true);
+      if (showRig && rigOverlay) {
+        rigOverlay.update();
+        rigOverlay.group.visible = true;
+      }
       fit();
     },
     clear() {
@@ -349,7 +569,12 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         grid.geometry.dispose();
         grid.material.dispose();
       }
-      model = grid = mixer = null;
+      if (rigOverlay) {
+        scene.remove(rigOverlay.group);
+        rigOverlay.dispose();
+      }
+      model = grid = rigOverlay = mixer = null;
+      hasMeshes = false;
       clips = [];
       clip = 0;
       clipDuration = 0;
@@ -375,6 +600,23 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       applyWireframe(on);
       request();
     },
+    get hasRig() {
+      return !!rigOverlay;
+    },
+    get boneCount() {
+      return rigOverlay?.boneCount ?? 0;
+    },
+    get rig() {
+      return showRig && !!rigOverlay;
+    },
+    setRig(on) {
+      showRig = !!on;
+      if (rigOverlay) {
+        if (showRig) rigOverlay.update();
+        rigOverlay.group.visible = showRig;
+      }
+      request();
+    },
     setGrid(on) {
       if (grid) grid.visible = on;
       request();
@@ -396,6 +638,10 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       clip = index;
       clipDuration = clips[index].duration || 0;
       mixer.clipAction(clips[index]).reset().play();
+      if (showRig && rigOverlay) {
+        mixer.update(0);
+        rigOverlay.update();
+      }
       this.setPlaying(true);
     },
     /** Where the camera is, to come back to with `lookFrom` after the same model is loaded again. */
@@ -429,6 +675,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       const saved = {
         position: camera.position.clone(), target: controls?.target.clone(),
         aspect: camera.aspect, near: camera.near, far: camera.far, grid: grid?.visible, wire,
+        rig: rigOverlay?.group.visible,
       };
       let blob;
       try {
@@ -436,6 +683,10 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         renderer.setSize(side, side, false);
         camera.aspect = 1;
         if (grid) grid.visible = false;
+        if (rigOverlay) {
+          if (hasMeshes) rigOverlay.group.visible = false;
+          else { rigOverlay.update(); rigOverlay.group.visible = true; }
+        }
         if (saved.wire) applyWireframe(false);
         const orbit = computeOrbit(1, { tight: true });
         if (!orbit) return null;
@@ -456,6 +707,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         camera.position.copy(saved.position);
         if (controls && saved.target) controls.target.copy(saved.target);
         if (grid && saved.grid !== undefined) grid.visible = saved.grid;
+        if (rigOverlay && saved.rig !== undefined) rigOverlay.group.visible = saved.rig;
         if (saved.wire) applyWireframe(true);
         camera.updateProjectionMatrix();
         controls?.update();
@@ -466,8 +718,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     },
     /**
      * A 360-degree turntable of the model as concatenated JPEG frames (`video/x-motion-jpeg`), so the server can
-     * encode a looping GIF poster. Frame 0 matches the starting view; the floor grid and wireframe are hidden for a
-     * clean, shimmer-free poster, and the stage is restored afterwards.
+     * encode a looping GIF poster. Frame 0 matches the starting view; the floor grid, wireframe and rig overlay are
+     * hidden for a clean, shimmer-free poster, and the stage is restored afterwards.
      */
     async turntable({ side = 320, frames = 30, yieldMs = 0, shouldStop = null } = {}) {
       const size = renderer.getSize(new T.Vector2());
@@ -475,6 +727,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       const saved = {
         position: camera.position.clone(), target: controls?.target.clone(),
         aspect: camera.aspect, near: camera.near, far: camera.far, grid: grid?.visible, wire,
+        rig: rigOverlay?.group.visible,
         mixerTime: mixer?.time ?? 0,
       };
       const parts = [];
@@ -484,6 +737,10 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         renderer.setSize(side, side, false);
         camera.aspect = 1;
         if (grid) grid.visible = false;
+        if (rigOverlay) {
+          if (hasMeshes) rigOverlay.group.visible = false;
+          else { rigOverlay.update(); rigOverlay.group.visible = true; }
+        }
         if (saved.wire) applyWireframe(false);
         const orbit = computeOrbit(1, { tight: true });
         if (!orbit) return null;
@@ -505,7 +762,10 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
             camera.position.copy(orbit.center).addScaledVector(dir, orbit.distance);
             camera.lookAt(orbit.center);
           }
-          if (mixer && clipDuration > 0) mixer.setTime((i / count) * clipDuration);
+          if (mixer && clipDuration > 0) {
+            mixer.setTime((i / count) * clipDuration);
+            if (!hasMeshes && rigOverlay) rigOverlay.update();
+          }
           renderer.render(scene, camera);
           const frameBlob = await canvasJpegBlob(renderer.domElement, 0.85);
           parts.push(new Uint8Array(await frameBlob.arrayBuffer()));
@@ -523,8 +783,12 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         camera.position.copy(saved.position);
         if (controls && saved.target) controls.target.copy(saved.target);
         if (grid && saved.grid !== undefined) grid.visible = saved.grid;
+        if (rigOverlay && saved.rig !== undefined) rigOverlay.group.visible = saved.rig;
         if (saved.wire) applyWireframe(true);
-        if (mixer) mixer.setTime(saved.mixerTime);
+        if (mixer) {
+          mixer.setTime(saved.mixerTime);
+          if (rigOverlay && saved.rig) rigOverlay.update();
+        }
         camera.updateProjectionMatrix();
         controls?.update();
         if (interactive) renderer.render(scene, camera);

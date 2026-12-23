@@ -1,7 +1,7 @@
 // The full-screen 3D model viewer. Like the photo viewer it opens over the folder page, so Back returns to the same
 // place, and moving to another model replaces the history entry. Drag turns the model, right-drag or two fingers
 // move it, the wheel or a pinch zooms.
-import { api, bytes, h, icon, toast } from './lib.js';
+import { announce, api, bytes, h, icon, toast } from './lib.js';
 import { canGoBack, go } from './nav.js';
 import { formatName, modelFacts, refreshModelThumb, resumeModelThumbs, thumbUrl, wantsAnimated } from './models.js';
 
@@ -21,6 +21,7 @@ function build() {
   const btn = (label, title, glyph, extra = {}) => h('button.pv-btn', { type: 'button', 'aria-label': label, title, ...extra }, icon(glyph));
   const close = btn('Close model', 'Close (Esc)', 'close');
   const infoBtn = btn('Model details', 'Details (I)', 'info', { 'aria-pressed': 'false' });
+  const rigBtn = btn('Armature and rigging', 'Show armature and rigging (B)', 'rig', { 'aria-pressed': 'false', hidden: true });
   const wireBtn = btn('Wireframe', 'Wireframe (W)', 'wire', { 'aria-pressed': 'false' });
   const resetBtn = btn('Reset view', 'Reset view (R)', 'recenter');
   const playBtn = btn('Pause animation', 'Play or pause (Space)', 'pause', { hidden: true });
@@ -34,18 +35,20 @@ function build() {
   const status = h('div.pv-status.mv-status', { role: 'status' });
   const el = h('div.photo-viewer.model-viewer', { role: 'dialog', 'aria-modal': 'true', 'aria-label': '3D model viewer', tabIndex: -1 },
     stage,
-    h('div.pv-top', close, h('div.pv-title', name, position), h('div.pv-actions', playBtn, fullBtn, wireBtn, resetBtn, infoBtn, download)),
+    h('div.pv-top', close, h('div.pv-title', name, position), h('div.pv-actions', playBtn, fullBtn, rigBtn, wireBtn, resetBtn, infoBtn, download)),
     clipBar, prev, next, info, status,
   );
   const s = {
-    el, stage, canvas, name, position, close, infoBtn, wireBtn, resetBtn, playBtn, fullBtn, clips, clipBar, download, prev, next, info, status,
-    model: null, stats: null, scope: 'album', by: '', seq: 0, returnFocus: null, idleTimer: 0, three: null, view: null, wire: false, full: false, loading: false,
+    el, stage, canvas, name, position, close, infoBtn, rigBtn, wireBtn, resetBtn, playBtn, fullBtn, clips, clipBar, download, prev, next, info, status,
+    infoRigBtn: null,
+    model: null, stats: null, scope: 'album', by: '', seq: 0, returnFocus: null, idleTimer: 0, three: null, view: null, wire: false, rig: false, full: false, loading: false,
     resize: null,
   };
   close.addEventListener('click', () => leave(s));
   prev.addEventListener('click', () => step(s, -1));
   next.addEventListener('click', () => step(s, 1));
   infoBtn.addEventListener('click', () => toggleInfo(s));
+  rigBtn.addEventListener('click', () => toggleRig(s));
   wireBtn.addEventListener('click', () => toggleWire(s));
   resetBtn.addEventListener('click', () => s.view?.resetView());
   playBtn.addEventListener('click', () => togglePlay(s));
@@ -75,7 +78,7 @@ export async function showModel(id, query) {
   wake(s);
   s.view?.clear();
   s.stats = null;
-  s.playBtn.hidden = s.fullBtn.hidden = s.clipBar.hidden = true;
+  s.playBtn.hidden = s.fullBtn.hidden = s.rigBtn.hidden = s.clipBar.hidden = true;
   s.full = false;
   let model;
   try {
@@ -140,9 +143,13 @@ async function load(s, seq, from = null) {
     }
     if (s.wire) s.view.setWireframe(true);
     s.stats = s.three.modelStats(object);
+    const hasRig = s.view.hasRig;
+    const showRig = hasRig && (from ? from.rig : (s.rig || s.stats.meshes === 0));
+    s.view.setRig(showRig);
     s.loading = false;
     s.status.textContent = '';
     s.playBtn.hidden = !s.view.hasAnimation;
+    s.rigBtn.hidden = !hasRig;
     s.fullBtn.hidden = !light && !s.full;
     s.fullBtn.setAttribute('aria-pressed', String(s.full));
     const names = s.view.clipNames;
@@ -151,6 +158,7 @@ async function load(s, seq, from = null) {
     s.clips.value = String(s.view.clip);
     syncPlay(s);
     drawInfo(s);
+    syncRig(s);
     s.el.dataset.loaded = String(model.id);
     // This model has been drawn: keep its turntable GIF (and first-frame JPEG) so every device sees it.
     const animated = wantsAnimated();
@@ -230,6 +238,25 @@ function toggleWire(s) {
   s.view?.setWireframe(s.wire);
 }
 
+function toggleRig(s) {
+  if (!s.view?.hasRig) return;
+  const next = !s.view.rig;
+  s.rig = next;
+  s.view.setRig(next);
+  syncRig(s);
+  announce(next ? 'Armature and rigging shown' : 'Armature and rigging hidden');
+}
+
+function syncRig(s) {
+  const on = !!s.view?.rig;
+  s.rigBtn.setAttribute('aria-pressed', String(on));
+  s.rigBtn.title = on ? 'Hide armature and rigging (B)' : 'Show armature and rigging (B)';
+  if (s.infoRigBtn) {
+    s.infoRigBtn.setAttribute('aria-pressed', String(on));
+    s.infoRigBtn.replaceChildren(icon('rig'), on ? 'Hide armature & rigging' : 'Show armature & rigging');
+  }
+}
+
 function togglePlay(s) {
   if (!s.view?.hasAnimation) return;
   s.view.setPlaying(!s.view.playing);
@@ -245,7 +272,7 @@ function pickClip(s, index) {
 async function toggleFull(s) {
   if (!s.view || s.fullBtn.hidden || s.loading) return;
   s.full = !s.full;
-  const from = { viewpoint: s.view.viewpoint(), clip: s.view.clip, playing: s.view.playing };
+  const from = { viewpoint: s.view.viewpoint(), clip: s.view.clip, playing: s.view.playing, rig: s.view.rig };
   await load(s, ++s.seq, from);
 }
 
@@ -257,6 +284,14 @@ function syncPlay(s) {
 
 function drawInfo(s) {
   if (!s.model) return;
+  const infoRigBtn = s.view?.hasRig
+    ? h('button.btn.small.mv-rig-toggle', {
+        type: 'button',
+        'aria-pressed': String(!!s.view.rig),
+        onclick: () => toggleRig(s),
+      }, icon('rig'), s.view.rig ? 'Hide armature & rigging' : 'Show armature & rigging')
+    : null;
+  s.infoRigBtn = infoRigBtn;
   const coverBtn = h('button.btn.small', {
     type: 'button',
     async onclick() {
@@ -270,7 +305,7 @@ function drawInfo(s) {
   }, '★ Use as folder cover');
   s.info.replaceChildren(
     h('h2', 'Details'),
-    h('div.mv-info-actions', coverBtn),
+    h('div.mv-info-actions', infoRigBtn, coverBtn),
     h('dl', modelFacts(s.model, s.stats).flatMap(([k, val]) => [h('dt', k), h('dd', val)])),
   );
 }
@@ -294,6 +329,8 @@ function onKey(s, e) {
     toggleInfo(s);
   } else if (key === 'w') {
     toggleWire(s);
+  } else if (key === 'b') {
+    toggleRig(s);
   } else if (key === 't') {
     void toggleFull(s);
   } else if (key === 'r' || key === '0') {

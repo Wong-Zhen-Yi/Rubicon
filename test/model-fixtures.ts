@@ -78,6 +78,90 @@ export function glbEmpty(pad = 0): Buffer {
   return glb(json, Buffer.alloc(4));
 }
 
+/** A skinned red quad with a 3-bone armature (Root -> Spine -> Head) and a subtle animation clip. */
+export function glbRigged(color: [number, number, number] = [0.85, 0.05, 0.05]): Buffer {
+  const positions = Buffer.from(new Float32Array([
+    -0.5, 0, 0,
+    0.5, 0, 0,
+    0.5, 2, 0,
+    -0.5, 2, 0,
+  ]).buffer);
+  const indices = Buffer.from(new Uint16Array([0, 1, 2, 0, 2, 3]).buffer);
+  const joints = Buffer.from(new Uint16Array([
+    0, 0, 0, 0,
+    0, 0, 0, 0,
+    2, 0, 0, 0,
+    2, 0, 0, 0,
+  ]).buffer);
+  const weights = Buffer.from(new Float32Array([
+    1, 0, 0, 0,
+    1, 0, 0, 0,
+    1, 0, 0, 0,
+    1, 0, 0, 0,
+  ]).buffer);
+  const ibm = Buffer.from(new Float32Array([
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, 0, 1,
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -2, 0, 1,
+  ]).buffer);
+  const times = Buffer.from(new Float32Array([0, 0.5, 1]).buffer);
+  const rots = Buffer.from(new Float32Array([
+    0, 0, 0, 1,
+    0, 0, 0.12, Math.sqrt(1 - 0.12 * 0.12),
+    0, 0, 0, 1,
+  ]).buffer);
+
+  const parts = [positions, indices, joints, weights, ibm, times, rots];
+  const bufferViews: object[] = [];
+  const chunks: Buffer[] = [];
+  let at = 0;
+  for (const p of parts) {
+    bufferViews.push({ buffer: 0, byteOffset: at, byteLength: p.length });
+    const pad = (4 - (p.length % 4)) % 4;
+    chunks.push(p, Buffer.alloc(pad));
+    at += p.length + pad;
+  }
+  return glb({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0, 1] }],
+    nodes: [
+      { name: 'Body', mesh: 0, skin: 0 },
+      { name: 'Root', translation: [0, 0, 0], children: [2] },
+      { name: 'Spine', translation: [0, 1, 0], children: [3] },
+      { name: 'Head', translation: [0, 1, 0] },
+    ],
+    skins: [{ name: 'Armature', joints: [1, 2, 3], inverseBindMatrices: 4 }],
+    meshes: [{
+      primitives: [{
+        attributes: { POSITION: 0, JOINTS_0: 2, WEIGHTS_0: 3 },
+        indices: 1,
+        material: 0,
+      }],
+    }],
+    materials: [{
+      pbrMetallicRoughness: { baseColorFactor: [...color, 1], metallicFactor: 0, roughnessFactor: 0.8 },
+      doubleSided: true,
+    }],
+    animations: [{
+      name: 'Sway',
+      samplers: [{ input: 5, output: 6 }],
+      channels: [{ sampler: 0, target: { node: 2, path: 'rotation' } }],
+    }],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 4, type: 'VEC3', min: [-0.5, 0, 0], max: [0.5, 2, 0] },
+      { bufferView: 1, componentType: 5123, count: 6, type: 'SCALAR' },
+      { bufferView: 2, componentType: 5123, count: 4, type: 'VEC4' },
+      { bufferView: 3, componentType: 5126, count: 4, type: 'VEC4' },
+      { bufferView: 4, componentType: 5126, count: 3, type: 'MAT4' },
+      { bufferView: 5, componentType: 5126, count: 3, type: 'SCALAR', min: [0], max: [1] },
+      { bufferView: 6, componentType: 5126, count: 3, type: 'VEC4' },
+    ],
+    bufferViews,
+    buffers: [{ byteLength: at }],
+  }, Buffer.concat(chunks));
+}
+
 function glb(json: object, bin: Buffer): Buffer {
   let text = Buffer.from(JSON.stringify(json));
   text = Buffer.concat([text, Buffer.alloc((4 - (text.length % 4)) % 4, 0x20)]);
