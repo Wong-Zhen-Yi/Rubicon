@@ -472,6 +472,10 @@ test('armature and rigging toggle works on desktop and mobile', { skip: (!chrome
         const rigBtn = document.querySelector('[aria-label="Armature and rigging"]');
         rigBtn.click();
         await wait(() => rigBtn.getAttribute('aria-pressed') === 'true', 'rig pressed');
+        await wait(() => {
+          const c = document.querySelector('.mv-canvas');
+          return c && c.width >= c.clientWidth && c.height >= c.clientHeight;
+        }, 'canvas restored after poster capture', 15000);
         await new Promise((r) => setTimeout(r, 250));
         return { pressed: rigBtn.getAttribute('aria-pressed') };
       `);

@@ -429,6 +429,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
   let playing = false;
   let wire = false;
   let showRig = false;
+  let capturing = false;
   let frame = 0;
   let home = null;
 
@@ -611,7 +612,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     },
     setRig(on) {
       showRig = !!on;
-      if (rigOverlay) {
+      if (rigOverlay && !capturing) {
         if (showRig) rigOverlay.update();
         rigOverlay.group.visible = showRig;
       }
@@ -675,9 +676,9 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       const saved = {
         position: camera.position.clone(), target: controls?.target.clone(),
         aspect: camera.aspect, near: camera.near, far: camera.far, grid: grid?.visible, wire,
-        rig: rigOverlay?.group.visible,
       };
       let blob;
+      capturing = true;
       try {
         renderer.setPixelRatio(1);
         renderer.setSize(side, side, false);
@@ -699,6 +700,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         // Snapshot straight after drawing, before restoring the stage.
         blob = await canvasJpegBlob(renderer.domElement, 0.85);
       } finally {
+        capturing = false;
         renderer.setPixelRatio(ratio);
         renderer.setSize(size.x || side, size.y || side, false);
         camera.aspect = saved.aspect;
@@ -707,8 +709,11 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         camera.position.copy(saved.position);
         if (controls && saved.target) controls.target.copy(saved.target);
         if (grid && saved.grid !== undefined) grid.visible = saved.grid;
-        if (rigOverlay && saved.rig !== undefined) rigOverlay.group.visible = saved.rig;
-        if (saved.wire) applyWireframe(true);
+        if (rigOverlay) {
+          rigOverlay.group.visible = showRig;
+          if (showRig) rigOverlay.update();
+        }
+        applyWireframe(wire);
         camera.updateProjectionMatrix();
         controls?.update();
         if (interactive) renderer.render(scene, camera);
@@ -727,11 +732,11 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       const saved = {
         position: camera.position.clone(), target: controls?.target.clone(),
         aspect: camera.aspect, near: camera.near, far: camera.far, grid: grid?.visible, wire,
-        rig: rigOverlay?.group.visible,
         mixerTime: mixer?.time ?? 0,
       };
       const parts = [];
       let aborted = false;
+      capturing = true;
       try {
         renderer.setPixelRatio(1);
         renderer.setSize(side, side, false);
@@ -775,6 +780,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
           }
         }
       } finally {
+        capturing = false;
         renderer.setPixelRatio(ratio);
         renderer.setSize(size.x || side, size.y || side, false);
         camera.aspect = saved.aspect;
@@ -783,11 +789,14 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         camera.position.copy(saved.position);
         if (controls && saved.target) controls.target.copy(saved.target);
         if (grid && saved.grid !== undefined) grid.visible = saved.grid;
-        if (rigOverlay && saved.rig !== undefined) rigOverlay.group.visible = saved.rig;
-        if (saved.wire) applyWireframe(true);
+        if (rigOverlay) {
+          rigOverlay.group.visible = showRig;
+          if (showRig) rigOverlay.update();
+        }
+        applyWireframe(wire);
         if (mixer) {
           mixer.setTime(saved.mixerTime);
-          if (rigOverlay && saved.rig) rigOverlay.update();
+          if (rigOverlay && showRig) rigOverlay.update();
         }
         camera.updateProjectionMatrix();
         controls?.update();
