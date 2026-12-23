@@ -91,17 +91,38 @@ export function photosLibraryView(data) {
   const albumEntries = albums.map((a) => ({
     a,
     search: [a.name, ...a.crumbs].join(' ').toLowerCase(),
-    node: albumCard({ href: `#/album/${a.id}`, ...a }),
+    node: null,
   }));
+  const nodeFor = (entry) => (entry.node ??= albumCard({ href: `#/album/${entry.a.id}`, ...entry.a }));
   const noMatches = h('p.muted', 'No albums match.');
+  const ALBUM_BATCH = 80;
+  const sentinel = h('div.photo-more', { 'aria-hidden': 'true', hidden: true });
+  let pendingNodes = [];
+  let renderedCount = 0;
+  const appendMore = () => {
+    if (renderedCount >= pendingNodes.length) {
+      sentinel.hidden = true;
+      return;
+    }
+    const next = pendingNodes.slice(renderedCount, renderedCount + ALBUM_BATCH);
+    renderedCount += next.length;
+    grid.append(...next.map((item) => (item === allCard || item === noMatches ? item : nodeFor(item))));
+    sentinel.hidden = renderedCount >= pendingNodes.length;
+  };
+  const observer = new IntersectionObserver((entries) => {
+    if (entries.some((e) => e.isIntersecting)) appendMore();
+  }, { rootMargin: '800px 0px' });
+  observer.observe(sentinel);
   const draw = () => {
     const term = filter.value.trim().toLowerCase();
     const shown = albumEntries
       .filter((e) => !term || e.search.includes(term))
       .sort((x, y) => ALBUM_SORTS[sort].compare(x.a, y.a));
-    const nodes = term ? shown.map((e) => e.node) : [allCard, ...shown.map((e) => e.node)];
-    if (term && !shown.length) nodes.push(noMatches);
-    grid.replaceChildren(...nodes);
+    pendingNodes = term ? shown : [allCard, ...shown];
+    if (term && !shown.length) pendingNodes = [noMatches];
+    renderedCount = 0;
+    grid.replaceChildren();
+    appendMore();
     count.textContent = `${photoCount(allPhotos.count)} in ${albums.length.toLocaleString()} album${albums.length === 1 ? '' : 's'}`;
   };
   draw();
@@ -109,8 +130,9 @@ export function photosLibraryView(data) {
     hiddenNote(lib),
     h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', h('label.search-field.compact', icon('search'), filter), select, hideButton(lib))),
     grid,
+    sentinel,
   );
-  return { el, cleanup: () => clearTimeout(filterTimer) };
+  return { el, cleanup: () => { clearTimeout(filterTimer); observer.disconnect(); } };
 }
 
 /**

@@ -33,15 +33,23 @@ export class Auth {
   private cache = new Map<string, Device>();
   /** SQLite's cross-connection change counter, so external DB edits invalidate the cache. */
   private dataVersion = -1;
+  private dataVersionStmt: ReturnType<DatabaseSync['prepare']>;
+  private findSessionStmt: ReturnType<DatabaseSync['prepare']>;
+  private touchSessionStmt: ReturnType<DatabaseSync['prepare']>;
+  private deviceNameStmt: ReturnType<DatabaseSync['prepare']>;
 
   constructor(db: DatabaseSync) {
     this.db = db;
     this.household = this.ensureHousehold();
+    this.dataVersionStmt = db.prepare('PRAGMA data_version');
+    this.findSessionStmt = db.prepare('SELECT rowid AS id, device, created_at, last_seen FROM sessions WHERE token = ?');
+    this.touchSessionStmt = db.prepare('UPDATE sessions SET last_seen = ? WHERE token = ?');
+    this.deviceNameStmt = db.prepare('SELECT device FROM sessions WHERE token = ?');
     this.syncDataVersion();
   }
 
   private syncDataVersion() {
-    const { data_version: version } = this.db.prepare('PRAGMA data_version').get() as { data_version: number };
+    const { data_version: version } = this.dataVersionStmt.get() as { data_version: number };
     if (version !== this.dataVersion) {
       this.dataVersion = version;
       this.cache.clear();
@@ -83,9 +91,7 @@ export class Auth {
     const key = tokenKey(token);
     let cached = this.cache.get(key);
     if (!cached) {
-      const row = this.db
-        .prepare('SELECT rowid AS id, device, created_at, last_seen FROM sessions WHERE token = ?')
-        .get(token) as { id: number; device: string | null; created_at: number; last_seen: number } | undefined;
+      const row = this.findSessionStmt.get(token) as { id: number; device: string | null; created_at: number; last_seen: number } | undefined;
       if (!row) return null;
       cached = { id: row.id, name: row.device ?? 'A device', pairedAt: row.created_at, lastSeen: row.last_seen };
       this.cache.set(key, cached);
@@ -93,7 +99,7 @@ export class Auth {
     // A paired device stays paired until it is removed in Settings → Devices, however long it goes unused.
     const t = now();
     if (t - cached.lastSeen >= LAST_SEEN_THROTTLE_SECS) {
-      this.db.prepare('UPDATE sessions SET last_seen = ? WHERE token = ?').run(t, token);
+      this.touchSessionStmt.run(t, token);
       cached.lastSeen = t;
     }
     return { ...cached, lastSeen: Math.max(cached.lastSeen, t) };
@@ -104,7 +110,7 @@ export class Auth {
     this.syncDataVersion();
     const cached = this.cache.get(tokenKey(token));
     if (cached) return cached.name;
-    const row = this.db.prepare('SELECT device FROM sessions WHERE token = ?').get(token);
+    const row = this.deviceNameStmt.get(token);
     return typeof row?.device === 'string' ? row.device : 'Paired device';
   }
 

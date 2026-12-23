@@ -56,10 +56,11 @@ export class MediaService {
     this.artwork = new Artwork(catalog, ff, store, locks);
     this.photos = new PhotoArt(ff, store);
     this.models = new ModelArt(ff, store, locks);
-    this.modelThumbs = new ModelThumbs(catalog, this.models, locks, prewarm);
+    this.modelThumbs = new ModelThumbs(catalog, this.models, locks, prewarm, () => this.transcoder.busy);
     this.captions = new Captions(catalog, ff, store, locks);
     this.captionSetup = new CaptionSetup(store, () => this.captions.schedule());
-    void this.refreshUpscale();
+    // Only probe Vulkan/libplacebo eagerly at startup when upscaling is enabled; otherwise probe lazily on demand.
+    if (store.config.upscale) void this.refreshUpscale();
   }
 
   get transcodes() {
@@ -87,6 +88,10 @@ export class MediaService {
 
   refreshUpscale() {
     return this.probe.refreshUpscale();
+  }
+
+  resetUpscale() {
+    this.probe.resetUpscale();
   }
 
   readyUpscaleStatus() {
@@ -169,15 +174,7 @@ export class MediaService {
   }
 
   pruneCaches() {
-    const collectIds = () => {
-      const ids = new Set<number>();
-      for (const libId of this.catalog.listLibraryIds()) {
-        const lib = this.catalog.getLibrary(libId);
-        if (!lib || lib.type === 'photos' || lib.type === 'models') continue;
-        for (const row of this.catalog.listLibraryFiles(libId).values()) ids.add(row.id);
-      }
-      return ids;
-    };
+    const collectIds = () => this.catalog.listItemIds();
     const validItemIds = this.locks ? this.locks.unscoped(collectIds) : collectIds();
     return this.artwork.pruneCache(validItemIds);
   }

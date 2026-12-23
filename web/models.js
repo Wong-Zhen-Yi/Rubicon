@@ -596,18 +596,25 @@ export function modelsLibraryView(data) {
       entry.search = [a.name, ...a.crumbs, project?.name ?? '', a.coverName ?? '', ...(a.formats ?? []), ...(a.tags ?? [])].join(' ').toLowerCase();
     };
     entry.refreshSearch();
-    entry.node = albumCard({
-      href: `#/album/${a.id}`,
-      fallback: makeFallback('album', a.id, a.count),
-      ...a,
-      onPin: () => void togglePin(entry),
-      onInspect: () => {
-        inspectedId = inspectedId === a.id ? null : a.id;
-        renderInspector();
-      },
-    });
     return entry;
   });
+
+  // Build album cards lazily so collapsed projects and offscreen albums don't create DOM or trigger cover fetches.
+  const nodeFor = (entry) => {
+    if (!entry.node) {
+      entry.node = albumCard({
+        href: `#/album/${entry.a.id}`,
+        fallback: makeFallback('album', entry.a.id, entry.a.count),
+        ...entry.a,
+        onPin: () => void togglePin(entry),
+        onInspect: () => {
+          inspectedId = inspectedId === entry.a.id ? null : entry.a.id;
+          renderInspector();
+        },
+      });
+    }
+    return entry.node;
+  };
 
   // Determine whether project grouping is meaningful (at least one folder has parent breadcrumbs).
   const hasHierarchy = albumEntries.some((e) => e.project !== null);
@@ -629,7 +636,7 @@ export function modelsLibraryView(data) {
     try {
       await api(`/api/albums/${entry.a.id}/pin`, { method: 'PUT', body: { pinned: next } });
       entry.a.pinned = next;
-      entry.node._sync(entry.a, view === 'projects' && hasHierarchy ? entry.project?.subCrumbs : entry.a.crumbs);
+      entry.node?._sync(entry.a, view === 'projects' && hasHierarchy ? entry.project?.subCrumbs : entry.a.crumbs);
       toast(next ? `Pinned ${entry.a.name}` : `Unpinned ${entry.a.name}`);
       draw();
       if (inspectedId === entry.a.id) renderInspector();
@@ -643,7 +650,7 @@ export function modelsLibraryView(data) {
     try {
       await api(`/api/albums/${entry.a.id}/hidden`, { method: 'PUT', body: { hidden: next } });
       entry.a.hidden = next;
-      entry.node._sync(entry.a, view === 'projects' && hasHierarchy ? entry.project?.subCrumbs : entry.a.crumbs);
+      entry.node?._sync(entry.a, view === 'projects' && hasHierarchy ? entry.project?.subCrumbs : entry.a.crumbs);
       toast(next ? `Muted ${entry.a.name}` : `Restored ${entry.a.name}`);
       draw();
       if (inspectedId === entry.a.id) renderInspector();
@@ -657,7 +664,7 @@ export function modelsLibraryView(data) {
       const res = await api(`/api/albums/${entry.a.id}/tags`, { method: 'PUT', body: { tags: nextTags } });
       entry.a.tags = res.tags;
       entry.refreshSearch();
-      entry.node._sync(entry.a, view === 'projects' && hasHierarchy ? entry.project?.subCrumbs : entry.a.crumbs);
+      entry.node?._sync(entry.a, view === 'projects' && hasHierarchy ? entry.project?.subCrumbs : entry.a.crumbs);
       draw();
       if (inspectedId === entry.a.id) renderInspector();
     } catch (err) {
@@ -671,8 +678,8 @@ export function modelsLibraryView(data) {
       const fresh = await api(`/api/albums/${entry.a.id}?limit=1`);
       Object.assign(entry.a, fresh.album);
       entry.refreshSearch();
-      entry.node._setCover(entry.a.cover, makeFallback('album', entry.a.id, entry.a.count));
-      entry.node._sync(entry.a, view === 'projects' && hasHierarchy ? entry.project?.subCrumbs : entry.a.crumbs);
+      entry.node?._setCover(entry.a.cover, makeFallback('album', entry.a.id, entry.a.count));
+      entry.node?._sync(entry.a, view === 'projects' && hasHierarchy ? entry.project?.subCrumbs : entry.a.crumbs);
       toast(model ? `Cover set to ${model.name}` : 'Cover reset to automatic');
       if (inspectedId === entry.a.id) renderInspector();
     } catch (err) {
@@ -785,7 +792,7 @@ export function modelsLibraryView(data) {
 
   function renderInspector() {
     const entry = albumEntries.find((e) => e.a.id === inspectedId);
-    for (const e of albumEntries) e.node.classList.toggle('is-inspected', e.a.id === inspectedId);
+    for (const e of albumEntries) e.node?.classList.toggle('is-inspected', e.a.id === inspectedId);
     if (!entry) {
       inspectorHost.hidden = true;
       workspace.classList.remove('has-inspector');
@@ -950,8 +957,9 @@ export function modelsLibraryView(data) {
           const cards = s.items.map((e) => {
             if (!used.has(e.a.id)) {
               used.add(e.a.id);
-              e.node._sync(e.a, e.a.crumbs);
-              return e.node;
+              const n = nodeFor(e);
+              n._sync(e.a, e.a.crumbs);
+              return n;
             }
             return albumCard({
               href: `#/album/${e.a.id}`,
@@ -1035,8 +1043,9 @@ export function modelsLibraryView(data) {
           );
           const body = isOpen
             ? h('div.grid.album-grid.model-project-body', ...g.entries.map((e) => {
-                e.node._sync(e.a, e.project?.subCrumbs ?? []);
-                return e.node;
+                const n = nodeFor(e);
+                n._sync(e.a, e.project?.subCrumbs ?? []);
+                return n;
               }))
             : null;
           sections.push(h('section.model-project', { class: isOpen ? 'is-open' : undefined }, head, body));
@@ -1049,17 +1058,38 @@ export function modelsLibraryView(data) {
 
     // Flat Assets grid (also used when a library has no nested project folders or when focused on one project).
     const grid = h('div.grid.album-grid');
-    const cards = shown.map((e) => {
-      e.node._sync(e.a, drillKey ? (e.project?.subCrumbs ?? []) : e.a.crumbs);
-      return e.node;
-    });
-    const nodes = filtering ? cards : [allCard, ...cards];
-    if (filtering && !cards.length) nodes.push(noMatches);
-    grid.replaceChildren(...nodes);
-    content.replaceChildren(grid);
-    requeueCovers(content);
+    const items = filtering ? shown : [allCard, ...shown];
+    if (filtering && !shown.length) items.push(noMatches);
+    const BATCH = 80;
+    let rendered = 0;
+    const sentinel = h('div.photo-more', { 'aria-hidden': 'true', hidden: true });
+    const appendMore = () => {
+      if (rendered >= items.length) {
+        sentinel.hidden = true;
+        return;
+      }
+      const next = items.slice(rendered, rendered + BATCH);
+      rendered += next.length;
+      const frag = next.map((item) => {
+        if (item === allCard || item === noMatches) return item;
+        const n = nodeFor(item);
+        n._sync(item.a, drillKey ? (item.project?.subCrumbs ?? []) : item.a.crumbs);
+        return n;
+      });
+      grid.append(...frag);
+      requeueCovers(grid);
+      sentinel.hidden = rendered >= items.length;
+    };
+    gridObserver?.disconnect();
+    gridObserver = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) appendMore();
+    }, { rootMargin: '800px 0px' });
+    gridObserver.observe(sentinel);
+    appendMore();
+    content.replaceChildren(grid, sentinel);
   };
 
+  let gridObserver = null;
   draw();
   fill(el,
     hiddenNote(lib),
@@ -1068,7 +1098,7 @@ export function modelsLibraryView(data) {
     crumbBar,
     workspace,
   );
-  return { el, cleanup: () => clearTimeout(filterTimer) };
+  return { el, cleanup: () => { clearTimeout(filterTimer); gridObserver?.disconnect(); } };
 }
 
 /**

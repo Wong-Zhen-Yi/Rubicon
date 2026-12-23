@@ -378,7 +378,11 @@ export function ensureCatalogTables(db: DatabaseSync) {
     );
     CREATE TABLE IF NOT EXISTS hidden_albums (
       album_id INTEGER PRIMARY KEY REFERENCES albums(id) ON DELETE CASCADE
-    );`);
+    );
+    CREATE INDEX IF NOT EXISTS items_library_sort ON items(library_id, series_id, sort_title, id);
+    CREATE INDEX IF NOT EXISTS items_series_added ON items(library_id, added_at DESC, series_id);
+    CREATE INDEX IF NOT EXISTS models_album_size ON models(album_id, size DESC, changed_at DESC, sort_name DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS models_library_size ON models(library_id, size DESC, sort_name DESC, id DESC);`);
   const progressCols = db.prepare('PRAGMA table_info(progress)').all() as { name: string }[];
   if (!progressCols.some((c) => c.name === 'change_seq')) {
     db.exec('ALTER TABLE progress ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0');
@@ -617,19 +621,20 @@ const MODEL_COLS = 'm.id, m.album_id, m.name, m.format, m.size, m.mtime, m.chang
  * browsers can draw as a thumbnail (GLB up to 300 MB via light copies; other formats and Blender quick-converts
  * up to 50 MB), falling back to the largest file overall when every model in the folder is bigger than that, and
  * pushing models that permanently failed to render (for their current mtime) to the back.
+ * Expects LEFT JOINs `album_cover_overrides o` and `model_thumb_failures f` on `m`.
  */
-const MODEL_COVER_ORDER = `CASE
-  WHEN EXISTS (SELECT 1 FROM album_cover_overrides o WHERE o.album_id = m.album_id AND o.model_id = m.id) THEN -1
-  WHEN EXISTS (SELECT 1 FROM model_thumb_failures f WHERE f.model_id = m.id AND f.mtime = m.mtime) THEN 2
+const MODEL_COVER_ORDER_JOINED = `CASE
+  WHEN o.model_id IS NOT NULL THEN -1
+  WHEN f.model_id IS NOT NULL THEN 2
   WHEN m.format = 'glb' AND m.size <= ${300 * 1024 * 1024} THEN 0
   WHEN m.format != 'glb' AND m.size <= ${50 * 1024 * 1024} THEN 0
   ELSE 1
 END ASC, m.size DESC, m.changed_at DESC, m.sort_name DESC, m.id DESC`;
 
-/** Library-wide cover ranking for All Models: ignores per-album manual overrides and muted folders. */
-const ALL_MODELS_COVER_ORDER = `CASE
-  WHEN EXISTS (SELECT 1 FROM hidden_albums h WHERE h.album_id = m.album_id) THEN 3
-  WHEN EXISTS (SELECT 1 FROM model_thumb_failures f WHERE f.model_id = m.id AND f.mtime = m.mtime) THEN 2
+/** Library-wide cover ranking for All Models: ignores per-album manual overrides and muted folders. Expects LEFT JOINs `hidden_albums h` and `model_thumb_failures f`. */
+const ALL_MODELS_COVER_ORDER_JOINED = `CASE
+  WHEN h.album_id IS NOT NULL THEN 3
+  WHEN f.model_id IS NOT NULL THEN 2
   WHEN m.format = 'glb' AND m.size <= ${300 * 1024 * 1024} THEN 0
   WHEN m.format != 'glb' AND m.size <= ${50 * 1024 * 1024} THEN 0
   ELSE 1
@@ -753,6 +758,7 @@ export interface RowFilter {
 export class Catalog implements CatalogStore {
   private db: DatabaseSync;
   private txDepth = 0;
+  private stmtCache = new Map<string, ReturnType<DatabaseSync['prepare']>>();
   /** Show English titles from the translations table in place of the originals (config translateTitles). */
   englishTitles = false;
   /** Called after watch state changes, whichever device changed it. */
@@ -768,6 +774,23 @@ export class Catalog implements CatalogStore {
     db.function('lock_active', { deterministic: false }, () => (this.rowFilter?.active() ? 1 : 0));
     db.function('locked', { deterministic: false }, (p) => (this.rowFilter?.hidden(String(p ?? '')) ? 1 : 0));
     db.function('locked_library', { deterministic: false }, (id) => (this.rowFilter?.hiddenLibrary?.(Number(id)) ? 1 : 0));
+  }
+
+  /** Reuse compiled SQLite statements across hot read/write queries (bounded LRU). */
+  private stmt(sql: string) {
+    let s = this.stmtCache.get(sql);
+    if (s) {
+      this.stmtCache.delete(sql);
+      this.stmtCache.set(sql, s);
+      return s;
+    }
+    s = this.db.prepare(sql);
+    if (this.stmtCache.size >= 128) {
+      const oldest = this.stmtCache.keys().next().value;
+      if (oldest !== undefined) this.stmtCache.delete(oldest);
+    }
+    this.stmtCache.set(sql, s);
+    return s;
   }
 
   /** Run `fn` inside a write transaction (`BEGIN IMMEDIATE`), using savepoints when nested. */
@@ -917,10 +940,10 @@ export class Catalog implements CatalogStore {
       return lib ? [lib] : [];
     });
     const types = new Set(visibleLibs.map((l) => l.type));
-    const tally = (sql: string) => new Map((this.db.prepare(sql).all() as { id: number; n: number }[]).map((r) => [r.id, r.n]));
+    const tally = (sql: string) => new Map((this.stmt(sql).all() as { id: number; n: number }[]).map((r) => [r.id, r.n]));
     const counts: Partial<Record<LibraryType, Map<number, number>>> = {};
     if (types.has('movies')) counts.movies = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${this.itemsTable()} GROUP BY library_id`);
-    if (types.has('shows')) counts.shows = tally(`SELECT s.library_id AS id, COUNT(DISTINCT s.id) AS n FROM ${this.seriesTable()} s JOIN ${this.itemsTable()} i ON i.series_id = s.id GROUP BY s.library_id`);
+    if (types.has('shows')) counts.shows = tally(`SELECT s.library_id AS id, COUNT(*) AS n FROM ${this.seriesTable()} s WHERE EXISTS (SELECT 1 FROM ${this.itemsTable()} i WHERE i.series_id = s.id) GROUP BY s.library_id`);
     if (types.has('photos')) counts.photos = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${this.photosTable()} GROUP BY library_id`);
     if (types.has('models')) counts.models = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${this.modelsTable()} GROUP BY library_id`);
     const hidden = this.hiddenLibraryIds();
@@ -1061,18 +1084,41 @@ export class Catalog implements CatalogStore {
   }
 
   savedTitles(userId: number, keys: string[]) {
-    const item = this.db.prepare(`${this.summarySelect()} WHERE i.id = ? AND i.library_id ${NOT_HIDDEN}`);
-    const series = this.db.prepare(`${this.seriesSelect()} WHERE s.id = ? AND s.library_id ${NOT_HIDDEN} GROUP BY s.id`);
-    const titles: (SeriesSummary | ItemSummary)[] = [];
+    if (!keys.length) return [];
+    const itemIds: number[] = [];
+    const seriesIds: number[] = [];
+    const seenItems = new Set<number>();
+    const seenSeries = new Set<number>();
     for (const key of keys) {
       const id = Number(key.slice(1));
       if (key.startsWith('s')) {
-        const row = series.get(userId, id) as SeriesListRow | undefined;
-        if (row) titles.push(this.series(row));
-      } else {
-        const row = item.get(userId, id) as SummaryRow | undefined;
-        if (row) titles.push(this.item(row));
+        if (!seenSeries.has(id)) { seenSeries.add(id); seriesIds.push(id); }
+      } else if (!seenItems.has(id)) {
+        seenItems.add(id);
+        itemIds.push(id);
       }
+    }
+    const itemsById = new Map<number, ItemSummary>();
+    if (itemIds.length) {
+      const marks = itemIds.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(`${this.summarySelect()} WHERE i.id IN (${marks}) AND i.library_id ${NOT_HIDDEN}`)
+        .all(userId, ...itemIds) as unknown as SummaryRow[];
+      for (const r of rows) itemsById.set(r.id, this.item(r));
+    }
+    const seriesById = new Map<number, SeriesSummary>();
+    if (seriesIds.length) {
+      const marks = seriesIds.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(`${this.seriesSelect()} WHERE s.id IN (${marks}) AND s.library_id ${NOT_HIDDEN} GROUP BY s.id`)
+        .all(userId, ...seriesIds) as unknown as SeriesListRow[];
+      for (const r of rows) seriesById.set(r.id, this.series(r));
+    }
+    const titles: (SeriesSummary | ItemSummary)[] = [];
+    for (const key of keys) {
+      const id = Number(key.slice(1));
+      const found = key.startsWith('s') ? seriesById.get(id) : itemsById.get(id);
+      if (found) titles.push(found);
     }
     return titles;
   }
@@ -1158,13 +1204,22 @@ export class Catalog implements CatalogStore {
         return { library: l.library, models: models.map(modelSummary) };
       }
       if (l.type === 'movies') {
-        const items = this.db
-          .prepare(`${summarySql} WHERE i.library_id = ? ORDER BY i.added_at DESC, i.id DESC LIMIT 20`)
+        const items = this.stmt(`${summarySql} WHERE i.library_id = ? ORDER BY i.added_at DESC, i.id DESC LIMIT 20`)
           .all(userId, l.id) as unknown as SummaryRow[];
         return { library: l.library, items: items.map(this.item) };
       }
-      const series = this.db
-        .prepare(`${seriesSql} WHERE s.library_id = ? GROUP BY s.id ORDER BY last_added DESC LIMIT 20`)
+      if (!this.hidesAnything()) {
+        const topSeries = this.stmt(
+          'SELECT series_id AS id FROM items WHERE library_id = ? AND series_id IS NOT NULL GROUP BY series_id ORDER BY MAX(added_at) DESC LIMIT 20',
+        ).all(l.id) as { id: number }[];
+        if (!topSeries.length) return { library: l.library, series: [] };
+        const marks = topSeries.map(() => '?').join(', ');
+        const series = this.db
+          .prepare(`${seriesSql} WHERE s.id IN (${marks}) GROUP BY s.id ORDER BY last_added DESC`)
+          .all(userId, ...topSeries.map((s) => s.id)) as unknown as SeriesListRow[];
+        return { library: l.library, series: series.map(this.series) };
+      }
+      const series = this.stmt(`${seriesSql} WHERE s.library_id = ? GROUP BY s.id ORDER BY last_added DESC LIMIT 20`)
         .all(userId, l.id) as unknown as SeriesListRow[];
       return { library: l.library, series: series.map(this.series) };
     });
@@ -1207,30 +1262,36 @@ export class Catalog implements CatalogStore {
 
   // ---- Media & Artwork Lookups ------------------------------------------------------------
   findItem(id: number): ItemRow | null {
-    return (this.db.prepare(`SELECT * FROM ${this.itemsTable()} WHERE id = ?`).get(id) as ItemRow | undefined) ?? null;
+    return (this.stmt(`SELECT * FROM ${this.itemsTable()} WHERE id = ?`).get(id) as ItemRow | undefined) ?? null;
+  }
+
+  /** Every video item ID across all libraries, for lightweight cache pruning without loading full rows. */
+  listItemIds(): Set<number> {
+    const rows = this.stmt('SELECT id FROM items').all() as { id: number }[];
+    return new Set(rows.map((r) => r.id));
   }
 
   /** An item's file and library, locked or not, for deciding who may hear about it. */
   itemPath(id: number): string | null {
-    return (this.db.prepare('SELECT path FROM items WHERE id = ?').get(id) as { path: string } | undefined)?.path ?? null;
+    return (this.stmt('SELECT path FROM items WHERE id = ?').get(id) as { path: string } | undefined)?.path ?? null;
   }
 
   itemLocation(id: number): { path: string; libraryId: number } | null {
-    const row = this.db.prepare('SELECT path, library_id FROM items WHERE id = ?').get(id) as { path: string; library_id: number } | undefined;
+    const row = this.stmt('SELECT path, library_id FROM items WHERE id = ?').get(id) as { path: string; library_id: number } | undefined;
     return row ? { path: row.path, libraryId: row.library_id } : null;
   }
 
-    movieCount() {
-    return Number(this.db.prepare("SELECT COUNT(*) AS n FROM items WHERE kind = 'movie'").get()!.n);
+  movieCount() {
+    return Number(this.stmt("SELECT COUNT(*) AS n FROM items WHERE kind = 'movie'").get()!.n);
   }
 
   captionMovies(afterId: number, limit: number): ItemRow[] {
-    return this.db.prepare("SELECT * FROM items WHERE kind = 'movie' AND id > ? ORDER BY id LIMIT ?")
+    return this.stmt("SELECT * FROM items WHERE kind = 'movie' AND id > ? ORDER BY id LIMIT ?")
       .all(afterId, limit) as unknown as ItemRow[];
   }
 
   findImageSource(id: number): ImageSource | null {
-    return (this.db.prepare(`SELECT ${IMAGE_COLS} FROM ${this.itemsTable()} WHERE id = ?`).get(id) as ImageSource | undefined) ?? null;
+    return (this.stmt(`SELECT ${IMAGE_COLS} FROM ${this.itemsTable()} WHERE id = ?`).get(id) as ImageSource | undefined) ?? null;
   }
 
   /** A series' own poster, and its first episode for a thumbnail when there is none. Null when the series is gone. */
@@ -1359,11 +1420,13 @@ export class Catalog implements CatalogStore {
       ).all(libraryId, libraryId) as unknown as AlbumListRow[];
       return rows.map((r) => albumSummary(r, kind));
     }
-    const rows = this.db.prepare(
+    const rows = this.stmt(
       `WITH ranked AS (
          SELECT m.album_id, m.id, m.mtime, m.size, m.name, m.format, m.changed_at AS d,
-                ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY ${MODEL_COVER_ORDER}) AS rn
+                ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY ${MODEL_COVER_ORDER_JOINED}) AS rn
          FROM ${table} m
+         LEFT JOIN album_cover_overrides o ON o.album_id = m.album_id AND o.model_id = m.id
+         LEFT JOIN model_thumb_failures f ON f.model_id = m.id AND f.mtime = m.mtime
          WHERE m.library_id = ?
        ),
        stats AS (
@@ -1376,15 +1439,24 @@ export class Catalog implements CatalogStore {
                 MAX(CASE WHEN rn = 1 THEN name END) AS cover_name
          FROM ranked
          GROUP BY album_id
+       ),
+       tag_groups AS (
+         SELECT album_id, GROUP_CONCAT(tag, char(10)) AS tags
+         FROM album_tags
+         GROUP BY album_id
        )
        SELECT a.*, s.n, s.first, s.last, s.bytes, s.helper_count, s.max_size, s.formats,
               s.cover, s.cover_mtime, s.cover_name,
-              (SELECT 1 FROM album_cover_overrides o WHERE o.album_id = a.id AND o.model_id = s.cover) AS cover_override,
-              (SELECT 1 FROM album_pins p WHERE p.album_id = a.id) AS pinned,
-              (SELECT 1 FROM hidden_albums h WHERE h.album_id = a.id) AS hidden,
-              (SELECT GROUP_CONCAT(t.tag, char(10)) FROM album_tags t WHERE t.album_id = a.id) AS tags
+              CASE WHEN o.model_id IS NOT NULL THEN 1 END AS cover_override,
+              CASE WHEN p.album_id IS NOT NULL THEN 1 END AS pinned,
+              CASE WHEN h.album_id IS NOT NULL THEN 1 END AS hidden,
+              tg.tags AS tags
        FROM ${this.albumsTable()} a
        JOIN stats s ON s.album_id = a.id
+       LEFT JOIN album_cover_overrides o ON o.album_id = a.id AND o.model_id = s.cover
+       LEFT JOIN album_pins p ON p.album_id = a.id
+       LEFT JOIN hidden_albums h ON h.album_id = a.id
+       LEFT JOIN tag_groups tg ON tg.album_id = a.id
        WHERE a.library_id = ?
        ORDER BY a.sort_name, a.id`,
     ).all(libraryId, libraryId) as unknown as AlbumListRow[];
@@ -1424,11 +1496,13 @@ export class Catalog implements CatalogStore {
       if (row && !row.n && this.hidesAnything()) return null;
       return row ? albumSummary(row, kind) : null;
     }
-    const row = this.db.prepare(
+    const row = this.stmt(
       `WITH ranked AS (
          SELECT m.album_id, m.id, m.mtime, m.size, m.name, m.format, m.changed_at AS d,
-                ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY ${MODEL_COVER_ORDER}) AS rn
+                ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY ${MODEL_COVER_ORDER_JOINED}) AS rn
          FROM ${table} m
+         LEFT JOIN album_cover_overrides o ON o.album_id = m.album_id AND o.model_id = m.id
+         LEFT JOIN model_thumb_failures f ON f.model_id = m.id AND f.mtime = m.mtime
          WHERE m.album_id = ?
        ),
        stats AS (
@@ -1444,12 +1518,15 @@ export class Catalog implements CatalogStore {
        )
        SELECT a.*, COALESCE(s.n, 0) AS n, s.first, s.last, s.bytes, s.helper_count, s.max_size, s.formats,
               s.cover, s.cover_mtime, s.cover_name,
-              (SELECT 1 FROM album_cover_overrides o WHERE o.album_id = a.id AND o.model_id = s.cover) AS cover_override,
-              (SELECT 1 FROM album_pins p WHERE p.album_id = a.id) AS pinned,
-              (SELECT 1 FROM hidden_albums h WHERE h.album_id = a.id) AS hidden,
+              CASE WHEN o.model_id IS NOT NULL THEN 1 END AS cover_override,
+              CASE WHEN p.album_id IS NOT NULL THEN 1 END AS pinned,
+              CASE WHEN h.album_id IS NOT NULL THEN 1 END AS hidden,
               (SELECT GROUP_CONCAT(t.tag, char(10)) FROM album_tags t WHERE t.album_id = a.id) AS tags
        FROM ${this.albumsTable()} a
        LEFT JOIN stats s ON s.album_id = a.id
+       LEFT JOIN album_cover_overrides o ON o.album_id = a.id AND o.model_id = s.cover
+       LEFT JOIN album_pins p ON p.album_id = a.id
+       LEFT JOIN hidden_albums h ON h.album_id = a.id
        WHERE a.id = ?`,
     ).get(albumId, albumId) as AlbumListRow | undefined;
     if (row && !row.n && this.hidesAnything()) return null;
@@ -1469,7 +1546,7 @@ export class Catalog implements CatalogStore {
   }
 
   findPhoto(id: number): PhotoRow | null {
-    return (this.db.prepare(`SELECT * FROM ${this.photosTable()} WHERE id = ?`).get(id) as PhotoRow | undefined) ?? null;
+    return (this.stmt(`SELECT * FROM ${this.photosTable()} WHERE id = ?`).get(id) as PhotoRow | undefined) ?? null;
   }
 
   /** One photo with its neighbours in `scope`, so the viewer can step through without loading the whole list. */
@@ -1581,10 +1658,14 @@ export class Catalog implements CatalogStore {
   // ---- 3D models --------------------------------------------------------------------------
   private allModelsSummary(libraryId: number) {
     const modelsTbl = this.modelsTable();
-    const { n, bytes } = this.db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM ${modelsTbl} WHERE library_id = ?`)
+    const { n, bytes } = this.stmt(`SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM ${modelsTbl} WHERE library_id = ?`)
       .get(libraryId) as { n: number; bytes: number };
-    const cover = this.db.prepare(`SELECT m.id, m.mtime FROM ${modelsTbl} m WHERE m.library_id = ? ORDER BY ${ALL_MODELS_COVER_ORDER} LIMIT 1`)
-      .get(libraryId) as { id: number; mtime: number } | undefined;
+    const cover = this.stmt(
+      `SELECT m.id, m.mtime FROM ${modelsTbl} m
+       LEFT JOIN hidden_albums h ON h.album_id = m.album_id
+       LEFT JOIN model_thumb_failures f ON f.model_id = m.id AND f.mtime = m.mtime
+       WHERE m.library_id = ? ORDER BY ${ALL_MODELS_COVER_ORDER_JOINED} LIMIT 1`,
+    ).get(libraryId) as { id: number; mtime: number } | undefined;
     return { count: n, size: bytes, cover: cover ? `/api/models/${cover.id}/thumb?v=${cover.mtime}` : null };
   }
 
@@ -1602,7 +1683,7 @@ export class Catalog implements CatalogStore {
   }
 
   findModel(id: number): ModelRow | null {
-    return (this.db.prepare(`SELECT * FROM ${this.modelsTable()} WHERE id = ?`).get(id) as ModelRow | undefined) ?? null;
+    return (this.stmt(`SELECT * FROM ${this.modelsTable()} WHERE id = ?`).get(id) as ModelRow | undefined) ?? null;
   }
 
   /** One model with its neighbours in `scope`, in the same order as `modelPage`, so the viewer can step through. */
@@ -1705,14 +1786,16 @@ export class Catalog implements CatalogStore {
    * pre-warming. Callers must check folder locks on each returned model before touching it.
    */
   modelCoverCandidates(limitPerAlbum = 4): ModelRow[][] {
-    const rows = this.db.prepare(
+    const rows = this.stmt(
       `WITH ranked AS (
          SELECT m.*,
                 SUM(m.size) OVER (PARTITION BY m.album_id) AS album_bytes,
-                ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY ${MODEL_COVER_ORDER}) AS rn
+                ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY ${MODEL_COVER_ORDER_JOINED}) AS rn
          FROM models m
-         WHERE NOT EXISTS (SELECT 1 FROM hidden_albums h WHERE h.album_id = m.album_id)
-           AND NOT EXISTS (SELECT 1 FROM model_thumb_failures f WHERE f.model_id = m.id AND f.mtime = m.mtime)
+         LEFT JOIN hidden_albums h ON h.album_id = m.album_id
+         LEFT JOIN model_thumb_failures f ON f.model_id = m.id AND f.mtime = m.mtime
+         LEFT JOIN album_cover_overrides o ON o.album_id = m.album_id AND o.model_id = m.id
+         WHERE h.album_id IS NULL AND f.model_id IS NULL
        )
        SELECT id, library_id, album_id, path, size, mtime, name, sort_name, format, changed_at, added_at
        FROM ranked

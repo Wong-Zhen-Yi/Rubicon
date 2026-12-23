@@ -364,6 +364,8 @@ export function createVideoEnhancer(video, stageEl) {
   let gl = null;
   let vao = null;
   let videoTex = null;
+  let videoTexW = 0;
+  let videoTexH = 0;
   let fbo = null;
   let fboTex = null;
   let fboW = 0;
@@ -377,7 +379,7 @@ export function createVideoEnhancer(video, stageEl) {
   const hasVfc = typeof video?.requestVideoFrameCallback === 'function';
 
   function isActive() {
-    return !destroyed && mode !== 'off' && !bypassed && !contextLost && supportsWebGL2();
+    return !destroyed && mode !== 'off' && !bypassed && !contextLost && !document.hidden && supportsWebGL2();
   }
 
   function restoreRawVideo() {
@@ -406,6 +408,14 @@ export function createVideoEnhancer(video, stageEl) {
     }
   }
 
+  function releaseFbo() {
+    if (!gl) return;
+    if (fboTex) { gl.deleteTexture(fboTex); fboTex = null; }
+    if (fbo) { gl.deleteFramebuffer(fbo); fbo = null; }
+    fboW = 0;
+    fboH = 0;
+  }
+
   function disposeGL() {
     if (!gl) return;
     if (programs) {
@@ -415,11 +425,25 @@ export function createVideoEnhancer(video, stageEl) {
       programs = null;
     }
     if (videoTex) { gl.deleteTexture(videoTex); videoTex = null; }
-    if (fboTex) { gl.deleteTexture(fboTex); fboTex = null; }
-    if (fbo) { gl.deleteFramebuffer(fbo); fbo = null; }
+    videoTexW = 0;
+    videoTexH = 0;
+    releaseFbo();
     if (vao) { gl.deleteVertexArray(vao); vao = null; }
-    fboW = 0;
-    fboH = 0;
+  }
+
+  const SHADER_SOURCES = {
+    cas: CAS_FRAG_SRC,
+    easu: FSR_EASU_FRAG_SRC,
+    rcas: FSR_RCAS_FRAG_SRC,
+    anime: ANIME_FRAG_SRC,
+  };
+
+  function getProgram(name) {
+    if (!gl || !programs) return null;
+    if (programs[name] !== undefined) return programs[name];
+    const p = createProgram(gl, SHADER_SOURCES[name]);
+    programs[name] = p;
+    return p;
   }
 
   function initGL() {
@@ -430,33 +454,16 @@ export function createVideoEnhancer(video, stageEl) {
       antialias: false,
       depth: false,
       stencil: false,
-      powerPreference: 'high-performance',
+      powerPreference: 'default',
       preserveDrawingBuffer: false,
     });
     if (!gl) return false;
 
-    const cas = createProgram(gl, CAS_FRAG_SRC);
-    const easu = createProgram(gl, FSR_EASU_FRAG_SRC);
-    const rcas = createProgram(gl, FSR_RCAS_FRAG_SRC);
-    const anime = createProgram(gl, ANIME_FRAG_SRC);
-    if (!cas || !easu || !rcas || !anime) {
-      disposeGL();
-      gl = null;
-      return false;
-    }
-    programs = { cas, easu, rcas, anime };
+    programs = {};
     vao = gl.createVertexArray();
 
     videoTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, videoTex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-
-    fbo = gl.createFramebuffer();
-    fboTex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, fboTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -494,7 +501,16 @@ export function createVideoEnhancer(video, stageEl) {
   }
 
   function ensureFboSize(w, h) {
-    if (!gl || !fbo || !fboTex) return;
+    if (!gl) return;
+    if (!fbo || !fboTex) {
+      fbo = gl.createFramebuffer();
+      fboTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, fboTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    }
     if (fboW === w && fboH === h) return;
     fboW = w;
     fboH = h;
@@ -537,7 +553,7 @@ export function createVideoEnhancer(video, stageEl) {
     canvas.style.width = `${drawW}px`;
     canvas.style.height = `${drawH}px`;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const backingW = Math.max(1, Math.round(drawW * dpr));
     const backingH = Math.max(1, Math.round(drawH * dpr));
     if (canvas.width !== backingW || canvas.height !== backingH) {
@@ -561,20 +577,34 @@ export function createVideoEnhancer(video, stageEl) {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, videoTex);
     try {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      // Reuse allocated texture storage with texSubImage2D when video dimensions are unchanged.
+      if (videoTexW === srcW && videoTexH === srcH) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+        videoTexW = srcW;
+        videoTexH = srcH;
+      }
     } catch {
       // Cross-origin or transient decode state: fall back to raw video until next frame.
+      videoTexW = 0;
+      videoTexH = 0;
       restoreRawVideo();
       return false;
     }
 
     if (mode === 'fsr') {
+      const easu = getProgram('easu');
+      const rcas = getProgram('rcas');
+      if (!easu || !rcas) {
+        restoreRawVideo();
+        return false;
+      }
       ensureFboSize(outW, outH);
 
       // Pass 1: EASU upscale from video texture -> FBO (unflipped).
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.viewport(0, 0, outW, outH);
-      const easu = programs.easu;
       gl.useProgram(easu.prog);
       gl.uniform1f(easu.uFlipY, 0.0);
       gl.uniform1i(easu.uTex, 0);
@@ -586,14 +616,17 @@ export function createVideoEnhancer(video, stageEl) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, outW, outH);
       gl.bindTexture(gl.TEXTURE_2D, fboTex);
-      const rcas = programs.rcas;
       gl.useProgram(rcas.prog);
       gl.uniform1f(rcas.uFlipY, 1.0);
       gl.uniform1i(rcas.uTex, 0);
       gl.uniform2f(rcas.uTexelSize, 1.0 / outW, 1.0 / outH);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     } else {
-      const p = mode === 'anime' ? programs.anime : programs.cas;
+      const p = getProgram(mode === 'anime' ? 'anime' : 'cas');
+      if (!p) {
+        restoreRawVideo();
+        return false;
+      }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, outW, outH);
       gl.useProgram(p.prog);
@@ -674,6 +707,16 @@ export function createVideoEnhancer(video, stageEl) {
     renderFrame();
   }
 
+  function onVisibilityChange() {
+    if (document.hidden) {
+      stopLoop();
+    } else if (isActive()) {
+      syncSize();
+      renderFrame();
+      scheduleNext();
+    }
+  }
+
   if (video) {
     video.addEventListener('play', onPlay);
     video.addEventListener('playing', onPlay);
@@ -695,9 +738,13 @@ export function createVideoEnhancer(video, stageEl) {
   if (typeof window !== 'undefined') {
     window.addEventListener('resize', onWindowResize);
   }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
 
   function updateState() {
     stopLoop();
+    if (mode !== 'fsr') releaseFbo();
     if (!isActive()) {
       restoreRawVideo();
       return;
@@ -758,6 +805,9 @@ export function createVideoEnhancer(video, stageEl) {
       }
       if (typeof window !== 'undefined') {
         window.removeEventListener('resize', onWindowResize);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
       }
       if (canvas) {
         canvas.removeEventListener('webglcontextlost', onContextLost);

@@ -30,6 +30,18 @@ const MODEL_TIMEOUT_MS = 90_000;
 const REST_MS = 150;
 
 const SOFTWARE_WEBGL = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'];
+const LEAN_CHROME_FLAGS = [
+  '--disable-dev-shm-usage',
+  '--disable-sync',
+  '--disable-translate',
+  '--metrics-recording-only',
+  '--mute-audio',
+  '--no-default-browser-check',
+  '--disable-component-update',
+  '--disable-default-apps',
+  '--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints',
+  '--js-flags=--max-old-space-size=512',
+];
 
 function browserCandidates(): string[] {
   const configured = process.env.RUBICON_CHROME?.trim();
@@ -73,11 +85,19 @@ async function openHeadlessSession(bin: string, origin: string, token: string, s
   const args = [
     '--headless=new', '--no-first-run', '--disable-background-networking', '--disable-extensions',
     '--window-size=400,400', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
+    ...LEAN_CHROME_FLAGS,
     ...(process.platform === 'linux' ? ['--no-sandbox'] : []),
     ...SOFTWARE_WEBGL,
     url,
   ];
   const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  if (child.pid) {
+    try {
+      os.setPriority(child.pid, os.constants.priority.PRIORITY_LOW);
+    } catch {
+      // Not allowed on this system: keep default priority.
+    }
+  }
   let ws: WebSocket | null = null;
   let closed = false;
 
@@ -227,6 +247,7 @@ export class ModelThumbs {
   private models: ModelArt;
   private locks?: ModelThumbLocks;
   private auth?: ModelPrewarmAuth;
+  private isPlaybackBusy?: () => boolean;
   private running: Promise<void> | null = null;
   private queued = false;
   private controller = new AbortController();
@@ -238,11 +259,12 @@ export class ModelThumbs {
   private completed = 0;
   private failed = 0;
 
-  constructor(catalog: Catalog, models: ModelArt, locks?: ModelThumbLocks, auth?: ModelPrewarmAuth) {
+  constructor(catalog: Catalog, models: ModelArt, locks?: ModelThumbLocks, auth?: ModelPrewarmAuth, isPlaybackBusy?: () => boolean) {
     this.catalog = catalog;
     this.models = models;
     this.locks = locks;
     this.auth = auth;
+    this.isPlaybackBusy = isPlaybackBusy;
   }
 
   get activity() {
@@ -331,6 +353,15 @@ export class ModelThumbs {
         let solved = false;
         let hadFailure = false;
         for (const model of list) {
+          if (this.paused || signal.aborted) return;
+          // Yield to active video transcodes so background SwiftShader rendering never degrades live playback.
+          while (this.isPlaybackBusy?.() && !this.paused && !signal.aborted) {
+            if (session) {
+              await session.close().catch(() => {});
+              session = null;
+            }
+            await new Promise((r) => setTimeout(r, 2000));
+          }
           if (this.paused || signal.aborted) return;
           if (this.locks?.isLocked(model.path, model.library_id)) continue;
           if (this.models.hasAnimatedThumb(model)) {

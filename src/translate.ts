@@ -279,23 +279,61 @@ export class TitleTranslator {
     const seriesRows = this.db.prepare(`
       SELECT id, title, folder, library_id FROM series WHERE title NOT IN (SELECT source FROM translations)
     `).all() as { id: number; title: string; folder: string | null; library_id: number }[];
-    const seriesItemsStmt = this.locks
-      ? this.db.prepare('SELECT path, library_id FROM items WHERE series_id = ?')
-      : null;
-    for (const s of seriesRows) {
-      if (!needsTranslation(s.title)) continue;
-      if (this.locks) {
-        if (this.locks.isLocked(s.folder ?? '', s.library_id)) continue;
-        const eps = seriesItemsStmt!.all(s.id) as { path: string; library_id: number }[];
-        if (!s.folder) {
-          if (!eps.some((ep) => !this.locks!.isLocked(ep.path, ep.library_id))) continue;
-        } else if (eps.length > 0 && !eps.some((ep) => !this.locks!.isLocked(ep.path, ep.library_id))) {
-          continue;
+    const candidateSeries = seriesRows.filter((s) => needsTranslation(s.title));
+    if (!this.locks) {
+      for (const s of candidateSeries) titles.add(s.title);
+      return [...titles];
+    }
+    // Fetch episode paths for candidate series in a single batched query instead of N+1 queries.
+    const epsBySeries = new Map<number, { path: string; library_id: number }[]>();
+    const needEpCheck = candidateSeries.filter((s) => !this.locks!.isLocked(s.folder ?? '', s.library_id));
+    if (needEpCheck.length) {
+      for (let i = 0; i < needEpCheck.length; i += 500) {
+        const chunk = needEpCheck.slice(i, i + 500);
+        const marks = chunk.map(() => '?').join(', ');
+        const epRows = this.db
+          .prepare(`SELECT series_id, path, library_id FROM items WHERE series_id IN (${marks})`)
+          .all(...chunk.map((s) => s.id)) as { series_id: number; path: string; library_id: number }[];
+        for (const ep of epRows) {
+          let list = epsBySeries.get(ep.series_id);
+          if (!list) { list = []; epsBySeries.set(ep.series_id, list); }
+          list.push(ep);
         }
+      }
+    }
+    for (const s of needEpCheck) {
+      const eps = epsBySeries.get(s.id) ?? [];
+      if (!s.folder) {
+        if (!eps.some((ep) => !this.locks!.isLocked(ep.path, ep.library_id))) continue;
+      } else if (eps.length > 0 && !eps.some((ep) => !this.locks!.isLocked(ep.path, ep.library_id))) {
+        continue;
       }
       titles.add(s.title);
     }
     return [...titles];
+  }
+
+  /** Targeted O(1) check that a single title still has at least one unlocked item or series (avoids O(N^2) full scans). */
+  private hasUnlockedTitle(title: string): boolean {
+    if (!this.locks) return true;
+    const itemRows = this.db
+      .prepare('SELECT path, library_id FROM items WHERE title = ?')
+      .all(title) as { path: string; library_id: number }[];
+    if (itemRows.some((r) => !this.locks!.isLocked(r.path, r.library_id))) return true;
+    const seriesRows = this.db
+      .prepare('SELECT id, folder, library_id FROM series WHERE title = ?')
+      .all(title) as { id: number; folder: string | null; library_id: number }[];
+    const epStmt = this.db.prepare('SELECT path, library_id FROM items WHERE series_id = ?');
+    for (const s of seriesRows) {
+      if (this.locks.isLocked(s.folder ?? '', s.library_id)) continue;
+      const eps = epStmt.all(s.id) as { path: string; library_id: number }[];
+      if (!s.folder) {
+        if (eps.some((ep) => !this.locks!.isLocked(ep.path, ep.library_id))) return true;
+      } else if (eps.length === 0 || eps.some((ep) => !this.locks!.isLocked(ep.path, ep.library_id))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   currentStatus(): TranslateStatus {
@@ -330,7 +368,7 @@ export class TitleTranslator {
     try {
       for (const title of titles) {
         if (this.paused || this.stopped || !this.settings().translateTitles) break;
-        if (this.locks && !this.pendingTitles().includes(title)) {
+        if (this.locks && !this.hasUnlockedTitle(title)) {
           this.status.total = Math.max(this.status.done, this.status.total - 1);
           continue;
         }

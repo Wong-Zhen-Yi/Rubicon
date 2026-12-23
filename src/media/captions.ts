@@ -146,9 +146,10 @@ export class Captions {
     const output = path.join(work, 'english');
     try {
       const extract = await run(this.ff.ffmpeg, [
-        '-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe', '-i', movie.path, '-map', `0:${audio}`,
+        '-hide_banner', '-loglevel', 'error', '-nostdin', '-threads', '2', '-protocol_whitelist', 'file,pipe', '-i', movie.path,
+        '-map', `0:${audio}`, '-vn', '-sn', '-dn',
         '-af', 'aresample=16000:async=1:first_pts=0', '-ac', '1', '-c:a', 'pcm_s16le', wav,
-      ], { timeoutMs: JOB_TIMEOUT, signal });
+      ], { timeoutMs: JOB_TIMEOUT, signal, lowPriority: true });
       if (extract.code !== 0 || signal.aborted) throw new Error('Audio extraction failed.');
       const whisperArgs = [
         '-m', model, '-f', wav, '-l', 'auto', '-tr', '-ovtt', '-of', output, '-np',
@@ -156,7 +157,7 @@ export class Captions {
         ...(process.platform === 'darwin' ? [] : ['-ng']),
         '-t', String(Math.min(4, Math.max(1, availableParallelism() - 1))),
       ];
-      const result = await run(bin, whisperArgs, { timeoutMs: JOB_TIMEOUT, signal });
+      const result = await run(bin, whisperArgs, { timeoutMs: JOB_TIMEOUT, signal, lowPriority: true });
       if (result.code !== 0 || signal.aborted) throw new Error('Caption generation failed.');
       const vtt = await fs.promises.readFile(output + '.vtt', 'utf8').catch(() => '');
       if (!/^WEBVTT(?:\s|$)/.test(vtt)) throw new Error('Invalid caption output.');

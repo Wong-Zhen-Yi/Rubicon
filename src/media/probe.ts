@@ -26,6 +26,7 @@ export class MediaProbe {
   private upscaleAvailable = false;
   private _upscaleShaders = false;
   private upscaleReason: string | null = null;
+  private upscaleProbed = false;
   private upscalePending: Promise<void> | null = null;
 
   constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore) {
@@ -56,6 +57,15 @@ export class MediaProbe {
     return this.store.path('cache', 'placebo');
   }
 
+  /** Forget cached upscale probe state (e.g. after ffmpegPath changes). */
+  resetUpscale() {
+    this.upscaleProbed = false;
+    this.upscalePending = null;
+    this.upscaleAvailable = false;
+    this._upscaleShaders = false;
+    this.upscaleReason = null;
+  }
+
   /** Re-run the libplacebo GPU probe and cache the result for synchronous playback decisions. */
   refreshUpscale(): Promise<void> {
     const p = this.ff.upscaleWorks().then(
@@ -63,20 +73,26 @@ export class MediaProbe {
         this.upscaleAvailable = res.available;
         this._upscaleShaders = res.shaders;
         this.upscaleReason = res.reason;
+        this.upscaleProbed = true;
       },
       () => {
         this.upscaleAvailable = false;
         this._upscaleShaders = false;
         this.upscaleReason = 'ffmpeg lacks libplacebo';
+        this.upscaleProbed = true;
       },
     );
     this.upscalePending = p;
     return p;
   }
 
-  /** Wait for any in-flight upscale probe to settle, then return the current status. */
+  /** Wait for any in-flight upscale probe (or start one lazily on first check), then return the current status. */
   async readyUpscaleStatus(): Promise<UpscaleStatus> {
-    if (this.upscalePending) await this.upscalePending;
+    if (!this.upscaleProbed && !this.upscalePending) {
+      await this.refreshUpscale();
+    } else if (this.upscalePending) {
+      await this.upscalePending;
+    }
     return this.upscaleStatus();
   }
 

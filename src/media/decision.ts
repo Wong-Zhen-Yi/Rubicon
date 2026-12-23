@@ -15,10 +15,10 @@ const HLS_NATIVE_VIDEO = new Set(['h264', 'hevc']);
 const HLS_NATIVE_AUDIO = new Set(['aac', 'ac3', 'eac3']);
 /**
  * Codecs MSE fMP4 can stream-copy when the browser listed them in `vc`.
- * H.264 is universal; VP9 and AV1 are widely supported in desktop/Android Chrome and Firefox.
- * The client still gates copy with its own canPlayType list, so unsupported browsers keep re-encoding.
+ * H.264 is universal; HEVC, VP9 and AV1 are widely supported in modern desktop/mobile browsers.
+ * The client still gates copy with its own capability probe, so unsupported browsers keep re-encoding.
  */
-const HLS_MSE_VIDEO = new Set(['h264', 'vp9', 'av1']);
+const HLS_MSE_VIDEO = new Set(['h264', 'hevc', 'vp9', 'av1']);
 const HLS_MSE_AUDIO = new Set(['aac']);
 
 export type PlayTransport = 'direct' | 'hls-native' | 'hls-mse' | 'progressive';

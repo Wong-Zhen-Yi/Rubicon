@@ -77,6 +77,42 @@ export function run(bin: string, args: string[], opts: RunOptions = {}): Promise
   });
 }
 
+export function runPiped(bin: string, args: string[], input: Buffer, opts: RunOptions = {}): Promise<RunResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    if (opts.lowPriority && child.pid) {
+      try {
+        os.setPriority(child.pid, os.constants.priority.PRIORITY_LOW);
+      } catch {
+        // Not allowed on this system: run at normal priority.
+      }
+    }
+    const out: Buffer[] = [];
+    let err = '';
+    let timer: NodeJS.Timeout | undefined;
+    if (opts.timeoutMs) timer = setTimeout(() => child.kill('SIGKILL'), opts.timeoutMs);
+    const abort = () => child.kill('SIGKILL');
+    if (opts.signal?.aborted) abort();
+    else opts.signal?.addEventListener('abort', abort, { once: true });
+    child.stdin.on('error', () => {});
+    child.stdout.on('data', (d: Buffer) => out.push(d));
+    child.stderr.on('data', (d: Buffer) => {
+      err += d.toString();
+      if (err.length > 20000) err = err.slice(-20000);
+    });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', abort);
+      resolve({ code, stdout: Buffer.concat(out), stderr: err });
+    });
+    child.stdin.end(input);
+  });
+}
+
 export interface ProbeStream {
   index: number;
   codec_type: 'video' | 'audio' | 'subtitle' | 'attachment' | 'data';
@@ -117,24 +153,48 @@ export class FFmpeg {
     this.ffmpeg = resolveBinary(this.cfg().ffmpegPath, 'ffmpeg');
     this.ffprobe = resolveBinary(this.cfg().ffprobePath, 'ffprobe');
     this.encoders.reset();
+    this.compiledEncoders = null;
     this.upscaleCheck = null;
     this.versionCache.clear();
   }
 
   private encoders = new EncoderRegistry((adapter) => this.encoderRuns(adapter));
+  private compiledEncoders: Promise<Set<string> | null> | null = null;
   private upscaleCheck: Promise<UpscaleProbeResult> | null = null;
   private versionCache = new Map<string, Promise<string | null>>();
+
+  /** Encoders compiled into this ffmpeg build, fetched once so startup never spawns probes for missing encoders. */
+  private availableCompiledEncoders(): Promise<Set<string> | null> {
+    this.compiledEncoders ??= run(this.ffmpeg, ['-hide_banner', '-encoders'], { timeoutMs: 10000 })
+      .then((r) => {
+        if (r.code !== 0) return null;
+        const names = new Set<string>();
+        for (const line of r.stdout.toString().split('\n')) {
+          const m = /^\s*[VAS\.][F\.][S\.][X\.][B\.][D\.]\s+([a-z0-9_]+)\s/.exec(line);
+          if (m) names.add(m[1]);
+        }
+        return names.size ? names : null;
+      }, () => null);
+    return this.compiledEncoders;
+  }
 
   /**
    * Whether this ffmpeg can encode H.264 with a graphics encoder on this computer: built with it, and the
    * card and driver are there. Encodes a single blank frame with the same options used for real streams.
    */
   private async encoderRuns(encoder: EncoderAdapter): Promise<boolean> {
+    if (encoder.id === 'videotoolbox' && process.platform !== 'darwin') return false;
+    if (encoder.id === 'vaapi' && process.platform !== 'linux') return false;
+    const compiled = await this.availableCompiledEncoders();
+    const encodeArgs = encoder.encodeArgs('h264', 1000, 144);
+    const codecIdx = encodeArgs.indexOf('-c:v');
+    const codecName = codecIdx >= 0 ? encodeArgs[codecIdx + 1] : null;
+    if (compiled && codecName && !compiled.has(codecName)) return false;
     const args = [
       '-hide_banner', '-loglevel', 'error', '-nostdin', ...encoder.deviceArgs(this.cfg()),
       '-f', 'lavfi', '-i', 'color=c=black:s=256x144:r=24', '-frames:v', '1',
       '-vf', ['format=yuv420p', ...encoder.uploadFilters].join(','),
-      ...encoder.encodeArgs('h264', 1000, 144), '-f', 'null', '-',
+      ...encodeArgs, '-f', 'null', '-',
     ];
     return (await run(this.ffmpeg, args, { timeoutMs: 15000 })).code === 0;
   }
@@ -263,14 +323,14 @@ export class FFmpeg {
     }
   }
 
-  /** Grab a single frame as a JPEG. Falls back to the start when input seeking finds no frame. */
+  /** Grab a single frame as a JPEG. Uses keyframe-direct seeking and falls back to the start if needed. */
   async thumbnail(file: string, atSeconds: number, out: string, width = 640): Promise<void> {
     const tmp = out + '.tmp.jpg';
     const grab = (at: number) => {
-      const args = ['-hide_banner', '-loglevel', 'error', '-y'];
-      if (at > 0) args.push('-ss', String(at));
-      args.push('-i', file, '-map', '0:V:0', '-frames:v', '1', '-vf', `scale=${width}:-2`, '-q:v', '4', tmp);
-      return run(this.ffmpeg, args, { timeoutMs: 60000 });
+      const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-threads', '2'];
+      if (at > 0) args.push('-noaccurate_seek', '-ss', String(at));
+      args.push('-i', file, '-map', '0:V:0', '-an', '-sn', '-dn', '-frames:v', '1', '-vf', `scale=${width}:-2`, '-q:v', '4', tmp);
+      return run(this.ffmpeg, args, { timeoutMs: 60000, lowPriority: true });
     };
     const at = Math.max(0, atSeconds);
     let r = await grab(at);
@@ -289,19 +349,20 @@ export class FFmpeg {
   async animatedThumbnail(file: string, duration: number | null, out: string) {
     const tmp = out + '.tmp.gif';
     const start = duration ? Math.max(0, Math.min(duration * 0.2, duration - 3, 600)) : 0;
-    // Scale before splitting so the palette pass only buffers card-sized frames.
+    // Scale with area averaging before splitting so the palette pass stays fast and only buffers card-sized frames.
     const filter = [
-      "[0:V:0]fps=12,scale=w='min(iw,512)':h='min(ih,384)':force_original_aspect_ratio=decrease:flags=lanczos,split[frames][colors]",
-      '[colors]palettegen=max_colors=256[palette]',
+      "[0:V:0]fps=12,scale=w='min(iw,512)':h='min(ih,384)':force_original_aspect_ratio=decrease:flags=area,split[frames][colors]",
+      '[colors]palettegen=max_colors=256:stats_mode=diff[palette]',
       '[frames][palette]paletteuse=dither=sierra2_4a:diff_mode=rectangle[out]',
     ].join(';');
     try {
       const result = await run(this.ffmpeg, [
-        '-hide_banner', '-loglevel', 'error', '-y', '-filter_complex_threads', '1',
+        '-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-threads', '2', '-filter_complex_threads', '1',
         '-ss', String(start), '-t', '3', '-protocol_whitelist', 'file,pipe', '-i', file,
+        '-an', '-sn', '-dn',
         '-filter_complex', filter,
         '-map', '[out]', '-loop', '0', tmp,
-      ], { timeoutMs: 30000 });
+      ], { timeoutMs: 30000, lowPriority: true });
       if (result.code !== 0 || fs.statSync(tmp).size === 0) throw new Error('Preview generation failed.');
       fs.renameSync(tmp, out);
     } finally {
@@ -314,8 +375,8 @@ export class FFmpeg {
     const tmp = out + '.tmp.jpg';
     const r = await run(
       this.ffmpeg,
-      ['-hide_banner', '-loglevel', 'error', '-y', '-i', input, '-frames:v', '1', '-vf', `scale='min(${width},iw)':-2`, '-q:v', '3', tmp],
-      { timeoutMs: 30000 },
+      ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-threads', '1', '-filter_threads', '1', '-i', input, '-an', '-sn', '-dn', '-frames:v', '1', '-vf', `scale='min(${width},iw)':-2`, '-q:v', '3', tmp],
+      { timeoutMs: 30000, lowPriority: true },
     );
     if (r.code !== 0 || !fs.existsSync(tmp)) {
       fs.rmSync(tmp, { force: true });
@@ -327,10 +388,10 @@ export class FFmpeg {
   /** Convert an embedded text track (by absolute stream index) or a subtitle file to WebVTT. */
   async toWebVtt(input: string, streamIndex: number | null, out: string): Promise<void> {
     const tmp = out + '.tmp';
-    const args = ['-hide_banner', '-loglevel', 'error', '-y', '-i', input];
+    const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', input, '-vn', '-an', '-dn'];
     if (streamIndex !== null) args.push('-map', `0:${streamIndex}`);
     args.push('-f', 'webvtt', tmp);
-    const r = await run(this.ffmpeg, args, { timeoutMs: 10 * 60000 });
+    const r = await run(this.ffmpeg, args, { timeoutMs: 10 * 60000, lowPriority: true });
     if (r.code !== 0 || !fs.existsSync(tmp)) {
       fs.rmSync(tmp, { force: true });
       throw new Error(`subtitle conversion failed: ${r.stderr.trim().split('\n').pop()}`);

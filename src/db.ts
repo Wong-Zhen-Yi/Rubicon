@@ -179,7 +179,9 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE INDEX IF NOT EXISTS items_series ON items(series_id, season, episode);
 CREATE INDEX IF NOT EXISTS items_added ON items(added_at DESC);
 CREATE INDEX IF NOT EXISTS items_library ON items(library_id, sort_title);
+CREATE INDEX IF NOT EXISTS items_library_sort ON items(library_id, series_id, sort_title, id);
 CREATE INDEX IF NOT EXISTS items_lib_added ON items(library_id, added_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS items_series_added ON items(library_id, added_at DESC, series_id);
 CREATE INDEX IF NOT EXISTS items_kind_sort ON items(kind, sort_title, id);
 CREATE TABLE IF NOT EXISTS progress (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -242,7 +244,9 @@ CREATE TABLE IF NOT EXISTS models (
 );
 CREATE INDEX IF NOT EXISTS models_album ON models(album_id, sort_name, id);
 CREATE INDEX IF NOT EXISTS models_album_changed ON models(album_id, changed_at DESC, sort_name DESC, id DESC);
+CREATE INDEX IF NOT EXISTS models_album_size ON models(album_id, size DESC, changed_at DESC, sort_name DESC, id DESC);
 CREATE INDEX IF NOT EXISTS models_library ON models(library_id, changed_at, sort_name, id);
+CREATE INDEX IF NOT EXISTS models_library_size ON models(library_id, size DESC, sort_name DESC, id DESC);
 CREATE INDEX IF NOT EXISTS models_added ON models(library_id, added_at DESC, changed_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS pairing_codes (
   code TEXT PRIMARY KEY,

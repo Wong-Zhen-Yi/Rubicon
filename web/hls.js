@@ -16,7 +16,7 @@ export function supportsMseHls(hasAudio = true) {
   if (typeof MediaSource === 'undefined' || typeof MediaSource.isTypeSupported !== 'function') return false;
   const video = [
     'avc1.640029', 'avc1.640028', 'avc1.4d401f',
-    'av01.0.08M.08', 'vp09.00.40.08',
+    'hvc1.1.6.L120.90', 'av01.0.08M.08', 'vp09.00.40.08',
   ];
   const candidates = hasAudio
     ? video.map((c) => `video/mp4; codecs="${c}, mp4a.40.2"`)
@@ -507,33 +507,48 @@ export function attachHlsMse(video, playlistUrl, { fallbackMime, onError, onRead
   video.addEventListener('timeupdate', onTimeUpdate);
   video.addEventListener('waiting', onWaiting);
 
-  // Lightweight stall watchdog: nudges past copy-remux PTS gaps even when the browser doesn't re-fire `waiting`.
-  watchdogTimer = setInterval(() => {
-    if (closed || video.paused || video.ended || !appendedFirst) {
-      stuckTicks = 0;
-      lastWatchTime = -1;
-      return;
+  // Lightweight stall watchdog: runs only while playing to avoid idle timer wakeups when paused.
+  function stopWatchdog() {
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = 0;
     }
-    const now = video.currentTime;
-    if (Math.abs(now - lastWatchTime) < 0.01) {
-      stuckTicks++;
-      if (stuckTicks >= 2) {
-        if (jumpGap(3.5)) {
-          stuckTicks = 0;
-        } else if (stuckTicks >= 5 && bufferedAhead() > 1.5) {
-          // Decoder wedged at a frame boundary while data is buffered ahead: nudge forward slightly.
-          try {
-            video.currentTime = now + 0.08;
-            stuckTicks = 0;
-          } catch {}
-        }
-        if (!pumping) schedulePump(0);
+    stuckTicks = 0;
+    lastWatchTime = -1;
+  }
+  function startWatchdog() {
+    if (closed || watchdogTimer || video.paused || video.ended) return;
+    watchdogTimer = setInterval(() => {
+      if (closed || video.paused || video.ended) {
+        stopWatchdog();
+        return;
       }
-    } else {
-      stuckTicks = 0;
-      lastWatchTime = now;
-    }
-  }, 500);
+      if (!appendedFirst) return;
+      const now = video.currentTime;
+      if (Math.abs(now - lastWatchTime) < 0.01) {
+        stuckTicks++;
+        if (stuckTicks >= 2) {
+          if (jumpGap(3.5)) {
+            stuckTicks = 0;
+          } else if (stuckTicks >= 5 && bufferedAhead() > 1.5) {
+            // Decoder wedged at a frame boundary while data is buffered ahead: nudge forward slightly.
+            try {
+              video.currentTime = now + 0.08;
+              stuckTicks = 0;
+            } catch {}
+          }
+          if (!pumping) schedulePump(0);
+        }
+      } else {
+        stuckTicks = 0;
+        lastWatchTime = now;
+      }
+    }, 500);
+  }
+  video.addEventListener('playing', startWatchdog);
+  video.addEventListener('pause', stopWatchdog);
+  video.addEventListener('ended', stopWatchdog);
+  if (!video.paused && !video.ended) startWatchdog();
 
   (async () => {
     try {
@@ -607,11 +622,14 @@ export function attachHlsMse(video, playlistUrl, { fallbackMime, onError, onRead
     if (closed) return;
     closed = true;
     clearTimeout(pollTimer);
-    clearInterval(watchdogTimer);
+    stopWatchdog();
     clearPrefetch();
     abort.abort();
     video.removeEventListener('timeupdate', onTimeUpdate);
     video.removeEventListener('waiting', onWaiting);
+    video.removeEventListener('playing', startWatchdog);
+    video.removeEventListener('pause', stopWatchdog);
+    video.removeEventListener('ended', stopWatchdog);
     if (ms && ms.readyState === 'open') {
       try {
         if (sb && !sb.updating) ms.endOfStream();

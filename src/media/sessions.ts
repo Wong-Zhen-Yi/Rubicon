@@ -50,7 +50,10 @@ export interface PlaySession {
   lastRequestedSegment: number;
   prunedThrough: number;
   segmentsReady: number;
+  highestSegment: number;
   pausedByThrottle: boolean;
+  /** Cached byte sizes of immutable finished fMP4 segments so budget/throttle checks avoid re-statting every file. */
+  segmentSizes: Map<string, number>;
   initCodecs?: string[];
   disposal?: Promise<void>;
   cacheFull?: boolean;
@@ -65,19 +68,19 @@ const DIRECT_IDLE_MS = 4 * 60 * 60_000;
 const HLS_FIRST_SEGMENT_MS = 25_000;
 const HLS_CACHE_FULL = 'The temporary HLS cache is full. Try a lower quality or stop another stream.';
 /** Keep ffmpeg paced ahead of playback so 3+ hour videos never thrash I/O or fill the temporary cache. */
-const HLS_THROTTLE_HIGH_SEGMENTS = 45;
-const HLS_THROTTLE_LOW_SEGMENTS = 20;
+const HLS_THROTTLE_HIGH_SEGMENTS = 20;
+const HLS_THROTTLE_LOW_SEGMENTS = 12;
 /**
  * Segments listed past the furthest one the player has asked for. ffmpeg's lead beyond this stays unlisted,
  * so the playlist grows by one segment each time the player takes one, even while ffmpeg is paused. A live
  * playlist that stops growing for 1.5 target durations breaks RFC 8216 section 6.2.1, and Apple's player
  * freezes on it. Must stay below HLS_THROTTLE_LOW_SEGMENTS so a paused ffmpeg always has unlisted segments left.
  */
-const HLS_LIST_AHEAD_SEGMENTS = 15;
+const HLS_LIST_AHEAD_SEGMENTS = 8;
 /** Segments kept behind the current playhead before rolling eviction trims watched segments. */
-const HLS_KEEP_BEHIND_SEGMENTS = 15;
+const HLS_KEEP_BEHIND_SEGMENTS = 8;
 /** Soft per-session cache cap before rolling eviction trims watched segments on long videos. */
-const HLS_SESSION_SOFT_CAP_BYTES = 512 * 1024 ** 2;
+const HLS_SESSION_SOFT_CAP_BYTES = 192 * 1024 ** 2;
 /** Interval between asynchronous HLS cache budget & throttle sweeps. */
 const HLS_BUDGET_INTERVAL_MS = 1000;
 
@@ -212,7 +215,9 @@ export class PlaySessions {
       lastRequestedSegment: -1,
       prunedThrough: -1,
       segmentsReady: 0,
+      highestSegment: -1,
       pausedByThrottle: false,
+      segmentSizes: new Map(),
     });
   }
 
@@ -273,7 +278,10 @@ export class PlaySessions {
     sess.error = null;
     sess.errorStatus = null;
     sess.prunedThrough = -1;
+    sess.segmentsReady = 0;
+    sess.highestSegment = -1;
     sess.pausedByThrottle = false;
+    sess.segmentSizes.clear();
     sess.initCodecs = undefined;
     let child: ChildProcess;
     try {
@@ -473,7 +481,10 @@ export class PlaySessions {
     return lines.join('\n');
   }
 
-  private async scanSessionDir(dir: string): Promise<{ bytes: number; maxSegment: number; segments: { idx: number; name: string; size: number }[] } | null> {
+  private async scanSessionDir(
+    dir: string,
+    cache?: Map<string, number>,
+  ): Promise<{ bytes: number; maxSegment: number; segments: { idx: number; name: string; size: number }[] } | null> {
     let names: string[];
     try {
       names = await fs.promises.readdir(dir);
@@ -483,16 +494,37 @@ export class PlaySessions {
     let bytes = 0;
     let maxSegment = -1;
     const segments: { idx: number; name: string; size: number }[] = [];
-    const stats = await Promise.all(names.map((name) => fs.promises.stat(path.join(dir, name)).catch(() => null)));
-    for (let i = 0; i < names.length; i++) {
-      const name = names[i];
-      const size = stats[i]?.size ?? 0;
-      bytes += size;
+    const toStat: { name: string; idx: number }[] = [];
+    const present = cache ? new Set<string>(names) : null;
+    if (cache && present) {
+      for (const name of cache.keys()) if (!present.has(name)) cache.delete(name);
+    }
+    for (const name of names) {
       const m = /^seg(\d{5})\.m4s$/.exec(name);
-      if (m) {
-        const idx = Number(m[1]);
-        if (idx > maxSegment) maxSegment = idx;
-        segments.push({ idx, name, size });
+      const idx = m ? Number(m[1]) : -1;
+      if (idx >= 0 && cache) {
+        const cachedSize = cache.get(name);
+        if (cachedSize !== undefined) {
+          bytes += cachedSize;
+          if (idx > maxSegment) maxSegment = idx;
+          segments.push({ idx, name, size: cachedSize });
+          continue;
+        }
+      }
+      toStat.push({ name, idx });
+    }
+    if (toStat.length) {
+      const stats = await Promise.all(toStat.map(({ name }) => fs.promises.stat(path.join(dir, name)).catch(() => null)));
+      for (let i = 0; i < toStat.length; i++) {
+        const { name, idx } = toStat[i];
+        const size = stats[i]?.size ?? 0;
+        bytes += size;
+        if (idx >= 0) {
+          // Segments are atomically renamed into place via ffmpeg's temp_file flag, so their sizes are immutable.
+          if (cache && size > 0) cache.set(name, size);
+          if (idx > maxSegment) maxSegment = idx;
+          segments.push({ idx, name, size });
+        }
       }
     }
     return { bytes, maxSegment, segments };
@@ -506,6 +538,7 @@ export class PlaySessions {
     if (process.platform === 'win32') return;
     if (!sess.dir || !sess.child || sess.done || sess.disposal || sess.child.exitCode !== null) return;
     if (highest < 0) return;
+    sess.highestSegment = Math.max(sess.highestSegment, highest);
     const anchor = Math.max(0, sess.lastRequestedSegment);
     const ahead = highest - anchor;
     if (!sess.pausedByThrottle && ahead >= HLS_THROTTLE_HIGH_SEGMENTS) {
@@ -524,10 +557,18 @@ export class PlaySessions {
   private async updateThrottle(sess: PlaySession, maxProduced?: number) {
     if (process.platform === 'win32') return;
     if (!sess.dir || !sess.child || sess.done || sess.disposal || sess.child.exitCode !== null) return;
-    const scan = await this.scanSessionDir(sess.dir);
+    // Fast path: when ffmpeg is paused, highestSegment cannot increase until we resume it, so skip readdir/stat.
+    if (sess.pausedByThrottle && sess.highestSegment >= 0) {
+      this.applyThrottle(sess, sess.highestSegment);
+      return;
+    }
+    if (maxProduced !== undefined) {
+      this.applyThrottle(sess, maxProduced);
+      return;
+    }
+    const scan = await this.scanSessionDir(sess.dir, sess.segmentSizes);
     if (scan) sess.segmentsReady = scan.segments.length;
-    const highest = maxProduced ?? scan?.maxSegment ?? -1;
-    this.applyThrottle(sess, highest);
+    this.applyThrottle(sess, scan?.maxSegment ?? -1);
   }
 
   /** Delete already-watched HLS segments behind the playhead so 3+ hour streams run in bounded disk space. */
@@ -539,13 +580,14 @@ export class PlaySessions {
     if (!sess.dir || sess.lastRequestedSegment < keepBehind) return 0;
     const cutoff = sess.lastRequestedSegment - keepBehind;
     if (cutoff <= sess.prunedThrough) return 0;
-    const list = segments ?? (await this.scanSessionDir(sess.dir))?.segments ?? [];
+    const list = segments ?? (await this.scanSessionDir(sess.dir, sess.segmentSizes))?.segments ?? [];
     let freed = 0;
     let maxPruned = sess.prunedThrough;
     for (const seg of list) {
       if (seg.idx > cutoff) continue;
       try {
         await fs.promises.rm(path.join(sess.dir, seg.name), { force: true });
+        sess.segmentSizes.delete(seg.name);
         freed += seg.size;
         if (seg.idx > maxPruned) maxPruned = seg.idx;
       } catch {}
@@ -565,7 +607,7 @@ export class PlaySessions {
       for (const sess of [...this.sessions.values()]) {
         if (!sess.dir || sess.disposal) continue;
         if (!sess.child && !sess.done) continue;
-        const scan = await this.scanSessionDir(sess.dir);
+        const scan = await this.scanSessionDir(sess.dir, sess.segmentSizes);
         if (!scan) continue;
         sess.segmentsReady = scan.segments.length;
         this.applyThrottle(sess, scan.maxSegment);
