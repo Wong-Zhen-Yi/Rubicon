@@ -111,16 +111,28 @@ def render_local_model(
     output_dir=None,
     views: str | None = None,
     sheet: bool = False,
+    layout: str | None = None,
+    columns: int | None = None,
+    labels: bool = True,
     size: int | None = None,
     width: int | None = None,
     height: int | None = None,
     azimuth: float | None = None,
     elevation: float | None = None,
+    focus: str | None = None,
+    y_range: str | None = None,
+    target: str | None = None,
+    zoom: float | None = None,
+    only: str | None = None,
+    hide: str | None = None,
+    frame: float | None = None,
+    view_layer: str | None = None,
     fmt: str | None = None,
     wireframe: bool = False,
     rig: bool = False,
     grid: bool = False,
     background: str | None = None,
+    animation: str | None = None,
     animation_time: float | None = None,
     turntable: bool = False,
     frames: int | None = None,
@@ -135,6 +147,12 @@ def render_local_model(
         args += ["--views", views]
     if sheet:
         args.append("--sheet")
+    if layout:
+        args += ["--layout", layout]
+    if columns is not None:
+        args += ["--columns", str(columns)]
+    if not labels:
+        args.append("--no-labels")
     if size is not None:
         args += ["--size", str(size)]
     if width is not None:
@@ -145,6 +163,22 @@ def render_local_model(
         args += ["--azimuth", str(azimuth)]
     if elevation is not None:
         args += ["--elevation", str(elevation)]
+    if focus:
+        args += ["--focus", focus]
+    if y_range:
+        args += ["--y-range", y_range]
+    if target:
+        args += ["--target", target]
+    if zoom is not None:
+        args += ["--zoom", str(zoom)]
+    if only:
+        args += ["--only", only]
+    if hide:
+        args += ["--hide", hide]
+    if frame is not None:
+        args += ["--frame", str(frame)]
+    if view_layer:
+        args += ["--view-layer", view_layer]
     if fmt:
         args += ["--format", fmt]
     if wireframe:
@@ -155,6 +189,8 @@ def render_local_model(
         args.append("--grid")
     if background:
         args += ["--bg", background]
+    if animation is not None:
+        args += ["--animation", str(animation)]
     if animation_time is not None:
         args += ["--animation-time", str(animation_time)]
     if turntable:
@@ -164,9 +200,14 @@ def render_local_model(
     return _run_model_render(args)
 
 
-def inspect_local_model(model_file):
-    """Inspect geometry, bounding box, rig, and animations of a local 3D model file."""
-    return _run_model_render([str(model_file), "--inspect"])
+def inspect_local_model(model_file, *, frame: float | None = None, view_layer: str | None = None):
+    """Inspect geometry, bounding box, mesh/group names, rig, and animations of a local 3D model file."""
+    args = [str(model_file), "--inspect"]
+    if frame is not None:
+        args += ["--frame", str(frame)]
+    if view_layer:
+        args += ["--view-layer", view_layer]
+    return _run_model_render(args)
 
 
 def _read(response):

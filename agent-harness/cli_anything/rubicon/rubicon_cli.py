@@ -567,30 +567,43 @@ def model_thumb(session, model_id, output, animated):
 @click.option("-o", "--out", "output_path", type=click.Path(dir_okay=False, resolve_path=True), help="Output image or turntable GIF path.")
 @click.option("--out-dir", type=click.Path(file_okay=False, resolve_path=True), help="Output directory when rendering multiple views.")
 @click.option("--views", help="Comma-separated camera views: iso,front,back,left,right,top,bottom,iso-back.")
-@click.option("--sheet", is_flag=True, help="Composite multiple views into a labeled contact sheet image.")
+@click.option("--sheet", is_flag=True, help="Composite multiple views into a contact sheet image.")
+@click.option("--layout", type=click.Choice(["grid", "row"]), help="Contact sheet layout: grid (default) or row.")
+@click.option("--columns", type=click.IntRange(min=1), help="Contact sheet column count override.")
+@click.option("--labels/--no-labels", default=True, help="Show view name badges on contact sheet tiles.")
 @click.option("--size", type=click.IntRange(128, 4096), help="Square output size in pixels (default 1024).")
 @click.option("--width", type=click.IntRange(128, 4096), help="Output width in pixels.")
 @click.option("--height", type=click.IntRange(128, 4096), help="Output height in pixels.")
 @click.option("--azimuth", type=float, help="Custom horizontal camera angle in degrees.")
 @click.option("--elevation", type=float, help="Custom vertical camera angle in degrees (-89 to 89).")
+@click.option("--focus", help="Comma-separated mesh/node names or substrings to frame tightly.")
+@click.option("--y-range", help="Normalized vertical slice min,max (0..1, e.g. 0.45,0.65).")
+@click.option("--target", help="Explicit camera look-at target x,y,z in model space.")
+@click.option("--zoom", type=float, help="Camera zoom multiplier (e.g. 2.0 = 2x closer).")
+@click.option("--only", help="Only render meshes/objects matching these comma-separated names or substrings.")
+@click.option("--hide", help="Hide meshes/objects matching these comma-separated names or substrings.")
+@click.option("--frame", type=float, help="Blender .blend timeline frame to evaluate before exporting.")
+@click.option("--view-layer", help="Blender .blend view layer name to export visible objects from.")
 @click.option("--format", "fmt", type=click.Choice(["png", "jpeg"]), help="Image format (default png).")
 @click.option("--wireframe", is_flag=True, help="Draw wireframe mesh overlay.")
 @click.option("--rig", is_flag=True, help="Show X-ray armature/bone overlay.")
 @click.option("--grid", is_flag=True, help="Show studio floor grid.")
 @click.option("--bg", "background", help="Background hex color (e.g. #ffffff) or 'transparent' (PNG only).")
+@click.option("--animation", help="Animation or pose clip name or 0-based index.")
 @click.option("--animation-time", type=float, help="Seek animation clip to timestamp in seconds.")
 @click.option("--turntable", is_flag=True, help="Render a looping 360-degree turntable GIF instead of still shots.")
 @click.option("--frames", type=click.IntRange(8, 72), help="Turntable frame count (8-72, default 30).")
 @click.pass_obj
 def model_render(
-    session, model_file, output_path, out_dir, views, sheet, size, width, height,
-    azimuth, elevation, fmt, wireframe, rig, grid, background, animation_time, turntable, frames,
+    session, model_file, output_path, out_dir, views, sheet, layout, columns, labels, size, width, height,
+    azimuth, elevation, focus, y_range, target, zoom, only, hide, frame, view_layer,
+    fmt, wireframe, rig, grid, background, animation, animation_time, turntable, frames,
 ):
     """Photograph any local 3D model file directly (no Rubicon server required)."""
     if session.dry_run:
         session.emit({
             "dryRun": True, "file": model_file, "out": output_path, "outDir": out_dir,
-            "views": views, "sheet": sheet, "turntable": turntable,
+            "views": views, "sheet": sheet, "layout": layout, "turntable": turntable,
         })
         return
     session.emit(render_local_model(
@@ -599,16 +612,28 @@ def model_render(
         output_dir=out_dir,
         views=views,
         sheet=sheet,
+        layout=layout,
+        columns=columns,
+        labels=labels,
         size=size,
         width=width,
         height=height,
         azimuth=azimuth,
         elevation=elevation,
+        focus=focus,
+        y_range=y_range,
+        target=target,
+        zoom=zoom,
+        only=only,
+        hide=hide,
+        frame=frame,
+        view_layer=view_layer,
         fmt=fmt,
         wireframe=wireframe,
         rig=rig,
         grid=grid,
         background=background,
+        animation=animation,
         animation_time=animation_time,
         turntable=turntable,
         frames=frames,
@@ -617,10 +642,12 @@ def model_render(
 
 @model.command("inspect")
 @click.argument("model_file", type=click.Path(exists=True, dir_okay=False, resolve_path=True))
+@click.option("--frame", type=float, help="Blender .blend timeline frame to evaluate before inspecting.")
+@click.option("--view-layer", help="Blender .blend view layer name to inspect.")
 @click.pass_obj
-def model_inspect(session, model_file):
-    """Inspect a local 3D model's bounds, triangles, rig, and animations (no server required)."""
-    session.emit(inspect_local_model(model_file))
+def model_inspect(session, model_file, frame, view_layer):
+    """Inspect a local 3D model's bounds, meshes, triangles, rig, and animations (no server required)."""
+    session.emit(inspect_local_model(model_file, frame=frame, view_layer=view_layer))
 
 
 # ---- Playback sessions -----------------------------------------------------------------
