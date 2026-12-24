@@ -58,7 +58,7 @@ Without `--json`, output is formatted as readable tables and key-value summaries
 | `album show ID [--offset N] [--limit N]` | Browse photos or 3D models inside an album |
 | `photo list LIB_ID [--offset N] [--limit N]`, `photo show ID [--in album\|all]`, `photo export ID OUTPUT [--full \| --thumb s\|m]` | Browse and export synthetic photos |
 | `model list LIB_ID [--offset N] [--limit N]`, `model show ID [--in album\|all]`, `model download ID OUTPUT`, `model thumb ID OUTPUT [--animated]` | Browse and download synthetic 3D models and thumbnails |
-| `model render FILE [-o OUT] [--views iso,front,right,top] [--sheet] [--size N] [--wireframe] [--rig] [--grid] [--bg COLOR] [--turntable]`, `model inspect FILE` | Photograph or inspect any local 3D model directly (no server needed) |
+| `model render FILE [-o OUT] [--views iso,front,right,top] [--sheet] [--layout grid\|row] [--columns N] [--no-labels] [--size N] [--focus NAMES] [--y-range MIN,MAX] [--target X,Y,Z] [--zoom K] [--only NAMES] [--hide NAMES] [--frame N] [--view-layer NAME] [--wireframe] [--rig] [--grid] [--bg COLOR] [--turntable]`, `model inspect FILE [--frame N] [--view-layer NAME]` | Photograph or inspect any local 3D model directly (no server needed) |
 | `play start ITEM_ID [--transport] [--format] [--max-height] [--start] [--upscale/--no-upscale] [--upscale-preset] [--upscale-target]`, `play status SID`, `play stop SID` | Start, inspect, and stop playback sessions |
 | `activity status`, `activity pause`, `activity resume`, `activity retry` | Inspect or control background scans, captions, and translation |
 | `settings get`, `settings set KEY VALUE` | Inspect or update server settings (typed bool/int/JSON/string) |

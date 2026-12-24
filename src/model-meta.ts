@@ -24,14 +24,25 @@ export function modelFormat(file: string) {
   return path.extname(file).slice(1).toLowerCase();
 }
 
+export interface BlenderGlbOptions {
+  /** Scene frame to evaluate before exporting (freezes the evaluated pose/transforms at that frame). */
+  frame?: number;
+  /** Blender view layer name to activate and export visible objects from. */
+  viewLayer?: string;
+}
+
 /**
  * Blender Python script that converts the opened (or first CLI arg) .blend file to GLB while preserving
  * Pose Mode armature poses, constraints/IK at the current frame, multi-armature scenes, and shape keys.
- * Filters kwargs against the installed Blender version's glTF exporter RNA properties (Blender 3.x-5.x).
+ * Optionally switches to a named view layer (exporting only objects visible in that layer) and/or evaluates
+ * a specific timeline frame. Filters kwargs against the installed Blender version's glTF exporter RNA
+ * properties (Blender 3.x-5.x).
  */
-export function blenderToGlbScript(): string {
-  return [
-    'import bpy, sys',
+export function blenderToGlbScript(options: BlenderGlbOptions = {}): string {
+  const hasFrame = typeof options.frame === 'number' && Number.isFinite(options.frame);
+  const viewLayer = typeof options.viewLayer === 'string' && options.viewLayer.trim() ? options.viewLayer.trim() : null;
+  const lines = [
+    'import bpy, math, sys',
     'args = sys.argv[sys.argv.index("--") + 1:]',
     'if len(args) >= 2:',
     '  bpy.ops.wm.open_mainfile(filepath=args[0])',
@@ -43,22 +54,49 @@ export function blenderToGlbScript(): string {
     '    bpy.ops.object.mode_set(mode="OBJECT")',
     'except Exception:',
     '  pass',
+  ];
+  if (viewLayer !== null) {
+    lines.push(
+      `vl_name = ${JSON.stringify(viewLayer)}`,
+      'vl = bpy.context.scene.view_layers.get(vl_name)',
+      'if vl is None:',
+      '  for cand in bpy.context.scene.view_layers:',
+      '    if cand.name.lower() == vl_name.lower():',
+      '      vl = cand',
+      '      break',
+      'if vl is None:',
+      '  avail = ", ".join(v.name for v in bpy.context.scene.view_layers)',
+      '  raise RuntimeError(f"View layer {vl_name!r} not found. Available: {avail}")',
+      'bpy.context.window.view_layer = vl',
+    );
+  }
+  if (hasFrame) {
+    lines.push(
+      `f = float(${JSON.stringify(options.frame)})`,
+      'fi = math.floor(f)',
+      'bpy.context.scene.frame_set(fi, subframe=f - fi)',
+    );
+  }
+  lines.push(
     'bpy.context.view_layer.update()',
-    'has_shape_keys = any(o.type == "MESH" and o.data and o.data.shape_keys and len(o.data.shape_keys.key_blocks) > 1 for o in bpy.data.objects)',
+    'vl_objs = bpy.context.view_layer.objects if bpy.context.view_layer else bpy.data.objects',
+    'has_shape_keys = any(o.type == "MESH" and o.data and o.data.shape_keys and len(o.data.shape_keys.key_blocks) > 1 for o in vl_objs)',
     'props = set(bpy.ops.export_scene.gltf.get_rna_type().properties.keys())',
     'opts = {',
     '  "filepath": out,',
     '  "export_format": "GLB",',
     '  "use_selection": False,',
+    ...(viewLayer !== null ? ['  "use_visible": True,'] : []),
     '  "export_apply": not has_shape_keys,',
-    '  "export_animations": True,',
+    `  "export_animations": ${hasFrame ? 'False' : 'True'},`,
     '  "export_rest_position_armature": False,',
     '  "export_current_frame": True,',
     '  "export_anim_single_armature": False,',
     '  "export_morph": True,',
     '}',
     'bpy.ops.export_scene.gltf(**{k: v for k, v in opts.items() if k in props})',
-  ].join('\n');
+  );
+  return lines.join('\n');
 }
 
 async function readHead(file: string, length: number) {

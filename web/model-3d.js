@@ -182,14 +182,112 @@ function updatePoseMatrices(object) {
       }
     } else if (o.isMesh && o.morphTargetInfluences?.length) {
       o.frustumCulled = false;
+      o.computeBoundingBox?.();
+      o.computeBoundingSphere?.();
     }
   });
 }
 
-/** Bounding box of a model's meshes in their current pose, falling back to bone world positions for armature-only files. */
+function isRenderable(o) {
+  return !!(o && (o.isMesh || o.isPoints || o.isLine));
+}
+
+function isEffectivelyVisible(obj, stopAt = null) {
+  let cur = obj;
+  while (cur && cur !== stopAt) {
+    if (!cur.visible) return false;
+    cur = cur.parent;
+  }
+  return true;
+}
+
+function normalizeNamePatterns(spec) {
+  if (spec === null || spec === undefined) return [];
+  const arr = Array.isArray(spec) ? spec : [spec];
+  const out = [];
+  for (const item of arr) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().toLowerCase();
+    if (trimmed) out.push(trimmed);
+  }
+  return out;
+}
+
+/** Collects non-empty names of `obj` and its ancestors up to (not including) `root`. */
+function ancestorNames(obj, root) {
+  const names = [];
+  let cur = obj;
+  while (cur && cur !== root) {
+    if (typeof cur.name === 'string' && cur.name.trim()) names.push(cur.name.trim());
+    cur = cur.parent;
+  }
+  return names;
+}
+
+function matchesPatterns(names, patterns) {
+  if (!patterns.length) return false;
+  for (const raw of names) {
+    const lower = raw.toLowerCase();
+    for (const pat of patterns) {
+      if (lower.includes(pat)) return true;
+    }
+  }
+  return false;
+}
+
+/** Collects unique mesh names and named parent group/object names in scene order for inspection and filter errors. */
+function collectSceneNames(model) {
+  const meshNameSet = new Set();
+  const groupNameSet = new Set();
+  const topScene = model?.children?.length === 1 ? model.children[0] : null;
+  model?.traverse((o) => {
+    if (!isRenderable(o)) return;
+    const names = ancestorNames(o, model);
+    if (names.length) meshNameSet.add(names[0]);
+    let cur = o.parent;
+    while (cur && cur !== model) {
+      const n = typeof cur.name === 'string' ? cur.name.trim() : '';
+      if (n && !(cur === topScene && (n === 'Scene' || n === 'AuxScene' || n === 'RootNode'))) {
+        groupNameSet.add(n);
+      }
+      cur = cur.parent;
+    }
+  });
+  for (const m of meshNameSet) groupNameSet.delete(m);
+  return { meshNames: [...meshNameSet], groupNames: [...groupNameSet] };
+}
+
+function formatAvailableNames(model) {
+  const { meshNames, groupNames } = collectSceneNames(model);
+  const all = [...meshNames, ...groupNames];
+  if (!all.length) return '(no named meshes)';
+  const shown = all.slice(0, 30).join(', ');
+  return all.length > 30 ? `${shown}, ... (+${all.length - 30} more)` : shown;
+}
+
+/** Bounding box of visible renderables (optionally filtered) in their current pose. */
+function visibleRenderableBounds(model, filterFn = null) {
+  updatePoseMatrices(model);
+  const box = new T.Box3();
+  const itemBox = new T.Box3();
+  model.traverse((o) => {
+    if (!isRenderable(o) || !isEffectivelyVisible(o, model)) return;
+    if (filterFn && !filterFn(o)) return;
+    itemBox.makeEmpty();
+    if ((o.isSkinnedMesh || (o.isMesh && o.morphTargetInfluences?.length)) && o.boundingBox) {
+      itemBox.copy(o.boundingBox).applyMatrix4(o.matrixWorld);
+    } else if (o.geometry) {
+      if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+      if (o.geometry.boundingBox) itemBox.copy(o.geometry.boundingBox).applyMatrix4(o.matrixWorld);
+    }
+    if (!itemBox.isEmpty()) box.union(itemBox);
+  });
+  return box;
+}
+
+/** Bounding box of a model's visible meshes in their current pose, falling back to bone world positions for armature-only files. */
 function objectBounds(object, bones = null) {
-  updatePoseMatrices(object);
-  const box = new T.Box3().setFromObject(object);
+  const box = visibleRenderableBounds(object);
   if (!box.isEmpty()) return box;
   const list = bones ?? collectRig(object).bones;
   if (!list.length) return box;
@@ -197,6 +295,73 @@ function objectBounds(object, bones = null) {
   for (const b of list) box.expandByPoint(b.getWorldPosition(p));
   if (!box.isEmpty() && box.min.equals(box.max)) box.expandByScalar(0.5);
   return box;
+}
+
+/** Computes a tight bounding box of vertices from visible renderables inside [yMin, yMax] (world Y). */
+function verticalSliceBounds(model, yMin, yMax, filterFn = null) {
+  updatePoseMatrices(model);
+  let totalVerts = 0;
+  model.traverse((o) => {
+    if (!isRenderable(o) || !isEffectivelyVisible(o, model)) return;
+    if (filterFn && !filterFn(o)) return;
+    const pos = o.geometry?.attributes?.position;
+    if (pos) totalVerts += pos.count;
+  });
+  const stride = totalVerts > 500_000 ? Math.max(1, Math.floor(totalVerts / 250_000)) : 1;
+  const sliceBox = new T.Box3();
+  const v = new T.Vector3();
+  model.traverse((o) => {
+    if (!isRenderable(o) || !isEffectivelyVisible(o, model)) return;
+    if (filterFn && !filterFn(o)) return;
+    const pos = o.geometry?.attributes?.position;
+    if (!pos) return;
+    const deform = (o.isSkinnedMesh && o.skeleton) || (o.isMesh && o.morphTargetInfluences?.length > 0);
+    for (let i = 0; i < pos.count; i += stride) {
+      if (deform && o.getVertexPosition) o.getVertexPosition(i, v);
+      else v.fromBufferAttribute(pos, i);
+      v.applyMatrix4(o.matrixWorld);
+      if (v.y >= yMin && v.y <= yMax) sliceBox.expandByPoint(v);
+    }
+  });
+  return sliceBox;
+}
+
+/** Applies `only` and `hide` visibility filters to renderables in `model`, returning a restore callback. */
+function applyMeshVisibilityFilter(model, only, hide) {
+  const onlyPatterns = normalizeNamePatterns(only);
+  const hidePatterns = normalizeNamePatterns(hide);
+  if (!onlyPatterns.length && !hidePatterns.length) return () => {};
+  const saved = new Map();
+  let matchedOnly = 0;
+  let visibleCount = 0;
+  model.traverse((o) => {
+    if (!isRenderable(o)) return;
+    saved.set(o, o.visible);
+    if (!o.visible) return;
+    const names = ancestorNames(o, model);
+    let vis = true;
+    if (onlyPatterns.length) {
+      vis = matchesPatterns(names, onlyPatterns);
+      if (vis) matchedOnly++;
+    }
+    if (vis && hidePatterns.length && matchesPatterns(names, hidePatterns)) {
+      vis = false;
+    }
+    o.visible = vis;
+    if (vis) visibleCount++;
+  });
+  const restore = () => {
+    for (const [o, vis] of saved) o.visible = vis;
+  };
+  if (onlyPatterns.length && matchedOnly === 0) {
+    restore();
+    throw new Error(`No meshes matched "only" filter ${JSON.stringify(only)}. Available: ${formatAvailableNames(model)}`);
+  }
+  if (visibleCount === 0) {
+    restore();
+    throw new Error(`No visible meshes remain after applying filters (only=${JSON.stringify(only)}, hide=${JSON.stringify(hide)}).`);
+  }
+  return restore;
 }
 
 /** A unit octahedral bone prism from (0, 0, 0) to (0, 1, 0), widest at y = 0.16 with diameter 1. */
@@ -470,22 +635,24 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
   };
   controls?.addEventListener('change', request);
 
-  const computeOrbit = (aspect, { tight = false, box: precomputedBox = null } = {}) => {
+  const computeOrbit = (aspect, { tight = false, box: precomputedBox = null, filterFn = null, yClip = null } = {}) => {
     if (!model) return null;
-    const box = precomputedBox ?? objectBounds(model);
+    const box = precomputedBox ?? (filterFn ? visibleRenderableBounds(model, filterFn) : objectBounds(model));
     if (box.isEmpty()) return null;
     const center = box.getCenter(new T.Vector3());
     let r = 0;
-    if (tight && !precomputedBox) {
+    if (tight && (!precomputedBox || filterFn || yClip)) {
       updatePoseMatrices(model);
       const v = new T.Vector3();
       let exact = true;
       let total = 0;
+      let hit = 0;
       model.traverse((o) => {
-        if (!exact) return;
+        if (!exact || !isRenderable(o) || !isEffectivelyVisible(o, model)) return;
+        if (filterFn && !filterFn(o)) return;
         const pos = o.geometry?.attributes?.position;
         if (!pos) return;
-        if (total + pos.count > 120_000) {
+        if (total + pos.count > 200_000) {
           exact = false;
           return;
         }
@@ -495,11 +662,13 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
           if (deform && o.getVertexPosition) o.getVertexPosition(i, v);
           else v.fromBufferAttribute(pos, i);
           v.applyMatrix4(o.matrixWorld);
+          if (yClip && (v.y < yClip[0] || v.y > yClip[1])) continue;
+          hit++;
           const d = v.distanceToSquared(center);
           if (d > r) r = d;
         }
       });
-      r = exact ? Math.sqrt(r) : 0;
+      r = exact && hit > 0 ? Math.sqrt(r) : 0;
     }
     if (!r) r = box.getBoundingSphere(new T.Sphere()).radius;
     r = Math.max(r, 1e-6);
@@ -778,7 +947,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
      * encode a looping GIF poster. Frame 0 matches the starting view; the floor grid, wireframe and rig overlay are
      * hidden for a clean, shimmer-free poster, and the stage is restored afterwards.
      */
-    async turntable({ side = 320, frames = 30, yieldMs = 0, shouldStop = null, animation = null } = {}) {
+    async turntable({ side = 320, frames = 30, yieldMs = 0, shouldStop = null, animation = null, only = null, hide = null } = {}) {
       const size = renderer.getSize(new T.Vector2());
       const ratio = renderer.getPixelRatio();
       const saved = {
@@ -789,6 +958,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       const parts = [];
       let aborted = false;
       capturing = true;
+      const restoreVis = applyMeshVisibilityFilter(model, only, hide);
       try {
         renderer.setPixelRatio(1);
         renderer.setSize(side, side, false);
@@ -851,6 +1021,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
           }
         }
       } finally {
+        restoreVis();
         capturing = false;
         renderer.setPixelRatio(ratio);
         renderer.setSize(size.x || side, size.y || side, false);
@@ -884,6 +1055,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     /**
      * Captures a single studio-lit shot of the loaded model from a named preset or custom (azimuth, elevation)
      * angle in degrees, at arbitrary width x height, as a PNG or JPEG data URL.
+     * Supports mesh filtering (`only`, `hide`) and close-up framing (`focus`, `yRange`, `target`, `zoom`).
      */
     async captureShot({
       width = 1024,
@@ -898,6 +1070,12 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       background = null,
       animation = null,
       animationTime = null,
+      only = null,
+      hide = null,
+      focus = null,
+      yRange = null,
+      target = null,
+      zoom = null,
     } = {}) {
       const size = renderer.getSize(new T.Vector2());
       const ratio = renderer.getPixelRatio();
@@ -914,6 +1092,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         clip,
         mixerTime: mixer?.time ?? 0,
       };
+      const restoreVis = applyMeshVisibilityFilter(model, only, hide);
       try {
         renderer.setPixelRatio(1);
         renderer.setSize(width, height, false);
@@ -946,16 +1125,99 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
           if (wantRig) rigOverlay.update();
           rigOverlay.group.visible = wantRig;
         }
-        const orbit = computeOrbit(aspect, { tight: true });
+
+        const fullBox = objectBounds(model);
+        if (fullBox.isEmpty()) return null;
+        const fullSize = fullBox.getSize(new T.Vector3());
+        const fullSpan = Math.max(fullSize.x, fullSize.y, fullSize.z, 1e-4);
+
+        const focusPatterns = normalizeNamePatterns(focus);
+        let focusFilter = null;
+        let framingBox = fullBox;
+        if (focusPatterns.length) {
+          focusFilter = (o) => matchesPatterns(ancestorNames(o, model), focusPatterns);
+          const fBox = visibleRenderableBounds(model, focusFilter);
+          if (fBox.isEmpty()) {
+            // Fall back to matching non-mesh nodes (such as bones or empty locators).
+            const nodeBox = new T.Box3();
+            const wp = new T.Vector3();
+            model.traverse((o) => {
+              if (isRenderable(o)) return;
+              const name = typeof o.name === 'string' ? o.name.trim() : '';
+              if (name && matchesPatterns([name], focusPatterns)) {
+                nodeBox.expandByPoint(o.getWorldPosition(wp));
+              }
+            });
+            if (nodeBox.isEmpty()) {
+              throw new Error(`No visible mesh or node matched "focus" ${JSON.stringify(focus)}. Available: ${formatAvailableNames(model)}`);
+            }
+            if (nodeBox.min.equals(nodeBox.max)) nodeBox.expandByScalar(fullSpan * 0.12);
+            focusFilter = null;
+            framingBox = nodeBox;
+          } else {
+            framingBox = fBox;
+          }
+        }
+
+        let yClip = null;
+        if (yRange !== null && yRange !== undefined) {
+          if (!Array.isArray(yRange) || yRange.length !== 2) {
+            throw new Error('yRange must be a 2-element array [minFrac, maxFrac] between 0 and 1.');
+          }
+          const minF = Number(yRange[0]);
+          const maxF = Number(yRange[1]);
+          if (!Number.isFinite(minF) || !Number.isFinite(maxF) || minF < 0 || maxF > 1 || minF >= maxF) {
+            throw new Error(`Invalid yRange [${yRange[0]}, ${yRange[1]}]. Expected 0 <= min < max <= 1.`);
+          }
+          const refH = framingBox.max.y - framingBox.min.y;
+          const y0 = framingBox.min.y + minF * refH;
+          const y1 = framingBox.min.y + maxF * refH;
+          yClip = [y0, y1];
+          const sBox = verticalSliceBounds(model, y0, y1, focusFilter);
+          if (sBox.isEmpty()) {
+            framingBox = framingBox.clone();
+            framingBox.min.y = y0;
+            framingBox.max.y = y1;
+          } else {
+            if (sBox.max.y - sBox.min.y < (y1 - y0) * 0.25) {
+              sBox.min.y = Math.min(sBox.min.y, y0);
+              sBox.max.y = Math.max(sBox.max.y, y1);
+            }
+            framingBox = sBox;
+          }
+        }
+
+        const orbit = computeOrbit(aspect, {
+          tight: true,
+          box: framingBox,
+          filterFn: focusFilter,
+          yClip,
+        });
         if (!orbit) return null;
+
+        let orbitCenter = orbit.center;
+        if (target !== null && target !== undefined) {
+          if (!Array.isArray(target) || target.length !== 3 || !target.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+            throw new Error('target must be a 3-element numeric array [x, y, z].');
+          }
+          orbitCenter = new T.Vector3(target[0], target[1], target[2]);
+        }
+
+        let distance = orbit.distance;
+        if (zoom !== null && zoom !== undefined) {
+          const z = Number(zoom);
+          if (!Number.isFinite(z) || z <= 0) throw new Error(`Invalid zoom "${zoom}". Expected a positive number.`);
+          distance = orbit.distance / Math.max(0.05, Math.min(50, z));
+        }
+
         const az = (azimuth * Math.PI) / 180;
         const el = (Math.max(-89, Math.min(89, elevation)) * Math.PI) / 180;
         const cosEl = Math.cos(el);
         const dir = new T.Vector3(Math.sin(az) * cosEl, Math.sin(el), Math.cos(az) * cosEl).normalize();
-        camera.position.copy(orbit.center).addScaledVector(dir, orbit.distance);
-        camera.near = orbit.distance / 200;
-        camera.far = orbit.distance * 50;
-        camera.lookAt(orbit.center);
+        camera.position.copy(orbitCenter).addScaledVector(dir, distance);
+        camera.near = Math.max(Math.min(distance / 200, fullSpan / 500), 1e-4);
+        camera.far = Math.max(distance * 50, fullSpan * 20);
+        camera.lookAt(orbitCenter);
         camera.updateProjectionMatrix();
         renderer.render(scene, camera);
         const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
@@ -963,6 +1225,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
           ? renderer.domElement.toDataURL(mime, quality)
           : renderer.domElement.toDataURL(mime);
       } finally {
+        restoreVis();
         renderer.setPixelRatio(ratio);
         renderer.setSize(size.x || width, size.y || height, false);
         scene.background = saved.bg;
@@ -988,7 +1251,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         else request();
       }
     },
-    /** Geometry, bounding box, rig, and animation summary of the loaded model. */
+    /** Geometry, bounding box, mesh/group names, rig, and animation summary of the loaded model. */
     metadata() {
       if (!model) return null;
       const box = objectBounds(model);
@@ -1009,6 +1272,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         if (o.geometry.index) triangles += Math.floor(o.geometry.index.count / 3);
         else if (pos) triangles += Math.floor(pos.count / 3);
       });
+      const { meshNames, groupNames } = collectSceneNames(model);
       const round = (n) => Math.round(n * 10000) / 10000;
       return {
         bounds: {
@@ -1020,6 +1284,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         meshes,
         triangles,
         vertices,
+        meshNames,
+        ...(groupNames.length ? { groupNames } : {}),
         hasRig: !!rigOverlay,
         boneCount: rigOverlay?.boneCount ?? 0,
         animations: clips.map((c, i) => ({
@@ -1077,7 +1343,7 @@ function releaseThumbStage() {
  * the server to turn into a looping GIF poster. Yields periodically so scrolling stays smooth, and returns null if
  * `shouldStop` becomes true before it finishes.
  */
-export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 12, shouldStop = null, compact = false, animation = null } = {}) {
+export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 12, shouldStop = null, compact = false, animation = null, only = null, hide = null } = {}) {
   const { object, animations } = await loadModel(model, { quick: true, compact });
   if (shouldStop?.()) {
     dispose(object);
@@ -1087,7 +1353,7 @@ export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 
   try {
     stage.resize(side, side);
     stage.show(object, animations);
-    return await stage.turntable({ side, frames, yieldMs, shouldStop, animation });
+    return await stage.turntable({ side, frames, yieldMs, shouldStop, animation, only, hide });
   } finally {
     releaseThumbStage();
   }
@@ -1130,10 +1396,15 @@ function loadImage(dataUrl) {
   });
 }
 
-async function buildContactSheet(shots, { format = 'png', quality = 0.92, background = null } = {}) {
+async function buildContactSheet(shots, { format = 'png', quality = 0.92, background = null, layout = 'grid', columns = null, labels = true } = {}) {
   const count = shots.length;
   if (!count) return null;
-  const cols = count <= 2 ? count : count <= 4 ? 2 : 3;
+  const parsedCols = Number.isInteger(columns) && columns >= 1 ? columns : null;
+  const cols = parsedCols
+    ? Math.min(count, parsedCols)
+    : layout === 'row'
+      ? count
+      : (count <= 2 ? count : count <= 4 ? 2 : 3);
   const rows = Math.ceil(count / cols);
   const tileW = shots[0].width;
   const tileH = shots[0].height;
@@ -1157,18 +1428,52 @@ async function buildContactSheet(shots, { format = 'png', quality = 0.92, backgr
     const y = pad + row * (tileH + pad);
     const img = await loadImage(shot.dataUrl);
     ctx.drawImage(img, x, y, tileW, tileH);
-    const label = shot.view.toUpperCase();
-    const labelPadX = Math.round(fontSize * 0.55);
-    const labelPadY = Math.round(fontSize * 0.3);
-    const textW = ctx.measureText(label).width;
-    ctx.fillStyle = 'rgba(15, 18, 24, 0.72)';
-    ctx.fillRect(x + pad, y + pad, textW + labelPadX * 2, fontSize + labelPadY * 2);
-    ctx.fillStyle = '#f2f4f8';
-    ctx.fillText(label, x + pad + labelPadX, y + pad + labelPadY);
+    if (labels !== false) {
+      const label = shot.view.toUpperCase();
+      const labelPadX = Math.round(fontSize * 0.55);
+      const labelPadY = Math.round(fontSize * 0.3);
+      const textW = ctx.measureText(label).width;
+      ctx.fillStyle = 'rgba(15, 18, 24, 0.72)';
+      ctx.fillRect(x + pad, y + pad, textW + labelPadX * 2, fontSize + labelPadY * 2);
+      ctx.fillStyle = '#f2f4f8';
+      ctx.fillText(label, x + pad + labelPadX, y + pad + labelPadY);
+    }
   }
   const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
   const dataUrl = format === 'jpeg' ? canvas.toDataURL(mime, quality) : canvas.toDataURL(mime);
   return { dataUrl, width: canvas.width, height: canvas.height };
+}
+
+/**
+ * Scales and/or transcodes a rendered image data URL into a compact preview (e.g. for inline MCP responses)
+ * while preserving aspect ratio and never upscaling.
+ */
+export async function makeImagePreview(dataUrl, { maxSize = 1024, format = 'jpeg', quality = 0.85, background = null } = {}) {
+  const img = await loadImage(dataUrl);
+  const srcW = img.naturalWidth || img.width;
+  const srcH = img.naturalHeight || img.height;
+  const limit = Math.max(64, Math.min(4096, Math.round(Number(maxSize) || 1024)));
+  const longest = Math.max(srcW, srcH, 1);
+  const scale = longest > limit ? limit / longest : 1;
+  const outW = Math.max(1, Math.round(srcW * scale));
+  const outH = Math.max(1, Math.round(srcH * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  const outFmt = format === 'png' ? 'png' : 'jpeg';
+  if (outFmt === 'jpeg') {
+    ctx.fillStyle = background && background !== 'transparent' ? background : '#1d2027';
+    ctx.fillRect(0, 0, outW, outH);
+  }
+  ctx.drawImage(img, 0, 0, outW, outH);
+  const mimeType = outFmt === 'jpeg' ? 'image/jpeg' : 'image/png';
+  const outUrl = outFmt === 'jpeg'
+    ? canvas.toDataURL(mimeType, Math.max(0.1, Math.min(1, Number(quality) || 0.85)))
+    : canvas.toDataURL(mimeType);
+  return { dataUrl: outUrl, width: outW, height: outH, mimeType };
 }
 
 /**
@@ -1203,12 +1508,25 @@ export async function renderModelShots(model, opts = {}) {
         background: opts.background ?? null,
         animation: opts.animation ?? null,
         animationTime: opts.animationTime ?? null,
+        only: opts.only ?? null,
+        hide: opts.hide ?? null,
+        focus: opts.focus ?? null,
+        yRange: opts.yRange ?? null,
+        target: opts.target ?? null,
+        zoom: opts.zoom ?? null,
       });
       if (!dataUrl) throw new Error('Model has no visible geometry to render.');
       shots.push({ view: view.name, dataUrl, width, height });
     }
     const sheet = opts.contactSheet && shots.length > 1
-      ? await buildContactSheet(shots, { format, quality, background: opts.background ?? null })
+      ? await buildContactSheet(shots, {
+        format,
+        quality,
+        background: opts.background ?? null,
+        layout: opts.layout === 'row' ? 'row' : 'grid',
+        columns: opts.columns ?? null,
+        labels: opts.labels !== false,
+      })
       : null;
     return { shots, sheet, meta };
   } finally {
@@ -1225,6 +1543,43 @@ export async function inspectModel(model) {
     return stage.metadata();
   } finally {
     releaseThumbStage();
+  }
+}
+
+/**
+ * Verifies that the active WebGL backend can render a lit Three.js mesh and read back pixels via toDataURL.
+ * Catches headless GPU backends (e.g. broken EGL drivers) that create a WebGL context but produce blank frames.
+ */
+export async function probeWebgl() {
+  let stage = null;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 32;
+    stage = createStage(canvas, { interactive: false, keepPixels: true });
+    const gl = stage.renderer.getContext();
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    const renderer = String(dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) || '');
+    const mesh = new T.Mesh(
+      new T.SphereGeometry(0.5, 10, 8),
+      new T.MeshStandardMaterial({ color: 0xff3322, roughness: 0.5, metalness: 0 }),
+    );
+    stage.show(mesh);
+    const url = await stage.captureShot({ width: 32, height: 32, format: 'png' });
+    if (!url) return { ok: false, renderer, reason: 'captureShot returned empty' };
+    const img = await loadImage(url);
+    const c2 = document.createElement('canvas');
+    c2.width = c2.height = 32;
+    const ctx = c2.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    const center = ctx.getImageData(16, 16, 1, 1).data;
+    const corner = ctx.getImageData(1, 1, 1, 1).data;
+    const diff = Math.abs(center[0] - corner[0]) + Math.abs(center[1] - corner[1]) + Math.abs(center[2] - corner[2]);
+    const ok = diff > 60 && center[0] > 100;
+    return { ok, renderer, reason: ok ? '' : `rendered mesh not visible (center=${[...center]}, corner=${[...corner]})` };
+  } catch (err) {
+    return { ok: false, renderer: '', reason: String(err?.message ?? err ?? 'probe failed') };
+  } finally {
+    stage?.dispose();
   }
 }
 

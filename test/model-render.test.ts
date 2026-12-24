@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { createMcpHandler, MCP_TOOLS } from '../src/mcp.ts';
+import { blenderToGlbScript } from '../src/model-meta.ts';
 import { ModelRenderSession } from '../src/model-render.ts';
 
 const hasBlender = spawnSync('blender', ['--background', '--factory-startup', '--version'], { stdio: 'ignore', timeout: 30000 }).status === 0;
@@ -287,6 +288,255 @@ test('Blender .blend Pose Mode poses and shape keys are preserved during convers
     // Rest pose would be height ~2.0, width/depth ~0.4; 90-deg bent pose must have height < 1.5 and span > 0.9.
     assert.ok(inspected.meta.bounds.height < 1.5, `Blender pose lost (height=${inspected.meta.bounds.height})`);
     assert.ok(Math.max(inspected.meta.bounds.width, inspected.meta.bounds.depth) > 0.9, `Blender pose span too small (${inspected.meta.bounds.width}x${inspected.meta.bounds.depth})`);
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+/** Helper to generate an axis-aligned box in OBJ format with 1-based vertex offset. */
+function objBox(name: string, x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, offset: number): string {
+  const b = offset;
+  return [
+    `o ${name}`,
+    `v ${x0} ${y0} ${z0}`, `v ${x1} ${y0} ${z0}`, `v ${x1} ${y1} ${z0}`, `v ${x0} ${y1} ${z0}`,
+    `v ${x0} ${y0} ${z1}`, `v ${x1} ${y0} ${z1}`, `v ${x1} ${y1} ${z1}`, `v ${x0} ${y1} ${z1}`,
+    `f ${b + 1} ${b + 2} ${b + 3} ${b + 4}`, `f ${b + 5} ${b + 8} ${b + 7} ${b + 6}`,
+    `f ${b + 1} ${b + 5} ${b + 6} ${b + 2}`, `f ${b + 2} ${b + 6} ${b + 7} ${b + 3}`,
+    `f ${b + 3} ${b + 7} ${b + 8} ${b + 4}`, `f ${b + 5} ${b + 1} ${b + 4} ${b + 8}`,
+  ].join('\n');
+}
+
+const MULTI_PART_OBJ = [
+  objBox('Boots', -0.3, 0.0, -0.2, 0.3, 0.4, 0.2, 0),
+  objBox('WaistBelt', -0.4, 0.9, -0.25, 0.4, 1.1, 0.25, 8),
+  objBox('Helmet', -0.2, 1.7, -0.2, 0.2, 2.0, 0.2, 16),
+].join('\n') + '\n';
+
+test('meshNames inspection, close-up framing (focus/yRange/target/zoom), mesh filtering (only/hide), and contact sheet layouts', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-framing-test-'));
+  const objPath = path.join(tmp, 'figure.obj');
+  fs.writeFileSync(objPath, MULTI_PART_OBJ);
+
+  const session = new ModelRenderSession({ idleMs: 0 });
+  try {
+    // 1. Inspect reports meshNames for agent discovery.
+    const inspected = await session.inspect(objPath);
+    assert.ok(inspected.meta);
+    assert.deepEqual(inspected.meta.meshNames, ['Boots', 'WaistBelt', 'Helmet']);
+    assert.ok(session.webglBackend.mode === 'hardware' || session.webglBackend.mode === 'software');
+    assert.ok(session.webglBackend.renderer.length > 0);
+
+    // 2. Full render vs close-up framing options (focus, yRange, target+zoom).
+    const full = await session.render({ file: objPath, views: ['front'], width: 160, height: 160, includeData: true });
+    const focused = await session.render({ file: objPath, views: ['front'], width: 160, height: 160, focus: 'WaistBelt', includeData: true });
+    const sliced = await session.render({ file: objPath, views: ['front'], width: 160, height: 160, yRange: [0.4, 0.6], includeData: true });
+    const zoomed = await session.render({ file: objPath, views: ['front'], width: 160, height: 160, target: [0, 1.85, 0], zoom: 2.5, includeData: true });
+
+    assert.notEqual(full.images[0].base64, focused.images[0].base64, 'focus close-up must differ from full frame');
+    assert.notEqual(full.images[0].base64, sliced.images[0].base64, 'yRange close-up must differ from full frame');
+    assert.notEqual(full.images[0].base64, zoomed.images[0].base64, 'target+zoom close-up must differ from full frame');
+
+    await assert.rejects(
+      () => session.render({ file: objPath, views: ['front'], width: 128, focus: 'NonExistentPart' }),
+      /NonExistentPart.*Boots/,
+    );
+    await assert.rejects(
+      () => session.render({ file: objPath, views: ['front'], width: 128, yRange: [0.8, 0.2] }),
+      /yRange/i,
+    );
+
+    // 3. Mesh visibility filtering: only vs hide.
+    const onlyHelmet = await session.render({ file: objPath, views: ['front'], width: 160, height: 160, only: ['Helmet'], includeData: true });
+    const hideOthers = await session.render({ file: objPath, views: ['front'], width: 160, height: 160, hide: ['Boots', 'Waist'], includeData: true });
+    assert.equal(onlyHelmet.images[0].base64, hideOthers.images[0].base64, 'only:[Helmet] and hide:[Boots,Waist] should render identically');
+    assert.notEqual(onlyHelmet.images[0].base64, full.images[0].base64);
+
+    await assert.rejects(
+      () => session.render({ file: objPath, views: ['front'], width: 128, only: ['MissingMesh'] }),
+      /MissingMesh.*Helmet/,
+    );
+
+    // 4. Contact sheet layouts: row, explicit columns, and labels: false.
+    const rowSheet = await session.render({
+      file: objPath,
+      views: ['iso', 'front', 'left', 'back'],
+      contactSheet: true,
+      layout: 'row',
+      width: 128,
+      height: 128,
+      outputPath: path.join(tmp, 'row.png'),
+    });
+    assert.ok(rowSheet.sheet);
+    assert.ok(rowSheet.sheet.width > rowSheet.sheet.height * 3, `expected 1x4 row strip, got ${rowSheet.sheet.width}x${rowSheet.sheet.height}`);
+
+    const colSheet = await session.render({
+      file: objPath,
+      views: ['iso', 'front', 'left', 'back'],
+      contactSheet: true,
+      columns: 1,
+      width: 128,
+      height: 128,
+      outputPath: path.join(tmp, 'col.png'),
+    });
+    assert.ok(colSheet.sheet);
+    assert.ok(colSheet.sheet.height > colSheet.sheet.width * 3, `expected 4x1 column strip, got ${colSheet.sheet.width}x${colSheet.sheet.height}`);
+
+    const labeled = await session.render({
+      file: objPath,
+      views: ['iso', 'front'],
+      contactSheet: true,
+      labels: true,
+      width: 160,
+      height: 160,
+      includeData: true,
+    });
+    const unlabeled = await session.render({
+      file: objPath,
+      views: ['iso', 'front'],
+      contactSheet: true,
+      labels: false,
+      width: 160,
+      height: 160,
+      includeData: true,
+    });
+    assert.notEqual(labeled.sheet?.base64, unlabeled.sheet?.base64, 'labels:false must omit label badges');
+
+    // 5. MCP inline payload optimization keeps full-res PNG on disk while bounding inline preview.
+    const handle = createMcpHandler(session);
+    const largeSheetPath = path.join(tmp, 'large-row.png');
+    const mcpLarge = await handle({
+      jsonrpc: '2.0',
+      id: 20,
+      method: 'tools/call',
+      params: {
+        name: 'render_3d_model',
+        arguments: {
+          path: objPath,
+          views: ['iso', 'front', 'left', 'back'],
+          contact_sheet: true,
+          layout: 'row',
+          labels: false,
+          width: 400,
+          output_path: largeSheetPath,
+          inline_max_size: 640,
+          inline_format: 'auto',
+        },
+      },
+    });
+    const largeContent = (mcpLarge?.result as any).content;
+    const largeMeta = JSON.parse(largeContent[0].text);
+    // Disk file is full-res PNG (> 1600px wide).
+    assert.ok(largeMeta.sheet.width > 1600);
+    assert.equal(largeMeta.sheet.mimeType, 'image/png');
+    const diskBuf = fs.readFileSync(largeSheetPath);
+    assert.deepEqual(diskBuf.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    // Inline MCP preview is bounded JPEG <= 640px.
+    assert.equal(largeContent[1].type, 'image');
+    assert.equal(largeContent[1].mimeType, 'image/jpeg');
+    const inlineBuf = Buffer.from(largeContent[1].data, 'base64');
+    assert.deepEqual(inlineBuf.subarray(0, 2), Buffer.from([0xff, 0xd8]));
+    assert.ok(largeMeta.sheet.inline);
+    assert.ok(largeMeta.sheet.inline.width <= 640);
+    assert.ok(inlineBuf.length < diskBuf.length, 'inline JPEG preview should be smaller than full-res disk PNG');
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ModelRenderSession softwareWebgl mode works cleanly and blenderToGlbScript emits frame/viewLayer directives', async () => {
+  const script = blenderToGlbScript({ frame: 30, viewLayer: 'Undersuit' });
+  assert.match(script, /frame_set\(fi, subframe=f - fi\)/);
+  assert.match(script, /"Undersuit"/);
+  assert.match(script, /"use_visible": True/);
+  assert.match(script, /"export_animations": False/);
+
+  const defaultScript = blenderToGlbScript();
+  assert.match(defaultScript, /"export_animations": True/);
+  assert.doesNotMatch(defaultScript, /"use_visible"/);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-sw-webgl-'));
+  const objPath = path.join(tmp, 'cube.obj');
+  fs.writeFileSync(objPath, CUBE_OBJ);
+  const session = new ModelRenderSession({ idleMs: 0, softwareWebgl: true });
+  try {
+    const res = await session.render({ file: objPath, views: ['iso'], width: 128, height: 128 });
+    assert.equal(session.webglBackend.mode, 'software');
+    assert.equal(res.images.length, 1);
+    assert.ok(fs.existsSync(res.images[0].path));
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Blender .blend frame selection, view_layer filtering, and session GLB conversion cache', { skip: !hasBlender && 'needs Blender' }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-blend-opts-'));
+  const blendPath = path.join(tmp, 'layers-frames.blend');
+  const buildPy = [
+    'import bpy, sys',
+    'out = sys.argv[sys.argv.index("--") + 1]',
+    'bpy.ops.wm.read_factory_settings(use_empty=True)',
+    'scene = bpy.context.scene',
+    'col_suit = bpy.data.collections.new("Suit")',
+    'col_armour = bpy.data.collections.new("Armour")',
+    'scene.collection.children.link(col_suit)',
+    'scene.collection.children.link(col_armour)',
+    'bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 0.5))',
+    'suit_obj = bpy.context.active_object; suit_obj.name = "Undersuit"',
+    'for c in list(suit_obj.users_collection): c.objects.unlink(suit_obj)',
+    'col_suit.objects.link(suit_obj)',
+    'bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 1.0))',
+    'arm_obj = bpy.context.active_object; arm_obj.name = "ChestPlate"',
+    'for c in list(arm_obj.users_collection): c.objects.unlink(arm_obj)',
+    'col_armour.objects.link(arm_obj)',
+    'arm_obj.location = (0, 0, 1.0); arm_obj.keyframe_insert(data_path="location", frame=1)',
+    'arm_obj.location = (0, 0, 5.0); arm_obj.keyframe_insert(data_path="location", frame=30)',
+    'scene.frame_set(1)',
+    'vl_suit = scene.view_layers.new("UndersuitOnly")',
+    'for lc in vl_suit.layer_collection.children:',
+    '  if lc.collection == col_armour: lc.exclude = True',
+    'bpy.ops.wm.save_as_mainfile(filepath=out)',
+  ].join('\n');
+  const made = spawnSync('blender', ['--background', '--factory-startup', '-noaudio', '--python-exit-code', '1', '--python-expr', buildPy, '--', blendPath], { timeout: 60000 });
+  assert.equal(made.status, 0, made.stderr.toString());
+
+  const session = new ModelRenderSession({ idleMs: 0 });
+  try {
+    // 1. View layer selection excludes Armour collection.
+    const suitOnly = await session.inspect(blendPath, { viewLayer: 'UndersuitOnly' });
+    assert.ok(suitOnly.meta);
+    assert.deepEqual(suitOnly.meta.meshNames, ['Undersuit']);
+    assert.equal(session.blendConversionCount, 1);
+
+    // 2. Rendering the same .blend + viewLayer hits the session GLB cache (no extra Blender run).
+    const suitRender = await session.render({ file: blendPath, viewLayer: 'UndersuitOnly', views: ['front'], width: 128, height: 128 });
+    assert.equal(suitRender.images.length, 1);
+    assert.equal(session.blendConversionCount, 1, 'expected cached GLB reuse for identical (path, mtime, size, frame, viewLayer)');
+
+    // 3. Frame 30 moves ChestPlate up to z=5 -> total height > 4.5.
+    const at30 = await session.inspect(blendPath, { frame: 30 });
+    assert.ok(at30.meta);
+    assert.ok(at30.meta.meshNames?.includes('ChestPlate'));
+    assert.ok(at30.meta.bounds.height > 4.5, `expected height > 4.5 at frame 30, got ${at30.meta.bounds.height}`);
+    assert.equal(session.blendConversionCount, 2);
+
+    // 4. Frame 1 keeps ChestPlate at z=1 -> total height < 2.0.
+    const at1 = await session.inspect(blendPath, { frame: 1 });
+    assert.ok(at1.meta);
+    assert.ok(at1.meta.bounds.height < 2.0, `expected height < 2.0 at frame 1, got ${at1.meta.bounds.height}`);
+    assert.equal(session.blendConversionCount, 3);
+
+    // 5. Re-inspecting frame 30 hits the cache again.
+    await session.inspect(blendPath, { frame: 30 });
+    assert.equal(session.blendConversionCount, 3);
+
+    // 6. Unknown view layer reports available view layers.
+    await assert.rejects(
+      () => session.inspect(blendPath, { viewLayer: 'NoSuchLayer' }),
+      /NoSuchLayer.*UndersuitOnly/,
+    );
   } finally {
     await session.close();
     fs.rmSync(tmp, { recursive: true, force: true });

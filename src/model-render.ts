@@ -17,8 +17,22 @@ const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const WEB_DIR = path.join(APP_ROOT, 'web');
 
 const SOFTWARE_WEBGL = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'];
+function hardwareWebglArgs(): string[] {
+  if (process.platform === 'linux') return ['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=vulkan'];
+  if (process.platform === 'darwin') return ['--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=metal'];
+  return ['--ignore-gpu-blocklist'];
+}
+
 const RENDER_TIMEOUT_MS = 120_000;
 const IDLE_CLOSE_MS = 60_000;
+const MAX_BLEND_CACHE_ENTRIES = 16;
+const SINGLE_INLINE_MAX_BYTES = 256 * 1024;
+const MULTI_INLINE_MAX_BYTES = 160 * 1024;
+
+function isWebglFailure(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /webgl|context\s*lost|could not create|cdp connection closed|cdp closed|gpu|framebuffer|shader/i.test(msg);
+}
 
 export const VIEW_PRESETS = ['iso', 'front', 'back', 'left', 'right', 'top', 'bottom', 'iso-back'] as const;
 export type ViewPreset = (typeof VIEW_PRESETS)[number];
@@ -35,6 +49,12 @@ export interface RenderModelOptions {
   views?: ViewSpec[];
   /** When true and multiple views are requested, also composite a labeled contact sheet image. */
   contactSheet?: boolean;
+  /** Contact sheet layout: 'grid' (default) or 'row' (single horizontal strip). */
+  layout?: 'grid' | 'row';
+  /** Contact sheet column count override (positive integer). */
+  columns?: number;
+  /** Draw view labels on contact sheet tiles (default true). */
+  labels?: boolean;
   /** Output width in pixels (128-4096, default 1024). */
   width?: number;
   /** Output height in pixels (128-4096, default width). */
@@ -55,8 +75,36 @@ export interface RenderModelOptions {
   animation?: string | number;
   /** Optional animation timestamp in seconds. */
   animationTime?: number;
+  /** Mesh/node name or list of names/substrings to frame tightly for close-up inspection. */
+  focus?: string | string[];
+  /** Normalized vertical height slice [minFrac, maxFrac] (0..1) to frame tightly (e.g. [0.45, 0.65] for waist). */
+  yRange?: [number, number];
+  /** Explicit camera look-at target [x, y, z] in model space. */
+  target?: [number, number, number];
+  /** Camera zoom multiplier (e.g. 2.0 = 2x closer). */
+  zoom?: number;
+  /** Only show meshes/objects matching these names or substrings. */
+  only?: string | string[];
+  /** Hide meshes/objects matching these names or substrings. */
+  hide?: string | string[];
+  /** Blender .blend timeline frame to evaluate before exporting. */
+  frame?: number;
+  /** Blender .blend view layer name to export visible objects from. */
+  viewLayer?: string;
   /** Include base64 image payloads in the returned result (useful for MCP image responses). */
   includeData?: boolean;
+  /** Maximum longest dimension in pixels for bounded inline previews (used when includeData is true). */
+  inlineMaxSize?: number;
+  /** Inline preview format strategy: 'auto' (preserve small PNGs, JPEG/scale large ones), 'png', or 'jpeg'. */
+  inlineFormat?: 'auto' | 'png' | 'jpeg';
+}
+
+export interface InlineImagePreview {
+  width: number;
+  height: number;
+  mimeType: 'image/png' | 'image/jpeg';
+  bytes: number;
+  base64: string;
 }
 
 export interface RenderedImage {
@@ -67,6 +115,7 @@ export interface RenderedImage {
   mimeType: 'image/png' | 'image/jpeg';
   bytes: number;
   base64?: string;
+  inline?: InlineImagePreview;
 }
 
 export interface ModelGeometryMeta {
@@ -74,6 +123,8 @@ export interface ModelGeometryMeta {
   meshes: number;
   triangles: number;
   vertices: number;
+  meshNames?: string[];
+  groupNames?: string[];
   hasRig: boolean;
   boneCount: number;
   animations: { name: string; duration: number }[];
@@ -94,6 +145,21 @@ export interface RenderTurntableOptions {
   frames?: number;
   /** Optional animation/pose clip index or name to play during the turntable. */
   animation?: string | number;
+  /** Only show meshes/objects matching these names or substrings. */
+  only?: string | string[];
+  /** Hide meshes/objects matching these names or substrings. */
+  hide?: string | string[];
+  /** Blender .blend timeline frame to evaluate before exporting. */
+  frame?: number;
+  /** Blender .blend view layer name to export visible objects from. */
+  viewLayer?: string;
+}
+
+export interface InspectModelOptions {
+  /** Blender .blend timeline frame to evaluate before inspecting. */
+  frame?: number;
+  /** Blender .blend view layer name to inspect. */
+  viewLayer?: string;
 }
 
 export interface RenderTurntableResult {
@@ -180,8 +246,6 @@ async function findExecutable(candidates: string[]): Promise<string | null> {
   return null;
 }
 
-const BLEND_TO_GLB_PY = blenderToGlbScript();
-
 function decodeDataUrl(dataUrl: string): Buffer {
   const idx = dataUrl.indexOf(',');
   if (idx < 0) throw new Error('Invalid image data URL.');
@@ -201,6 +265,7 @@ interface MountedModel {
   size: number;
   name: string;
   convertedGlb?: string;
+  cachedBlend?: boolean;
 }
 
 /**
@@ -218,15 +283,31 @@ export class ModelRenderSession {
   private profileDir: string | null = null;
   private tempDir: string | null = null;
   private mounted = new Map<number, MountedModel>();
+  private blendCache = new Map<string, string>();
+  private blendConversions = 0;
   private nextSlot = 1;
   private nextCdpId = 1;
   private inflight = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   private queue: Promise<void> = Promise.resolve();
   private idleTimer: NodeJS.Timeout | null = null;
   private idleMs: number;
+  private forceSoftwareWebgl: boolean;
+  private webglMode: 'hardware' | 'software' | null = null;
+  private webglRenderer = '';
 
-  constructor({ idleMs = IDLE_CLOSE_MS } = {}) {
+  constructor({ idleMs = IDLE_CLOSE_MS, softwareWebgl }: { idleMs?: number; softwareWebgl?: boolean } = {}) {
     this.idleMs = idleMs;
+    this.forceSoftwareWebgl = softwareWebgl ?? process.env.RUBICON_SOFTWARE_WEBGL === '1';
+  }
+
+  /** Diagnostics for the active WebGL backend ('hardware' or 'software') and GPU renderer string. */
+  get webglBackend(): { mode: 'hardware' | 'software' | null; renderer: string } {
+    return { mode: this.webglMode, renderer: this.webglRenderer };
+  }
+
+  /** Number of Blender .blend -> GLB conversions executed in this session (excludes cache hits). */
+  get blendConversionCount(): number {
+    return this.blendConversions;
   }
 
   private bumpIdle() {
@@ -333,10 +414,7 @@ export class ModelRenderSession {
     }
   }
 
-  private async ensureBrowser() {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.child && this.child.exitCode === null) {
-      return;
-    }
+  private async launchBrowser(mode: 'hardware' | 'software') {
     await this.closeBrowser();
     const origin = await this.ensureServer();
     this.browserBin ??= findExecutable(browserCandidates());
@@ -348,11 +426,12 @@ export class ModelRenderSession {
     const profile = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-chrome-'));
     this.profileDir = profile;
     const url = `${origin}/model-prewarm.html`;
+    const webglArgs = mode === 'software' ? SOFTWARE_WEBGL : hardwareWebglArgs();
     const args = [
       '--headless=new', '--no-first-run', '--disable-background-networking', '--disable-extensions',
       '--window-size=1024,1024', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
       ...(process.platform === 'linux' ? ['--no-sandbox'] : []),
-      ...SOFTWARE_WEBGL,
+      ...webglArgs,
       url,
     ];
     const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -421,6 +500,45 @@ export class ModelRenderSession {
       if (!ready) await new Promise((r) => setTimeout(r, 100));
     }
     if (!ready) throw new Error('Headless 3D renderer page did not become ready.');
+
+    const probe = await this.evalJs('window.__probeWebgl()', 15_000) as { ok?: boolean; renderer?: string; reason?: string } | null;
+    if (!probe?.ok) {
+      throw new Error(`WebGL initialization failed (${mode}): ${probe?.reason || 'unknown error'}`);
+    }
+    this.webglMode = mode;
+    this.webglRenderer = probe.renderer ?? '';
+  }
+
+  private async ensureBrowser() {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.child && this.child.exitCode === null) {
+      return;
+    }
+    if (this.forceSoftwareWebgl) {
+      await this.launchBrowser('software');
+      return;
+    }
+    try {
+      await this.launchBrowser('hardware');
+    } catch {
+      await this.closeBrowser();
+      this.forceSoftwareWebgl = true;
+      await this.launchBrowser('software');
+    }
+  }
+
+  private async withWebglFallback<T>(fn: () => Promise<T>): Promise<T> {
+    await this.ensureBrowser();
+    try {
+      return await fn();
+    } catch (err) {
+      if (this.webglMode === 'hardware' && isWebglFailure(err)) {
+        await this.closeBrowser();
+        this.forceSoftwareWebgl = true;
+        await this.launchBrowser('software');
+        return await fn();
+      }
+      throw err;
+    }
   }
 
   private cdpSend(method: string, params: object, timeoutMs = 30_000) {
@@ -449,7 +567,10 @@ export class ModelRenderSession {
     }
   }
 
-  private async mountFile(filePath: string): Promise<{ slot: MountedModel; summary: object; cleanup: () => Promise<void> }> {
+  private async mountFile(
+    filePath: string,
+    blendOpts: { frame?: number; viewLayer?: string } = {},
+  ): Promise<{ slot: MountedModel; summary: object; cleanup: () => Promise<void> }> {
     const abs = path.resolve(filePath);
     const st = await fs.promises.stat(abs).catch(() => null);
     if (!st?.isFile()) throw new Error(`Model file not found: ${abs}`);
@@ -467,20 +588,48 @@ export class ModelRenderSession {
       name: path.basename(abs),
     };
     if (BLENDER_MODEL_FORMATS.has(format)) {
-      this.blenderBin ??= findExecutable(blenderCandidates());
-      const blender = await this.blenderBin;
-      if (!blender) throw new Error('Blender is required to render .blend files. Install Blender or set RUBICON_BLENDER.');
-      this.tempDir ??= await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-work-'));
-      const outGlb = path.join(this.tempDir, `blend-${id}.glb`);
-      const conv = await run(
-        blender,
-        ['--background', '--factory-startup', '--disable-autoexec', '-noaudio', '--python-exit-code', '1', '--python-expr', BLEND_TO_GLB_PY, '--', abs, outGlb],
-        { timeoutMs: 120_000 },
-      );
-      if (conv.code !== 0 || !fs.existsSync(outGlb)) {
-        throw new Error(`Blender could not convert ${slot.name} to glTF.`);
+      const frame = typeof blendOpts.frame === 'number' && Number.isFinite(blendOpts.frame) ? blendOpts.frame : undefined;
+      const viewLayer = typeof blendOpts.viewLayer === 'string' && blendOpts.viewLayer.trim() ? blendOpts.viewLayer.trim() : undefined;
+      const cacheKey = `${abs}|${st.mtimeMs}|${st.size}|${frame ?? 'default'}|${viewLayer?.toLowerCase() ?? 'default'}`;
+      const cached = this.blendCache.get(cacheKey);
+      if (cached && fs.existsSync(cached)) {
+        // Refresh LRU position.
+        this.blendCache.delete(cacheKey);
+        this.blendCache.set(cacheKey, cached);
+        slot.convertedGlb = cached;
+        slot.cachedBlend = true;
+      } else {
+        this.blenderBin ??= findExecutable(blenderCandidates());
+        const blender = await this.blenderBin;
+        if (!blender) throw new Error('Blender is required to render .blend files. Install Blender or set RUBICON_BLENDER.');
+        this.tempDir ??= await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-work-'));
+        const outGlb = path.join(this.tempDir, `blend-${id}-${randomBytes(4).toString('hex')}.glb`);
+        const script = blenderToGlbScript({ frame, viewLayer });
+        const conv = await run(
+          blender,
+          ['--background', '--factory-startup', '--disable-autoexec', '-noaudio', '--python-exit-code', '1', '--python-expr', script, '--', abs, outGlb],
+          { timeoutMs: 120_000 },
+        );
+        if (conv.code !== 0 || !fs.existsSync(outGlb)) {
+          await fs.promises.rm(outGlb, { force: true }).catch(() => {});
+          const lines = conv.stderr.toString().split(/\r?\n/).map((l) => l.trim());
+          const errLine = lines.find((l) => /RuntimeError:|ValueError:|KeyError:/i.test(l))
+            ?? lines.filter((l) => /Error:/i.test(l)).pop();
+          throw new Error(errLine ? `Blender could not convert ${slot.name}: ${errLine}` : `Blender could not convert ${slot.name} to glTF.`);
+        }
+        this.blendConversions++;
+        this.blendCache.set(cacheKey, outGlb);
+        while (this.blendCache.size > MAX_BLEND_CACHE_ENTRIES) {
+          const oldest = this.blendCache.entries().next().value;
+          if (!oldest) break;
+          const [oldKey, oldPath] = oldest;
+          this.blendCache.delete(oldKey);
+          const stillMounted = [...this.mounted.values()].some((m) => m.convertedGlb === oldPath);
+          if (!stillMounted) await fs.promises.rm(oldPath, { force: true }).catch(() => {});
+        }
+        slot.convertedGlb = outGlb;
+        slot.cachedBlend = true;
       }
-      slot.convertedGlb = outGlb;
     }
     this.mounted.set(id, slot);
     const summary = {
@@ -493,9 +642,47 @@ export class ModelRenderSession {
     };
     const cleanup = async () => {
       this.mounted.delete(id);
-      if (slot.convertedGlb) await fs.promises.rm(slot.convertedGlb, { force: true }).catch(() => {});
+      if (slot.convertedGlb && !slot.cachedBlend) {
+        await fs.promises.rm(slot.convertedGlb, { force: true }).catch(() => {});
+      }
     };
     return { slot, summary, cleanup };
+  }
+
+  private async maybeBuildInlinePreview(
+    dataUrl: string,
+    img: RenderedImage,
+    opts: { maxSize: number; format: 'auto' | 'png' | 'jpeg'; byteBudget: number; background?: string },
+  ): Promise<InlineImagePreview | undefined> {
+    const { maxSize, format, byteBudget, background } = opts;
+    const fitsDim = img.width <= maxSize && img.height <= maxSize;
+    if (format === 'auto' && fitsDim && img.bytes <= byteBudget) return undefined;
+    if (format === 'png' && img.mimeType === 'image/png' && fitsDim) return undefined;
+    if (format === 'jpeg' && img.mimeType === 'image/jpeg' && fitsDim) return undefined;
+
+    const targetFormat: 'png' | 'jpeg' = format === 'png'
+      ? 'png'
+      : format === 'jpeg'
+        ? 'jpeg'
+        : (background === 'transparent' && img.mimeType === 'image/png' ? 'png' : 'jpeg');
+
+    const res = await this.evalJs(
+      `window.__makePreview(${JSON.stringify(dataUrl)}, ${JSON.stringify({
+        maxSize,
+        format: targetFormat,
+        quality: 0.85,
+        background: background ?? null,
+      })})`,
+    );
+    if (!res?.ok || !res.dataUrl) return undefined;
+    const buf = decodeDataUrl(res.dataUrl);
+    return {
+      width: res.width,
+      height: res.height,
+      mimeType: res.mimeType === 'image/png' ? 'image/png' : 'image/jpeg',
+      bytes: buf.length,
+      base64: buf.toString('base64'),
+    };
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -516,31 +703,41 @@ export class ModelRenderSession {
   render(opts: RenderModelOptions): Promise<RenderModelResult> {
     return this.runSerialized(async () => {
       if (this.idleTimer) clearTimeout(this.idleTimer);
-      await this.ensureBrowser();
-      const { slot, summary, cleanup } = await this.mountFile(opts.file);
+      const { slot, summary, cleanup } = await this.mountFile(opts.file, { frame: opts.frame, viewLayer: opts.viewLayer });
       try {
         const format = opts.format === 'jpeg' ? 'jpeg' : 'png';
         const ext = format === 'jpeg' ? 'jpg' : 'png';
         const mimeType = format === 'jpeg' ? 'image/jpeg' : 'image/png';
         const views = opts.views?.length ? opts.views : ['iso'];
-        const res = await this.evalJs(
-          `window.__captureModel(${JSON.stringify(summary)}, ${JSON.stringify({
-            views,
-            width: opts.width,
-            height: opts.height,
-            format,
-            quality: opts.quality,
-            wireframe: !!opts.wireframe,
-            rig: !!opts.rig,
-            grid: !!opts.grid,
-            background: opts.background ?? null,
-            animation: opts.animation ?? null,
-            animationTime: opts.animationTime ?? null,
-            contactSheet: !!opts.contactSheet,
-            full: true,
-          })})`,
-        );
-        if (!res?.ok) throw new Error(res?.error || '3D model render failed.');
+        const captureOpts = {
+          views,
+          width: opts.width,
+          height: opts.height,
+          format,
+          quality: opts.quality,
+          wireframe: !!opts.wireframe,
+          rig: !!opts.rig,
+          grid: !!opts.grid,
+          background: opts.background ?? null,
+          animation: opts.animation ?? null,
+          animationTime: opts.animationTime ?? null,
+          contactSheet: !!opts.contactSheet,
+          layout: opts.layout ?? 'grid',
+          columns: opts.columns ?? null,
+          labels: opts.labels !== false,
+          focus: opts.focus ?? null,
+          yRange: opts.yRange ?? null,
+          target: opts.target ?? null,
+          zoom: opts.zoom ?? null,
+          only: opts.only ?? null,
+          hide: opts.hide ?? null,
+          full: true,
+        };
+        const res = await this.withWebglFallback(async () => {
+          const out = await this.evalJs(`window.__captureModel(${JSON.stringify(summary)}, ${JSON.stringify(captureOpts)})`);
+          if (!out?.ok) throw new Error(out?.error || '3D model render failed.');
+          return out;
+        });
 
         const stem = sanitizeStem(slot.file);
         const multi = res.shots.length > 1;
@@ -551,14 +748,17 @@ export class ModelRenderSession {
             : await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-shots-'));
         await fs.promises.mkdir(baseDir, { recursive: true });
 
+        const wantInlineOpt = Boolean(opts.includeData && (opts.inlineFormat !== undefined || opts.inlineMaxSize !== undefined));
+        const inlineFormat = opts.inlineFormat ?? 'auto';
+        const rawShots = res.shots as { view: string; dataUrl: string; width: number; height: number }[];
         const images: RenderedImage[] = [];
-        for (const shot of res.shots as { view: string; dataUrl: string; width: number; height: number }[]) {
+        for (const shot of rawShots) {
           const buf = decodeDataUrl(shot.dataUrl);
           const outFile = !multi && opts.outputPath && !opts.contactSheet
             ? path.resolve(opts.outputPath)
             : path.join(baseDir, `${stem}-${shot.view}.${ext}`);
           await fs.promises.writeFile(outFile, buf);
-          images.push({
+          const item: RenderedImage = {
             view: shot.view,
             path: outFile,
             width: shot.width,
@@ -566,7 +766,19 @@ export class ModelRenderSession {
             mimeType,
             bytes: buf.length,
             ...(opts.includeData ? { base64: buf.toString('base64') } : {}),
-          });
+          };
+          if (wantInlineOpt && !res.sheet) {
+            const maxSize = opts.inlineMaxSize ?? (rawShots.length > 1 ? 768 : 1024);
+            const byteBudget = rawShots.length > 1 ? MULTI_INLINE_MAX_BYTES : SINGLE_INLINE_MAX_BYTES;
+            const inline = await this.maybeBuildInlinePreview(shot.dataUrl, item, {
+              maxSize,
+              format: inlineFormat,
+              byteBudget,
+              background: opts.background,
+            });
+            if (inline) item.inline = inline;
+          }
+          images.push(item);
         }
 
         let sheet: RenderedImage | undefined;
@@ -585,6 +797,16 @@ export class ModelRenderSession {
             bytes: buf.length,
             ...(opts.includeData ? { base64: buf.toString('base64') } : {}),
           };
+          if (wantInlineOpt) {
+            const maxSize = opts.inlineMaxSize ?? 1280;
+            const inline = await this.maybeBuildInlinePreview(res.sheet.dataUrl, sheet, {
+              maxSize,
+              format: inlineFormat,
+              byteBudget: SINGLE_INLINE_MAX_BYTES,
+              background: opts.background,
+            });
+            if (inline) sheet.inline = inline;
+          }
         }
 
         return { file: slot.file, format: slot.format, images, ...(sheet ? { sheet } : {}), meta: res.meta ?? null };
@@ -598,15 +820,22 @@ export class ModelRenderSession {
   turntable(opts: RenderTurntableOptions): Promise<RenderTurntableResult> {
     return this.runSerialized(async () => {
       if (this.idleTimer) clearTimeout(this.idleTimer);
-      await this.ensureBrowser();
-      const { slot, summary, cleanup } = await this.mountFile(opts.file);
+      const { slot, summary, cleanup } = await this.mountFile(opts.file, { frame: opts.frame, viewLayer: opts.viewLayer });
       try {
         const size = Math.max(128, Math.min(1024, Math.round(opts.size ?? 480)));
         const frames = Math.max(8, Math.min(72, Math.round(opts.frames ?? 30)));
-        const res = await this.evalJs(
-          `window.__captureTurntable(${JSON.stringify(summary)}, ${JSON.stringify({ size, frames, animation: opts.animation ?? null })})`,
-        );
-        if (!res?.ok || !res.base64) throw new Error(res?.error || 'Turntable render failed.');
+        const turnOpts = {
+          size,
+          frames,
+          animation: opts.animation ?? null,
+          only: opts.only ?? null,
+          hide: opts.hide ?? null,
+        };
+        const res = await this.withWebglFallback(async () => {
+          const out = await this.evalJs(`window.__captureTurntable(${JSON.stringify(summary)}, ${JSON.stringify(turnOpts)})`);
+          if (!out?.ok || !out.base64) throw new Error(out?.error || 'Turntable render failed.');
+          return out;
+        });
         const mjpeg = Buffer.from(res.base64, 'base64');
         this.tempDir ??= await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-work-'));
         const mjpegFile = path.join(this.tempDir, `turntable-${slot.id}.mjpeg`);
@@ -638,14 +867,16 @@ export class ModelRenderSession {
     });
   }
 
-  inspect(filePath: string): Promise<InspectModelResult> {
+  inspect(filePath: string, opts: InspectModelOptions = {}): Promise<InspectModelResult> {
     return this.runSerialized(async () => {
       if (this.idleTimer) clearTimeout(this.idleTimer);
-      await this.ensureBrowser();
-      const { slot, summary, cleanup } = await this.mountFile(filePath);
+      const { slot, summary, cleanup } = await this.mountFile(filePath, { frame: opts.frame, viewLayer: opts.viewLayer });
       try {
-        const res = await this.evalJs(`window.__inspectModel(${JSON.stringify(summary)})`);
-        if (!res?.ok) throw new Error(res?.error || '3D model inspection failed.');
+        const res = await this.withWebglFallback(async () => {
+          const out = await this.evalJs(`window.__inspectModel(${JSON.stringify(summary)})`);
+          if (!out?.ok) throw new Error(out?.error || '3D model inspection failed.');
+          return out;
+        });
         return { file: slot.file, format: slot.format, size: slot.size, meta: res.meta ?? null };
       } finally {
         await cleanup();
@@ -657,6 +888,8 @@ export class ModelRenderSession {
   private async closeBrowser() {
     try { this.ws?.close(); } catch {}
     this.ws = null;
+    this.webglMode = null;
+    this.webglRenderer = '';
     if (this.child && this.child.exitCode === null && !this.child.killed) {
       this.child.kill();
       await Promise.race([once(this.child, 'close').catch(() => {}), new Promise((r) => setTimeout(r, 3000))]);
@@ -680,6 +913,7 @@ export class ModelRenderSession {
       this.server = null;
       this.origin = null;
     }
+    this.blendCache.clear();
     if (this.tempDir) {
       await fs.promises.rm(this.tempDir, { recursive: true, force: true }).catch(() => {});
       this.tempDir = null;
@@ -708,10 +942,10 @@ export async function renderModelTurntable(opts: RenderTurntableOptions): Promis
 }
 
 /** One-shot helper: inspects geometry, bounds, rig, and animations of a local 3D model file. */
-export async function inspectModelFile(file: string): Promise<InspectModelResult> {
+export async function inspectModelFile(file: string, opts: InspectModelOptions = {}): Promise<InspectModelResult> {
   const session = new ModelRenderSession({ idleMs: 0 });
   try {
-    return await session.inspect(file);
+    return await session.inspect(file, opts);
   } finally {
     await session.close();
   }
@@ -727,11 +961,22 @@ Options:
       --out-dir <dir>       Output directory when rendering multiple views
       --views <list>        Comma-separated views: iso,front,back,left,right,top,bottom,iso-back
       --sheet               Also composite a labeled multi-angle contact sheet image
+      --layout <grid|row>   Contact sheet layout: "grid" (default) or "row" (horizontal strip)
+      --columns <n>         Contact sheet column count override
+      --no-labels           Omit text view labels on contact sheet tiles
       --size <px>           Square output size in pixels (default: 1024)
       --width <px>          Output width in pixels (128-4096)
       --height <px>         Output height in pixels (128-4096)
       --azimuth <deg>       Custom camera azimuth in degrees (overrides --views)
       --elevation <deg>     Custom camera elevation in degrees (default: 24)
+      --focus <names>       Comma-separated mesh/node names or substrings to frame tightly
+      --y-range <min,max>   Normalized vertical slice (0..1, e.g. 0.45,0.65) to frame tightly
+      --target <x,y,z>      Explicit camera look-at target in model space
+      --zoom <factor>       Camera zoom multiplier (e.g. 2.0 = 2x closer)
+      --only <names>        Only render meshes/objects matching these names or substrings
+      --hide <names>        Hide meshes/objects matching these names or substrings
+      --frame <n>           Blender .blend timeline frame to evaluate before exporting
+      --view-layer <name>   Blender .blend view layer name to export visible objects from
       --format <png|jpeg>   Image format (default: png)
       --wireframe           Draw wireframe overlay
       --rig                 Show X-ray armature/bone overlay
@@ -741,10 +986,22 @@ Options:
       --animation-time <s>  Seek animation clip to timestamp in seconds
       --turntable           Render an animated 360° turntable GIF instead of still shots
       --frames <n>          Turntable frame count (8-72, default: 30)
-      --inspect             Print geometry/bounds/rig/animation metadata without rendering images
+      --inspect             Print geometry/bounds/mesh/rig/animation metadata without rendering images
       --json                Print machine-readable JSON output
   -h, --help                Show this help message and exit
 `;
+
+function parseCsvList(raw: string): string[] {
+  return raw.split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+function parseNumberTuple(raw: string, expected: number, flag: string): number[] {
+  const nums = raw.split(',').map((s) => Number(s.trim()));
+  if (nums.length !== expected || !nums.every((n) => Number.isFinite(n))) {
+    throw new Error(`Invalid ${flag} "${raw}". Expected ${expected} comma-separated numbers.`);
+  }
+  return nums;
+}
 
 async function runCli(argv: string[]) {
   if (!argv.length || argv.includes('-h') || argv.includes('--help')) {
@@ -756,10 +1013,21 @@ async function runCli(argv: string[]) {
   let outputDir: string | undefined;
   let views: ViewSpec[] | undefined;
   let contactSheet = false;
+  let layout: 'grid' | 'row' | undefined;
+  let columns: number | undefined;
+  let labels = true;
   let width: number | undefined;
   let height: number | undefined;
   let azimuth: number | undefined;
   let elevation: number | undefined;
+  let focus: string[] | undefined;
+  let yRange: [number, number] | undefined;
+  let target: [number, number, number] | undefined;
+  let zoom: number | undefined;
+  let only: string[] | undefined;
+  let hide: string[] | undefined;
+  let frame: number | undefined;
+  let viewLayer: string | undefined;
   let format: 'png' | 'jpeg' = 'png';
   let wireframe = false;
   let rig = false;
@@ -782,13 +1050,37 @@ async function runCli(argv: string[]) {
     const a = argv[i];
     if (a === '-o' || a === '--out') { outputPath = nextVal(i++, a); continue; }
     if (a === '--out-dir') { outputDir = nextVal(i++, a); continue; }
-    if (a === '--views') { views = nextVal(i++, a).split(',').map((s) => s.trim()).filter(Boolean); continue; }
+    if (a === '--views') { views = parseCsvList(nextVal(i++, a)); continue; }
     if (a === '--sheet' || a === '--contact-sheet') { contactSheet = true; continue; }
+    if (a === '--layout') {
+      const v = nextVal(i++, a).toLowerCase();
+      if (v !== 'grid' && v !== 'row') throw new Error(`Invalid layout "${v}". Use grid or row.`);
+      layout = v;
+      continue;
+    }
+    if (a === '--columns') { columns = Number(nextVal(i++, a)); continue; }
+    if (a === '--no-labels') { labels = false; continue; }
     if (a === '--size') { const n = Number(nextVal(i++, a)); width = n; height = n; continue; }
     if (a === '--width') { width = Number(nextVal(i++, a)); continue; }
     if (a === '--height') { height = Number(nextVal(i++, a)); continue; }
     if (a === '--azimuth') { azimuth = Number(nextVal(i++, a)); continue; }
     if (a === '--elevation') { elevation = Number(nextVal(i++, a)); continue; }
+    if (a === '--focus') { focus = [...(focus ?? []), ...parseCsvList(nextVal(i++, a))]; continue; }
+    if (a === '--y-range') {
+      const [lo, hi] = parseNumberTuple(nextVal(i++, a), 2, a);
+      yRange = [lo, hi];
+      continue;
+    }
+    if (a === '--target') {
+      const [x, y, z] = parseNumberTuple(nextVal(i++, a), 3, a);
+      target = [x, y, z];
+      continue;
+    }
+    if (a === '--zoom') { zoom = Number(nextVal(i++, a)); continue; }
+    if (a === '--only') { only = [...(only ?? []), ...parseCsvList(nextVal(i++, a))]; continue; }
+    if (a === '--hide') { hide = [...(hide ?? []), ...parseCsvList(nextVal(i++, a))]; continue; }
+    if (a === '--frame') { frame = Number(nextVal(i++, a)); continue; }
+    if (a === '--view-layer') { viewLayer = nextVal(i++, a); continue; }
     if (a === '--format') {
       const f = nextVal(i++, a).toLowerCase();
       if (f !== 'png' && f !== 'jpeg' && f !== 'jpg') throw new Error(`Invalid format "${f}". Use png or jpeg.`);
@@ -812,14 +1104,22 @@ async function runCli(argv: string[]) {
   if (!file) throw new Error('Specify a 3D model file path.');
 
   if (inspect) {
-    const out = await inspectModelFile(file);
+    const out = await inspectModelFile(file, { frame, viewLayer });
     if (json) console.log(JSON.stringify(out));
     else {
       console.log(`Model: ${out.file} (${out.format}, ${out.size} bytes)`);
       if (out.meta) {
-        const { bounds, meshes, triangles, vertices, hasRig, boneCount, animations } = out.meta;
+        const { bounds, meshes, triangles, vertices, meshNames, groupNames, hasRig, boneCount, animations } = out.meta;
         console.log(`  Bounds: ${bounds.width} x ${bounds.height} x ${bounds.depth}`);
         console.log(`  Geometry: ${meshes} meshes, ${triangles} triangles, ${vertices} vertices`);
+        if (meshNames?.length) {
+          const shown = meshNames.slice(0, 20).join(', ');
+          console.log(`  Meshes: ${shown}${meshNames.length > 20 ? `, ... (+${meshNames.length - 20} more)` : ''}`);
+        }
+        if (groupNames?.length) {
+          const shown = groupNames.slice(0, 20).join(', ');
+          console.log(`  Groups: ${shown}${groupNames.length > 20 ? `, ... (+${groupNames.length - 20} more)` : ''}`);
+        }
         if (hasRig) console.log(`  Rig: ${boneCount} bones`);
         if (animations.length) console.log(`  Animations: ${animations.map((c) => `${c.name} (${c.duration}s)`).join(', ')}`);
       }
@@ -828,7 +1128,7 @@ async function runCli(argv: string[]) {
   }
 
   if (turntable) {
-    const out = await renderModelTurntable({ file, outputPath, size: width, frames, animation });
+    const out = await renderModelTurntable({ file, outputPath, size: width, frames, animation, only, hide, frame, viewLayer });
     if (json) console.log(JSON.stringify(out));
     else console.log(`Saved turntable GIF (${out.size}px, ${out.frames} frames, ${out.bytes} bytes): ${out.output}`);
     return;
@@ -838,7 +1138,8 @@ async function runCli(argv: string[]) {
     views = [{ name: 'custom', azimuth: azimuth ?? 38, elevation: elevation ?? 24 }];
   }
   const out = await renderModelFile({
-    file, outputPath, outputDir, views, contactSheet, width, height, format, wireframe, rig, grid, background, animation, animationTime,
+    file, outputPath, outputDir, views, contactSheet, layout, columns, labels, width, height, format,
+    wireframe, rig, grid, background, animation, animationTime, focus, yRange, target, zoom, only, hide, frame, viewLayer,
   });
   if (json) {
     console.log(JSON.stringify(out));

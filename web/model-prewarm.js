@@ -1,5 +1,7 @@
 // Entry point for server-side headless cover pre-warming and agent 3D snapshots (loaded by web/model-prewarm.html).
-import { drawTurntable, inspectModel, renderModelShots } from './model-3d.js';
+import { drawTurntable, inspectModel, makeImagePreview, probeWebgl, renderModelShots } from './model-3d.js';
+
+window.__probeWebgl = () => probeWebgl();
 
 window.__renderModel = async (model) => {
   try {
@@ -36,12 +38,23 @@ window.__inspectModel = async (model) => {
   }
 };
 
+window.__makePreview = async (dataUrl, opts = {}) => {
+  try {
+    const preview = await makeImagePreview(dataUrl, opts);
+    return { ok: true, ...preview };
+  } catch (err) {
+    return { ok: false, error: String(err?.message ?? err ?? 'Preview encoding failed.') };
+  }
+};
+
 window.__captureTurntable = async (model, opts = {}) => {
   try {
     const blob = await drawTurntable(model, {
       side: Math.max(128, Math.min(1024, Math.round(Number(opts.size ?? 480)))),
       frames: Math.max(8, Math.min(72, Math.round(Number(opts.frames ?? 30)))),
       animation: opts.animation ?? null,
+      only: opts.only ?? null,
+      hide: opts.hide ?? null,
       yieldMs: 0,
     });
     if (!blob) return { ok: false, error: 'Model has no visible geometry to render.' };
