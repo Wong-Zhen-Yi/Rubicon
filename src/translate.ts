@@ -343,6 +343,8 @@ export class TitleTranslator {
 
   /** Translate whatever is new, when the setting is on. Safe to call often: a running pass picks up new titles after. */
   paused = false;
+  /** Whether to wait before the next title: someone is pairing a device. */
+  quiet: () => boolean = () => false;
 
   schedule() {
     if (this.paused) return;
@@ -367,6 +369,7 @@ export class TitleTranslator {
     const save = this.db.prepare('INSERT OR REPLACE INTO translations (source, english, sort_key, translated_at) VALUES (?, ?, ?, ?)');
     try {
       for (const title of titles) {
+        while (this.quiet() && !this.stopped && !this.paused) await new Promise((r) => setTimeout(r, 5000).unref());
         if (this.paused || this.stopped || !this.settings().translateTitles) break;
         if (this.locks && !this.hasUnlockedTitle(title)) {
           this.status.total = Math.max(this.status.done, this.status.total - 1);

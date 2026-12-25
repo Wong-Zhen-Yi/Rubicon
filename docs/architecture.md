@@ -23,7 +23,16 @@ Three kinds of route are exceptions to step 3:
 
 `src/http.ts` has no routes of its own. It holds `Router` (including `router.list()` for route introspection), JSON and file responses (byte ranges, async brotli/gzip compression), and the static asset handler for `web/`.
 
-With `--headless`, `src/server.ts` loads everything except pairing on the first trusted request. Modules imported by that step may then be newer on disk than the ones already in memory, so a lazily loaded module shouldn't depend on new exports from `server.ts`, `http.ts`, `auth.ts`, `pairing.ts`, `network.ts`, `config.ts` or `db.ts`.
+With `--headless`, `src/server.ts` loads everything except pairing on the first trusted request that needs the library. The pairing routes, `/api/me` and the device list are answered without it. Modules imported by that step may then be newer on disk than the ones already in memory, so a lazily loaded module shouldn't depend on new exports from `server.ts`, `http.ts`, `auth.ts`, `pairing.ts`, `network.ts`, `config.ts` or `db.ts`.
+
+## Keeping the computer usable
+
+Two rules keep Rubicon from slowing down or freezing the computer it runs on:
+
+- **Pairing is quiet.** A request to a pairing route turns background work off for 90 seconds, and an open pairing screen keeps asking (the start page for at most 30 minutes). A newly paired device keeps it off for 5 minutes. Meanwhile `src/server.ts` (`pairingNow`) holds back automatic scans, 3D covers, captions, title translation, checks of the graphics card, updates, and Blender conversions for covers. What someone opens themselves still works. In the browser, `html.pairing-open` hides the page behind "Pair a device" and stops it drawing 3D covers.
+- **Background programs share one limit.** `src/child-limits.ts` starts everything run with `lowPriority` or `heavy`: at most four at once, at the lowest priority. On Linux with a systemd user session they are also held to a quarter of the memory (2 to 6 GB) and half of the processor together, in `app-rubicon.slice`. Programs that can use gigabytes (`heavy`: Blender, Whisper, the hidden browser) start only with enough free memory and are ended first when it runs out. The Windows tray holds the server and everything it starts to half of the memory and 100 processes. Playback conversions are not part of the shared limit; `maxTranscodes` limits them.
+
+`test/pairing-safe.test.ts` fails if opening a pairing screen starts any program.
 
 ## HTTP routes and contracts
 

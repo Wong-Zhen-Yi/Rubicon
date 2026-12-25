@@ -40,6 +40,7 @@ PIN-locked folders and locked libraries are strictly off-limits to every AI agen
 | `src/api.ts`, `src/routes/` | `src/api.ts` facade over `src/routes/{helpers,pairing,catalog,playback,lock,settings}.ts` |
 | `src/contracts/` | Zero-dependency runtime schemas + TypeScript types (`pairing`, `playback`, `catalog`, `lock`, `settings`, `events`, `schema.ts`) with `desc` introspection |
 | `src/catalog.ts`, `src/db.ts`, `src/scanner.ts`, `src/parse.ts`, `src/lock.ts`, `src/storage.ts`, `src/translate.ts` | SQLite catalog, migrations, media/photo/model scanner, PIN locks, storage browsing, and Hermes `llama-server` title translation |
+| `src/child-limits.ts` | One shared limit (number, memory, processor) for all background child processes |
 | `src/media.ts`, `src/media/` | Playback pipeline (`probe`, `decision`, `sessions`, `playlist`, `transcoder`, `artwork`, `captions`, `caption-setup`, `photos`, `models`) |
 | `shaders/` | Bundled `libplacebo` GLSL shaders (`cas.glsl`, `sharp-sr.glsl`, `anime-restore.glsl`) |
 | `web/` | Zero-bundler browser ES modules (`app.js`, `nav.js`, `cards.js`, `browse.js`, `player.js`, `hls.js`, `enhance.js`, `photos.js`, `models.js`, `lock.js`, `settings.js`, `live.js`) |
@@ -60,7 +61,8 @@ npm run describe-api           # Print machine-readable JSON manifest of contrac
 
 - **Node.js 24+ erasable TypeScript & zero root runtime deps:** `src/` and `scripts/` run directly on Node 24 type stripping (`erasableSyntaxOnly: true`, `verbatimModuleSyntax: true`, explicit `.ts` extensions on relative imports, no `enum`, `namespace`, or parameter properties). Do not add runtime npm dependencies to the root `package.json`.
 - **No circular static runtime imports:** Both `src/**/*.ts` and `web/**/*.js` must stay acyclic (`npm run check` enforces this).
-- **`--headless` lazy-load boundary:** `src/server.ts` loads the library stack on the first trusted request under `--headless`. Lazily loaded modules must not depend on newly added exports from the eager startup set (`server.ts`, `http.ts`, `auth.ts`, `pairing.ts`, `network.ts`, `config.ts`, `db.ts`).
+- **`--headless` lazy-load boundary:** `src/server.ts` loads the library stack on the first trusted request under `--headless`. Lazily loaded modules must not depend on newly added exports from the eager startup set (`server.ts`, `http.ts`, `auth.ts`, `pairing.ts`, `network.ts`, `config.ts`, `db.ts`). A pairing request also loads `routes/pairing.ts` and `src/contracts/` early.
+- **Pairing starts nothing:** Opening a pairing screen must not load the library on a headless server or start any program (`test/pairing-safe.test.ts`). Start background programs with `run(..., { lowPriority: true })`, or `heavy: true` if they can use gigabytes, so that `src/child-limits.ts` counts them.
 - **API contracts & lock sweep:** Register JSON routes through `src/contracts/index.ts` and keep `test/contracts.test.ts` updated. Any new `GET` route that can expose library contents must be included in the locked-folder sweep in `test/lock.test.ts`.
 - **Skill mirror parity:** Keep `skills/cli-anything-rubicon/SKILL.md` and `agent-harness/cli_anything/rubicon/skills/SKILL.md` byte-for-byte identical (`npm run check` verifies this).
 

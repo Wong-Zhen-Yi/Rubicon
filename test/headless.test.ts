@@ -96,7 +96,7 @@ test('a phone with a saved pairing link pairs with a headless server and gets th
     assert.equal(paired.status, 200);
     assert.equal(paired.body.device.name, 'Safari on iPhone');
     assert.ok(paired.cookie);
-    assert.equal(app.loaded, true);
+    assert.equal(app.loaded, false, 'pairing alone does not load the library');
 
     const me = await fromPhone(app.port, 'GET', '/api/me', { cookie: paired.cookie });
     assert.equal(me.status, 200);
@@ -120,7 +120,7 @@ test('a paired phone reconnecting to a headless server loads the library', async
     const code = (await (await fetch(`http://127.0.0.1:${first.port}/api/control/pair`, {
       method: 'POST', headers: { Authorization: `Bearer ${TRAY}` },
     })).json()).code;
-    assert.equal(first.loaded, true, 'the tray app is trusted, so asking for the code loads the library');
+    assert.equal(first.loaded, false, 'the pairing window needs no library');
     cookie = (await fromPhone(first.port, 'POST', '/api/pair/redeem', { body: { code } })).cookie;
   } finally {
     await first.close();

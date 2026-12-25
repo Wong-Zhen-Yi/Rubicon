@@ -252,6 +252,7 @@ Environment variables override the file (and CLI flags `--port`, `--host`, `--da
 | `RUBICON_DATA_DIR` | Override data directory |
 | `RUBICON_HOST`, `RUBICON_PORT` | Override bind address and listen port |
 | `RUBICON_FFMPEG`, `RUBICON_FFPROBE`, `RUBICON_BLENDER` | Override external binary paths |
+| `RUBICON_NO_GPU=1` | Draw the desktop window without the graphics card. This also happens by itself for a week after that part of the window fails twice within two minutes |
 | `RUBICON_AUTO_UPDATE` | Set to `0` to disable automatic GitHub updates |
 | `RUBICON_UPDATE_INTERVAL_SECONDS` | Update check interval in seconds (`1`–`86400`) |
 | `RUBICON_TRUST_TAILNET` | Set to `1` to trust direct Tailscale peers without pairing |
@@ -280,7 +281,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now rubicon
 ```
 
-`--headless` (`node src/main.ts --headless`, `./start.sh --headless` or `rubicon serve --headless`) starts the listener with only pairing and paired devices ready. It doesn't check ffmpeg, scan the library or start playback until a trusted client calls the API: a paired phone, a phone redeeming its pairing link, this computer, or the tray app. From then on it is a normal server. Strangers get the pages and a request to pair, and load nothing.
+`--headless` (`node src/main.ts --headless`, `./start.sh --headless` or `rubicon serve --headless`) starts the listener with only pairing and paired devices ready. It doesn't check ffmpeg, scan the library or start playback until a paired phone or this computer opens the library. Pairing a device doesn't load it. From then on it is a normal server. Strangers get the pages and a request to pair, and load nothing.
 
 Don't add an XDG autostart entry that opens the window as well. To open the desktop window on the headless server, run `rubicon`: it asks the running server for its address over the launcher socket in the data folder, so it opens that server instead of starting a second one on the same port. `rubicon` leaves a server systemd runs alone; restart the service first if it should run the installed version. The service's data folder (its `RUBICON_DATA_DIR`, if set) must match the one `rubicon` uses. Otherwise use `./start.sh open <address>`. `rubicon restart` won't stop a server systemd runs; use `systemctl --user restart rubicon`.
 

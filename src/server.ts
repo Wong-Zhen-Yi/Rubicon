@@ -16,6 +16,16 @@ import { watchForUpdates, type Updater } from './update.ts';
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
 const PUBLIC_ROUTES = new Set(['POST /api/pair/redeem']);
+/** What the pairing screens ask for: the start page's QR code, "Pair a device" and the tray's pairing window. */
+const PAIRING_ROUTE = /^\/api\/(?:control\/)?pair(?:\/|$)/;
+/** Opening a title: the graphics card is checked right away, since it may be needed in a moment. */
+const PLAYBACK_ROUTE = /^\/api\/(?:items|play|hls)\//;
+/** Background work stays off this long after a pairing screen last asked for something. Open ones ask every 30 s. */
+const PAIRING_OPEN_MS = 90_000;
+/** And this long after a new device has paired. */
+const JUST_PAIRED_MS = 5 * 60_000;
+/** The graphics card is checked for conversions this long after starting, unless a title is opened before. */
+const WARM_UP_MS = 60_000;
 
 export interface StartOptions {
   dataDir?: string;
@@ -37,6 +47,8 @@ export interface StartOptions {
   prewarmModels?: boolean;
   /** Replaces the check that the computer is free before drawing covers. For tests. */
   coversMayRun?: (drawing: boolean) => Promise<boolean>;
+  /** How long background work stays off while a pairing screen is open, and after a device paired. For tests. */
+  pairingQuietMs?: { open: number; paired: number };
 }
 
 type Library = Awaited<ReturnType<typeof loadLibrary>>;
@@ -48,6 +60,8 @@ async function loadLibrary(core: {
   prewarm?: { origin: () => string | null; token: string };
   coversMayRun?: (drawing: boolean) => Promise<boolean>;
   isRubiconActive: (cooldownMs: number) => boolean;
+  /** Whether someone is pairing a device, when only the pairing screen may do anything. */
+  pairingNow: () => boolean;
 }) {
   const [
     { registerRoutes }, { Catalog }, { FFmpeg }, { DEFAULT_APP_COOLDOWN_MS, PcIdleMonitor, coversMayRun },
@@ -69,11 +83,13 @@ async function loadLibrary(core: {
     thresholdSeconds: () => store.config.scanIdleMinutes * 60,
     isRubiconActive: () => core.isRubiconActive(DEFAULT_APP_COOLDOWN_MS),
   });
-  const media = new MediaService(catalog, ff, store, locks, core.prewarm, core.coversMayRun ?? (async (drawing) => {
+  const media = new MediaService(catalog, ff, store, locks, core.prewarm, async (drawing) => {
+    if (core.pairingNow()) return false;
+    if (core.coversMayRun) return core.coversMayRun(drawing);
     // macOS counts reclaimable memory as used, so its free memory says little.
     const memory = process.platform === 'darwin' ? null : sampleSystemMemory();
     return coversMayRun(await coverMonitor.check(), drawing, store.config.scanIdleMinutes * 60, memory);
-  }));
+  }, core.pairingNow);
   const idleMonitor = new PcIdleMonitor({
     thresholdSeconds: () => store.config.scanIdleMinutes * 60,
     isPlaybackBusy: () => media.busy,
@@ -88,11 +104,12 @@ async function loadLibrary(core: {
       ...catalog.listLibraries().filter((l) => l.type === 'movies' || l.type === 'shows').flatMap((l) => l.paths),
     ]),
     idle: {
-      enabled: () => store.config.scanOnlyWhenIdle,
-      check: async () => (await idleMonitor.check()).idle,
+      enabled: () => store.config.scanOnlyWhenIdle || core.pairingNow(),
+      check: async () => !core.pairingNow() && (!store.config.scanOnlyWhenIdle || (await idleMonitor.check()).idle),
     },
   }, locks);
   const translator = new TitleTranslator(db, () => store.config, fetch, locks);
+  translator.quiet = core.pairingNow;
   catalog.englishTitles = store.config.translateTitles;
   scanner.onIdle = () => {
     translator.schedule();
@@ -157,8 +174,18 @@ async function loadLibrary(core: {
       organizingShows = config.organizeShows;
     },
   });
+  let warm = false;
+  let warmTimer: NodeJS.Timeout | undefined;
+  /** Checks the graphics card, so the first playback doesn't wait for it. Never while someone is pairing a device. */
+  const warmUp = () => {
+    if (warm || closed) return;
+    warm = true;
+    clearInterval(warmTimer);
+    if (store.config.hwAccel !== 'none') void ff.pickEncoder();
+    if (store.config.upscale) void media.refreshUpscale();
+  };
   const start = () => {
-    if (store.config.hwAccel !== 'none') void ff.pickEncoder(); // Warm hardware encoder probe without blocking first playback.
+    warmTimer = setInterval(() => { if (!core.pairingNow()) warmUp(); }, WARM_UP_MS).unref();
     scheduleScans();
     scanner.enqueueAll({ automatic: true });
     scheduleConnectionCheck();
@@ -169,11 +196,12 @@ async function loadLibrary(core: {
   const close = async () => {
     closed = true;
     clearInterval(scanTimer);
+    clearInterval(warmTimer);
     clearTimeout(connectionTimer);
     translator.stop();
     await Promise.all([scanner.stop(), media.stopAll()]);
   };
-  return { ff, scanner, media, locks, router, start, onListening, close, isHlsMediaFile, isPlayMediaFile };
+  return { ff, scanner, media, locks, router, start, warmUp, onListening, close, isHlsMediaFile, isPlayMediaFile };
 }
 
 export async function startServer(opts: StartOptions = {}) {
@@ -211,6 +239,15 @@ export async function startServer(opts: StartOptions = {}) {
   let lastUserActivity = 0;
   const isRubiconActive = (cooldownMs: number) =>
     activeUserRequests > 0 || (lastUserActivity > 0 && Date.now() - lastUserActivity < cooldownMs);
+  const quietMs = opts.pairingQuietMs ?? { open: PAIRING_OPEN_MS, paired: JUST_PAIRED_MS };
+  let pairingUntil = 0;
+  const pairingNow = () => Date.now() < pairingUntil;
+  /** Someone is pairing a device: background work stops now and stays off for `ms`. */
+  const holdBackground = (ms: number) => {
+    const already = pairingNow();
+    pairingUntil = Math.max(pairingUntil, Date.now() + ms);
+    if (!already) library?.media.yieldToPairing();
+  };
   let tailnetCache: { checkedAt: number; enabled: boolean } = { checkedAt: 0, enabled: false };
   const tailnetTrustEnabled = () => {
     if (process.env.RUBICON_TRUST_TAILNET === '1') return true;
@@ -230,7 +267,7 @@ export async function startServer(opts: StartOptions = {}) {
     const lib = await loadLibrary({
       db, store, auth, pairing, host, updater: () => updater,
       prewarm: prewarmToken ? { origin: prewarmOrigin, token: prewarmToken } : undefined,
-      isRubiconActive, coversMayRun: opts.coversMayRun,
+      isRubiconActive, pairingNow, coversMayRun: opts.coversMayRun,
     });
     // A client is waiting for a headless server to load, perhaps to pair: don't make it wait for ffmpeg to answer.
     const notes = ffmpegNotes(lib.ff, store);
@@ -250,6 +287,15 @@ export async function startServer(opts: StartOptions = {}) {
     throw err;
   });
   if (!opts.lazy) await loadOnce();
+
+  let pairingRouter: Promise<Router> | null = null;
+  /** The pairing routes on their own, so that pairing on a headless server never loads the library. */
+  const pairingOnly = () => pairingRouter ??= import('./routes/pairing.ts').then(({ registerPairingRoutes }) => {
+    const router = new Router();
+    // Without a library an unpaired device has nothing open to end.
+    registerPairingRoutes(router, { auth, pairing, host }, async () => {});
+    return router;
+  });
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -319,8 +365,9 @@ export async function startServer(opts: StartOptions = {}) {
         pairing.assertRedeemable(code);
       }
 
-      const lib = library ?? await loadOnce();
-      const match = lib.router.match(method, url.pathname);
+      const alone = library ? null : (await pairingOnly()).match(method, url.pathname);
+      const lib = library ?? (alone && alone !== 'method' ? null : await loadOnce());
+      const match = lib ? lib.router.match(method, url.pathname) : alone;
       if (match === null) throw new HttpError(404, 'No such API endpoint.');
       if (match === 'method') throw new HttpError(405, 'Method not allowed.');
 
@@ -330,13 +377,16 @@ export async function startServer(opts: StartOptions = {}) {
         // Native mobile media engines (iOS AVPlayer, WKWebView, Android WebView) often omit session cookies
         // when fetching <video> URLs and HLS segments. Authorize media requests by their unguessable 192-bit
         // playback session ID, while still checking that the owning paired device has not been revoked.
-        const sid = (method === 'GET' || method === 'HEAD') ? sessionMediaId(lib, url.pathname) : null;
-        if (sid && lib.media.authorizePlaySession(sid, auth) === 'ok') {
+        const sid = lib && (method === 'GET' || method === 'HEAD') ? sessionMediaId(lib, url.pathname) : null;
+        if (sid && lib?.media.authorizePlaySession(sid, auth) === 'ok') {
           user = auth.household;
         } else {
           throw new HttpError(401, 'Pair this device to continue.', 'UNPAIRED');
         }
       }
+
+      const pairingRoute = PAIRING_ROUTE.test(url.pathname);
+      if (pairingRoute && !PUBLIC_ROUTES.has(routeKey)) holdBackground(quietMs.open);
 
       let bodyPromise: Promise<any> | undefined;
       const ctx: Ctx = {
@@ -357,17 +407,15 @@ export async function startServer(opts: StartOptions = {}) {
         userCounted = true;
         activeUserRequests++;
         lastUserActivity = Date.now();
-        lib.scanner.notifyActivity();
-        lib.media.modelThumbs.yieldToUser();
+        lib?.scanner.notifyActivity();
+        lib?.media.modelThumbs.yieldToUser();
+        if (!pairingRoute && (!pairingNow() || PLAYBACK_ROUTE.test(url.pathname))) lib?.warmUp();
       }
-      const result = await lib.locks.run(
-        res,
-        unlockToken(req),
-        lockOwner(ctx),
-        renew,
-        () => match.handler(ctx),
-        { denyUnlock: isAgentRequest(req) || prewarm },
-      );
+      const handle = () => match.handler(ctx);
+      const result = lib
+        ? await lib.locks.run(res, unlockToken(req), lockOwner(ctx), renew, handle, { denyUnlock: isAgentRequest(req) || prewarm })
+        : await handle();
+      if (routeKey === 'POST /api/pair/redeem') holdBackground(quietMs.paired);
       if (!res.headersSent && !res.writableEnded) await sendJson(res, 200, result ?? { ok: true });
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
@@ -413,12 +461,14 @@ export async function startServer(opts: StartOptions = {}) {
   const isIdle = () => activeRequests === 0 && Date.now() - lastActivity >= 2_000
     && (!library || (!library.scanner.status.running && !library.media.busy));
   if (opts.updates) {
-    updater = watchForUpdates(opts.updates.commit, () => store.config.autoUpdate, isIdle, opts.updates.restart);
+    updater = watchForUpdates(opts.updates.commit, () => store.config.autoUpdate, () => isIdle() && !pairingNow(), opts.updates.restart);
   }
   return {
     server, port: actualPort, store, db, close, isIdle,
     /** Whether the library stack is loaded (always true unless started with `lazy`). */
     get loaded() { return library !== null; },
+    /** Whether background work is off because someone is pairing a device. */
+    get pairingNow() { return pairingNow(); },
     /** The scanner. Throws on a headless server whose library has not loaded yet. */
     get scanner() {
       if (!library) throw new Error('The library has not loaded yet.');

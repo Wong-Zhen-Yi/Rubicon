@@ -26,6 +26,31 @@ function dataDir() {
 
 const profileDir = path.join(dataDir(), 'desktop');
 app.setPath('userData', profileDir);
+
+// The window draws with the graphics card, unless RUBICON_NO_GPU=1 or that part of Electron failed twice in a row in the
+// last week. Once is normal (after sleep or a driver update, say), and the third time Electron closes the whole window.
+const gpuTroubleFile = path.join(profileDir, 'gpu-trouble');
+const GPU_TROUBLE_MS = 7 * 24 * 60 * 60_000;
+const GPU_AGAIN_MS = 2 * 60_000;
+let gpuFailedAt = -Infinity;
+if (process.env.RUBICON_NO_GPU === '1' || hadGpuTrouble()) app.disableHardwareAcceleration();
+app.on('child-process-gone', (_event, { type, reason }) => {
+  if (type !== 'GPU' || reason === 'clean-exit' || reason === 'killed') return;
+  const again = performance.now() - gpuFailedAt < GPU_AGAIN_MS;
+  gpuFailedAt = performance.now();
+  if (!again) return;
+  try {
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.writeFileSync(gpuTroubleFile, '');
+  } catch {
+    // Not worth bothering anyone about.
+  }
+});
+
+function hadGpuTrouble() {
+  const st = fs.statSync(gpuTroubleFile, { throwIfNoEntry: false });
+  return !!st && Date.now() - st.mtimeMs < GPU_TROUBLE_MS;
+}
 app.setName('Rubicon');
 if (process.platform === 'win32') app.setAppUserModelId('Rubicon');
 

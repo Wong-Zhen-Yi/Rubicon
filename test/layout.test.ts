@@ -117,6 +117,11 @@ test('QR pairing covers the page from the moment it opens until it closes', { sk
 
     [...dialog.querySelectorAll('button')].find((button) => button.textContent === 'Done').click();
     if (dialog.open || document.activeElement !== backgroundLink) throw new Error('Closing pairing should return focus to the page');
+
+    // Esc and a click outside ask the dialog to close, as this does.
+    openPairDialog();
+    document.querySelector('dialog.pair').requestClose();
+    if (document.querySelector('dialog.pair[open]') || document.activeElement !== backgroundLink) throw new Error('Esc should return focus to the page');
   `, 800, 700);
 });
 

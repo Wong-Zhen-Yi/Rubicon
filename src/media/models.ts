@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
+import { LowMemoryError } from '../child-limits.ts';
 import type { ConfigStore } from '../config.ts';
 import type { ModelRow } from '../db.ts';
 import { run, type FFmpeg } from '../ffmpeg.ts';
@@ -77,11 +78,14 @@ export class ModelArt {
   private blender: Promise<string | null> | null = null;
   /** Models known to carry no preview, by id, with the file time that was checked. */
   private noPreview = new Map<number, number>();
+  /** Whether pairing is going on, when Blender is started only for a model someone opens. */
+  private quiet?: () => boolean;
 
-  constructor(ff: FFmpeg, store: ConfigStore, locks?: ModelArtLocks) {
+  constructor(ff: FFmpeg, store: ConfigStore, locks?: ModelArtLocks, quiet?: () => boolean) {
     this.ff = ff;
     this.store = store;
     this.locks = locks;
+    this.quiet = quiet;
   }
 
   get busy() {
@@ -272,6 +276,8 @@ export class ModelArt {
     if (exported?.current) return exported.file;
     const out = this.cached(model, 'glb');
     if (fs.existsSync(out)) return out;
+    // A phone that has just paired shows its Home page, which asks for every cover at once.
+    if (quick && this.quiet?.()) throw new HttpError(503, 'Rubicon draws this cover later.');
     const blender = await this.findBlender();
     if (!blender) {
       if (exported) return exported.file;
@@ -283,7 +289,8 @@ export class ModelArt {
       await this.conversions.run(out, async () => {
         if (!fs.existsSync(out)) await this.convert(blender, model, out);
       });
-    } catch {
+    } catch (err) {
+      if (err instanceof LowMemoryError) throw new HttpError(503, err.message);
       console.error(`[model] ${model.id}: Blender could not convert the file`);
       throw new HttpError(415, 'Blender could not open this file.');
     }
@@ -343,6 +350,8 @@ export class ModelArt {
 
   /** Whether Blender files can be shown in 3D: Blender is installed on this computer. */
   async canConvert() {
+    // Finding Blender means starting it. Say yes for now: a cover that can't be drawn yet is asked for again.
+    if (!this.blender && this.quiet?.()) return true;
     return !!(await this.findBlender());
   }
 
@@ -406,7 +415,7 @@ export class ModelArt {
     try {
       const r = await run(blender, [
         '--background', '--factory-startup', '--disable-autoexec', '-noaudio', model.path, '--python-exit-code', '1', '--python-expr', script, '--', tmp,
-      ], { timeoutMs: 5 * 60_000, lowPriority: true });
+      ], { timeoutMs: 5 * 60_000, heavy: true });
       if (r.code !== 0 || !fs.existsSync(tmp)) throw new Error('Blender failed');
       fs.renameSync(tmp, out);
     } finally {
@@ -420,7 +429,7 @@ export class ModelArt {
       const configured = this.store.config.blenderPath?.trim();
       for (const bin of configured ? [configured] : blenderCandidates()) {
         try {
-          const r = await run(bin, ['--background', '--factory-startup', '--version'], { timeoutMs: 30000 });
+          const r = await run(bin, ['--background', '--factory-startup', '--version'], { timeoutMs: 30000, lowPriority: true });
           if (r.code === 0 && /Blender/.test(r.stdout.toString())) return bin;
         } catch {
           // Not this one.

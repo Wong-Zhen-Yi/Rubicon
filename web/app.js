@@ -828,7 +828,8 @@ function showSplash(me) {
   // Skip the pair POST when /api/me already knows no QR address exists (loopback-only host).
   if (pair && me.canPair) {
     const qr = pair.querySelector('.qr-frame');
-    loadPairingQr(qr).then((ok) => {
+    const paired = (device) => fill(pair.querySelector('p'), `Paired ${device}. Scan to pair another device`);
+    loadPairingQr(qr, paired).then((ok) => {
       if (ok && app.contains(pair)) pair.hidden = false;
     });
   }
@@ -940,7 +941,7 @@ function drawHome(el, data) {
       } }, 'Pause rotation');
       el.append(pause);
       const timer = setInterval(() => {
-        if (paused || document.hidden || hero.matches(':focus-within, :hover') || !hero.isConnected) return;
+        if (paused || document.hidden || document.documentElement.classList.contains('pairing-open') || hero.matches(':focus-within, :hover') || !hero.isConnected) return;
         index = (index + 1) % choices.length;
         const next = spotlight(choices[index], 'Featured');
         hero.replaceWith(next);

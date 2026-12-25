@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { availableParallelism } from 'node:os';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { LowMemoryError, memoryForHeavy } from '../child-limits.ts';
 import { mediaInfo, type Catalog, type MediaInfo, type SubtitleTrack } from '../catalog.ts';
 import type { ConfigStore } from '../config.ts';
 import type { ItemRow } from '../db.ts';
@@ -15,6 +17,7 @@ const GENERATED: SubtitleTrack = {
   forced: false, default: false, external: false,
 };
 const JOB_TIMEOUT = 12 * 60 * 60 * 1000;
+const WAIT_POLL_MS = 15_000;
 
 /** Backfills and caches English dialogue captions one movie at a time, entirely on this machine. */
 export class Captions {
@@ -27,12 +30,17 @@ export class Captions {
   private ff: FFmpeg;
   private store: ConfigStore;
   private locks?: CaptionLocks;
+  /** Whether pairing is going on, when no captions are made. */
+  private quiet?: () => boolean;
+  /** The movie being worked on; stopped while someone pairs a device and started again later. */
+  private movie: AbortController | null = null;
 
-  constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore, locks?: CaptionLocks) {
+  constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore, locks?: CaptionLocks, quiet?: () => boolean) {
     this.catalog = catalog;
     this.ff = ff;
     this.store = store;
     this.locks = locks;
+    this.quiet = quiet;
   }
 
   readyFile(item: ItemRow) {
@@ -79,7 +87,31 @@ export class Captions {
 
   async stop() {
     this.controller.abort();
+    this.movie?.abort();
     await this.running;
+  }
+
+  yieldToPairing() {
+    this.movie?.abort();
+  }
+
+  /** Makes captions for one movie, waiting while someone pairs a device or memory is short. */
+  private async makeCaptions(movie: ItemRow, audio: number, model: string, bin: string) {
+    for (;;) {
+      while (!this.controller.signal.aborted && !this.paused && (this.quiet?.() || !memoryForHeavy())) {
+        await sleep(WAIT_POLL_MS, undefined, { signal: this.controller.signal, ref: false }).catch(() => {});
+      }
+      const attempt = this.movie = new AbortController();
+      if (this.controller.signal.aborted || this.paused) return false;
+      try {
+        await this.generateMovie(movie, audio, model, bin, attempt.signal);
+        return true;
+      } catch (err) {
+        if (this.controller.signal.aborted || !(attempt.signal.aborted || err instanceof LowMemoryError)) throw err;
+      } finally {
+        this.movie = null;
+      }
+    }
   }
 
   private cacheFile(item: ItemRow) {
@@ -125,7 +157,7 @@ export class Captions {
           const track = audio.find((a) => a.default) ?? audio[0];
           if (!track || !fs.existsSync(movie.path)) { this.checked++; continue; }
           try {
-            await this.generateMovie(movie, track.index, captionModelPath, bin, signal);
+            if (!(await this.makeCaptions(movie, track.index, captionModelPath, bin))) return;
             this.completed++;
           } catch (err) {
             if (signal.aborted) return;
@@ -157,7 +189,7 @@ export class Captions {
         ...(process.platform === 'darwin' ? [] : ['-ng']),
         '-t', String(Math.min(4, Math.max(1, availableParallelism() - 1))),
       ];
-      const result = await run(bin, whisperArgs, { timeoutMs: JOB_TIMEOUT, signal, lowPriority: true });
+      const result = await run(bin, whisperArgs, { timeoutMs: JOB_TIMEOUT, signal, heavy: true });
       if (result.code !== 0 || signal.aborted) throw new Error('Caption generation failed.');
       const vtt = await fs.promises.readFile(output + '.vtt', 'utf8').catch(() => '');
       if (!/^WEBVTT(?:\s|$)/.test(vtt)) throw new Error('Invalid caption output.');
