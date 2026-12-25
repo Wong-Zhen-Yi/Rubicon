@@ -169,6 +169,9 @@ function onKey(s, e) {
     step(s, 1);
   } else if ((e.key === 'i' || e.key === 'I') && !e.ctrlKey && !e.metaKey) {
     toggleInfo(s);
+  } else if ((e.key === 'e' || e.key === 'E') && !e.ctrlKey && !e.metaKey && s.photo) {
+    e.preventDefault();
+    go(`/studio/photo?photoId=${s.photo.id}`);
   } else if (e.key === '+' || e.key === '=') {
     zoomAt(s, s.zoom * 1.5);
   } else if (e.key === '-') {

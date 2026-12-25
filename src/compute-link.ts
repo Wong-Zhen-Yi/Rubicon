@@ -261,7 +261,11 @@ function spawnCapture(
   opts: { timeoutMs?: number; onChild?: (c: ChildProcess) => void } = {},
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawn(bin, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin),
+    });
     opts.onChild?.(child);
     let stdout = '';
     let stderr = '';

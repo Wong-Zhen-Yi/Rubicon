@@ -133,6 +133,7 @@ function spawnCapture(
       cwd: opts.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd),
     });
     let stdout = '';
     let stderr = '';

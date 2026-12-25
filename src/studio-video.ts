@@ -68,14 +68,13 @@ export class VideoStudioManager {
     this.ffprobePath = ffprobePath;
   }
 
-  private tsxBin(): string {
-    const binName = process.platform === 'win32' ? 'tsx.cmd' : 'tsx';
-    return path.join(VIDEO_STUDIO_DIR, 'node_modules', '.bin', binName);
+  private tsxCli(): string {
+    return path.join(VIDEO_STUDIO_DIR, 'node_modules', 'tsx', 'dist', 'cli.mjs');
   }
 
   status(includeSecret = false): VideoStudioStatus {
     const present = fs.existsSync(path.join(VIDEO_STUDIO_DIR, 'package.json'));
-    const installed = present && fs.existsSync(this.tsxBin());
+    const installed = present && fs.existsSync(this.tsxCli());
     const built = present && fs.existsSync(path.join(VIDEO_STUDIO_DIR, 'dist', 'index.html'));
     const running = Boolean(this.child && this.child.exitCode === null && this.port);
     const url = running && this.port ? `http://127.0.0.1:${this.port}` : null;
@@ -140,7 +139,7 @@ export class VideoStudioManager {
     if (ff) env.FFMPEG_PATH = ff;
     if (fp) env.FFPROBE_PATH = fp;
 
-    const child = spawn(this.tsxBin(), ['server/index.ts'], {
+    const child = spawn(process.execPath, [this.tsxCli(), 'server/index.ts'], {
       cwd: VIDEO_STUDIO_DIR,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],

@@ -27,6 +27,7 @@ const CROP_RATIOS = [
 function defaultRecipe() {
   return {
     rotate: 0,
+    straighten: 0,
     flipX: false,
     flipY: false,
     cropRatio: 'none',
@@ -101,7 +102,8 @@ function buildApiRecipe(r, naturalW, naturalH) {
   };
   const crop = computeNormalizedCrop(r.cropRatio, naturalW, naturalH);
   if (crop) out.crop = crop;
-  if (r.rotate) out.rotate = r.rotate;
+  const totalRotate = ((r.rotate || 0) + (r.straighten || 0)) % 360;
+  if (totalRotate) out.rotate = totalRotate;
   if (r.flipX) out.flipX = true;
   if (r.flipY) out.flipY = true;
   if (r.exposure) out.exposure = r.exposure;
@@ -301,7 +303,8 @@ export async function photoStudioView(ctx) {
     if (!state.compareOriginal) {
       if (r.flipX) transforms.push('scaleX(-1)');
       if (r.flipY) transforms.push('scaleY(-1)');
-      if (r.rotate) transforms.push(`rotate(${r.rotate}deg)`);
+      const totalRotate = (r.rotate || 0) + (r.straighten || 0);
+      if (totalRotate) transforms.push(`rotate(${totalRotate}deg)`);
     }
     const img = h('img.stp-preview-img', {
       src: state.source.url,
@@ -410,7 +413,7 @@ export async function photoStudioView(ctx) {
           h('button.btn', { type: 'button', 'aria-pressed': String(r.flipX), onclick: () => pushRecipe({ flipX: !r.flipX }) }, 'Flip H'),
           h('button.btn', { type: 'button', 'aria-pressed': String(r.flipY), onclick: () => pushRecipe({ flipY: !r.flipY }) }, 'Flip V'),
         ),
-        slider('Straighten (°)', 'rotate', -45, 45, 1),
+        slider('Straighten (°)', 'straighten', -45, 45, 1),
       ),
       h('div.st3-section',
         h('div.st3-section-label', 'Light & Color'),
