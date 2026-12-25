@@ -9,10 +9,13 @@ import {
   type OffloadTransport,
   type RouteVia,
 } from '../compute-link.ts';
-import { HttpError, sendFile, type Router } from '../http.ts';
+import { HttpError, sendFile, sendJson, type Router } from '../http.ts';
+import { markExternalToolActive } from '../idle.ts';
+import { estimateWorkloadProfile, JobQueue, type JobPriority, type JobStatus } from '../job-queue.ts';
 import type { PhotoEditRecipe } from '../photo-edit.ts';
 import { resolveRealPath } from '../storage.ts';
-import { Studio3DStore } from '../studio3d/engine.ts';
+import { evalBobPipe, Studio3DStore } from '../studio3d/engine.ts';
+import { compileSceneToPipe } from '../studio3d/scene.ts';
 import { requireLocal, route, type Deps } from './helpers.ts';
 
 export function registerComputeRoutes(r: Router, d: Deps) {
@@ -20,6 +23,16 @@ export function registerComputeRoutes(r: Router, d: Deps) {
   const compute = () => {
     if (!mgrInstance) mgrInstance = new ComputeLinkManager(d.store.dataDir);
     return mgrInstance;
+  };
+  let queueInstance: JobQueue | null = null;
+  const jobQueue = () => {
+    if (!queueInstance) {
+      queueInstance = new JobQueue({
+        stateFile: path.join(d.store.dataDir, 'compute', 'queue.json'),
+        onActivity: () => { void markExternalToolActive(); },
+      });
+    }
+    return queueInstance;
   };
 
   route(r, 'GET /api/compute/status', (ctx) => ({
@@ -222,8 +235,157 @@ export function registerComputeRoutes(r: Router, d: Deps) {
   });
 
   /**
+   * Memory-aware async job queue endpoints: queue multiple 3D, animation, photo, or offload jobs so
+   * agents and clients can keep working while Rubicon paces execution against live host memory.
+   */
+  route(r, 'GET /api/jobs', (ctx) => {
+    const statusParam = ctx.query.get('status');
+    const validStatus = statusParam === 'queued' || statusParam === 'running' || statusParam === 'done'
+      || statusParam === 'failed' || statusParam === 'cancelled'
+      ? (statusParam as JobStatus)
+      : undefined;
+    const limitRaw = Number(ctx.query.get('limit') || 50);
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(200, Math.round(limitRaw)) : 50;
+    const st = jobQueue().status({ status: validStatus, limit });
+    return ctx.local ? st : { ...st, jobs: [] };
+  });
+
+  r.add('GET', '/api/jobs/:id', (ctx) => {
+    requireLocal(ctx, 'Job queue details are only available from this computer.');
+    const job = jobQueue().get(ctx.params.id);
+    if (!job) throw new HttpError(404, 'Queued job not found.');
+    return { job };
+  });
+
+  r.add('POST', '/api/jobs/:id/cancel', (ctx) => {
+    requireLocal(ctx, 'Cancelling queued jobs is only allowed from this computer.');
+    const cancelled = jobQueue().cancel(ctx.params.id);
+    return { ok: true, cancelled, job: jobQueue().get(ctx.params.id) ?? null };
+  });
+
+  r.add('POST', '/api/jobs', async (ctx) => {
+    requireLocal(ctx, 'Submitting queued jobs is only allowed from this computer.');
+    const body = (await ctx.body()) as {
+      kind?: 'studio3d_pipe' | 'studio3d_project' | 'offload';
+      label?: string;
+      priority?: JobPriority;
+      estimatedMemMb?: number;
+      timeoutMs?: number;
+      pipe?: string;
+      projectId?: string;
+      solid?: boolean;
+      outGlb?: string;
+      outStl?: string;
+      outObj?: string;
+      renderPath?: string;
+      width?: number;
+      height?: number;
+      spp?: number;
+      frames?: number;
+      fps?: number;
+      peerId?: string;
+      offloadKind?: 'studio3d_pipe' | 'studio3d_project' | 'photo_edit' | 'command';
+      format?: 'png' | 'gif' | 'glb' | 'stl' | 'obj';
+      command?: string;
+      inputFiles?: string[];
+      expectedOutputs?: string[];
+    } | null;
+    if (!body?.kind) throw new HttpError(400, 'Provide job "kind" ("studio3d_pipe", "studio3d_project", or "offload").');
+
+    if (body.kind === 'studio3d_pipe' || body.kind === 'studio3d_project') {
+      let pipe = typeof body.pipe === 'string' ? body.pipe : '';
+      if (body.kind === 'studio3d_project') {
+        if (!body.projectId) throw new HttpError(400, 'Provide projectId.');
+        const s3d = new Studio3DStore(d.store.dataDir);
+        const scene = s3d.get(body.projectId);
+        if (!scene) throw new HttpError(404, '3D Studio project not found.');
+        pipe = compileSceneToPipe(scene).pipe;
+      }
+      if (!pipe.trim()) throw new HttpError(400, 'Provide "pipe" script source.');
+      const profile = estimateWorkloadProfile('studio3d_pipe', {
+        render_path: body.renderPath,
+        width: body.width,
+        height: body.height,
+        spp: body.spp,
+        frames: body.frames,
+        execution: 'local',
+      });
+      const job = jobQueue().submit({
+        kind: body.kind,
+        label: body.label || (body.frames && body.frames > 1 ? `${body.kind} (${body.frames}f)` : body.kind),
+        lane: profile.lane,
+        priority: body.priority,
+        estimatedMemMb: body.estimatedMemMb ?? profile.estimatedMemMb,
+        timeoutMs: body.timeoutMs ?? profile.timeoutMs,
+      }, async (signal) => {
+        const res = await evalBobPipe({
+          pipe,
+          solid: body.solid !== false,
+          outGlb: body.outGlb,
+          outStl: body.outStl,
+          outObj: body.outObj,
+          renderPath: body.renderPath,
+          size: body.width && body.height ? [body.width, body.height] : undefined,
+          spp: body.spp,
+          frames: body.frames,
+          fps: body.fps,
+          signal,
+        });
+        if (!res.ok) throw new Error(res.error || 'Bob evaluation failed.');
+        const { pipe: _omitted, ...compact } = res;
+        return compact;
+      });
+      sendJson(ctx.res, 202, { job, queue: jobQueue().status({ limit: 0 }) });
+      return;
+    }
+
+    if (body.kind === 'offload') {
+      let inputFiles: string[] | undefined;
+      if (Array.isArray(body.inputFiles) && body.inputFiles.length) {
+        inputFiles = [];
+        for (const rawFile of body.inputFiles) {
+          if (typeof rawFile !== 'string' || !rawFile.trim()) continue;
+          const abs = path.resolve(rawFile.trim());
+          const real = await resolveRealPath(abs);
+          if (d.locks.hidden(abs) || (real !== abs && d.locks.hidden(real))) {
+            throw new HttpError(404, 'Input file not found.');
+          }
+          inputFiles.push(abs);
+        }
+      }
+      const device = body.peerId || compute().getSettings().defaultOffloadPeerId || 'default';
+      const job = jobQueue().submit({
+        kind: 'offload',
+        label: body.label || `offload:${body.offloadKind ?? 'studio3d_pipe'}`,
+        lane: 'offload',
+        device,
+        priority: body.priority,
+        estimatedMemMb: body.estimatedMemMb ?? 64,
+        timeoutMs: body.timeoutMs ?? 15 * 60_000,
+      }, async () => compute().runJob({
+        peerId: body.peerId,
+        kind: body.offloadKind ?? 'studio3d_pipe',
+        pipe: body.pipe,
+        solid: body.solid,
+        width: body.width,
+        height: body.height,
+        spp: body.spp,
+        format: body.format,
+        command: body.command,
+        inputFiles,
+        expectedOutputs: body.expectedOutputs,
+      }));
+      sendJson(ctx.res, 202, { job, queue: jobQueue().status({ limit: 0 }) });
+      return;
+    }
+
+    throw new HttpError(400, `Unsupported queued job kind "${String(body.kind)}".`);
+  });
+
+  /**
    * Sandboxed peer worker endpoint: accepts an offloaded 3D Bob-Pipe or photo edit payload from a trusted
-   * Tailscale / paired Rubicon peer, runs strictly inside a fresh temp folder, and returns the artifact.
+   * Tailscale / paired Rubicon peer, schedules it through this machine's memory-aware JobQueue so concurrent
+   * remote offloads never OOM-crash the worker, runs strictly inside a fresh temp folder, and returns the artifact.
    * Never reads or exposes this server's private media library or locked folders.
    */
   r.add('POST', '/api/compute/worker/execute', async (ctx) => {
@@ -234,6 +396,8 @@ export function registerComputeRoutes(r: Router, d: Deps) {
       width?: number;
       height?: number;
       spp?: number;
+      frames?: number;
+      fps?: number;
       format?: 'png' | 'gif' | 'glb' | 'stl' | 'obj';
       photoBase64?: string;
       photoName?: string;
@@ -241,18 +405,44 @@ export function registerComputeRoutes(r: Router, d: Deps) {
     } | null;
     if (!body?.kind) throw new HttpError(400, 'Missing worker job kind.');
     try {
-      return await executeWorkerPayload({
-        kind: body.kind,
+      const profile = estimateWorkloadProfile(body.kind === 'photo_edit' ? 'photo_edit' : 'studio3d_pipe', {
+        render_path: body.format === 'png' || body.format === 'gif' || !body.format ? 'out.png' : undefined,
+        width: body.width,
+        height: body.height,
+        spp: body.spp,
+        frames: body.frames,
+        execution: 'local',
+      });
+      const queued = jobQueue().submit({
+        kind: `worker:${body.kind}`,
+        label: `worker:${body.kind}`,
+        lane: profile.lane,
+        estimatedMemMb: profile.estimatedMemMb,
+        timeoutMs: profile.timeoutMs,
+      }, async (signal) => executeWorkerPayload({
+        kind: body.kind!,
         pipe: body.pipe,
         solid: body.solid,
         width: body.width,
         height: body.height,
         spp: body.spp,
+        frames: body.frames,
+        fps: body.fps,
         format: body.format,
         photoBase64: body.photoBase64,
         photoName: body.photoName,
         photoRecipe: body.photoRecipe,
+        signal,
+      }));
+      // Wait for the memory-paced worker job to complete (cancelling if HTTP client disconnects).
+      ctx.req.on('close', () => {
+        if (!ctx.res.writableEnded) jobQueue().cancel(queued.id);
       });
+      const finalJob = await jobQueue().awaitDone(queued.id);
+      if (finalJob.status !== 'done') {
+        throw new Error(finalJob.error || `Worker job ${finalJob.status}.`);
+      }
+      return finalJob.result;
     } catch (err) {
       throw new HttpError(400, err instanceof Error ? err.message : String(err));
     }

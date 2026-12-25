@@ -18,6 +18,14 @@ import {
   type ExecutionTarget,
   type RouteVia,
 } from './compute-link.ts';
+import {
+  estimateWorkloadProfile,
+  JobQueue,
+  type JobPriority,
+  type JobQueueOptions,
+  type JobRecord,
+  type JobStatus,
+} from './job-queue.ts';
 import { writeModelGalleryHtml, writePhotoCompareHtml } from './mcp-html.ts';
 import {
   batchEditPhotos,
@@ -53,7 +61,8 @@ import {
 const PROTOCOL_VERSION = '2024-11-05';
 
 export const MCP_INSTRUCTIONS = [
-  'Rubicon provides fast local 3D modeling/rendering, 3D model photography, non-destructive photo editing, embedded Video Studio control, and Tailscale/Computer Link compute offloading.',
+  'Rubicon provides fast local 3D modeling/rendering, 3D model photography, non-destructive photo editing, embedded Video Studio control, a memory-aware async job queue, and Tailscale/Computer Link compute offloading.',
+  'Async queue & memory safety: when running multiple 3D, animation, render, photo, or offload jobs so agents can keep working in parallel without OOM-crashing the machine, use job_submit / job_submit_batch (returns immediately), then check progress with job_list / job_status / job_wait / job_cancel. The queue automatically enforces RAM reserves (extra conservative on swapless hosts) and per-lane concurrency caps while allowing offload/light jobs to proceed without head-of-line blocking.',
   'Routing: prefer local Rubicon for small jobs—studio3d_pipe builds solids in ~3–20 ms, quick previews (<=1024x768, spp<=32, 1 frame) and photo_edit run in <2s with zero transfer overhead. Offload heavy renders (>1024x768, spp>32, multi-frame) or large photo batches (>5 files) via execution="auto" (uses RUBICON_OFFLOAD_DEVICE when set) or compute_offload_3d.',
   'One-call shortcuts: pass preview=true (or "bob"/"three") to studio3d_pipe, studio3d_create, or studio3d_edit to build and visually verify in one call; pass compare=true to photo_edit for an instant before/after preview; pass html=true to photo_compare or render_3d_model for an interactive HTML viewer ready for T3 Code html_preview.',
   'T3 Code output: visual tools return absolute file paths and a ready-to-paste `markdown` image tag (`![...](/abs/path.png)`)—embed those directly in replies.',
@@ -150,6 +159,37 @@ const PHOTO_RECIPE_PROPERTIES = {
   },
   format: { type: 'string', enum: ['png', 'jpeg', 'webp', 'avif'], description: 'Output image format.' },
   quality: { type: 'integer', minimum: 1, maximum: 100, description: 'Lossy encoding quality (1..100, default 92).' },
+} as const;
+
+export const QUEUEABLE_MCP_TOOLS = [
+  'studio3d_pipe',
+  'studio3d_render',
+  'render_3d_model',
+  'render_3d_turntable',
+  'photo_edit',
+  'photo_batch',
+  'photo_compare',
+  'compute_offload_3d',
+  'compute_run',
+] as const;
+
+const QUEUEABLE_TOOL_SET = new Set<string>(QUEUEABLE_MCP_TOOLS);
+
+const JOB_SPEC_SCHEMA = {
+  type: 'object',
+  properties: {
+    tool: {
+      type: 'string',
+      enum: [...QUEUEABLE_MCP_TOOLS],
+      description: `Tool to run asynchronously in the memory-aware queue: ${QUEUEABLE_MCP_TOOLS.join(', ')}.`,
+    },
+    args: { type: 'object', description: 'Arguments object passed to the queued tool.' },
+    label: { type: 'string', description: 'Optional human-readable label for queue listings.' },
+    priority: { type: 'string', enum: ['high', 'normal', 'low'], default: 'normal' },
+    timeout_ms: { type: 'integer', minimum: 1000, maximum: 3600000, description: 'Optional per-job execution timeout in milliseconds.' },
+    estimated_mem_mb: { type: 'integer', minimum: 32, maximum: 65536, description: 'Optional RAM footprint override (MiB) used by the memory guard.' },
+  },
+  required: ['tool'],
 } as const;
 
 export const MCP_TOOLS = [
@@ -551,6 +591,85 @@ export const MCP_TOOLS = [
       required: ['device', 'command'],
     },
   },
+  // ---------- Memory-Aware Async Job Queue (3D, Animation, Photo & Offload) ----------
+  {
+    name: 'job_submit',
+    annotations: ANNOT_HYBRID_WRITE,
+    description:
+      'Submit a 3D modeling/render/animation, turntable, photo, or remote offload job to Rubicon\'s memory-aware async queue and return immediately with a job_id so the agent can keep working. Automatically paces heavy local jobs against live free RAM + reserve headroom while letting offload or lighter jobs run without head-of-line blocking.',
+    inputSchema: JOB_SPEC_SCHEMA,
+  },
+  {
+    name: 'job_submit_batch',
+    annotations: ANNOT_HYBRID_WRITE,
+    description:
+      'Submit multiple 3D, animation, photo, or offload jobs to Rubicon\'s memory-aware queue in a single non-blocking call. Returns immediately with all queued job IDs and live memory/concurrency status.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobs: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 32,
+          items: JOB_SPEC_SCHEMA,
+          description: 'List of jobs to enqueue (up to 32 per call).',
+        },
+      },
+      required: ['jobs'],
+    },
+  },
+  {
+    name: 'job_status',
+    annotations: ANNOT_READ_ONLY,
+    description: 'Check the status, wait reason, timing, and result of a queued/running/finished job by job_id. Returns inline image previews when the job produced images and return_image is true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string', description: 'Job ID returned by job_submit or job_submit_batch.' },
+        return_image: { type: 'boolean', default: true, description: 'Include inline MCP image previews from completed render/photo jobs.' },
+      },
+      required: ['job_id'],
+    },
+  },
+  {
+    name: 'job_list',
+    annotations: ANNOT_READ_ONLY,
+    description: 'Inspect Rubicon\'s live memory headroom, queue limits, active/queued job counts, memory-pressure state, and recent jobs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['queued', 'running', 'done', 'failed', 'cancelled'], description: 'Optional status filter.' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, default: 30 },
+      },
+    },
+  },
+  {
+    name: 'job_wait',
+    annotations: ANNOT_READ_ONLY,
+    description: 'Wait up to timeout_ms (default 30s, max 120s) for one or more queued jobs to finish (mode: "all" or "any"). Returns cleanly with timedOut=true if still running so agents can poll or keep working.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string', description: 'Single job ID to wait on.' },
+        job_ids: { type: 'array', items: { type: 'string' }, description: 'Multiple job IDs to wait on.' },
+        mode: { type: 'string', enum: ['all', 'any'], default: 'all', description: 'Wait for "all" listed jobs or "any" single job to settle.' },
+        timeout_ms: { type: 'integer', minimum: 50, maximum: 120000, default: 30000 },
+        return_images: { type: 'boolean', default: true, description: 'Include inline MCP image previews for newly completed jobs.' },
+      },
+    },
+  },
+  {
+    name: 'job_cancel',
+    annotations: ANNOT_LOCAL_WRITE,
+    description: 'Cancel a queued or running job by job_id, cleanly terminating any active local or offload child process.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string', description: 'Job ID to cancel.' },
+      },
+      required: ['job_id'],
+    },
+  },
 ] as const;
 
 interface JsonRpcRequest {
@@ -572,10 +691,17 @@ function asString(value: unknown, field: string): string {
   return value.trim();
 }
 
+interface QueuedToolResult {
+  summary?: unknown;
+  text?: string;
+  images?: { data: string; mimeType: string }[];
+}
+
 interface McpRuntime {
   videoStudio: () => VideoStudioManager;
   stopVideoStudio: () => Promise<void>;
   discoverCache: Map<string, { at: number; value: Awaited<ReturnType<typeof discoverPeers>> }>;
+  jobQueue: JobQueue;
 }
 
 const DISCOVER_CACHE_TTL_MS = 30_000;
@@ -593,9 +719,22 @@ function compactEval(res: Awaited<ReturnType<typeof evalBobPipe>>, includePipe =
   return includePipe ? { ...rest, pipe } : rest;
 }
 
-export function createMcpHandler(session: ModelRenderSession, opts: { onCleanup?: (fn: () => Promise<void>) => void } = {}) {
+function stripJobImages(job: JobRecord<QueuedToolResult>): JobRecord<unknown> {
+  if (!job.result || typeof job.result !== 'object') return job;
+  const r = job.result as QueuedToolResult;
+  return {
+    ...job,
+    result: r.summary !== undefined ? r.summary : r.text !== undefined ? { text: r.text } : undefined,
+  };
+}
+
+export function createMcpHandler(
+  session: ModelRenderSession,
+  opts: { onCleanup?: (fn: () => Promise<void>) => void; queueOptions?: JobQueueOptions } = {},
+) {
   const serverInfo = { name: 'rubicon', version: readVersion() };
   let videoMgr: VideoStudioManager | null = null;
+  const jobQueue = new JobQueue(opts.queueOptions);
   const runtime: McpRuntime = {
     videoStudio: () => {
       if (!videoMgr) {
@@ -608,8 +747,12 @@ export function createMcpHandler(session: ModelRenderSession, opts: { onCleanup?
       if (videoMgr) await videoMgr.stop();
     },
     discoverCache: new Map(),
+    jobQueue,
   };
-  opts.onCleanup?.(() => runtime.stopVideoStudio());
+  opts.onCleanup?.(async () => {
+    jobQueue.close();
+    await runtime.stopVideoStudio();
+  });
 
   return async function handleMessage(msg: JsonRpcRequest): Promise<JsonRpcResponse | null> {
     const hasId = msg.id !== undefined && msg.id !== null;
@@ -797,7 +940,13 @@ async function renderScenePreview(
   }
 }
 
-async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: string, args: Record<string, any>) {
+async function callTool(
+  session: ModelRenderSession,
+  runtime: McpRuntime,
+  name: string,
+  args: Record<string, any>,
+  signal?: AbortSignal,
+) {
   try {
     // ---------- Existing Three.js model render/inspect tools ----------
     if (name === 'render_3d_model') {
@@ -1077,6 +1226,7 @@ async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: 
             remoteCommand: cmdParts.filter(Boolean).join(' '),
             expectedOutputNames: remoteTargets.map((t) => t.remoteName),
             localOutputDir: pullDir,
+            signal,
           });
           const written: string[] = [];
           for (const t of remoteTargets) {
@@ -1128,6 +1278,7 @@ async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: 
         spp,
         frames: typeof args.frames === 'number' ? frames : undefined,
         fps,
+        signal,
       });
       let blendInfo: { path: string; engine: string } | undefined;
       if (res.ok && typeof args.out_blend === 'string' && args.out_blend.trim()) {
@@ -1202,6 +1353,7 @@ async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: 
               remoteCommand: `bob codex --render ${shellQuote(remoteName)} --size ${width}x${height} --spp ${spp} scene.pipe`,
               expectedOutputNames: [remoteName],
               localOutputDir: pullDir,
+              signal,
             });
             const fetched = path.join(pullDir, remoteName);
             const written: string[] = [];
@@ -1240,6 +1392,7 @@ async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: 
           renderPath: outPath,
           size: [width, height],
           spp,
+          signal,
         });
         const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
           {
@@ -1522,6 +1675,7 @@ async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: 
           remoteCommand,
           expectedOutputNames: [outName],
           localOutputDir: path.dirname(outPath),
+          signal,
         });
         const firstOut = res.outputs[0];
         const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
@@ -1562,8 +1716,164 @@ async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: 
         remoteCommand: command,
         expectedOutputNames: Array.isArray(args.expected_outputs) ? args.expected_outputs.map((f: unknown) => asString(f, 'expected_outputs[]')) : [],
         localOutputDir: outputDir,
+        signal,
       });
       return { content: [{ type: 'text', text: toJson({ ok: true, device, via, outputDir, outputs: res.outputs, stdout: res.stdout.trim(), stderr: res.stderr.trim() }) }] };
+    }
+
+    // ---------- Memory-Aware Async Job Queue tools ----------
+    const enqueueOne = (spec: Record<string, any>) => {
+      const toolName = asString(spec.tool, 'tool');
+      if (!QUEUEABLE_TOOL_SET.has(toolName)) {
+        throw new Error(`Tool "${toolName}" is not queueable. Supported: ${QUEUEABLE_MCP_TOOLS.join(', ')}.`);
+      }
+      const toolArgs = (spec.args && typeof spec.args === 'object' && !Array.isArray(spec.args))
+        ? (spec.args as Record<string, any>)
+        : {};
+      const defaultOffloadDevice = process.env.RUBICON_OFFLOAD_DEVICE?.trim() || undefined;
+      const profile = estimateWorkloadProfile(toolName, toolArgs, defaultOffloadDevice);
+      const priority: JobPriority = spec.priority === 'high' || spec.priority === 'low' ? spec.priority : 'normal';
+      const label = typeof spec.label === 'string' && spec.label.trim()
+        ? spec.label.trim()
+        : (typeof toolArgs.frames === 'number' && toolArgs.frames > 1 ? `${toolName} (${toolArgs.frames}f)` : toolName);
+      const estimatedMemMb = typeof spec.estimated_mem_mb === 'number' && Number.isFinite(spec.estimated_mem_mb)
+        ? spec.estimated_mem_mb
+        : profile.estimatedMemMb;
+      const timeoutMs = typeof spec.timeout_ms === 'number' && Number.isFinite(spec.timeout_ms)
+        ? spec.timeout_ms
+        : profile.timeoutMs;
+      return runtime.jobQueue.submit<QueuedToolResult>({
+        kind: toolName,
+        label,
+        lane: profile.lane,
+        device: profile.device,
+        priority,
+        estimatedMemMb,
+        timeoutMs,
+        meta: { tool: toolName },
+      }, async (jobSignal) => {
+        const res = await callTool(session, runtime, toolName, toolArgs, jobSignal);
+        const textBlocks = (res.content ?? []).filter((c): c is { type: 'text'; text: string } => c.type === 'text');
+        const imgBlocks = (res.content ?? []).filter((c): c is { type: 'image'; data: string; mimeType: string } => c.type === 'image').slice(0, 2);
+        const rawText = textBlocks.map((b) => b.text).join('\n');
+        if (res.isError) {
+          throw new Error(rawText || `${toolName} failed.`);
+        }
+        let parsed: unknown;
+        try {
+          parsed = rawText ? JSON.parse(rawText) : undefined;
+        } catch {
+          parsed = undefined;
+        }
+        return {
+          ...(parsed !== undefined ? { summary: parsed } : { text: rawText }),
+          ...(imgBlocks.length ? { images: imgBlocks.map((i) => ({ data: i.data, mimeType: i.mimeType })) } : {}),
+        };
+      });
+    };
+
+    if (name === 'job_submit') {
+      const job = enqueueOne(args);
+      const queue = runtime.jobQueue.status({ limit: 0 });
+      return { content: [{ type: 'text', text: toJson({ ok: true, job, queue }) }] };
+    }
+
+    if (name === 'job_submit_batch') {
+      if (!Array.isArray(args.jobs) || !args.jobs.length) {
+        throw new Error('Provide a non-empty "jobs" array.');
+      }
+      if (args.jobs.length > 32) {
+        throw new Error('At most 32 jobs can be submitted per batch.');
+      }
+      const jobs = args.jobs.map((item: unknown) => {
+        if (!item || typeof item !== 'object') throw new Error('Each batch entry must be an object with "tool".');
+        return enqueueOne(item as Record<string, any>);
+      });
+      const queue = runtime.jobQueue.status({ limit: 0 });
+      return { content: [{ type: 'text', text: toJson({ ok: true, count: jobs.length, jobs, queue }) }] };
+    }
+
+    if (name === 'job_status') {
+      const jobId = asString(args.job_id, 'job_id');
+      const job = runtime.jobQueue.get<QueuedToolResult>(jobId);
+      if (!job) throw new Error(`Job not found: ${jobId}`);
+      const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
+        { type: 'text', text: toJson({ ok: true, job: stripJobImages(job) }) },
+      ];
+      if (args.return_image !== false && job.status === 'done' && job.result?.images?.length) {
+        for (const img of job.result.images) {
+          content.push({ type: 'image', data: img.data, mimeType: img.mimeType });
+        }
+      }
+      return { content };
+    }
+
+    if (name === 'job_list') {
+      const allowed: JobStatus[] = ['queued', 'running', 'done', 'failed', 'cancelled'];
+      const status = typeof args.status === 'string' && allowed.includes(args.status as JobStatus)
+        ? (args.status as JobStatus)
+        : undefined;
+      const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+        ? Math.max(1, Math.min(100, Math.round(args.limit)))
+        : 30;
+      const snap = runtime.jobQueue.status({ status, limit });
+      return {
+        content: [{
+          type: 'text',
+          text: toJson({
+            ...snap,
+            jobs: snap.jobs.map((j) => stripJobImages(j as JobRecord<QueuedToolResult>)),
+          }),
+        }],
+      };
+    }
+
+    if (name === 'job_wait') {
+      const ids: string[] = [];
+      if (typeof args.job_id === 'string' && args.job_id.trim()) ids.push(args.job_id.trim());
+      if (Array.isArray(args.job_ids)) {
+        for (const raw of args.job_ids) {
+          if (typeof raw === 'string' && raw.trim() && !ids.includes(raw.trim())) ids.push(raw.trim());
+        }
+      }
+      if (!ids.length) throw new Error('Provide "job_id" or non-empty "job_ids".');
+      const mode = args.mode === 'any' ? 'any' : 'all';
+      const timeoutMs = typeof args.timeout_ms === 'number' && Number.isFinite(args.timeout_ms)
+        ? Math.max(50, Math.min(120_000, Math.round(args.timeout_ms)))
+        : 30_000;
+      const waited = await runtime.jobQueue.wait(ids, { mode, timeoutMs });
+      const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
+        {
+          type: 'text',
+          text: toJson({
+            ok: true,
+            completed: waited.completed,
+            timedOut: waited.timedOut,
+            jobs: waited.jobs.map((j) => stripJobImages(j as JobRecord<QueuedToolResult>)),
+          }),
+        },
+      ];
+      if (args.return_images !== false) {
+        let attached = 0;
+        for (const j of waited.jobs as JobRecord<QueuedToolResult>[]) {
+          if (j.status === 'done' && j.result?.images?.length) {
+            for (const img of j.result.images) {
+              if (attached >= 4) break;
+              content.push({ type: 'image', data: img.data, mimeType: img.mimeType });
+              attached++;
+            }
+          }
+        }
+      }
+      return { content };
+    }
+
+    if (name === 'job_cancel') {
+      const jobId = asString(args.job_id, 'job_id');
+      const cancelled = runtime.jobQueue.cancel(jobId);
+      const job = runtime.jobQueue.get<QueuedToolResult>(jobId);
+      if (!job) throw new Error(`Job not found: ${jobId}`);
+      return { content: [{ type: 'text', text: toJson({ ok: true, cancelled, job: stripJobImages(job) }) }] };
     }
 
     return {

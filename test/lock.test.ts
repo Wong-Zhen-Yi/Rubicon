@@ -290,7 +290,7 @@ test('locked folders are hidden from every route until a device enters the PIN',
     `/api/fs/search?path=${encodeURIComponent(media)}&q=a`,
     '/api/fs/locations', '/api/fs/mounts', '/api/lock',
     '/api/studio/3d/status', '/api/studio/3d/projects', '/api/studio/photo/status', '/api/studio/video/status',
-    '/api/compute/status',
+    '/api/compute/status', '/api/jobs',
   ];
   /** Routes that take the id of something locked, with the name of what it is. */
   const itemRoutes = (id: number) => [
@@ -329,7 +329,8 @@ test('locked folders are hidden from every route until a device enters the PIN',
     (r) => !covered.has(r)
       && !/^\/api\/(me|pair|devices|control|play|hls|events|upscale|settings|captions|translate|updates)\b/.test(r)
       && !/^\/api\/studio\/(3d\/(projects\/:id|events)|photo\/file\/:name)/.test(r)
-      && !/^\/api\/compute\/(discover|jobs)/.test(r),
+      && !/^\/api\/compute\/(discover|jobs)/.test(r)
+      && !/^\/api\/jobs\/:id$/.test(r),
   );
   assert.deepEqual(notSwept, [], 'every registered GET route that can show library contents is swept');
 

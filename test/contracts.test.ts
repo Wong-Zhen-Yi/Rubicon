@@ -436,6 +436,11 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     const updatedCompute = await call('PUT /api/compute/settings', {}, { body: { trustTailnet: false } });
     assert.equal(updatedCompute.json.trustTailnetSaved, false);
     await expect({ jobs: [] }, 'GET /api/compute/jobs');
+    const jobsSnap = await call('GET /api/jobs');
+    assert.equal(typeof jobsSnap.json.memory.availableMb, 'number');
+    assert.equal(typeof jobsSnap.json.limits.maxLocalHeavy, 'number');
+    assert.equal(typeof jobsSnap.json.underMemoryPressure, 'boolean');
+    assert.ok(Array.isArray(jobsSnap.json.jobs));
   });
 
   assert.deepEqual(Object.keys(api).filter((key) => !seen.has(key)), [], 'every route in the contract is tried above');

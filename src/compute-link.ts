@@ -258,9 +258,12 @@ export function findTailscaleBinary(): string | null {
 function spawnCapture(
   bin: string,
   args: string[],
-  opts: { timeoutMs?: number; onChild?: (c: ChildProcess) => void } = {},
+  opts: { timeoutMs?: number; onChild?: (c: ChildProcess) => void; signal?: AbortSignal } = {},
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      return reject(new Error(`${path.basename(bin)} cancelled.`));
+    }
     const child = spawn(bin, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
@@ -270,6 +273,21 @@ function spawnCapture(
     let stdout = '';
     let stderr = '';
     let killed = false;
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      try { child.kill('SIGTERM'); } catch {}
+      setTimeout(() => {
+        if (child.exitCode === null) {
+          try { child.kill('SIGKILL'); } catch {}
+        }
+      }, 2000).unref();
+    };
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onAbort);
+    };
     const timer = opts.timeoutMs
       ? setTimeout(() => {
           killed = true;
@@ -279,11 +297,12 @@ function spawnCapture(
     child.stdout.setEncoding('utf8').on('data', (d) => (stdout += d));
     child.stderr.setEncoding('utf8').on('data', (d) => (stderr += d));
     child.on('error', (err) => {
-      if (timer) clearTimeout(timer);
+      cleanup();
       reject(err);
     });
     child.on('close', (code) => {
-      if (timer) clearTimeout(timer);
+      cleanup();
+      if (aborted) return reject(new Error(`${path.basename(bin)} cancelled.`));
       if (killed) return reject(new Error(`${path.basename(bin)} timed out after ${opts.timeoutMs} ms.`));
       resolve({ code: code ?? 1, stdout, stderr });
     });
@@ -398,12 +417,19 @@ export async function discoverPeers(opts: { probeRubicon?: boolean; rubiconPort?
             : [];
         for (const d of list) {
           if (!d || typeof d !== 'object') continue;
-          const ip = String(d.tailscale_ip ?? d.tailscaleIp ?? d.ip ?? '').trim();
+          const ip = String(d.tailscale_ip ?? d.tailscaleIp ?? d.address ?? d.ip ?? '').trim();
           const name = String(d.name ?? d.hostname ?? ip).trim();
           if (!ip && !name) continue;
           const key = ip || name;
           const existing = map.get(key) ?? [...map.values()].find((p) => p.name.toLowerCase() === name.toLowerCase());
-          const hosting = Boolean(d.hosting ?? d.is_hosting ?? d.host_online ?? d.reachable);
+          const clState = typeof d.computer_link === 'string' ? d.computer_link.toLowerCase() : '';
+          const hosting = Boolean(
+            d.hosting
+            ?? d.is_hosting
+            ?? d.host_online
+            ?? d.reachable
+            ?? (clState.includes('hosting') || clState.includes('ready')),
+          );
           const online = Boolean(d.online ?? hosting);
           if (existing) {
             existing.clHosting = existing.clHosting || hosting;
@@ -491,6 +517,7 @@ export async function offloadViaComputerLink(opts: {
   localOutputDir: string;
   onLog?: (line: string) => void;
   onChild?: (c: ChildProcess) => void;
+  signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string; outputs: string[] }> {
   const cl = findComputerLinkBinary();
   if (!cl) throw new Error('Computer Link (`cl`) binary not found. Install Computer Link or set RUBICON_CL_PATH.');
@@ -502,7 +529,7 @@ export async function offloadViaComputerLink(opts: {
   const remoteDir = `${remoteBase.replace(/\/+$/, '')}/${jobTag}`;
 
   opts.onLog?.(`Preparing remote staging folder ~/${remoteDir} on ${opts.device} via ${via}…`);
-  const mk = await spawnCapture(cl, [...runPrefix, `mkdir -p ~/${shellQuote(remoteDir)}`], { timeoutMs: 30_000, onChild: opts.onChild });
+  const mk = await spawnCapture(cl, [...runPrefix, `mkdir -p ~/${shellQuote(remoteDir)}`], { timeoutMs: 30_000, onChild: opts.onChild, signal: opts.signal });
   if (mk.code !== 0) {
     throw new Error(`Could not prepare remote folder on ${opts.device}: ${(mk.stderr || mk.stdout).trim()}`);
   }
@@ -512,7 +539,7 @@ export async function offloadViaComputerLink(opts: {
     if (opts.localInputFiles?.length) {
       opts.onLog?.(`Sending ${opts.localInputFiles.length} input file(s) via Computer Link…`);
       const sendArgs = ['send', '--via', via, '--replace', '--to', `~/${remoteDir}`, opts.device, ...opts.localInputFiles.map((f) => path.resolve(f))];
-      const sent = await spawnCapture(cl, sendArgs, { timeoutMs: 300_000, onChild: opts.onChild });
+      const sent = await spawnCapture(cl, sendArgs, { timeoutMs: 300_000, onChild: opts.onChild, signal: opts.signal });
       if (sent.code !== 0) {
         throw new Error(`cl send failed: ${(sent.stderr || sent.stdout).trim()}`);
       }
@@ -521,7 +548,7 @@ export async function offloadViaComputerLink(opts: {
     // 2. Execute remote workload inside the staging directory
     opts.onLog?.(`Running remote workload on ${opts.device}…`);
     const cmd = `cd ~/${shellQuote(remoteDir)} && ${opts.remoteCommand}`;
-    const ran = await spawnCapture(cl, [...runPrefix, cmd], { timeoutMs: 600_000, onChild: opts.onChild });
+    const ran = await spawnCapture(cl, [...runPrefix, cmd], { timeoutMs: 600_000, onChild: opts.onChild, signal: opts.signal });
     if (ran.stdout.trim()) opts.onLog?.(ran.stdout.trim().slice(0, 1500));
     if (ran.code !== 0) {
       throw new Error(`Remote command exited ${ran.code}: ${(ran.stderr || ran.stdout).trim()}`);
@@ -536,7 +563,7 @@ export async function offloadViaComputerLink(opts: {
       const got = await spawnCapture(
         cl,
         ['get', '--via', via, '--replace', '--to', path.resolve(opts.localOutputDir), opts.device, ...remotePaths],
-        { timeoutMs: 300_000, onChild: opts.onChild },
+        { timeoutMs: 300_000, onChild: opts.onChild, signal: opts.signal },
       );
       if (got.code !== 0) {
         throw new Error(`cl get failed: ${(got.stderr || got.stdout).trim()}`);
@@ -561,10 +588,13 @@ export async function executeWorkerPayload(payload: {
   width?: number;
   height?: number;
   spp?: number;
+  frames?: number;
+  fps?: number;
   format?: 'png' | 'gif' | 'glb' | 'stl' | 'obj';
   photoBase64?: string;
   photoName?: string;
   photoRecipe?: PhotoEditRecipe;
+  signal?: AbortSignal;
 }): Promise<{
   ok: boolean;
   elapsedMs: number;
@@ -589,6 +619,9 @@ export async function executeWorkerPayload(payload: {
         renderPath: isRender ? outFile : undefined,
         size: [payload.width ?? 1024, payload.height ?? 768],
         spp: payload.spp ?? 24,
+        frames: payload.frames,
+        fps: payload.fps,
+        signal: payload.signal,
       });
       if (!res.ok) return { ok: false, elapsedMs: res.elapsedMs, meta: res, error: res.error };
       let artifact: { filename: string; mimeType: string; base64: string; bytes: number } | undefined;

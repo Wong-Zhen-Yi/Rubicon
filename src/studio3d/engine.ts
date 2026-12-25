@@ -66,6 +66,8 @@ export interface EvalPipeOptions {
   /** Optional scalar variable overrides injected into the `.pipe` script. */
   vars?: Record<string, number | string | boolean>;
   timeoutMs?: number;
+  /** Optional abort signal to terminate the Bob subprocess cleanly on cancellation. */
+  signal?: AbortSignal;
 }
 
 const INCLUDE_LINE_RE = /^\s*include\(\s*["']([^"']+)["']\s*\)\s*(?:#.*)?$/;
@@ -226,9 +228,12 @@ export function findBlenderBinary(configured = ''): string | null {
 function spawnCapture(
   cmd: string,
   args: string[],
-  opts: { stdin?: string; cwd?: string; timeoutMs?: number } = {},
+  opts: { stdin?: string; cwd?: string; timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      return reject(new Error(`${path.basename(cmd)} aborted.`));
+    }
     const child = spawn(cmd, args, {
       cwd: opts.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -238,6 +243,21 @@ function spawnCapture(
     let stdout = '';
     let stderr = '';
     let killed = false;
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      try { child.kill('SIGTERM'); } catch {}
+      setTimeout(() => {
+        if (child.exitCode === null) {
+          try { child.kill('SIGKILL'); } catch {}
+        }
+      }, 2000).unref();
+    };
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onAbort);
+    };
     const timer = opts.timeoutMs
       ? setTimeout(() => {
           killed = true;
@@ -247,11 +267,12 @@ function spawnCapture(
     child.stdout.setEncoding('utf8').on('data', (d) => (stdout += d));
     child.stderr.setEncoding('utf8').on('data', (d) => (stderr += d));
     child.on('error', (err) => {
-      if (timer) clearTimeout(timer);
+      cleanup();
       reject(err);
     });
     child.on('close', (code) => {
-      if (timer) clearTimeout(timer);
+      cleanup();
+      if (aborted) return reject(new Error(`${path.basename(cmd)} cancelled.`));
       if (killed) return reject(new Error(`${path.basename(cmd)} timed out after ${opts.timeoutMs} ms.`));
       resolve({ code: code ?? 1, stdout, stderr });
     });
@@ -320,6 +341,7 @@ export async function evalBobPipe(opts: EvalPipeOptions): Promise<Eval3DResult> 
     stdin: processedPipe,
     cwd: opts.cwd,
     timeoutMs: opts.timeoutMs ?? 120_000,
+    signal: opts.signal,
   });
   const elapsedMs = Number((performance.now() - t0).toFixed(2));
 

@@ -105,6 +105,7 @@ export const api = {
   'GET /api/compute/status': { response: studios.computeStatus },
   'PUT /api/compute/settings': { request: studios.computeSettingsRequest, response: studios.computeSettings },
   'GET /api/compute/jobs': { response: studios.computeJobs },
+  'GET /api/jobs': { response: studios.jobQueueStatus },
 } satisfies Record<string, Contract>;
 
 export type RouteKey = keyof typeof api;

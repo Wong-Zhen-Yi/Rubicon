@@ -92,3 +92,40 @@ export const computeSettingsRequest = object({
 export const computeJobs = object({
   jobs: array(anything),
 });
+
+export const jobQueueStatus = object({
+  memory: object({
+    totalMb: number,
+    availableMb: number,
+    freeMb: number,
+    usedPct: number,
+    swapTotalMb: number,
+    swapFreeMb: number,
+    hasSwap: boolean,
+    cpus: number,
+    source: string,
+  }),
+  limits: object({
+    reserveMb: number,
+    maxLocalHeavy: number,
+    maxLocalLight: number,
+    maxOffloadPerDevice: number,
+    maxTotalConcurrent: number,
+    maxQueued: number,
+    maxHistory: number,
+    pollMs: number,
+    memoryWaitTimeoutMs: number,
+    defaultTimeoutMs: number,
+  }),
+  active: object({
+    total: number,
+    localLight: number,
+    localHeavy: number,
+    offload: number,
+    byDevice: anything,
+    committedLocalMb: number,
+  }),
+  queued: number,
+  underMemoryPressure: boolean,
+  jobs: array(anything),
+});
