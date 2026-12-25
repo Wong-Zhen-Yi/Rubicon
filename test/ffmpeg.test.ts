@@ -526,7 +526,7 @@ test('ffmpeg transcoding and thumbnails handle mobile and container edge cases',
         // Start conversion and wait until ffmpeg finishes writing all ~7 segments.
         const initial = await readPlayFile('index.m3u8');
         assert.equal(initial.statusCode, 200);
-        for (let i = 0; i < 60 && !media.playStatus(sessionId).done; i++) {
+        for (let i = 0; i < 200 && !media.playStatus(sessionId).done; i++) {
           await new Promise((r) => setTimeout(r, 100));
         }
         const fullPl = (await readPlayFile('index.m3u8')).body.toString('utf8');

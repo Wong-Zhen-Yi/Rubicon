@@ -834,7 +834,7 @@ export class ComputeLinkManager {
   }
 
   jobOutputFile(jobId: string, filename: string): string | null {
-    if (!/^[a-zA-Z0-9._-]{1,120}$/.test(filename)) return null;
+    if (!/^[a-zA-Z0-9._-]{1,120}$/.test(filename) || filename === '.' || filename === '..') return null;
     const full = path.join(this.jobsDir, jobId, filename);
     return fs.existsSync(full) ? full : null;
   }

@@ -351,6 +351,7 @@ export async function photoStudioView(ctx) {
   function slider(label, key, min, max, step = 1) {
     const val = state.recipe[key];
     const out = h('span.stp-val', String(val));
+    let beforeDrag = null;
     const inp = h('input.stp-range', {
       type: 'range',
       min: String(min),
@@ -358,11 +359,22 @@ export async function photoStudioView(ctx) {
       step: String(step),
       value: String(val),
       oninput: () => {
+        if (!beforeDrag) beforeDrag = structuredClone(state.recipe);
         state.recipe[key] = Number(inp.value);
         out.textContent = inp.value;
         renderStage();
       },
-      onchange: () => pushRecipe({ [key]: Number(inp.value) }),
+      onchange: () => {
+        const nextVal = Number(inp.value);
+        const snapshot = beforeDrag ?? structuredClone(state.recipe);
+        beforeDrag = null;
+        if (snapshot[key] === nextVal) return;
+        state.undo.push(snapshot);
+        if (state.undo.length > 60) state.undo.shift();
+        state.redo = [];
+        state.recipe[key] = nextVal;
+        renderAll();
+      },
     });
     return h('label.stp-slider', h('div.stp-slider-head', h('span', label), out), inp);
   }

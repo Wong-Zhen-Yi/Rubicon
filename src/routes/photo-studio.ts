@@ -58,7 +58,7 @@ export function registerPhotoStudioRoutes(r: Router, d: Deps) {
   /** Serve an uploaded or rendered studio photo file (strictly inside studio-photo/). */
   r.add('GET', '/api/studio/photo/file/:name', (ctx) => {
     const name = ctx.params.name;
-    if (!/^[a-zA-Z0-9._-]{1,120}$/.test(name)) throw new HttpError(400, 'Invalid studio photo filename.');
+    if (!/^[a-zA-Z0-9._-]{1,120}$/.test(name) || name === '.' || name === '..') throw new HttpError(400, 'Invalid studio photo filename.');
     const full = path.join(studioDir(), name);
     if (!fs.existsSync(full)) throw new HttpError(404, 'Studio photo not found.');
     const ext = path.extname(name).slice(1).toLowerCase();
@@ -93,7 +93,7 @@ export function registerPhotoStudioRoutes(r: Router, d: Deps) {
       if (!photo) throw new HttpError(404, 'Photo not found.');
       inputPath = photo.path;
       baseName = path.basename(photo.name, path.extname(photo.name));
-    } else if (typeof body.uploadId === 'string' && /^[a-zA-Z0-9._-]{1,120}$/.test(body.uploadId)) {
+    } else if (typeof body.uploadId === 'string' && /^[a-zA-Z0-9._-]{1,120}$/.test(body.uploadId) && body.uploadId !== '.' && body.uploadId !== '..') {
       const full = path.join(studioDir(), body.uploadId);
       if (!fs.existsSync(full)) throw new HttpError(404, 'Uploaded studio photo not found.');
       inputPath = full;

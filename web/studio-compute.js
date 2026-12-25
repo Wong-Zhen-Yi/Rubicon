@@ -33,8 +33,9 @@ export async function computeLinkView() {
 
   async function refresh() {
     state.status = await api('/api/compute/status');
-    if (!state.quickJob.peerId && state.status.defaultOffloadPeerId) {
-      state.quickJob.peerId = state.status.defaultOffloadPeerId;
+    const peers = state.status.peers ?? [];
+    if (!peers.some((p) => p.id === state.quickJob.peerId)) {
+      state.quickJob.peerId = state.status.defaultOffloadPeerId || peers[0]?.id || '';
     }
     render();
   }

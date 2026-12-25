@@ -75,6 +75,11 @@ const routes = Object.entries(api).map(([key, contract]) => {
   };
 });
 
+process.stdout.on('error', (err: NodeJS.ErrnoException) => {
+  if (err.code === 'EPIPE') process.exit(0);
+  throw err;
+});
+
 if (markdown) {
   const lines = [
     '# Rubicon Contracted API',

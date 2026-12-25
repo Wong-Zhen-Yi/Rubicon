@@ -72,7 +72,7 @@ export async function videoStudioView(ctx) {
     }
   }
 
-  function copyMcpConfig() {
+  async function copyMcpConfig() {
     if (!status?.mcpUrl || !status?.mcpToken) return;
     const cfg = JSON.stringify({
       mcpServers: {
@@ -82,7 +82,23 @@ export async function videoStudioView(ctx) {
         },
       },
     }, null, 2);
-    navigator.clipboard?.writeText(cfg).then(() => toast('Copied Video Studio MCP config'));
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(cfg);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = cfg;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      toast('Copied Video Studio MCP config');
+    } catch {
+      toast('Could not copy MCP config to clipboard', 'error');
+    }
   }
 
   function render() {

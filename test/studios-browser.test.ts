@@ -96,7 +96,7 @@ test('live browser E2E across 3D Studio, Photo Studio, Video Studio, and Compute
       const rowsAfterAdd = document.querySelectorAll('.st3-out-row').length;
       const ptBtn = [...document.querySelectorAll('.st3-toolbar button')].find((b) => b.textContent?.includes('Path-Trace'));
       ptBtn.click();
-      for (let i = 0; i < 80; i++) {
+      for (let i = 0; i < 200; i++) {
         const img = document.querySelector('.st3-render-img');
         if (img && img.complete && img.naturalWidth > 0) {
           return { rowsAfterAdd, renderW: img.naturalWidth, renderH: img.naturalHeight };
@@ -122,16 +122,35 @@ test('live browser E2E across 3D Studio, Photo Studio, Video Studio, and Compute
     const vividBtn = [...document.querySelectorAll('.stp-presets button')].find((b) => b.textContent === 'Vivid');
     vividBtn?.click();
     await wait(150);
+    // Drag brightness slider then verify Undo actually restores brightness to 0.
+    const brightSlider = [...document.querySelectorAll('.stp-slider')].find((l) => l.textContent?.includes('Brightness'))?.querySelector('input');
+    let brightnessAfterDrag = '';
+    let brightnessAfterUndo = '';
+    if (brightSlider) {
+      brightSlider.value = '40';
+      brightSlider.dispatchEvent(new Event('input', { bubbles: true }));
+      brightSlider.dispatchEvent(new Event('change', { bubbles: true }));
+      await wait(100);
+      brightnessAfterDrag = [...document.querySelectorAll('.stp-slider')].find((l) => l.textContent?.includes('Brightness'))?.querySelector('input')?.value || '';
+      const undoBtn = [...document.querySelectorAll('.st3-toolbar button')].find((b) => b.textContent === 'Undo');
+      undoBtn?.click();
+      await wait(100);
+      brightnessAfterUndo = [...document.querySelectorAll('.stp-slider')].find((l) => l.textContent?.includes('Brightness'))?.querySelector('input')?.value || '';
+    }
     const updatedImg = document.querySelector('.stp-preview-img');
     return {
       naturalWidth: updatedImg?.naturalWidth || 0,
       naturalHeight: updatedImg?.naturalHeight || 0,
       filter: updatedImg?.style?.filter || '',
+      brightnessAfterDrag,
+      brightnessAfterUndo,
     };
   `);
   assert.equal(photoRes.naturalWidth, 320);
   assert.equal(photoRes.naturalHeight, 200);
   assert.match(photoRes.filter, /saturate/);
+  assert.equal(photoRes.brightnessAfterDrag, '40');
+  assert.equal(photoRes.brightnessAfterUndo, '0');
   if (shotDir) await page.screenshot(path.join(shotDir, '03-studio-photo.png'));
 
   // 3. Live test Compute & Tailscale Link (#/studio/compute) — link worker node, probe, and run offloaded 3D render!

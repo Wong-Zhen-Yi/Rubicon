@@ -892,16 +892,19 @@ export class Studio3DStore {
     if (format === 'blend') {
       const pipeTmp = path.join(this.cacheDir, `export-${id}-${Date.now()}.pipe`);
       const glbTmp = path.join(this.cacheDir, `export-${id}-${Date.now()}.glb`);
-      fs.writeFileSync(pipeTmp, pipe, 'utf8');
-      const res = await buildStudio3DScene(scene, { outGlb: glbTmp });
-      if (!res.ok) throw new Error(res.error || 'Failed to build 3D scene before Blender export.');
-      const src = findBobBinary() && fs.existsSync(path.resolve(APP_ROOT, '..', 'bob', 'tools', 'blender', 'bob_import.py'))
-        ? pipeTmp
-        : glbTmp;
-      await exportSceneToBlend(src, outPath, { blenderPath: opts.blenderPath, noGround: !scene.world.ground });
-      fs.rmSync(pipeTmp, { force: true });
-      fs.rmSync(glbTmp, { force: true });
-      return { filePath: outPath, mimeType: 'application/octet-stream', filename };
+      try {
+        fs.writeFileSync(pipeTmp, pipe, 'utf8');
+        const res = await buildStudio3DScene(scene, { outGlb: glbTmp });
+        if (!res.ok) throw new Error(res.error || 'Failed to build 3D scene before Blender export.');
+        const src = findBobBinary() && fs.existsSync(path.resolve(APP_ROOT, '..', 'bob', 'tools', 'blender', 'bob_import.py'))
+          ? pipeTmp
+          : glbTmp;
+        await exportSceneToBlend(src, outPath, { blenderPath: opts.blenderPath, noGround: !scene.world.ground });
+        return { filePath: outPath, mimeType: 'application/octet-stream', filename };
+      } finally {
+        fs.rmSync(pipeTmp, { force: true });
+        fs.rmSync(glbTmp, { force: true });
+      }
     }
 
     const res = await buildStudio3DScene(scene, {

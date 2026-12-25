@@ -40,6 +40,8 @@ class StudioViewport {
     this.controls = null;
     this.grid = null;
     this.modelRoot = null;
+    this.envTex = null;
+    this.draco = null;
     this.wireframe = false;
     this.showGrid = true;
     this.raf = 0;
@@ -62,7 +64,8 @@ class StudioViewport {
     const scene = new T.Scene();
     scene.background = new T.Color(0x181c26);
     const pmrem = new T.PMREMGenerator(renderer);
-    scene.environment = pmrem.fromScene(new T.RoomEnvironment(), 0.04).texture;
+    this.envTex = pmrem.fromScene(new T.RoomEnvironment(), 0.04).texture;
+    scene.environment = this.envTex;
     pmrem.dispose();
 
     const hemi = new T.HemisphereLight(0xdce6ff, 0x262a34, 0.7);
@@ -116,8 +119,8 @@ class StudioViewport {
     const T = this.T;
     const loader = new T.GLTFLoader();
     if (T.DRACOLoader) {
-      const draco = new T.DRACOLoader().setDecoderPath('/vendor/draco/');
-      loader.setDRACOLoader(draco);
+      if (!this.draco) this.draco = new T.DRACOLoader().setDecoderPath('/vendor/draco/');
+      loader.setDRACOLoader(this.draco);
     }
     const gltf = await loader.loadAsync(url);
     if (this.disposed) return;
@@ -190,6 +193,21 @@ class StudioViewport {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
     this.resizeObs?.disconnect();
+    if (this.modelRoot) {
+      this.scene?.remove(this.modelRoot);
+      this.modelRoot.traverse((n) => {
+        if (n.geometry) n.geometry.dispose();
+        if (n.material) {
+          const mats = Array.isArray(n.material) ? n.material : [n.material];
+          for (const m of mats) m.dispose();
+        }
+      });
+      this.modelRoot = null;
+    }
+    this.envTex?.dispose();
+    this.envTex = null;
+    this.draco?.dispose();
+    this.draco = null;
     this.controls?.dispose();
     this.renderer?.dispose();
   }
@@ -251,16 +269,23 @@ export async function studio3dView() {
     state.projects = r.projects ?? [];
   }
 
-  async function loadProject(id, { resetCamera = true, build = true } = {}) {
+  async function loadProject(id, { resetCamera = true, build = true, preserveSelection = false } = {}) {
     const data = await api(`/api/studio/3d/projects/${encodeURIComponent(id)}`);
     state.scene = data.scene;
     state.pipe = data.pipe;
     state.canUndo = Boolean(data.canUndo);
     state.canRedo = Boolean(data.canRedo);
-    if (state.scene.objects.length) {
-      state.selected = { kind: 'object', id: state.scene.objects[0].id };
-    } else {
-      state.selected = { kind: 'world', id: null };
+    const keepCurrent = preserveSelection && (
+      (state.selected.kind === 'object' && state.scene.objects.some((o) => o.id === state.selected.id))
+      || (state.selected.kind === 'light' && state.scene.lights.some((l) => l.id === state.selected.id))
+      || ['world', 'camera', 'render'].includes(state.selected.kind)
+    );
+    if (!keepCurrent) {
+      if (state.scene.objects.length) {
+        state.selected = { kind: 'object', id: state.scene.objects[0].id };
+      } else {
+        state.selected = { kind: 'world', id: null };
+      }
     }
     renderAll();
     if (build) await rebuildViewport({ resetCamera });
@@ -950,8 +975,18 @@ export async function studio3dView() {
               }, 'Run Script'),
           h('button.btn', {
             type: 'button',
-            onclick: () => {
-              navigator.clipboard?.writeText(editor.value).then(() => toast('Copied Bob-Pipe script'));
+            onclick: async () => {
+              try {
+                if (navigator.clipboard?.writeText) {
+                  await navigator.clipboard.writeText(editor.value);
+                } else {
+                  editor.select();
+                  document.execCommand('copy');
+                }
+                toast('Copied Bob-Pipe script');
+              } catch {
+                toast('Could not copy to clipboard', 'error');
+              }
             },
           }, 'Copy'),
           h('button.btn', {
@@ -1000,7 +1035,11 @@ export async function studio3dView() {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'updated' && state.scene && msg.projectId === state.scene.id && msg.revision !== state.scene.revision) {
-          void loadProject(state.scene.id, { resetCamera: false });
+          void loadProject(state.scene.id, { resetCamera: false, preserveSelection: true });
+        } else if (msg.type === 'deleted' && state.scene && msg.projectId === state.scene.id) {
+          void refreshProjectList().then(() => {
+            if (state.projects.length) return loadProject(state.projects[0].id, { resetCamera: true });
+          });
         }
       } catch {}
     };
