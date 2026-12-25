@@ -13,6 +13,7 @@ import {
   ModelRenderSession,
   VIEW_PRESETS,
   type CompareModelEntry,
+  type ModelAttachment,
   type OutlineOverlaySpec,
   type ViewSpec,
 } from './model-render.ts';
@@ -199,6 +200,32 @@ const JOB_SPEC_SCHEMA = {
   required: ['tool'],
 } as const;
 
+const ATTACHMENT_SCHEMA = {
+  type: 'array',
+  description: 'Optional extra 3D models (.glb, .obj, .stl, .blend, ...) to add to the same scene, placed in character space or attached to a named bone so they follow animations and poses.',
+  items: {
+    type: 'object',
+    properties: {
+      path: { type: 'string', description: 'Path to the extra 3D model file.' },
+      name: { type: 'string', description: 'Name/tag for this attachment (used by focus, highlight, hide, and measure; defaults to filename stem).' },
+      bone: { type: 'string', description: 'Optional bone or node name (or substring) on the base model to parent this attachment to so it follows the pose (e.g. "Chest", "HandR", "Head").' },
+      position: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: 'Offset [x, y, z] in metres (local to bone when `bone` is set, or grounded character space when unattached).' },
+      rotation: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: 'Euler rotation [rx, ry, rz] in degrees (XYZ order).' },
+      scale: {
+        oneOf: [
+          { type: 'number', exclusiveMinimum: 0 },
+          { type: 'array', items: { type: 'number', exclusiveMinimum: 0 }, minItems: 3, maxItems: 3 },
+        ],
+        description: 'Uniform scale multiplier or [sx, sy, sz] (default 1.0).',
+      },
+      color: { type: 'string', description: 'Optional hex color tint (e.g. "#d95f24") to make untextured prototype parts stand out.' },
+      frame: { type: 'number', description: 'Optional Blender .blend timeline frame.' },
+      view_layer: { type: 'string', description: 'Optional Blender .blend view layer name.' },
+    },
+    required: ['path'],
+  },
+} as const;
+
 export const MCP_TOOLS = [
   // ---------- 3D Model Inspection & Three.js Studio Rendering ----------
   {
@@ -255,6 +282,7 @@ export const MCP_TOOLS = [
         exposure: { type: 'number', minimum: 0.1, maximum: 4.0, description: 'Tone-mapping exposure multiplier (default: 1.0; lower to inspect dark matte materials).' },
         frame: { type: 'number', description: 'Blender .blend timeline frame to evaluate and freeze before exporting.' },
         view_layer: { type: 'string', description: 'Blender .blend view layer name to activate and export visible objects from.' },
+        attachments: ATTACHMENT_SCHEMA,
         output_path: { type: 'string', description: 'Optional output file path (used for single-view image or contact sheet).' },
         output_dir: { type: 'string', description: 'Optional output directory for rendered images.' },
         return_images: { type: 'boolean', description: 'Include inline MCP image content blocks (default: true).', default: true },
@@ -294,6 +322,7 @@ export const MCP_TOOLS = [
               scale: { type: 'number', exclusiveMinimum: 0, default: 1.0, description: 'Optional uniform scale multiplier (default 1.0 keeps true relative scale).' },
               frame: { type: 'number', description: 'Blender .blend timeline frame.' },
               view_layer: { type: 'string', description: 'Blender .blend view layer name.' },
+              attachments: ATTACHMENT_SCHEMA,
             },
             required: ['path'],
           },
@@ -393,11 +422,14 @@ export const MCP_TOOLS = [
     name: 'inspect_3d_model',
     annotations: ANNOT_READ_ONLY,
     description:
-      'Inspect a local 3D model file and return its format, file size, bounding box dimensions, mesh/triangle/vertex counts, mesh and group names (for focus/only/hide filtering), rig/bone count, and animation clips.',
+      'Inspect a local 3D model file (with optional animation pose and attached GLBs) and return its format, file size, bounding box dimensions, mesh/triangle/vertex counts, mesh/group/bone names (for focus/only/hide/attachments), rig/bone count, and animation clips.',
     inputSchema: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Path to the local 3D model file.' },
+        animation: { oneOf: [{ type: 'string' }, { type: 'integer', minimum: 0 }], description: 'Optional animation clip name, index, or "none"/"bind" to pose before inspecting.' },
+        animation_time: { type: 'number', description: 'Optional animation timestamp in seconds.' },
+        attachments: ATTACHMENT_SCHEMA,
         frame: { type: 'number', description: 'Optional Blender .blend timeline frame to evaluate before inspecting.' },
         view_layer: { type: 'string', description: 'Optional Blender .blend view layer name to inspect.' },
       },
@@ -937,6 +969,30 @@ function asNumberTriple(value: unknown, field: string): [number, number, number]
   return [value[0], value[1], value[2]];
 }
 
+function asAttachments(value: unknown, field = 'attachments'): ModelAttachment[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) throw new Error(`Invalid "${field}": expected an array of attachment objects.`);
+  if (!value.length) return undefined;
+  return value.map((raw, i) => {
+    if (!raw || typeof raw !== 'object') throw new Error(`Invalid ${field}[${i}]: expected an object with "path".`);
+    const scaleRaw = (raw as any).scale;
+    let scale: number | [number, number, number] | undefined;
+    if (typeof scaleRaw === 'number' && Number.isFinite(scaleRaw) && scaleRaw > 0) scale = scaleRaw;
+    else if (scaleRaw !== undefined && scaleRaw !== null) scale = asNumberTriple(scaleRaw, `${field}[${i}].scale`);
+    return {
+      file: asString((raw as any).path, `${field}[${i}].path`),
+      name: typeof (raw as any).name === 'string' && (raw as any).name.trim() ? (raw as any).name.trim() : undefined,
+      bone: typeof (raw as any).bone === 'string' && (raw as any).bone.trim() ? (raw as any).bone.trim() : undefined,
+      position: asNumberTriple((raw as any).position, `${field}[${i}].position`),
+      rotation: asNumberTriple((raw as any).rotation, `${field}[${i}].rotation`),
+      scale,
+      color: typeof (raw as any).color === 'string' && (raw as any).color.trim() ? (raw as any).color.trim() : undefined,
+      frame: typeof (raw as any).frame === 'number' ? (raw as any).frame : undefined,
+      viewLayer: typeof (raw as any).view_layer === 'string' && (raw as any).view_layer.trim() ? (raw as any).view_layer.trim() : undefined,
+    };
+  });
+}
+
 function summarizeImage(img: {
   view?: string;
   path: string;
@@ -1098,6 +1154,7 @@ async function callTool(
         exposure: typeof args.exposure === 'number' ? args.exposure : undefined,
         frame: typeof args.frame === 'number' ? args.frame : undefined,
         viewLayer: typeof args.view_layer === 'string' && args.view_layer.trim() ? args.view_layer.trim() : undefined,
+        attachments: asAttachments(args.attachments),
         outputPath: typeof args.output_path === 'string' ? args.output_path : undefined,
         outputDir: typeof args.output_dir === 'string' ? args.output_dir : undefined,
         includeData: returnImages,
@@ -1161,6 +1218,7 @@ async function callTool(
           scale: typeof raw.scale === 'number' ? raw.scale : undefined,
           frame: typeof raw.frame === 'number' ? raw.frame : undefined,
           viewLayer: typeof raw.view_layer === 'string' && raw.view_layer.trim() ? raw.view_layer.trim() : undefined,
+          attachments: asAttachments(raw.attachments, `models[${i}].attachments`),
         };
       });
       const returnImages = args.return_images !== false && args.return_image !== false;
@@ -1251,6 +1309,9 @@ async function callTool(
       const out = await session.inspect(file, {
         frame: typeof args.frame === 'number' ? args.frame : undefined,
         viewLayer: typeof args.view_layer === 'string' && args.view_layer.trim() ? args.view_layer.trim() : undefined,
+        animation: (typeof args.animation === 'string' || typeof args.animation === 'number') ? args.animation : undefined,
+        animationTime: typeof args.animation_time === 'number' ? args.animation_time : undefined,
+        attachments: asAttachments(args.attachments),
       });
       return { content: [{ type: 'text', text: toJson(out) }] };
     }

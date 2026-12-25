@@ -38,6 +38,27 @@ export const VIEW_PRESETS = ['iso', 'front', 'back', 'left', 'right', 'top', 'bo
 export type ViewPreset = (typeof VIEW_PRESETS)[number];
 export type ViewSpec = ViewPreset | string | { name?: string; azimuth: number; elevation: number };
 
+export interface ModelAttachment {
+  /** Path to an extra 3D model file (.glb, .gltf, .obj, .stl, .blend, ...) to add to the scene. */
+  file: string;
+  /** Optional tag/name for this attachment (used by focus, highlight, hide, and measure; defaults to filename stem). */
+  name?: string;
+  /** Optional bone or node name (or substring) on the base model to attach to so it follows animations/poses. */
+  bone?: string;
+  /** Offset [x, y, z] in metres (local to bone when `bone` is set, or grounded character space when unattached). */
+  position?: [number, number, number];
+  /** Euler rotation [rx, ry, rz] in degrees (XYZ order). */
+  rotation?: [number, number, number];
+  /** Uniform scale multiplier or [sx, sy, sz]. */
+  scale?: number | [number, number, number];
+  /** Optional hex color tint (e.g. "#d95f24") to distinguish untextured prototype parts. */
+  color?: string;
+  /** Optional Blender .blend timeline frame. */
+  frame?: number;
+  /** Optional Blender .blend view layer name. */
+  viewLayer?: string;
+}
+
 export interface RenderModelOptions {
   /** Absolute or relative path to a 3D model file on disk. */
   file: string;
@@ -103,6 +124,8 @@ export interface RenderModelOptions {
   frame?: number;
   /** Blender .blend view layer name to export visible objects from. */
   viewLayer?: string;
+  /** Extra 3D models to place in the scene or attach to named bones so they follow the pose. */
+  attachments?: ModelAttachment[];
   /** Include base64 image payloads in the returned result (useful for MCP image responses). */
   includeData?: boolean;
   /** Maximum longest dimension in pixels for bounded inline previews (used when includeData is true). */
@@ -168,6 +191,8 @@ export interface CompareModelEntry {
   frame?: number;
   /** Blender .blend view layer name. */
   viewLayer?: string;
+  /** Optional extra 3D models attached to this model (world space or bone-attached). */
+  attachments?: ModelAttachment[];
 }
 
 export interface OutlineOverlaySpec {
@@ -287,6 +312,12 @@ export interface InspectModelOptions {
   frame?: number;
   /** Blender .blend view layer name to inspect. */
   viewLayer?: string;
+  /** Optional animation clip name, 0-based index, or "none"/"bind" to pose before inspecting. */
+  animation?: string | number;
+  /** Optional animation timestamp in seconds. */
+  animationTime?: number;
+  /** Optional extra 3D models attached to the base model. */
+  attachments?: ModelAttachment[];
 }
 
 export interface RenderTurntableResult {
@@ -832,10 +863,38 @@ export class ModelRenderSession {
     return p;
   }
 
+  private async mountAttachments(attachments?: ModelAttachment[]) {
+    if (!attachments?.length) return { payloads: [] as object[], cleanup: async () => {} };
+    const mounted: { summary: object; cleanup: () => Promise<void>; att: ModelAttachment; slot: MountedModel }[] = [];
+    try {
+      for (const att of attachments) {
+        const m = await this.mountFile(att.file, { frame: att.frame, viewLayer: att.viewLayer });
+        mounted.push({ ...m, att });
+      }
+      const payloads = mounted.map(({ summary, att, slot }) => ({
+        model: summary,
+        name: att.name?.trim() || path.basename(slot.file, path.extname(slot.file)),
+        bone: att.bone?.trim() || null,
+        position: att.position ?? null,
+        rotation: att.rotation ?? null,
+        scale: att.scale ?? null,
+        color: att.color ?? null,
+      }));
+      const cleanup = async () => {
+        for (const m of mounted) await m.cleanup();
+      };
+      return { payloads, cleanup };
+    } catch (err) {
+      for (const m of mounted) await m.cleanup();
+      throw err;
+    }
+  }
+
   render(opts: RenderModelOptions): Promise<RenderModelResult> {
     return this.runSerialized(async () => {
       if (this.idleTimer) clearTimeout(this.idleTimer);
       const { slot, summary, cleanup } = await this.mountFile(opts.file, { frame: opts.frame, viewLayer: opts.viewLayer });
+      const attMount = await this.mountAttachments(opts.attachments);
       try {
         const format = opts.format === 'jpeg' ? 'jpeg' : 'png';
         const ext = format === 'jpeg' ? 'jpg' : 'png';
@@ -869,6 +928,7 @@ export class ModelRenderSession {
           ortho: !!opts.ortho,
           margin: opts.margin ?? 0.05,
           exposure: opts.exposure ?? null,
+          attachments: attMount.payloads,
           full: true,
         };
         const res = await this.withWebglFallback(async () => {
@@ -949,6 +1009,7 @@ export class ModelRenderSession {
 
         return { file: slot.file, format: slot.format, images, ...(sheet ? { sheet } : {}), meta: res.meta ?? null };
       } finally {
+        await attMount.cleanup();
         await cleanup();
         this.bumpIdle();
       }
@@ -1009,14 +1070,21 @@ export class ModelRenderSession {
     return this.runSerialized(async () => {
       if (this.idleTimer) clearTimeout(this.idleTimer);
       const { slot, summary, cleanup } = await this.mountFile(filePath, { frame: opts.frame, viewLayer: opts.viewLayer });
+      const attMount = await this.mountAttachments(opts.attachments);
       try {
+        const inspectOpts = {
+          animation: opts.animation ?? null,
+          animationTime: opts.animationTime ?? null,
+          attachments: attMount.payloads,
+        };
         const res = await this.withWebglFallback(async () => {
-          const out = await this.evalJs(`window.__inspectModel(${JSON.stringify(summary)})`);
+          const out = await this.evalJs(`window.__inspectModel(${JSON.stringify(summary)}, ${JSON.stringify(inspectOpts)})`);
           if (!out?.ok) throw new Error(out?.error || '3D model inspection failed.');
           return out;
         });
         return { file: slot.file, format: slot.format, size: slot.size, meta: res.meta ?? null };
       } finally {
+        await attMount.cleanup();
         await cleanup();
         this.bumpIdle();
       }
@@ -1032,16 +1100,24 @@ export class ModelRenderSession {
       if (opts.models.length > 8) {
         throw new Error('compare supports at most 8 models in one call.');
       }
-      const mounted: { entry: CompareModelEntry; slot: MountedModel; summary: object; cleanup: () => Promise<void> }[] = [];
+      const mounted: {
+        entry: CompareModelEntry;
+        slot: MountedModel;
+        summary: object;
+        cleanup: () => Promise<void>;
+        attPayloads: object[];
+        attCleanup: () => Promise<void>;
+      }[] = [];
       try {
         for (const entry of opts.models) {
           const m = await this.mountFile(entry.file, { frame: entry.frame, viewLayer: entry.viewLayer });
-          mounted.push({ entry, ...m });
+          const attMount = await this.mountAttachments(entry.attachments);
+          mounted.push({ entry, ...m, attPayloads: attMount.payloads, attCleanup: attMount.cleanup });
         }
         const format = opts.format === 'jpeg' ? 'jpeg' : 'png';
         const ext = format === 'jpeg' ? 'jpg' : 'png';
         const mimeType = format === 'jpeg' ? 'image/jpeg' : 'image/png';
-        const payloadEntries = mounted.map(({ entry, slot, summary }) => ({
+        const payloadEntries = mounted.map(({ entry, slot, summary, attPayloads }) => ({
           model: summary,
           label: entry.label?.trim() || path.basename(slot.file, path.extname(slot.file)),
           animation: entry.animation ?? null,
@@ -1052,6 +1128,7 @@ export class ModelRenderSession {
           highlightDim: entry.highlightDim ?? 0.28,
           exposure: entry.exposure ?? null,
           scale: entry.scale ?? 1,
+          attachments: attPayloads,
         }));
         const compareOpts = {
           views: opts.views?.length ? opts.views : ['front'],
@@ -1118,7 +1195,10 @@ export class ModelRenderSession {
           ...(res.outlineOverlay ? { outlineOverlay: res.outlineOverlay } : {}),
         };
       } finally {
-        for (const m of mounted) await m.cleanup();
+        for (const m of mounted) {
+          await m.attCleanup();
+          await m.cleanup();
+        }
         this.bumpIdle();
       }
     });

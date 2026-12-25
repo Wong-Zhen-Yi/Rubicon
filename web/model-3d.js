@@ -2229,9 +2229,128 @@ export async function makeImagePreview(dataUrl, { maxSize = 1024, format = 'jpeg
   return { dataUrl: outUrl, width: outW, height: outH, mimeType };
 }
 
+function findBoneOrNode(baseObject, spec) {
+  const raw = String(spec || '').trim();
+  const lower = raw.toLowerCase();
+  if (!lower) return null;
+  const rig = collectRig(baseObject);
+  let found = rig.bones.find((b) => (b.name || '').trim().toLowerCase() === lower);
+  if (found) return found;
+  found = rig.bones.find((b) => (b.name || '').trim().toLowerCase().includes(lower));
+  if (found) return found;
+  let exactNode = null;
+  let subNode = null;
+  baseObject.traverse((o) => {
+    if (exactNode) return;
+    const n = (o.name || '').trim().toLowerCase();
+    if (!n) return;
+    if (n === lower) exactNode = o;
+    else if (!subNode && n.includes(lower)) subNode = o;
+  });
+  return exactNode ?? subNode;
+}
+
+/**
+ * Loads and mounts additional 3D models onto `baseObject`, either in grounded character space or parented to a
+ * named bone/node (with automatic bone-scale compensation so metre dimensions and offsets stay 1:1 even on cm rigs).
+ * Must be called after `baseObject` is grounded and pose matrices are initialized.
+ */
+async function attachModelsToScene(baseObject, attachments) {
+  if (!Array.isArray(attachments) || !attachments.length) return [];
+  updatePoseMatrices(baseObject);
+  const attachedInfo = [];
+  let worldAnchor = null;
+
+  for (let i = 0; i < attachments.length; i++) {
+    const att = attachments[i];
+    const { object: child } = await loadModel(att.model, { full: true });
+    const label = (typeof att.name === 'string' && att.name.trim()) ? att.name.trim() : `attachment_${i + 1}`;
+    const holder = new T.Group();
+    holder.name = label;
+    holder.add(child);
+
+    if (Array.isArray(att.position) && att.position.length === 3) {
+      holder.position.set(Number(att.position[0]) || 0, Number(att.position[1]) || 0, Number(att.position[2]) || 0);
+    }
+    if (Array.isArray(att.rotation) && att.rotation.length === 3) {
+      const d2r = Math.PI / 180;
+      holder.rotation.set(
+        (Number(att.rotation[0]) || 0) * d2r,
+        (Number(att.rotation[1]) || 0) * d2r,
+        (Number(att.rotation[2]) || 0) * d2r,
+        'XYZ',
+      );
+    }
+    if (typeof att.scale === 'number' && Number.isFinite(att.scale) && att.scale > 0) {
+      holder.scale.setScalar(att.scale);
+    } else if (Array.isArray(att.scale) && att.scale.length === 3) {
+      holder.scale.set(Number(att.scale[0]) || 1, Number(att.scale[1]) || 1, Number(att.scale[2]) || 1);
+    }
+
+    if (typeof att.color === 'string' && att.color.trim()) {
+      const tint = new T.Color(att.color.trim());
+      child.traverse((o) => {
+        if (!o.isMesh || !o.material) return;
+        const tintOne = (mat) => {
+          if (!mat || typeof mat.clone !== 'function') return mat;
+          const c = mat.clone();
+          if (c.color) c.color.copy(tint);
+          c.needsUpdate = true;
+          return c;
+        };
+        o.material = Array.isArray(o.material) ? o.material.map(tintOne) : tintOne(o.material);
+      });
+    }
+
+    let resolvedBone = null;
+    if (typeof att.bone === 'string' && att.bone.trim()) {
+      const target = findBoneOrNode(baseObject, att.bone);
+      if (!target) {
+        dispose(holder);
+        const avail = collectRig(baseObject).bones.map((b) => b.name).filter(Boolean).slice(0, 30).join(', ');
+        throw new Error(`Attachment "${label}" bone "${att.bone}" not found. Available bones: ${avail || '(none)'}`);
+      }
+      resolvedBone = target.name || att.bone;
+      const ws = new T.Vector3();
+      target.getWorldScale(ws);
+      const comp = new T.Group();
+      comp.name = `${label}__boneScaleComp`;
+      comp.scale.set(
+        Math.abs(ws.x) > 1e-6 ? 1 / ws.x : 1,
+        Math.abs(ws.y) > 1e-6 ? 1 / ws.y : 1,
+        Math.abs(ws.z) > 1e-6 ? 1 / ws.z : 1,
+      );
+      comp.add(holder);
+      target.add(comp);
+    } else {
+      if (!worldAnchor) {
+        worldAnchor = new T.Group();
+        worldAnchor.name = '__attachmentsWorldAnchor';
+        const bs = baseObject.scale;
+        worldAnchor.scale.set(
+          Math.abs(bs.x) > 1e-6 ? 1 / bs.x : 1,
+          Math.abs(bs.y) > 1e-6 ? 1 / bs.y : 1,
+          Math.abs(bs.z) > 1e-6 ? 1 / bs.z : 1,
+        );
+        worldAnchor.position.set(
+          -baseObject.position.x * worldAnchor.scale.x,
+          -baseObject.position.y * worldAnchor.scale.y,
+          -baseObject.position.z * worldAnchor.scale.z,
+        );
+        baseObject.add(worldAnchor);
+      }
+      worldAnchor.add(holder);
+    }
+    attachedInfo.push({ name: label, bone: resolvedBone });
+  }
+  updatePoseMatrices(baseObject);
+  return attachedInfo;
+}
+
 /**
  * Renders one or more studio-lit shots of a 3D model off screen, returning data URLs, optional labeled
- * contact sheet, and geometry/rig/animation metadata.
+ * contact sheet, and geometry/rig/animation metadata. Supports optional `attachments` (extra GLBs placed in
+ * scene space or parented to a named bone so they follow poses).
  */
 export async function renderModelShots(model, opts = {}) {
   const width = Math.max(128, Math.min(4096, Math.round(Number(opts.width ?? opts.size ?? 1024))));
@@ -2246,6 +2365,9 @@ export async function renderModelShots(model, opts = {}) {
   try {
     stage.resize(width, height);
     stage.show(object, animations);
+    if (Array.isArray(opts.attachments) && opts.attachments.length) {
+      await attachModelsToScene(object, opts.attachments);
+    }
     const meta = stage.metadata();
     const shots = [];
     for (const view of views) {
@@ -2294,12 +2416,35 @@ export async function renderModelShots(model, opts = {}) {
   }
 }
 
-/** Loads a 3D model off screen and returns its bounding box, mesh/triangle count, rig, and animations. */
-export async function inspectModel(model) {
+/** Loads a 3D model off screen (with optional pose and attachments) and returns its metadata. */
+export async function inspectModel(model, opts = {}) {
   const { object, animations } = await loadModel(model, { full: true });
   const stage = acquireThumbStage(128);
   try {
     stage.show(object, animations);
+    if (Array.isArray(opts.attachments) && opts.attachments.length) {
+      await attachModelsToScene(object, opts.attachments);
+    }
+    if (opts.animation !== undefined && opts.animation !== null && animations.length) {
+      const wantBind = typeof opts.animation === 'string' && /^(none|bind)$/i.test(opts.animation.trim());
+      if (wantBind) {
+        object.traverse((o) => { if (o.isSkinnedMesh && o.skeleton) o.skeleton.pose(); });
+        updatePoseMatrices(object);
+      } else {
+        const idx = resolveClipIndexInList(animations, opts.animation);
+        if (idx < 0) {
+          const avail = animations.map((c, i) => c.name || `Animation ${i + 1}`).slice(0, 20).join(', ');
+          throw new Error(`Animation "${opts.animation}" not found. Available: ${avail}`);
+        }
+        stage.setClip(idx);
+        stage.setPlaying(false);
+        const mixer = new T.AnimationMixer(object);
+        mixer.clipAction(animations[idx]).reset().play();
+        if (Number.isFinite(opts.animationTime) && opts.animationTime > 0) mixer.setTime(opts.animationTime);
+        else mixer.update(0);
+        updatePoseMatrices(object);
+      }
+    }
     return stage.metadata();
   } finally {
     releaseThumbStage();
@@ -2567,6 +2712,9 @@ export async function compareModels(entries, opts = {}) {
     // Ground feet at Y = 0 and center horizontally on X/Z.
     object.position.sub(new T.Vector3(center.x, box.min.y, center.z));
     updatePoseMatrices(object);
+    if (Array.isArray(entry.attachments) && entry.attachments.length) {
+      await attachModelsToScene(object, entry.attachments);
+    }
 
     const groundedBox = objectBounds(object, rig.bones);
     const gSize = groundedBox.getSize(new T.Vector3());

@@ -818,3 +818,67 @@ test('render_3d_model fits a standing figure tightly at 700x900 (>82% height), s
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('attachments place extra models in scene space or on a named bone following poses, with highlight/focus support', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-attach-test-'));
+  const riggedGlb = path.join(tmp, 'rigged.glb');
+  const plateObj = path.join(tmp, 'plate.obj');
+  fs.writeFileSync(riggedGlb, glbMultiPose());
+  fs.writeFileSync(plateObj, objBox('ShieldPlate', -0.25, -0.25, -0.05, 0.25, 0.25, 0.05, 0) + '\n');
+
+  const session = new ModelRenderSession({ idleMs: 0 });
+  try {
+    const handle = createMcpHandler(session);
+    // Attach ShieldPlate to bone "Upper" and verify it moves with UprightPose vs BentPose.
+    const uprightInfo = await session.inspect(riggedGlb, {
+      animation: 'UprightPose',
+      attachments: [{ file: plateObj, name: 'ArmorPlate', bone: 'Upper', position: [0, 0.9, 0.2] }],
+    });
+    const bentInfo = await session.inspect(riggedGlb, {
+      animation: 'BentPose',
+      attachments: [{ file: plateObj, name: 'ArmorPlate', bone: 'Upper', position: [0, 0.9, 0.2] }],
+    });
+    assert.ok(uprightInfo.meta && bentInfo.meta);
+    assert.ok(uprightInfo.meta.bounds.height > 1.9, `expected upright attached height > 1.9, got ${uprightInfo.meta.bounds.height}`);
+    assert.ok(bentInfo.meta.bounds.height < 1.5, `expected bent attached height < 1.5, got ${bentInfo.meta.bounds.height}`);
+    assert.ok(bentInfo.meta.bounds.width > 1.0, `expected bent attached width > 1.0, got ${bentInfo.meta.bounds.width}`);
+
+    // Render with bone attachment + highlight on the attachment name via MCP.
+    const mcpRender = await handle({
+      jsonrpc: '2.0',
+      id: 60,
+      method: 'tools/call',
+      params: {
+        name: 'render_3d_model',
+        arguments: {
+          path: riggedGlb,
+          animation: 'BentPose',
+          views: ['front'],
+          width: 180,
+          height: 180,
+          ortho: true,
+          attachments: [
+            { path: plateObj, name: 'ArmorPlate', bone: 'Upper', position: [0, 0.8, 0.15], rotation: [0, 0, 15], scale: 0.9, color: '#ff7722' },
+          ],
+          highlight: 'ArmorPlate',
+        },
+      },
+    });
+    assert.notEqual((mcpRender?.result as any)?.isError, true, (mcpRender?.result as any)?.content?.[0]?.text);
+    assert.equal((mcpRender?.result as any).content[1].type, 'image');
+
+    // Unknown bone name returns helpful error listing available bones.
+    await assert.rejects(
+      () => session.render({
+        file: riggedGlb,
+        views: ['front'],
+        width: 128,
+        attachments: [{ file: plateObj, name: 'ArmorPlate', bone: 'NoSuchBone' }],
+      }),
+      /NoSuchBone.*Upper/,
+    );
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -38,9 +38,9 @@ window.__captureModel = async (model, opts = {}) => {
   }
 };
 
-window.__inspectModel = async (model) => {
+window.__inspectModel = async (model, opts = {}) => {
   try {
-    const meta = await inspectModel(model);
+    const meta = await inspectModel(model, opts);
     return { ok: true, meta };
   } catch (err) {
     return { ok: false, error: String(err?.message ?? err ?? 'Inspect failed.') };
