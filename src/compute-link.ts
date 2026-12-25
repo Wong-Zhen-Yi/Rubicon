@@ -11,7 +11,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isTailnetPeer, tailscaleAddresses } from './network.ts';
 import { editPhotoFile, type PhotoEditRecipe } from './photo-edit.ts';
-import { buildStudio3DScene, evalBobPipe, findBlenderBinary, findBobBinary } from './studio3d/engine.ts';
+import { buildStudio3DScene, evalBobPipe, findBlenderBinary, findBobBinary, preprocessBobPipe } from './studio3d/engine.ts';
+import { bundlePipeFiles, namesPictures, restorePictureNames } from './studio3d/pipe-files.ts';
 import { compileSceneToPipe, type Studio3DScene } from './studio3d/scene.ts';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -612,6 +613,8 @@ export async function offloadViaComputerLink(opts: {
   localInputFiles?: string[];
   remoteCommand?: string;
   remoteArgv?: string[];
+  /** Folder `remoteArgv` runs in on the worker, e.g. `{in}` when a script names files next to it. */
+  remoteCwd?: string;
   expectedOutputNames?: string[];
   localOutputDir: string;
   /** Pool workload kind: render, bake, unreal, encode, build, test or compute (default). */
@@ -670,6 +673,7 @@ export async function offloadViaComputerLink(opts: {
       '--wait', String(queueS),
       '--out', pulled,
       ...(opts.jobName ? ['--job', opts.jobName] : []),
+      ...(opts.remoteCwd ? ['--cwd', opts.remoteCwd] : []),
       ...inputs.flatMap((f) => ['--file', f]),
       '--', ...argv,
     ];
@@ -731,7 +735,7 @@ export async function offloadViaComputerLink(opts: {
 }
 
 /**
- * Build or render a Bob-Pipe script on another computer. When that computer can't be reached, a
+ * Build or render a Bob-Pipe script on another computer, together with the pictures it names. When that computer can't be reached, a
  * small job (see `SMALL_JOB_THRESHOLDS`) runs on this one; a heavy one fails with a clear message
  * instead of risking this computer's memory.
  */
@@ -739,6 +743,8 @@ export async function offloadBobPipe(opts: {
   device: string;
   via?: RouteVia;
   pipe: string;
+  /** The script's folder, where its picture and include files are looked up (default: the current folder). */
+  cwd?: string;
   outPath: string;
   width: number;
   height: number;
@@ -755,8 +761,9 @@ export async function offloadBobPipe(opts: {
   const isRender = ext === 'png' || ext === 'gif';
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-pipe-'));
   try {
+    const bundle = bundlePipeFiles(preprocessBobPipe(opts.pipe, { cwd: opts.cwd }), { cwd: opts.cwd, stageDir: stage });
     const pipeFile = path.join(stage, 'scene.pipe');
-    fs.writeFileSync(pipeFile, opts.pipe, 'utf8');
+    fs.writeFileSync(pipeFile, bundle.pipe, 'utf8');
     const remoteArgv = [
       'bob', 'codex',
       ...(opts.solid ? ['--solid'] : []),
@@ -769,8 +776,10 @@ export async function offloadBobPipe(opts: {
       const res = await offloadViaComputerLink({
         device: opts.device,
         via: opts.via,
-        localInputFiles: [pipeFile],
+        localInputFiles: [pipeFile, ...bundle.files],
         remoteArgv,
+        // Bob looks pictures up from its working folder.
+        remoteCwd: bundle.files.length ? '{in}' : undefined,
         expectedOutputNames: [outName],
         localOutputDir: path.dirname(outPath),
         kind: isRender ? 'render' : 'build',
@@ -781,7 +790,10 @@ export async function offloadBobPipe(opts: {
       });
       return { outputs: res.outputs, stdout: res.stdout, ranOn: res.target, runId: res.runId };
     } catch (err) {
-      if (!(err instanceof OffloadUnavailableError)) throw err;
+      if (!(err instanceof OffloadUnavailableError)) {
+        if (err instanceof Error) err.message = restorePictureNames(err.message, bundle.names);
+        throw err;
+      }
       const decision = classifyWorkload({
         kind: isRender ? 'studio3d_render' : 'studio3d_build',
         width: opts.width,
@@ -799,6 +811,7 @@ export async function offloadBobPipe(opts: {
       opts.onLog?.(`${err.message}. The job is small, so it runs on this computer.`);
       const local = await evalBobPipe({
         pipe: opts.pipe,
+        cwd: opts.cwd,
         solid: Boolean(opts.solid),
         outGlb: ext === 'glb' ? outPath : undefined,
         outStl: ext === 'stl' ? outPath : undefined,
@@ -1184,6 +1197,9 @@ export class ComputeLinkManager {
     try {
       const pipe = opts.pipe ?? (opts.scene ? compileSceneToPipe(opts.scene).pipe : undefined);
       const fmt = opts.format ?? 'png';
+      if (pipe && namesPictures(pipe)) {
+        throw new Error('This script names picture files (texture=, rough_tex=, bump_tex= or hdri=), which this route does not send. Use compute_offload_3d or `npm run compute -- offload-3d`, which send them.');
+      }
 
       if (transport === 'rubicon-http' && (opts.kind === 'studio3d_pipe' || opts.kind === 'studio3d_project' || opts.kind === 'photo_edit')) {
         const targetHost = peer.tailscaleIp || peer.host;

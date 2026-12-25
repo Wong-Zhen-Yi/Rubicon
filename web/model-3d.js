@@ -3,6 +3,7 @@
 import * as T from './vendor/three.js';
 import { buildTriBvh, crossSection, meshClearance, pickLoop } from './measure-geom.js';
 import { checkFit, cropSoup, fitPlate, liftMesh } from './fit-geom.js';
+import { applyBobPatterns } from './bob-patterns.js';
 
 /** The background behind models, the colour of the app's tiles; thumbnails are drawn on it too. */
 const BACKDROP = 0x1d2027;
@@ -62,6 +63,10 @@ export async function loadModel(model, { onProgress, full = false, quick = false
       object = gltf.scene ?? gltf.scenes?.[0];
       animations = gltf.animations ?? [];
       light = !!gltf.asset?.extras?.rubiconLight;
+      if (object) {
+        restoreNames(object, animations);
+        applyBobPatterns(object);
+      }
       break;
     }
     case 'obj': {
@@ -145,6 +150,68 @@ export async function loadModel(model, { onProgress, full = false, quick = false
   if (Z_UP.has(format)) object.rotation.x = -Math.PI / 2;
   root.add(object);
   return { object: root, animations, light };
+}
+
+/**
+ * Gives parts and bones the names written in the file. three.js drops the characters `. [ ] : /` and turns spaces into
+ * underscores, so Blender's "Spine.001" or "Arm.L" would be shown, and have to be asked for, as "Spine001" and "ArmL".
+ * Animations find their targets by that shortened name, so they are pointed at the object itself first.
+ */
+function restoreNames(root, animations) {
+  const byShort = new Map();
+  const count = new Map();
+  root.traverse((o) => {
+    if (o.name && !byShort.has(o.name)) byShort.set(o.name, o);
+    const own = o.userData?.name;
+    if (typeof own === 'string') count.set(own, (count.get(own) ?? 0) + 1);
+  });
+  for (const o of byShort.values()) if (typeof o.userData?.name !== 'string') count.set(o.name, (count.get(o.name) ?? 0) + 1);
+  const renamed = new Map();
+  for (const [short, o] of byShort) {
+    const own = o.userData?.name;
+    // Names used twice keep the number three.js adds, which tells them apart.
+    if (typeof own === 'string' && own.trim() && own !== short && count.get(own) === 1) renamed.set(short, o);
+  }
+  if (!renamed.size) return;
+  for (const clip of animations) {
+    for (const track of clip.tracks) {
+      const dot = track.name.lastIndexOf('.');
+      const target = renamed.get(track.name.slice(0, dot));
+      if (target) track.name = target.uuid + track.name.slice(dot);
+    }
+  }
+  for (const o of renamed.values()) o.name = o.userData.name;
+}
+
+/** A name as three.js shortens it; both spellings are accepted when a part or bone is asked for. */
+const shortName = (name) => name.replace(/\s/g, '_').replace(/[[\].:/]/g, '');
+
+/** Moves a playing clip to `time`. Its very end shows the last pose; three.js would wrap it round to the first. */
+function seekClip(mixer, time, duration) {
+  mixer.setTime(duration > 0 && Math.abs(time - duration) < 1e-4 ? duration * (1 - 1e-6) : time);
+}
+
+/**
+ * Puts every skeleton in the pose its meshes were bound in. When the joints already stand there they are left alone:
+ * three.js works the pose out from each mesh's bind matrices, which is only right for meshes placed at the origin.
+ */
+function bindPose(object) {
+  object.updateMatrixWorld(true);
+  const placed = new T.Matrix4();
+  const first = new T.Matrix4();
+  object.traverse((o) => {
+    if (!o.isSkinnedMesh || !o.skeleton) return;
+    const { bones, boneInverses } = o.skeleton;
+    const still = bones.every((b, i) => {
+      if (!b || !boneInverses[i]) return true;
+      placed.multiplyMatrices(b.matrixWorld, boneInverses[i]);
+      if (i === 0) first.copy(placed);
+      const size = Math.max(...first.elements.map(Math.abs));
+      return placed.elements.every((v, k) => Math.abs(v - first.elements[k]) <= 1e-3 * size);
+    });
+    if (!still) o.skeleton.pose();
+  });
+  updatePoseMatrices(object);
 }
 
 /** Collects all armature bones and skinned meshes in a loaded model. */
@@ -231,7 +298,7 @@ function matchesPatterns(names, patterns) {
   for (const raw of names) {
     const lower = raw.toLowerCase();
     for (const pat of patterns) {
-      if (lower.includes(pat)) return true;
+      if (lower.includes(pat) || shortName(lower).includes(pat)) return true;
     }
   }
   return false;
@@ -572,23 +639,44 @@ function computeViewCameraFit({
   };
 }
 
-/** Bounding box of visible renderables (optionally filtered) in their current pose. */
+/** True when `m` only moves, sizes, mirrors or turns by quarter turns, so a box stays a tight box. */
+function keepsBoxesTight(m) {
+  const e = m.elements;
+  for (let c = 0; c < 3; c++) {
+    const col = [Math.abs(e[c * 4]), Math.abs(e[c * 4 + 1]), Math.abs(e[c * 4 + 2])].sort((a, b) => b - a);
+    if (col[1] > col[0] * 1e-6) return false;
+  }
+  return true;
+}
+
+/** Exact bounding box of visible renderables (optionally filtered) in their current pose. */
 function visibleRenderableBounds(model, filterFn = null) {
   updatePoseMatrices(model);
   const box = new T.Box3();
-  const itemBox = new T.Box3();
+  const turned = [];
   model.traverse((o) => {
     if (!isRenderable(o) || !isEffectivelyVisible(o, model)) return;
     if (filterFn && !filterFn(o)) return;
-    itemBox.makeEmpty();
-    if ((o.isSkinnedMesh || (o.isMesh && o.morphTargetInfluences?.length)) && o.boundingBox) {
-      itemBox.copy(o.boundingBox).applyMatrix4(o.matrixWorld);
-    } else if (o.geometry) {
-      const gb = referencedGeometryBounds(o.geometry);
-      if (gb && !gb.isEmpty()) itemBox.copy(gb).applyMatrix4(o.matrixWorld);
-    }
-    if (!itemBox.isEmpty()) box.union(itemBox);
+    const deforms = (o.isSkinnedMesh || (o.isMesh && o.morphTargetInfluences?.length)) && o.boundingBox;
+    const own = deforms ? o.boundingBox : o.geometry ? referencedGeometryBounds(o.geometry) : null;
+    if (!own || own.isEmpty()) return;
+    const itemBox = own.clone().applyMatrix4(o.matrixWorld);
+    if (keepsBoxesTight(o.matrixWorld)) box.union(itemBox);
+    else turned.push({ o, itemBox, deforms });
   });
+  // The box of a turned box is too big, so those are measured point by point, unless they can't reach further out.
+  const v = new T.Vector3();
+  for (const { o, itemBox, deforms } of turned) {
+    if (!box.isEmpty() && box.containsBox(itemBox)) continue;
+    const pos = o.geometry.attributes.position;
+    const mask = referencedVertexMask(o.geometry);
+    for (let i = 0; i < pos.count; i++) {
+      if (mask && !mask[i]) continue;
+      if (deforms && o.getVertexPosition) o.getVertexPosition(i, v);
+      else v.fromBufferAttribute(pos, i);
+      box.expandByPoint(v.applyMatrix4(o.matrixWorld));
+    }
+  }
   return box;
 }
 
@@ -1373,7 +1461,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     clip = index;
     clipDuration = clips[index].duration || 0;
     mixer.clipAction(clips[index]).reset().play();
-    if (time > 0 && clipDuration > 0) mixer.setTime(time);
+    if (time > 0 && clipDuration > 0) seekClip(mixer, time, clipDuration);
     else mixer.update(0);
     updatePoseMatrices(model);
   };
@@ -1861,16 +1949,13 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
             const wantBind = typeof animation === 'string' && /^(none|bind)$/i.test(animation.trim());
             if (wantBind) {
               mixer.stopAllAction();
-              model.traverse((o) => {
-                if (o.isSkinnedMesh && o.skeleton) o.skeleton.pose();
-              });
-              updatePoseMatrices(model);
+              bindPose(model);
             } else {
               const targetIdx = resolveClipIndex(animation);
               if (targetIdx >= 0) activateClip(targetIdx, animationTime ?? 0);
             }
           } else if (animationTime != null && Number.isFinite(animationTime)) {
-            mixer.setTime(animationTime);
+            seekClip(mixer, animationTime, clipDuration);
             updatePoseMatrices(model);
           } else {
             mixer.update(0);
@@ -2397,7 +2482,11 @@ function findBoneOrNode(baseObject, spec) {
   const lower = raw.toLowerCase();
   if (!lower) return null;
   const rig = collectRig(baseObject);
-  let found = rig.bones.find((b) => (b.name || '').trim().toLowerCase() === lower);
+  const sameName = (name, want) => {
+    const n = (name || '').trim().toLowerCase();
+    return n === want || shortName(n) === want;
+  };
+  let found = rig.bones.find((b) => sameName(b.name, lower));
   if (found) return found;
   found = rig.bones.find((b) => (b.name || '').trim().toLowerCase().includes(lower));
   if (found) return found;
@@ -2407,7 +2496,7 @@ function findBoneOrNode(baseObject, spec) {
     if (exactNode) return;
     const n = (o.name || '').trim().toLowerCase();
     if (!n) return;
-    if (n === lower) exactNode = o;
+    if (sameName(n, lower)) exactNode = o;
     else if (!subNode && n.includes(lower)) subNode = o;
   });
   return exactNode ?? subNode;
@@ -2603,7 +2692,7 @@ export async function inspectModel(model, opts = {}) {
     if (opts.animation !== undefined && opts.animation !== null && animations.length) {
       const wantBind = typeof opts.animation === 'string' && /^(none|bind)$/i.test(opts.animation.trim());
       if (wantBind) {
-        object.traverse((o) => { if (o.isSkinnedMesh && o.skeleton) o.skeleton.pose(); });
+        bindPose(object);
         updatePoseMatrices(object);
       } else {
         const idx = resolveClipIndexInList(animations, opts.animation);
@@ -2615,7 +2704,7 @@ export async function inspectModel(model, opts = {}) {
         stage.setPlaying(false);
         const mixer = new T.AnimationMixer(object);
         mixer.clipAction(animations[idx]).reset().play();
-        if (Number.isFinite(opts.animationTime) && opts.animationTime > 0) mixer.setTime(opts.animationTime);
+        if (Number.isFinite(opts.animationTime) && opts.animationTime > 0) seekClip(mixer, opts.animationTime, animations[idx].duration);
         else mixer.update(0);
         updatePoseMatrices(object);
       }
@@ -2693,7 +2782,7 @@ export async function measureModel(model, opts = {}) {
       activeTime = Number.isFinite(opts.animationTime) ? Math.max(0, Number(opts.animationTime)) : 0;
       const mixer = new T.AnimationMixer(object);
       mixer.clipAction(clipObj).reset().play();
-      if (activeTime > 0 && (clipObj.duration || 0) > 0) mixer.setTime(activeTime);
+      if (activeTime > 0 && (clipObj.duration || 0) > 0) seekClip(mixer, activeTime, clipObj.duration);
       else mixer.update(0);
     } else if (!wantBind && hasSpec) {
       throw new Error(`Animation "${animSpec}" requested, but this model has no animation clips.`);
@@ -2939,7 +3028,7 @@ export async function fitPlateModel(model, opts = {}) {
       const mixer = new T.AnimationMixer(object);
       mixer.clipAction(animations[idx]).reset().play();
       const t = Number.isFinite(opts.animationTime) ? Math.max(0, Number(opts.animationTime)) : 0;
-      if (t > 0 && (animations[idx].duration || 0) > 0) mixer.setTime(t);
+      if (t > 0 && (animations[idx].duration || 0) > 0) seekClip(mixer, t, animations[idx].duration);
       else mixer.update(0);
     }
     updatePoseMatrices(object);
@@ -3341,7 +3430,7 @@ export async function compareModels(entries, opts = {}) {
       const t = Number.isFinite(entry.animationTime) ? Math.max(0, Number(entry.animationTime)) : 0;
       activeTime = t;
       mixer.clipAction(clipObj).reset().play();
-      if (t > 0 && dur > 0) mixer.setTime(t);
+      if (t > 0 && dur > 0) seekClip(mixer, t, dur);
       else mixer.update(0);
     } else if (!wantBind && animSpec !== undefined && animSpec !== null && animSpec !== '') {
       dispose(object);

@@ -47,6 +47,8 @@ export interface Studio3DMaterial {
   scale?: number;
   bump?: number;
   lit?: number;
+  /** "part" fixes patterns, wear and brushing to the part, so they turn with it. Default "world": laid along the scene's axes. */
+  space?: 'world' | 'part';
 }
 
 export type PrimitiveSpec =
@@ -1026,6 +1028,7 @@ function compileMaterial(mat: Studio3DMaterial): string | null {
   if (mat.scale !== undefined) args.push(`scale=${fmt(mat.scale)}`);
   if (mat.bump !== undefined) args.push(`bump=${fmt(mat.bump)}`);
   if (mat.lit !== undefined) args.push(`lit=${fmt(mat.lit)}`);
+  if (mat.space === 'part') args.push('space=part');
   if (args.length === 1 && !mat.preset && !mat.name) return null;
   return `mat(${args.join(', ')})`;
 }
@@ -1295,7 +1298,7 @@ export function studio3dSpec(): string {
     '',
     `Material Presets: ${MATERIAL_PRESETS.join(', ')}`,
     `Procedural Shaders: ${SHADER_KINDS.join(', ')}`,
-    'Material Props: color (#hex|[r,g,b]), metallic, roughness, transmission, ior, clearcoat, sheen, emissive, emission, subsurface, aniso, wear, dirt, round, shader, color2, scale, bump, lit',
+    'Material Props: color (#hex|[r,g,b]), metallic, roughness, transmission, ior, clearcoat, sheen, emissive, emission, subsurface, aniso, wear, dirt, round, shader, color2, scale, bump, lit, space:"part"',
     '',
     'Scene Ops (studio3d_edit):',
     '  add_object | update_object | rename_object | transform_object | duplicate_object | delete_object',
@@ -1309,9 +1312,9 @@ export function studio3dSpec(): string {
     '         revolve([(r,z),...]) extrude2d([(x,y),...],z0,z1,holes=) polygon(n,r,h) tube(pts,r) arc_tube(...) plane(sx,sy) terrain(...)',
     '  Ops: a+b a-b a*b | move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(axis,min|center|max,v) on(base)',
     '       mirror(axis) array(n,step) radial(n,r=,axis=) bevel(sel,w,segs=) shell(t) solidify(t) subsurf(n) smooth(angle=35) flat()',
-    '  Query/Shade: bbox(p) volume(p) clearance(a,b) section(p,z) print(...) | mat("n", color=(r,g,b), round=m, wear=, dirt=)',
+    '  Query/Shade: bbox(p) volume(p) clearance(a,b) section(p,z) print(...) | mat("n", color=(r,g,b), round=m, wear=, space=part)',
     '  Tip: use mat(..., round=m) or render(round=m) for instant zero-geometry-cost rounded edges during previews.',
     '',
-    'Posed models: render/compare/measure_3d_model, fit_3d_plate (docs/agent-3d-tools.md)',
+    'Posed models: rig/render/compare/measure_3d_model, fit_3d_plate (docs/agent-3d-tools.md)',
   ].join('\n');
 }
