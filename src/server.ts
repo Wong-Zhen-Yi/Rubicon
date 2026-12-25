@@ -35,6 +35,8 @@ export interface StartOptions {
   updates?: { commit: string; restart: () => void };
   /** Pre-render 3D model folder covers in the background with a local headless Chromium browser when available. */
   prewarmModels?: boolean;
+  /** Replaces the check that the computer is free before drawing covers. For tests. */
+  coversMayRun?: (drawing: boolean) => Promise<boolean>;
 }
 
 type Library = Awaited<ReturnType<typeof loadLibrary>>;
@@ -44,16 +46,17 @@ async function loadLibrary(core: {
   db: DatabaseSync; store: ConfigStore; auth: Auth; pairing: Pairing; host: string;
   updater: () => Updater | undefined;
   prewarm?: { origin: () => string | null; token: string };
+  coversMayRun?: (drawing: boolean) => Promise<boolean>;
   isRubiconActive: (cooldownMs: number) => boolean;
 }) {
   const [
-    { registerRoutes }, { Catalog }, { FFmpeg }, { DEFAULT_APP_COOLDOWN_MS, PcIdleMonitor },
+    { registerRoutes }, { Catalog }, { FFmpeg }, { DEFAULT_APP_COOLDOWN_MS, PcIdleMonitor, coversMayRun },
     { MediaService, isHlsMediaFile, isPlayMediaFile }, { Scanner }, { TitleTranslator },
-    { computerRoots, computerFolderFilter },
+    { computerRoots, computerFolderFilter }, { sampleSystemMemory },
   ] = await Promise.all([
     import('./api.ts'), import('./catalog.ts'), import('./ffmpeg.ts'), import('./idle.ts'),
     import('./media.ts'), import('./scanner.ts'), import('./translate.ts'),
-    import('./photo-roots.ts'),
+    import('./photo-roots.ts'), import('./job-queue.ts'),
   ]);
   const { db, store, auth, pairing, host } = core;
   const ff = new FFmpeg(() => store.config);
@@ -61,7 +64,16 @@ async function loadLibrary(core: {
   // Folders locked with a PIN are hidden from requests that haven't unlocked them; the files on disk never change.
   const locks = new Locks(db);
   catalog.rowFilter = locks.filter;
-  const media = new MediaService(catalog, ff, store, locks, core.prewarm);
+  // Covers get their own monitor: the scanner's shows why scans are waiting, and each compares CPU use with its last look.
+  const coverMonitor = new PcIdleMonitor({
+    thresholdSeconds: () => store.config.scanIdleMinutes * 60,
+    isRubiconActive: () => core.isRubiconActive(DEFAULT_APP_COOLDOWN_MS),
+  });
+  const media = new MediaService(catalog, ff, store, locks, core.prewarm, core.coversMayRun ?? (async (drawing) => {
+    // macOS counts reclaimable memory as used, so its free memory says little.
+    const memory = process.platform === 'darwin' ? null : sampleSystemMemory();
+    return coversMayRun(await coverMonitor.check(), drawing, store.config.scanIdleMinutes * 60, memory);
+  }));
   const idleMonitor = new PcIdleMonitor({
     thresholdSeconds: () => store.config.scanIdleMinutes * 60,
     isPlaybackBusy: () => media.busy,
@@ -218,16 +230,17 @@ export async function startServer(opts: StartOptions = {}) {
     const lib = await loadLibrary({
       db, store, auth, pairing, host, updater: () => updater,
       prewarm: prewarmToken ? { origin: prewarmOrigin, token: prewarmToken } : undefined,
-      isRubiconActive,
+      isRubiconActive, coversMayRun: opts.coversMayRun,
     });
-    const notes = await ffmpegNotes(lib.ff, store);
+    // A client is waiting for a headless server to load, perhaps to pair: don't make it wait for ffmpeg to answer.
+    const notes = ffmpegNotes(lib.ff, store);
+    if (!listening) startupNotes = await notes;
     if (closed) {
       await lib.close();
       throw new HttpError(503, 'Rubicon is shutting down.');
     }
     // A headless server reports ffmpeg when it loads; a normal start reports it with the startup lines.
-    if (listening) notes.forEach((line) => log(line));
-    else startupNotes = notes;
+    if (listening) void notes.then((lines) => { if (!closed) lines.forEach((line) => log(line)); }, () => {});
     library = lib;
     lib.start();
     if (listening) lib.onListening();
@@ -345,6 +358,7 @@ export async function startServer(opts: StartOptions = {}) {
         activeUserRequests++;
         lastUserActivity = Date.now();
         lib.scanner.notifyActivity();
+        lib.media.modelThumbs.yieldToUser();
       }
       const result = await lib.locks.run(
         res,

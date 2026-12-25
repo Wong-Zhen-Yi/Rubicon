@@ -266,7 +266,7 @@ test('server-side background pre-warming caches unlocked folder covers and skips
   write('Fallback/real.glb', glbTriangle(red));
   write('Private/secret.glb', glbTriangle(red));
 
-  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true, prewarmModels: true });
+  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true, prewarmModels: true, coversMayRun: async () => true });
   t.after(() => app.close());
   const base = `http://127.0.0.1:${app.port}`;
   const req = (url: string, init: RequestInit = {}) => fetch(base + url, {

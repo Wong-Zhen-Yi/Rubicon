@@ -29,6 +29,20 @@ const MODEL_TIMEOUT_MS = 90_000;
 /** Brief rest between models so background pre-warming stays light. */
 const REST_MS = 150;
 
+/** How often a waiting pass asks whether the computer is free, and how often a running render asks if it still is. */
+const WAIT_POLL_MS = 15_000;
+const DRAW_POLL_MS = 3_000;
+
+export interface ModelThumbOptions {
+  /** Whether covers may be drawn now. `drawing` is true while a render is running, which itself keeps the CPU busy. */
+  mayRun?: (drawing: boolean) => Promise<boolean>;
+  /** Injectable for tests. */
+  openSession?: typeof openHeadlessSession;
+  findBrowser?: () => Promise<string | null>;
+  waitPollMs?: number;
+  drawPollMs?: number;
+}
+
 const SOFTWARE_WEBGL = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'];
 const LEAN_CHROME_FLAGS = [
   '--disable-dev-shm-usage',
@@ -74,7 +88,34 @@ function drawableSize(model: ModelRow) {
   return model.size <= max;
 }
 
-interface HeadlessSession {
+/**
+ * Software WebGL uses every core it can see. A low priority doesn't hold it back on Linux, where Chrome moves itself
+ * into a systemd scope of its own that gets the same share of the CPU as the desktop, so it is given a quarter of the cores.
+ */
+export function limitCores(bin: string, args: string[], allowed = allowedCores(), taskset = findTaskset()): [string, string[]] {
+  if (!taskset || allowed.length < 2) return [bin, args];
+  const cores = allowed.slice(-Math.max(1, Math.floor(allowed.length / 4)));
+  return [taskset, ['-c', cores.join(','), bin, ...args]];
+}
+
+function findTaskset(): string | null {
+  if (process.platform !== 'linux') return null;
+  return ['/usr/bin/taskset', '/bin/taskset'].find((file) => fs.existsSync(file)) ?? null;
+}
+
+function allowedCores(): number[] {
+  try {
+    const list = /^Cpus_allowed_list:\s*(\S+)/m.exec(fs.readFileSync('/proc/self/status', 'utf8'))?.[1] ?? '';
+    return list.split(',').flatMap((part) => {
+      const [from, to = from] = part.split('-').map(Number);
+      return Number.isInteger(from) && Number.isInteger(to) ? Array.from({ length: to - from + 1 }, (_, i) => from + i) : [];
+    });
+  } catch {
+    return [];
+  }
+}
+
+export interface HeadlessSession {
   render(model: ModelRow): Promise<{ ok: boolean; permanent: boolean }>;
   close(): Promise<void>;
 }
@@ -90,7 +131,7 @@ async function openHeadlessSession(bin: string, origin: string, token: string, s
     ...SOFTWARE_WEBGL,
     url,
   ];
-  const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  const child = spawn(...limitCores(bin, args), { stdio: ['ignore', 'ignore', 'pipe'] });
   if (child.pid) {
     try {
       os.setPriority(child.pid, os.constants.priority.PRIORITY_LOW);
@@ -241,6 +282,7 @@ async function openHeadlessSession(bin: string, origin: string, token: string, s
  * Background pre-warmer for 3D model folder covers. Runs after library scans when enabled and a local Chromium
  * browser is available, caching turntable GIFs (and static previews) into `cache/models/` so every device gets
  * instant covers without waiting to render them on the fly. Locked folders and libraries are always skipped.
+ * Drawing is heavy, so it only runs while the computer is free (`mayRun`) and stops as soon as someone needs it.
  */
 export class ModelThumbs {
   private catalog: Catalog;
@@ -252,6 +294,12 @@ export class ModelThumbs {
   private queued = false;
   private controller = new AbortController();
   private browser: Promise<string | null> | null = null;
+  private options: ModelThumbOptions;
+  private waiting = false;
+  /** Stops the render in progress, which is tried again later. */
+  private interrupt: (() => void) | null = null;
+  /** Models (`id:mtime`) that timed out or crashed the browser. Trying them on every pass would never end. */
+  private stalled = new Set<string>();
 
   paused = false;
   private checked = 0;
@@ -259,17 +307,18 @@ export class ModelThumbs {
   private completed = 0;
   private failed = 0;
 
-  constructor(catalog: Catalog, models: ModelArt, locks?: ModelThumbLocks, auth?: ModelPrewarmAuth, isPlaybackBusy?: () => boolean) {
+  constructor(catalog: Catalog, models: ModelArt, locks?: ModelThumbLocks, auth?: ModelPrewarmAuth, isPlaybackBusy?: () => boolean, options: ModelThumbOptions = {}) {
     this.catalog = catalog;
     this.models = models;
     this.locks = locks;
     this.auth = auth;
     this.isPlaybackBusy = isPlaybackBusy;
+    this.options = options;
   }
 
   get activity() {
     return {
-      running: !!this.running,
+      running: !!this.running && !this.waiting,
       checked: this.checked,
       total: this.total,
       completed: this.completed,
@@ -294,6 +343,16 @@ export class ModelThumbs {
     else start();
   }
 
+  /** Someone is using Rubicon: stop drawing at once and carry on when the computer is free again. */
+  yieldToUser() {
+    this.interrupt?.();
+  }
+
+  /** Lets models that stalled be tried again. */
+  retryStalled() {
+    this.stalled.clear();
+  }
+
   async stop() {
     this.controller.abort();
     await this.running;
@@ -305,6 +364,7 @@ export class ModelThumbs {
   }
 
   private findBrowser() {
+    if (this.options.findBrowser) return this.options.findBrowser();
     this.browser ??= (async () => {
       for (const bin of browserCandidates()) {
         try {
@@ -319,50 +379,97 @@ export class ModelThumbs {
     return this.browser;
   }
 
+  /** Albums whose cover hasn't been drawn yet, with the models to try for each. */
+  private async pendingCovers(): Promise<ModelRow[][]> {
+    const groups = this.catalog.modelCoverCandidates(MAX_COVER_TRIES)
+      .map((list) => list.filter((m) => !this.locks?.isLocked(m.path, m.library_id) && !this.stalled.has(stallKey(m))))
+      .filter((list) => list.length > 0);
+    if (!groups.length) return [];
+    const canConvertBlend = await this.models.canConvert();
+    // Filter to albums whose top candidate does not already have its target thumbnail cached.
+    return groups.filter(([top]) => {
+      if (this.models.hasAnimatedThumb(top)) return false;
+      return !(BLENDER_MODEL_FORMATS.has(top.format) && !canConvertBlend && this.models.hasStaticThumb(top));
+    });
+  }
+
+  private get halted() {
+    return this.paused || this.controller.signal.aborted;
+  }
+
+  private async mayRun(drawing: boolean): Promise<boolean> {
+    if (this.isPlaybackBusy?.()) return false;
+    return this.options.mayRun ? this.options.mayRun(drawing).catch(() => false) : true;
+  }
+
+  /** Waits until covers may be drawn, calling `onWait` first if that isn't now. Returns false when told to stop. */
+  private async waitForTurn(drawing: boolean, onWait?: () => Promise<void>): Promise<boolean> {
+    try {
+      while (!this.halted && !(await this.mayRun(drawing))) {
+        drawing = false;
+        this.waiting = true;
+        await onWait?.();
+        await sleep(this.options.waitPollMs ?? WAIT_POLL_MS, this.controller.signal);
+      }
+      return !this.halted;
+    } finally {
+      this.waiting = false;
+    }
+  }
+
+  /** Draws one model, or returns null if it was stopped because the computer is needed for something else. */
+  private async draw(session: HeadlessSession, model: ModelRow): Promise<{ ok: boolean; permanent: boolean } | null> {
+    let interrupted = false;
+    const interrupt = () => {
+      if (interrupted) return;
+      interrupted = true;
+      void session.close().catch(() => {});
+    };
+    this.interrupt = interrupt;
+    let checking = false;
+    const watch = setInterval(() => {
+      if (checking) return;
+      checking = true;
+      void this.mayRun(true).then((ok) => { if (!ok || this.halted) interrupt(); }).finally(() => { checking = false; });
+    }, this.options.drawPollMs ?? DRAW_POLL_MS);
+    try {
+      return await session.render(model);
+    } catch (err) {
+      if (interrupted) return null;
+      throw err;
+    } finally {
+      clearInterval(watch);
+      this.interrupt = null;
+    }
+  }
+
   private async prewarm() {
     const signal = this.controller.signal;
     const origin = this.auth?.origin();
     if (!origin || !this.auth) return;
-
-    const groups = this.catalog.modelCoverCandidates(MAX_COVER_TRIES)
-      .map((list) => list.filter((m) => !this.locks?.isLocked(m.path, m.library_id)))
-      .filter((list) => list.length > 0);
-    if (!groups.length) return;
-
-    const canConvertBlend = await this.models.canConvert();
-    // Filter to albums whose top candidate does not already have its target thumbnail cached.
-    const pending: ModelRow[][] = [];
-    for (const list of groups) {
-      const top = list[0];
-      if (this.models.hasAnimatedThumb(top)) continue;
-      if (BLENDER_MODEL_FORMATS.has(top.format) && !canConvertBlend && this.models.hasStaticThumb(top)) continue;
-      pending.push(list);
-    }
+    if (!(await this.pendingCovers()).length) return;
+    if (!(await this.waitForTurn(false))) return;
+    const pending = await this.pendingCovers(); // The library may have changed during the wait.
     if (!pending.length) return;
 
-    const browser = await this.findBrowser();
+    let browser = await this.findBrowser();
     this.checked = 0;
     this.completed = 0;
     this.failed = 0;
     this.total = pending.length;
 
     let session: HeadlessSession | null = null;
+    const closeSession = async () => {
+      const open = session;
+      session = null;
+      await open?.close().catch(() => {});
+    };
     try {
       for (const list of pending) {
-        if (this.paused || signal.aborted) return;
         let solved = false;
         let hadFailure = false;
         for (const model of list) {
-          if (this.paused || signal.aborted) return;
-          // Yield to active video transcodes so background SwiftShader rendering never degrades live playback.
-          while (this.isPlaybackBusy?.() && !this.paused && !signal.aborted) {
-            if (session) {
-              await session.close().catch(() => {});
-              session = null;
-            }
-            await new Promise((r) => setTimeout(r, 2000));
-          }
-          if (this.paused || signal.aborted) return;
+          if (!(await this.waitForTurn(!!session, closeSession))) return;
           if (this.locks?.isLocked(model.path, model.library_id)) continue;
           if (this.models.hasAnimatedThumb(model)) {
             solved = true;
@@ -385,50 +492,72 @@ export class ModelThumbs {
             // Oversized: don't record as permanently broken; try next candidate if any.
             continue;
           }
-          if (!browser) {
-            if (await this.models.tryExtractPreview(model)) {
-              this.completed++;
-              solved = true;
+          let result: { ok: boolean; permanent: boolean } | null = null;
+          while (browser && !result) {
+            if (!(await this.waitForTurn(!!session, closeSession))) return;
+            // It may have been locked during the wait.
+            if (this.locks?.isLocked(model.path, model.library_id)) break;
+            try {
+              session ??= await (this.options.openSession ?? openHeadlessSession)(browser, origin, this.auth.token, signal);
+            } catch {
+              browser = null; // It doesn't start: leave the rest for the next pass.
               break;
             }
-            continue;
+            try {
+              result = await this.draw(session, model);
+              if (!result) await closeSession(); // Interrupted: try this model again when it's our turn.
+            } catch {
+              // The browser crashed or timed out: close it so the next model gets a clean instance.
+              await closeSession();
+              if (this.halted) return;
+              this.stalled.add(stallKey(model));
+              result = { ok: false, permanent: false };
+            }
+            if (this.halted) return;
           }
-          let result: { ok: boolean; permanent: boolean } = { ok: false, permanent: false };
-          try {
-            session ??= await openHeadlessSession(browser, origin, this.auth.token, signal);
-            result = await session.render(model);
-          } catch {
-            // Browser crashed or timed out: close it so the next model gets a clean instance.
-            await session?.close().catch(() => {});
-            session = null;
-          }
-          if (this.paused || signal.aborted) return;
-          if (result.ok) {
+          if (this.locks?.isLocked(model.path, model.library_id)) continue;
+          if (result?.ok) {
             this.completed++;
             solved = true;
             break;
           }
-          // For Blender or 3MF files whose 3D draw failed, fall back to any embedded static preview.
-          if (isBlend || model.format === '3mf') {
+          // Without a browser, or when the 3D draw of a Blender or 3MF file failed, use any embedded static preview.
+          if (!result || isBlend || model.format === '3mf') {
             if (await this.models.tryExtractPreview(model)) {
               this.completed++;
               solved = true;
               break;
             }
           }
-          if (result.permanent) {
+          if (result?.permanent) {
             this.catalog.recordModelThumbFailure(model.id, model.mtime);
             hadFailure = true;
           }
         }
         if (!solved && hadFailure) this.failed++;
         this.checked++;
-        if (REST_MS > 0 && !this.paused && !signal.aborted) {
-          await new Promise((r) => setTimeout(r, REST_MS));
-        }
+        await sleep(REST_MS, signal);
       }
     } finally {
-      await session?.close().catch(() => {});
+      await closeSession();
     }
   }
+}
+
+function stallKey(model: ModelRow) {
+  return `${model.id}:${model.mtime}`;
+}
+
+/** Resolves after `ms`, or as soon as `signal` aborts. */
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
 }

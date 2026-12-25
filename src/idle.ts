@@ -234,6 +234,28 @@ export async function readInputIdleSeconds(platform: NodeJS.Platform = process.p
   return null;
 }
 
+/** Free memory (MB) needed before drawing covers, and to carry on. A headless browser drawing a big model can use 3 GB. */
+const COVER_START_MB = 4096;
+const COVER_KEEP_MB = 2048;
+
+/**
+ * Whether 3D covers may be drawn: only while nobody is using the computer and memory is plentiful. Drawing keeps the
+ * CPU busy itself, so once it has started a busy CPU alone doesn't stop it.
+ */
+export function coversMayRun(
+  snapshot: IdleSnapshot,
+  drawing: boolean,
+  thresholdSeconds: number,
+  memory: { totalMb: number; availableMb: number } | null,
+): boolean {
+  if (memory) {
+    const needed = drawing ? Math.min(COVER_KEEP_MB, memory.totalMb / 4) : Math.min(COVER_START_MB, memory.totalMb / 2);
+    if (memory.availableMb < needed) return false;
+  }
+  if (snapshot.idle) return true;
+  return drawing && snapshot.reason === 'cpuBusy' && (snapshot.source === 'cpu' || snapshot.idleSeconds >= thresholdSeconds);
+}
+
 export interface PcIdleMonitorOptions {
   /** Required idle duration in seconds before the PC counts as idle. */
   thresholdSeconds: () => number;

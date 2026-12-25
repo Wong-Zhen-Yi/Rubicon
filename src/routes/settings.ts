@@ -55,6 +55,7 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
     if (action === 'retry') {
       if (scanner.paused) throw new HttpError(409, 'Resume background work first.');
       catalog.clearAllModelThumbFailures();
+      media.modelThumbs.retryStalled();
       scanner.enqueueAll();
       media.captions.schedule();
       media.modelThumbs.schedule();

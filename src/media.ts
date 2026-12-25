@@ -12,7 +12,7 @@ import { CaptionSetup } from './media/caption-setup.ts';
 import { Captions } from './media/captions.ts';
 import { decide, DIRECT_TYPES, sessionMimeType, transcodeRequest, type PlayTransport } from './media/decision.ts';
 import { ModelArt } from './media/models.ts';
-import { ModelThumbs, type ModelPrewarmAuth } from './media/model-thumbs.ts';
+import { ModelThumbs, type ModelPrewarmAuth, type ModelThumbOptions } from './media/model-thumbs.ts';
 import { PhotoArt } from './media/photos.ts';
 import { MediaProbe } from './media/probe.ts';
 import { PlaySessions, sendDirectFile, type SessionLockContext } from './media/sessions.ts';
@@ -46,7 +46,7 @@ export class MediaService {
   readonly captions: Captions;
   readonly captionSetup: CaptionSetup;
 
-  constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore, locks?: Locks, prewarm?: ModelPrewarmAuth) {
+  constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore, locks?: Locks, prewarm?: ModelPrewarmAuth, coversMayRun?: ModelThumbOptions['mayRun']) {
     this.catalog = catalog;
     this.ff = ff;
     this.locks = locks;
@@ -56,7 +56,7 @@ export class MediaService {
     this.artwork = new Artwork(catalog, ff, store, locks);
     this.photos = new PhotoArt(ff, store);
     this.models = new ModelArt(ff, store, locks);
-    this.modelThumbs = new ModelThumbs(catalog, this.models, locks, prewarm, () => this.transcoder.busy);
+    this.modelThumbs = new ModelThumbs(catalog, this.models, locks, prewarm, () => this.transcoder.busy, { mayRun: coversMayRun });
     this.captions = new Captions(catalog, ff, store, locks);
     this.captionSetup = new CaptionSetup(store, () => this.captions.schedule());
     // Only probe Vulkan/libplacebo eagerly at startup when upscaling is enabled; otherwise probe lazily on demand.
