@@ -100,9 +100,9 @@ test('buildTranscodeArgs builds libplacebo upscale filter chains', async (t) => 
 
       // Windows path escaping for shader_cache and custom_shader_path.
       const winPath = "C:\\Users\\Alice's Media\\AppData\\Roaming\\Rubicon\\cache\\placebo";
-      assert.equal(escapeFilterPath(winPath), "C\\:/Users/Alice\\'s Media/AppData/Roaming/Rubicon/cache/placebo");
+      assert.equal(escapeFilterPath(winPath), String.raw`C\\:/Users/Alice\\\'s Media/AppData/Roaming/Rubicon/cache/placebo`);
       const withCache = upscaleFilter(box, { preset: 'balanced', shaderCacheDir: winPath });
-      assert.ok(withCache.includes("shader_cache=C\\:/Users/Alice\\'s Media/AppData/Roaming/Rubicon/cache/placebo"));
+      assert.ok(withCache.includes(`:shader_cache=${escapeFilterPath(winPath)}:`));
     });
 
     await t.test('no upscale keeps the downscale-only scale step', () => {
@@ -133,6 +133,17 @@ test('buildTranscodeArgs builds libplacebo upscale filter chains', async (t) => 
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('ffmpeg opens an escaped path inside a filter: a drive colon, quotes, commas and brackets', { skip: !hasFfmpeg }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-filter-path-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // On Windows the path starts with a drive; elsewhere a colon has to be made up.
+  const dir = path.join(root, process.platform === 'win32' ? "Alice's [new], old; set=1" : "C: Alice's [new], old; set=1");
+  fs.mkdirSync(dir);
+  const file = path.join(dir, 'frame.png');
+  runFfmpeg(['-f', 'lavfi', '-i', 'color=c=red:s=32x32', '-frames:v', '1', file]);
+  runFfmpeg(['-filter_complex', `movie=filename=${escapeFilterPath(file)}:format_name=png_pipe,format=yuv420p[v]`, '-map', '[v]', '-frames:v', '1', '-f', 'null', '-']);
 });
 
 test('HLS audio sample counts stay aligned with timestamps as playback progresses', { skip: !hasFfmpeg }, (t) => {
