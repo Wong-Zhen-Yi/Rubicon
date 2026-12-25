@@ -189,7 +189,7 @@ function restoreNames(root, animations) {
 const shortName = (name) => name.replace(/\s/g, '_').replace(/[[\].:/]/g, '');
 
 /** Moves a playing clip to `time`. Its very end shows the last pose; three.js would wrap it round to the first. */
-function seekClip(mixer, time, duration) {
+export function seekClip(mixer, time, duration) {
   mixer.setTime(duration > 0 && Math.abs(time - duration) < 1e-4 ? duration * (1 - 1e-6) : time);
 }
 
@@ -197,7 +197,7 @@ function seekClip(mixer, time, duration) {
  * Puts every skeleton in the pose its meshes were bound in. When the joints already stand there they are left alone:
  * three.js works the pose out from each mesh's bind matrices, which is only right for meshes placed at the origin.
  */
-function bindPose(object) {
+export function bindPose(object) {
   object.updateMatrixWorld(true);
   const placed = new T.Matrix4();
   const first = new T.Matrix4();
@@ -217,7 +217,7 @@ function bindPose(object) {
 }
 
 /** Collects all armature bones and skinned meshes in a loaded model. */
-function collectRig(object) {
+export function collectRig(object) {
   const boneSet = new Set();
   let skinnedMeshes = 0;
   object.traverse((o) => {
@@ -240,7 +240,7 @@ function collectRig(object) {
 }
 
 /** Updates world matrices, skeleton bone matrices, and posed SkinnedMesh bounds so poses never clip or cull. */
-function updatePoseMatrices(object) {
+export function updatePoseMatrices(object) {
   if (!object) return;
   object.updateMatrixWorld(true);
   object.traverse((o) => {
@@ -263,7 +263,7 @@ function isRenderable(o) {
   return !!(o && (o.isMesh || o.isPoints || o.isLine));
 }
 
-function isEffectivelyVisible(obj, stopAt = null) {
+export function isEffectivelyVisible(obj, stopAt = null) {
   let cur = obj;
   while (cur && cur !== stopAt) {
     if (!cur.visible) return false;
@@ -333,7 +333,7 @@ function formatAvailableNames(model, wanted = null) {
   return nearestNames([...meshNames, ...groupNames], wanted) || '(no named meshes)';
 }
 
-function formatBoneNames(model, wanted = null) {
+export function formatBoneNames(model, wanted = null) {
   return nearestNames(collectRig(model).bones.map((b) => b.name), wanted) || '(none)';
 }
 
@@ -341,7 +341,7 @@ function formatBoneNames(model, wanted = null) {
  * Returns a cached per-vertex boolean mask (`Uint8Array`) of vertices referenced by `geometry.index`,
  * or `null` when the geometry is non-indexed. Prevents stray unreferenced vertices from inflating bounds.
  */
-function referencedVertexMask(geometry) {
+export function referencedVertexMask(geometry) {
   const pos = geometry?.attributes?.position;
   const idx = geometry?.index;
   if (!pos || !idx || !idx.count) return null;
@@ -1067,7 +1067,7 @@ function sampleBoneFocusPoints(model, bonePatterns, fullSpan, maxPoints = 60_000
 }
 
 /** Applies `only` and `hide` visibility filters to renderables in `model`, returning a restore callback. */
-function applyMeshVisibilityFilter(model, only, hide) {
+export function applyMeshVisibilityFilter(model, only, hide) {
   const onlyPatterns = normalizeNamePatterns(only);
   const hidePatterns = normalizeNamePatterns(hide);
   if (!onlyPatterns.length && !hidePatterns.length) return () => {};
@@ -1291,7 +1291,7 @@ export function modelStats(object) {
   };
 }
 
-function dispose(object) {
+export function dispose(object) {
   object?.traverse((o) => {
     o.geometry?.dispose();
     for (const m of [o.material].flat()) {
@@ -2489,7 +2489,7 @@ export async function makeImagePreview(dataUrl, { maxSize = 1024, format = 'jpeg
   return { dataUrl: outUrl, width: outW, height: outH, mimeType };
 }
 
-function findBoneOrNode(baseObject, spec) {
+export function findBoneOrNode(baseObject, spec) {
   const raw = String(spec || '').trim();
   const lower = raw.toLowerCase();
   if (!lower) return null;
@@ -3599,7 +3599,7 @@ function formatMeasure(val, unit = 'm') {
   return unit ? `${txt} ${unit}` : txt;
 }
 
-function resolveClipIndexInList(clips, spec) {
+export function resolveClipIndexInList(clips, spec) {
   if (!clips.length || spec === null || spec === undefined || spec === '') return -1;
   if (typeof spec === 'number' && Number.isInteger(spec)) {
     return spec >= 0 && spec < clips.length ? spec : -1;

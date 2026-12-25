@@ -19,7 +19,11 @@ function alike(a, b) {
   return (2 * same) / Math.max(1, a.length + b.length - 2);
 }
 
-/** At most `limit` of `names`, those nearest to `wanted` (a name or list of names) first, and how many more there are. */
+/**
+ * At most `limit` of `names`, those nearest to `wanted` (a name or list of names) first, and how many more there are.
+ * @param {string[]} names
+ * @param {string | string[] | null} [wanted]
+ */
 export function nearestNames(names, wanted = null, limit = 12) {
   const all = [...new Set(names.map((n) => String(n ?? '').trim()).filter(Boolean))];
   const asked = [wanted ?? []].flat().filter((w) => typeof w === 'string' && w.trim()).map((w) => [plain(w).trim(), words(w.replace(/^(bone|mesh|node)\s*:\s*/i, ''))]);
