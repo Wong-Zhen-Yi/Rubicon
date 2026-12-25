@@ -9,8 +9,8 @@ import {
   discoverPeers,
   findComputerLinkBinary,
   findTailscaleBinary,
+  offloadBobPipe,
   offloadViaComputerLink,
-  shellQuote,
   type ExecutionTarget,
   type RouteVia,
 } from './compute-link.ts';
@@ -22,11 +22,21 @@ Usage:
   npm run compute -- status
   npm run compute -- discover [--no-probe] [--port 8420]
   npm run compute -- route <studio3d_build|studio3d_render|photo_edit|photo_batch|video_export|command> [--width N] [--height N] [--spp N] [--frames N] [--files N] [--has-peer]
-  npm run compute -- offload-3d <device> <scene.r3d.json|script.pipe> [--out out.png|gif|glb|stl|obj] [--size 1024x768] [--spp 24] [--solid] [--via auto|tailscale|lan] [--user SSH_USER]
-  npm run compute -- run <device> --cmd "<command>" [--in file1,file2] [--get out1,out2] [--out-dir ./out] [--via auto|tailscale|lan] [--user SSH_USER]
+  npm run compute -- offload-3d <device> <scene.r3d.json|script.pipe> [--out out.png|gif|glb|stl|obj] [--size 1024x768] [--spp 24] [--solid] [--via auto|tailscale|lan] [--timeout SECONDS]
+  npm run compute -- run <device> --cmd "<command>" [--in file1,file2] [--get out1,out2] [--out-dir ./out] [--via auto|tailscale|lan] [--kind compute] [--timeout SECONDS] [--local-fallback]
+
+Jobs go through the Computer Link compute pool ("cl pool"): they use the worker's shared locks and
+memory guard, show in "cl pool jobs", and are ended at the time limit. <device> is a pool worker
+name from "cl pool status" (for example room-pc); Windows and Unix workers both work.
 `;
 
-const BOOLEAN_FLAGS = new Set(['help', 'no-probe', 'has-peer', 'solid']);
+const BOOLEAN_FLAGS = new Set(['help', 'no-probe', 'has-peer', 'solid', 'local-fallback']);
+
+/** `--timeout` in seconds, as milliseconds. */
+function timeoutFlag(value: string | boolean | undefined): number | undefined {
+  const secs = typeof value === 'string' ? Number(value) : NaN;
+  return Number.isFinite(secs) && secs > 0 ? secs * 1000 : undefined;
+}
 
 export function parseFlags(argv: string[]) {
   const positional: string[] = [];
@@ -120,30 +130,20 @@ async function main() {
     const rawSpp = typeof flags.spp === 'string' ? Number(flags.spp) : 24;
     const spp = Number.isFinite(rawSpp) ? Math.max(1, Math.min(512, Math.round(rawSpp))) : 24;
     const via = (flags.via === 'tailscale' || flags.via === 'lan') ? (flags.via as RouteVia) : 'auto';
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-cl3d-'));
-    try {
-      const pipeFile = path.join(tmpDir, 'scene.pipe');
-      fs.writeFileSync(pipeFile, pipe, 'utf8');
-      const outName = path.basename(outPath);
-      const remoteCmd = [
-        'bob codex',
-        flags.solid ? '--solid' : '',
-        isRender ? `--render ${shellQuote(outName)} --size ${size} --spp ${spp}` : `--out ${shellQuote(outName)}`,
-        'scene.pipe',
-      ].filter(Boolean).join(' ');
-      const res = await offloadViaComputerLink({
-        device,
-        via,
-        sshUser: typeof flags.user === 'string' ? flags.user : undefined,
-        localInputFiles: [pipeFile],
-        remoteCommand: remoteCmd,
-        expectedOutputNames: [outName],
-        localOutputDir: path.dirname(outPath),
-      });
-      console.log(JSON.stringify({ ok: true, device, via, written: res.outputs, stdout: res.stdout.trim() }, null, 2));
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    const [width, height] = size.split('x').map(Number);
+    const res = await offloadBobPipe({
+      device,
+      via,
+      pipe,
+      outPath,
+      width,
+      height,
+      spp,
+      solid: Boolean(flags.solid),
+      timeoutMs: timeoutFlag(flags.timeout),
+      onLog: (line) => console.error(line),
+    });
+    console.log(JSON.stringify({ ok: true, device, via, ranOn: res.ranOn, runId: res.runId, fallbackReason: res.fallbackReason, written: res.outputs, stdout: res.stdout.trim() }, null, 2));
     return;
   }
 
@@ -158,13 +158,16 @@ async function main() {
     const res = await offloadViaComputerLink({
       device,
       via,
-      sshUser: typeof flags.user === 'string' ? flags.user : undefined,
       localInputFiles,
       remoteCommand,
       expectedOutputNames,
       localOutputDir,
+      kind: typeof flags.kind === 'string' ? flags.kind : undefined,
+      timeoutMs: timeoutFlag(flags.timeout),
+      localFallback: Boolean(flags['local-fallback']),
+      onLog: (line) => console.error(line),
     });
-    console.log(JSON.stringify({ ok: true, device, via, outputs: res.outputs, stdout: res.stdout.trim(), stderr: res.stderr.trim() }, null, 2));
+    console.log(JSON.stringify({ ok: true, device, via, ranOn: res.target, runId: res.runId, outputs: res.outputs, stdout: res.stdout.trim(), stderr: res.stderr.trim() }, null, 2));
     return;
   }
 

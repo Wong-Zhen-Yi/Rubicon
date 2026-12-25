@@ -1,7 +1,7 @@
 // Rubicon Compute Link & Tailscale Peer Offloading Engine.
 // Discovers peers on the same Tailscale network (`tailscale status --json` + Computer Link `cl devices --json`),
 // links remote Rubicon / Computer Link hosts, and offloads 3D (Bob/Blender), Photo (FFmpeg), and custom jobs
-// over Computer Link (`cl send`/`cl run`/`cl get`) or direct Tailscale Rubicon HTTP.
+// through the Computer Link compute pool (`cl pool submit`/`cl pool wait`) or direct Tailscale Rubicon HTTP.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -505,78 +505,314 @@ function mimeForExt(filename: string): string {
   return 'application/octet-stream';
 }
 
-/** Offload a Bob-Pipe build/render or custom job using Computer Link (`cl send` -> `cl run` -> `cl get`). */
+/** The target computer can't take jobs right now (offline, asleep, or not hosting Computer Link). */
+export class OffloadUnavailableError extends Error {
+  readonly device: string;
+  constructor(device: string, why: string) {
+    super(`${device} can't take jobs right now: ${why}`);
+    this.name = 'OffloadUnavailableError';
+    this.device = device;
+  }
+}
+
+interface PoolNode {
+  name: string;
+  device: string;
+  os: string;
+  online: boolean;
+  hosting?: boolean;
+  error?: string | null;
+}
+
+function parseJsonOutput(text: string): any {
+  const start = text.indexOf('{');
+  if (start < 0) return null;
+  try {
+    return JSON.parse(text.slice(start));
+  } catch {
+    return null;
+  }
+}
+
+/** Ask Computer Link which pool worker `device` is and whether it can take a job. */
+async function findPoolNode(cl: string, device: string, signal?: AbortSignal): Promise<PoolNode> {
+  const res = await spawnCapture(cl, ['pool', 'status', '--json'], { timeoutMs: 30_000, signal });
+  const doc = parseJsonOutput(res.stdout);
+  if (res.code !== 0 || !doc) {
+    throw new Error(`Could not read the Computer Link pool status: ${(res.stderr || res.stdout).trim().slice(0, 400)}`);
+  }
+  const want = device.trim().toLowerCase();
+  const remotes: PoolNode[] = Array.isArray(doc.remotes) ? doc.remotes : [];
+  const local: PoolNode | undefined = doc.local;
+  if (local && (want === 'local' || local.device?.toLowerCase() === want)) {
+    return { ...local, name: 'local', online: true };
+  }
+  const node = remotes.find((n) => n.name?.toLowerCase() === want || n.device?.toLowerCase() === want);
+  if (!node) {
+    const known = remotes.map((n) => n.name).join(', ') || 'none';
+    throw new Error(`"${device}" is not a Computer Link pool worker (workers: ${known}). Add it with \`cl pool config\` or pick one of those.`);
+  }
+  if (!node.online || node.hosting === false || node.error) {
+    throw new OffloadUnavailableError(node.name, node.error || (node.online ? 'Computer Link is not hosting there' : 'it is offline'));
+  }
+  return node;
+}
+
+function listFilesRecursive(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (cur: string) => {
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else out.push(full);
+    }
+  };
+  if (fs.existsSync(dir)) walk(dir);
+  return out.sort();
+}
+
+/**
+ * The script that runs a shell command on the worker, inside the folder holding the input files,
+ * and then copies the named results into the job's output folder. A script file avoids every
+ * quoting difference between `sh` and Windows `cmd`.
+ */
+export function buildOffloadScript(os_: string, command: string, expectedOutputs: string[]): { name: string; text: string; argv: string[] } {
+  if (os_.toLowerCase() === 'windows') {
+    const lines = ['@echo off', 'cd /d "%RENDER_IN%"', command, 'if errorlevel 1 exit /b %errorlevel%'];
+    for (const name of expectedOutputs) {
+      lines.push(`copy /y "${name.replace(/\//g, '\\')}" "%RENDER_OUT%\\" >nul`, 'if errorlevel 1 exit /b 3');
+    }
+    return { name: 'rubicon-job.cmd', text: lines.join('\r\n') + '\r\n', argv: ['cmd', '/d', '/c', '{in}\\rubicon-job.cmd'] };
+  }
+  const lines = ['cd "$RENDER_IN" || exit 2', command, 'rc=$?', '[ "$rc" -ne 0 ] && exit "$rc"'];
+  for (const name of expectedOutputs) {
+    lines.push(`cp -f -- ${shellQuote(name)} "$RENDER_OUT/" || exit 3`);
+  }
+  lines.push('exit 0');
+  return { name: 'rubicon-job.sh', text: lines.join('\n') + '\n', argv: ['sh', '{in}/rubicon-job.sh'] };
+}
+
+/**
+ * Offload a job through the Computer Link compute pool (`cl pool submit` -> `cl pool wait`).
+ * The pool gives the job the worker's shared GPU/CPU locks and memory guard, lists it in
+ * `cl pool jobs` / `pool_jobs`, and ends its whole process tree at the time limit. Works the same
+ * for Windows and Unix workers.
+ *
+ * Give either `remoteArgv` (no shell; `{in}` is the folder with the input files, `{out}` the folder
+ * collected afterwards) or `remoteCommand` (a shell command run inside the input folder; the files in
+ * `expectedOutputNames` are collected from there).
+ */
 export async function offloadViaComputerLink(opts: {
   device: string;
   via?: RouteVia;
+  /** No longer used: pool jobs run as the Computer Link user on the worker. */
   sshUser?: string;
+  /** No longer used: the pool keeps each run in its own folder. */
   remoteWorkDir?: string;
   localInputFiles?: string[];
-  remoteCommand: string;
+  remoteCommand?: string;
+  remoteArgv?: string[];
   expectedOutputNames?: string[];
   localOutputDir: string;
+  /** Pool workload kind: render, bake, unreal, encode, build, test or compute (default). */
+  kind?: string;
+  /** Name shown in `pool_jobs`. Letters, digits, `.`, `_` and `-`. */
+  jobName?: string;
+  /** Time limit for the job itself (default 10 minutes). The worker ends the process tree when it passes. */
+  timeoutMs?: number;
+  /** How long the job may wait in the worker's queue first (default 1 hour). */
+  queueWaitMs?: number;
+  /** Run on this computer, through the pool's local memory guard, when the worker can't be reached. */
+  localFallback?: boolean;
   onLog?: (line: string) => void;
   onChild?: (c: ChildProcess) => void;
   signal?: AbortSignal;
-}): Promise<{ stdout: string; stderr: string; outputs: string[] }> {
+}): Promise<{ stdout: string; stderr: string; outputs: string[]; runId: string; target: string }> {
   const cl = findComputerLinkBinary();
   if (!cl) throw new Error('Computer Link (`cl`) binary not found. Install Computer Link or set RUBICON_CL_PATH.');
+  if (!opts.remoteArgv?.length && !opts.remoteCommand?.trim()) throw new Error('Missing remote command for offload.');
 
   const via = opts.via ?? 'auto';
-  const runPrefix = ['run', '--via', via, ...(opts.sshUser ? ['-u', opts.sshUser] : []), opts.device];
-  const jobTag = `rubicon-job-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
-  const remoteBase = opts.remoteWorkDir?.trim() || '.rubicon-offload';
-  const remoteDir = `${remoteBase.replace(/\/+$/, '')}/${jobTag}`;
-
-  opts.onLog?.(`Preparing remote staging folder ~/${remoteDir} on ${opts.device} via ${via}…`);
-  const mk = await spawnCapture(cl, [...runPrefix, `mkdir -p ~/${shellQuote(remoteDir)}`], { timeoutMs: 30_000, onChild: opts.onChild, signal: opts.signal });
-  if (mk.code !== 0) {
-    throw new Error(`Could not prepare remote folder on ${opts.device}: ${(mk.stderr || mk.stdout).trim()}`);
+  let node: PoolNode;
+  try {
+    node = await findPoolNode(cl, opts.device, opts.signal);
+  } catch (err) {
+    if (!(err instanceof OffloadUnavailableError) || !opts.localFallback) throw err;
+    opts.onLog?.(`${err.message}. Running on this computer instead.`);
+    node = { name: 'local', device: 'local', os: process.platform === 'win32' ? 'windows' : process.platform, online: true };
   }
 
+  const timeoutS = Math.max(5, Math.round((opts.timeoutMs ?? 600_000) / 1000));
+  const queueS = Math.max(30, Math.round((opts.queueWaitMs ?? 3_600_000) / 1000));
+  const expected = opts.expectedOutputNames ?? [];
+  const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-pool-'));
+  const pulled = path.join(stage, 'out');
+  let runId = '';
   try {
-    // 1. Send inputs
-    if (opts.localInputFiles?.length) {
-      opts.onLog?.(`Sending ${opts.localInputFiles.length} input file(s) via Computer Link…`);
-      const sendArgs = ['send', '--via', via, '--replace', '--to', `~/${remoteDir}`, opts.device, ...opts.localInputFiles.map((f) => path.resolve(f))];
-      const sent = await spawnCapture(cl, sendArgs, { timeoutMs: 300_000, onChild: opts.onChild, signal: opts.signal });
-      if (sent.code !== 0) {
-        throw new Error(`cl send failed: ${(sent.stderr || sent.stdout).trim()}`);
-      }
+    const inputs = (opts.localInputFiles ?? []).map((f) => path.resolve(f));
+    let argv = opts.remoteArgv ?? [];
+    if (!argv.length) {
+      const script = buildOffloadScript(node.os, opts.remoteCommand!, expected);
+      const scriptPath = path.join(stage, script.name);
+      fs.writeFileSync(scriptPath, script.text, 'utf8');
+      inputs.push(scriptPath);
+      argv = script.argv;
     }
 
-    // 2. Execute remote workload inside the staging directory
-    opts.onLog?.(`Running remote workload on ${opts.device}…`);
-    const cmd = `cd ~/${shellQuote(remoteDir)} && ${opts.remoteCommand}`;
-    const ran = await spawnCapture(cl, [...runPrefix, cmd], { timeoutMs: 600_000, onChild: opts.onChild, signal: opts.signal });
-    if (ran.stdout.trim()) opts.onLog?.(ran.stdout.trim().slice(0, 1500));
-    if (ran.code !== 0) {
-      throw new Error(`Remote command exited ${ran.code}: ${(ran.stderr || ran.stdout).trim()}`);
+    const owner = process.env.CL_JOB_OWNER?.trim() || process.env.T3_THREAD_TITLE?.trim() || 'rubicon';
+    const submitArgs = [
+      'pool', 'submit', '--json',
+      '--target', node.name,
+      '--via', via,
+      '--kind', opts.kind ?? 'compute',
+      '--owner', owner,
+      '--timeout', String(timeoutS),
+      '--wait', String(queueS),
+      '--out', pulled,
+      ...(opts.jobName ? ['--job', opts.jobName] : []),
+      ...inputs.flatMap((f) => ['--file', f]),
+      '--', ...argv,
+    ];
+    opts.onLog?.(`Submitting job to ${node.name} through the Computer Link pool (${via})…`);
+    const sub = await spawnCapture(cl, submitArgs, { timeoutMs: 600_000, onChild: opts.onChild, signal: opts.signal });
+    const subDoc = parseJsonOutput(sub.stdout);
+    if (sub.code !== 0 || !subDoc?.run_id) {
+      throw new Error(`cl pool submit failed: ${(sub.stderr || sub.stdout).trim().slice(0, 800)}`);
     }
+    runId = String(subDoc.run_id);
+    opts.onLog?.(`Queued as ${runId} on ${node.name}; waiting for it to finish…`);
 
-    // 3. Retrieve expected output files
-    fs.mkdirSync(opts.localOutputDir, { recursive: true });
-    const retrieved: string[] = [];
-    if (opts.expectedOutputNames?.length) {
-      opts.onLog?.(`Fetching ${opts.expectedOutputNames.length} output file(s) from ${opts.device}…`);
-      const remotePaths = opts.expectedOutputNames.map((n) => `~/${remoteDir}/${n}`);
-      const got = await spawnCapture(
+    let wait: { code: number; stdout: string; stderr: string };
+    try {
+      wait = await spawnCapture(
         cl,
-        ['get', '--via', via, '--replace', '--to', path.resolve(opts.localOutputDir), opts.device, ...remotePaths],
-        { timeoutMs: 300_000, onChild: opts.onChild, signal: opts.signal },
+        ['pool', 'wait', runId, '--target', node.name, '--via', via, '--timeout', String(timeoutS + queueS + 60), '--json'],
+        // The worker enforces the real limits; this only covers a `cl pool wait` that hangs.
+        { timeoutMs: (timeoutS + queueS + 180) * 1000, onChild: opts.onChild, signal: opts.signal },
       );
-      if (got.code !== 0) {
-        throw new Error(`cl get failed: ${(got.stderr || got.stdout).trim()}`);
-      }
-      for (const name of opts.expectedOutputNames) {
-        const localFile = path.join(path.resolve(opts.localOutputDir), path.basename(name));
-        if (fs.existsSync(localFile)) retrieved.push(localFile);
-      }
+    } catch (err) {
+      // Cancelled or stuck on this side: the job must not keep running on the worker.
+      await spawnCapture(cl, ['pool', 'cancel', runId, '--json'], { timeoutMs: 45_000 }).catch(() => {});
+      throw err;
     }
-    return { stdout: ran.stdout, stderr: ran.stderr, outputs: retrieved };
+    const doc = parseJsonOutput(wait.stdout);
+    if (!doc) throw new Error(`cl pool wait failed for ${runId}: ${(wait.stderr || wait.stdout).trim().slice(0, 800)}`);
+    if (doc.timed_out) {
+      await spawnCapture(cl, ['pool', 'cancel', runId, '--json'], { timeoutMs: 45_000 }).catch(() => {});
+      throw new Error(`Job ${runId} on ${node.name} did not finish in time and was cancelled.`);
+    }
+    const logTail = typeof doc.log_tail === 'string' ? doc.log_tail : '';
+    if (logTail.trim()) opts.onLog?.(logTail.trim().slice(-1500));
+    if (doc.exit_code !== 0) {
+      const why = doc.error || logTail.trim().split('\n').slice(-6).join('\n') || 'no reason given';
+      throw new Error(`Job ${runId} on ${node.name} ${doc.status ?? 'failed'} (exit ${doc.exit_code ?? '?'}): ${why}`);
+    }
+
+    // Collected into a private folder first, so only this run's files reach the caller's folder.
+    const outDir = path.resolve(opts.localOutputDir);
+    fs.mkdirSync(outDir, { recursive: true });
+    const retrieved: string[] = [];
+    const wanted = expected.length ? new Set(expected.map((n) => path.basename(n))) : null;
+    for (const file of listFilesRecursive(pulled)) {
+      if (wanted && !wanted.has(path.basename(file))) continue;
+      const dest = path.join(outDir, wanted ? path.basename(file) : path.relative(pulled, file));
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(file, dest);
+      retrieved.push(dest);
+    }
+    const missing = expected.filter((n) => !retrieved.some((r) => path.basename(r) === path.basename(n)));
+    if (missing.length) {
+      throw new Error(`Job ${runId} on ${node.name} finished but did not produce: ${missing.join(', ')}`);
+    }
+    return { stdout: logTail, stderr: '', outputs: retrieved, runId, target: node.name };
   } finally {
-    // Best-effort cleanup of remote staging directory
-    void spawnCapture(cl, [...runPrefix, `rm -rf ~/${shellQuote(remoteDir)}`], { timeoutMs: 15_000 }).catch(() => {});
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Build or render a Bob-Pipe script on another computer. When that computer can't be reached, a
+ * small job (see `SMALL_JOB_THRESHOLDS`) runs on this one; a heavy one fails with a clear message
+ * instead of risking this computer's memory.
+ */
+export async function offloadBobPipe(opts: {
+  device: string;
+  via?: RouteVia;
+  pipe: string;
+  outPath: string;
+  width: number;
+  height: number;
+  spp: number;
+  solid?: boolean;
+  timeoutMs?: number;
+  onLog?: (line: string) => void;
+  onChild?: (c: ChildProcess) => void;
+  signal?: AbortSignal;
+}): Promise<{ outputs: string[]; stdout: string; ranOn: string; runId?: string; fallbackReason?: string }> {
+  const outPath = path.resolve(opts.outPath);
+  const outName = path.basename(outPath);
+  const ext = path.extname(outPath).slice(1).toLowerCase() || 'png';
+  const isRender = ext === 'png' || ext === 'gif';
+  const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-pipe-'));
+  try {
+    const pipeFile = path.join(stage, 'scene.pipe');
+    fs.writeFileSync(pipeFile, opts.pipe, 'utf8');
+    const remoteArgv = [
+      'bob', 'codex',
+      ...(opts.solid ? ['--solid'] : []),
+      ...(isRender
+        ? ['--render', `{out}/${outName}`, '--size', `${opts.width}x${opts.height}`, '--spp', String(opts.spp)]
+        : ['--out', `{out}/${outName}`]),
+      '{in}/scene.pipe',
+    ];
+    try {
+      const res = await offloadViaComputerLink({
+        device: opts.device,
+        via: opts.via,
+        localInputFiles: [pipeFile],
+        remoteArgv,
+        expectedOutputNames: [outName],
+        localOutputDir: path.dirname(outPath),
+        kind: isRender ? 'render' : 'build',
+        timeoutMs: opts.timeoutMs,
+        onLog: opts.onLog,
+        onChild: opts.onChild,
+        signal: opts.signal,
+      });
+      return { outputs: res.outputs, stdout: res.stdout, ranOn: res.target, runId: res.runId };
+    } catch (err) {
+      if (!(err instanceof OffloadUnavailableError)) throw err;
+      const decision = classifyWorkload({
+        kind: isRender ? 'studio3d_render' : 'studio3d_build',
+        width: opts.width,
+        height: opts.height,
+        spp: opts.spp,
+        frames: 1,
+        hasOffloadPeer: false,
+      });
+      if (decision.tier !== 'small') {
+        throw new Error(
+          `${err.message}. This job (${opts.width}x${opts.height}, ${opts.spp} spp) is too heavy to run on this computer instead. ` +
+          'Try again when the worker is online, or lower the size or samples.',
+        );
+      }
+      opts.onLog?.(`${err.message}. The job is small, so it runs on this computer.`);
+      const local = await evalBobPipe({
+        pipe: opts.pipe,
+        solid: Boolean(opts.solid),
+        outGlb: ext === 'glb' ? outPath : undefined,
+        outStl: ext === 'stl' ? outPath : undefined,
+        outObj: ext === 'obj' ? outPath : undefined,
+        renderPath: isRender ? outPath : undefined,
+        size: [opts.width, opts.height],
+        spp: opts.spp,
+        signal: opts.signal,
+      });
+      if (!local.ok) throw new Error(`${err.message}, and the local fallback failed: ${local.error}`);
+      return { outputs: fs.existsSync(outPath) ? [outPath] : [], stdout: local.log.join('\n'), ranOn: 'local', fallbackReason: err.message };
+    }
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
   }
 }
 
@@ -1000,10 +1236,12 @@ export class ComputeLinkManager {
         }
         job.summary = `Completed on ${peer.name} via Tailscale Rubicon HTTP`;
       } else {
-        // Offload via Computer Link (`cl send` -> `cl run` -> `cl get`)
+        // Offload through the Computer Link compute pool
         const inputs: string[] = [...(opts.inputFiles ?? [])];
         let remoteCmd = opts.command ?? '';
         let expected: string[] = [...(opts.expectedOutputs ?? [])];
+        let remoteArgv: string[] | undefined;
+        let poolKind = 'compute';
 
         if (opts.kind === 'studio3d_pipe' || opts.kind === 'studio3d_project') {
           if (!pipe) throw new Error('Missing 3D scene or pipe script.');
@@ -1016,12 +1254,13 @@ export class ComputeLinkManager {
           const h = opts.height ?? opts.scene?.render.height ?? 768;
           const spp = opts.spp ?? opts.scene?.render.spp ?? 24;
           const isRender = fmt === 'png' || fmt === 'gif';
-          remoteCmd = [
-            'bob codex',
-            opts.solid ? '--solid' : '',
-            isRender ? `--render ${outName} --size ${w}x${h} --spp ${spp}` : `--out ${outName}`,
-            'scene.pipe',
-          ].filter(Boolean).join(' ');
+          remoteArgv = [
+            'bob', 'codex',
+            ...(opts.solid ? ['--solid'] : []),
+            ...(isRender ? ['--render', `{out}/${outName}`, '--size', `${w}x${h}`, '--spp', String(spp)] : ['--out', `{out}/${outName}`]),
+            '{in}/scene.pipe',
+          ];
+          poolKind = isRender ? 'render' : 'build';
         } else if (opts.kind === 'photo_edit') {
           if (!opts.photoPath || !fs.existsSync(opts.photoPath)) throw new Error('Missing local photoPath.');
           inputs.push(opts.photoPath);
@@ -1057,6 +1296,8 @@ export class ComputeLinkManager {
           remoteWorkDir: peer.remoteWorkDir,
           localInputFiles: inputs,
           remoteCommand: remoteCmd,
+          remoteArgv,
+          kind: poolKind,
           expectedOutputNames: expected,
           localOutputDir: outDir,
           onLog: log,
@@ -1073,7 +1314,7 @@ export class ComputeLinkManager {
             mimeType: mimeForExt(fname),
           });
         }
-        job.summary = `Completed on ${peer.name} via Computer Link (${peer.via})`;
+        job.summary = `Completed on ${res.target} via the Computer Link pool (${peer.via}, run ${res.runId})`;
       }
 
       if (job.status !== 'cancelled') {

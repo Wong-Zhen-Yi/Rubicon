@@ -24,8 +24,8 @@ import {
 import {
   classifyWorkload,
   discoverPeers,
+  offloadBobPipe,
   offloadViaComputerLink,
-  shellQuote,
   type ExecutionTarget,
   type RouteVia,
 } from './compute-link.ts';
@@ -784,7 +784,7 @@ export const MCP_TOOLS = [
     name: 'compute_offload_3d',
     annotations: ANNOT_HYBRID_WRITE,
     description:
-      'Offload a heavy 3D Bob-Pipe or .r3d.json build/path-trace render to another computer via Computer Link (`cl send` / `cl run` / `cl get`) over Tailscale or LAN, retrieve outputs locally, and return an inline preview.',
+      'Offload a heavy 3D Bob-Pipe or .r3d.json build/path-trace render to a Computer Link pool worker (Windows or Unix) through `cl pool`, so it uses that computer\'s shared GPU lock and memory guard and shows in `pool_jobs`. Retrieves outputs locally and returns an inline preview. If the worker can\'t be reached, a small job runs on this computer and a heavy one fails with a clear error.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -797,7 +797,8 @@ export const MCP_TOOLS = [
         spp: { type: 'integer', default: 32 },
         solid: { type: 'boolean', default: false },
         via: { type: 'string', enum: ['auto', 'tailscale', 'lan'], default: 'auto' },
-        ssh_user: { type: 'string', description: 'Optional SSH username on the remote computer.' },
+        ssh_user: { type: 'string', description: 'No longer used; pool jobs run as the Computer Link user.' },
+        timeout_seconds: { type: 'integer', description: 'Time limit for the job (default 600). The worker ends the whole process tree when it passes.' },
         return_image: { type: 'boolean', default: true },
       },
       required: ['device'],
@@ -807,17 +808,20 @@ export const MCP_TOOLS = [
     name: 'compute_run',
     annotations: ANNOT_REMOTE_EXEC,
     description:
-      'Offload a command to another computer over Computer Link (`cl run`) on Tailscale/LAN, with optional input file staging (`cl send`) and output file retrieval (`cl get`).',
+      'Run a shell command on a Computer Link pool worker through `cl pool` (shared locks, memory guard, visible in `pool_jobs`). The command runs with `sh` on Unix workers and `cmd` on Windows workers, inside a fresh folder holding `input_files`; `expected_outputs` are pulled back from that folder. An unreachable worker is an error unless `local_fallback` is true.',
     inputSchema: {
       type: 'object',
       properties: {
         device: { type: 'string', description: 'Target Computer Link / Tailscale device name or IP.' },
-        command: { type: 'string', description: 'Command to run inside the remote staging directory.' },
+        command: { type: 'string', description: 'Shell command to run inside the folder holding the input files. Write it for the worker\'s own shell (cmd on Windows).' },
+        timeout_seconds: { type: 'integer', description: 'Time limit for the command (default 600). The worker ends the whole process tree when it passes.' },
+        kind: { type: 'string', description: 'Pool workload kind: compute (default), render, bake, unreal, encode, build or test.' },
+        local_fallback: { type: 'boolean', default: false, description: 'Run on this computer (through the pool\'s memory guard) when the worker can\'t be reached. Only for light commands.' },
         input_files: { type: 'array', items: { type: 'string' }, description: 'Optional local files to send before running.' },
         expected_outputs: { type: 'array', items: { type: 'string' }, description: 'Optional output filenames in the remote staging dir to pull back.' },
         output_dir: { type: 'string', description: 'Local directory for retrieved output files (defaults to temp dir).' },
         via: { type: 'string', enum: ['auto', 'tailscale', 'lan'], default: 'auto' },
-        ssh_user: { type: 'string' },
+        ssh_user: { type: 'string', description: 'No longer used.' },
       },
       required: ['device', 'command'],
     },
@@ -1657,8 +1661,8 @@ async function callTool(
           }
           const cmdParts = ['bob codex', args.solid !== false ? '--solid' : ''];
           for (const t of remoteTargets) {
-            if (t.flag === '--out') cmdParts.push(`--out ${shellQuote(t.remoteName)}`);
-            else cmdParts.push(`--render ${shellQuote(t.remoteName)} --size ${width}x${height} --spp ${spp}`);
+            if (t.flag === '--out') cmdParts.push(`--out ${t.remoteName}`);
+            else cmdParts.push(`--render ${t.remoteName} --size ${width}x${height} --spp ${spp}`);
           }
           if (renderPath && frames > 1) cmdParts.push(`--frames ${frames}`);
           if (renderPath && fps !== undefined) cmdParts.push(`--fps ${fps}`);
@@ -1668,6 +1672,7 @@ async function callTool(
             via: 'auto',
             localInputFiles: [pipeFile],
             remoteCommand: cmdParts.filter(Boolean).join(' '),
+            kind: renderPath ? 'render' : 'build',
             expectedOutputNames: remoteTargets.map((t) => t.remoteName),
             localOutputDir: pullDir,
             signal,
@@ -1794,7 +1799,8 @@ async function callTool(
               device: offloadDevice,
               via: 'auto',
               localInputFiles: [pipeFile],
-              remoteCommand: `bob codex --render ${shellQuote(remoteName)} --size ${width}x${height} --spp ${spp} scene.pipe`,
+              remoteCommand: `bob codex --render ${remoteName} --size ${width}x${height} --spp ${spp} scene.pipe`,
+              kind: 'render',
               expectedOutputNames: [remoteName],
               localOutputDir: pullDir,
               signal,
@@ -2100,49 +2106,40 @@ async function callTool(
       const h = Math.max(128, Math.min(4096, Math.round(typeof args.height === 'number' && Number.isFinite(args.height) ? args.height : 768)));
       const spp = Math.max(1, Math.min(512, Math.round(typeof args.spp === 'number' && Number.isFinite(args.spp) ? args.spp : 32)));
       const via: RouteVia = args.via === 'tailscale' || args.via === 'lan' ? args.via : 'auto';
-      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-mcp-offload-'));
-      try {
-        const pipeFile = path.join(tmpDir, 'scene.pipe');
-        fs.writeFileSync(pipeFile, pipe, 'utf8');
-        const outName = path.basename(outPath);
-        const remoteCommand = [
-          'bob codex',
-          args.solid ? '--solid' : '',
-          isRender ? `--render ${shellQuote(outName)} --size ${w}x${h} --spp ${spp}` : `--out ${shellQuote(outName)}`,
-          'scene.pipe',
-        ].filter(Boolean).join(' ');
-        const res = await offloadViaComputerLink({
-          device,
-          via,
-          sshUser: typeof args.ssh_user === 'string' && args.ssh_user.trim() ? args.ssh_user.trim() : undefined,
-          localInputFiles: [pipeFile],
-          remoteCommand,
-          expectedOutputNames: [outName],
-          localOutputDir: path.dirname(outPath),
-          signal,
-        });
-        const firstOut = res.outputs[0];
-        const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
-          {
-            type: 'text',
-            text: toJson({
-              ok: true,
-              device,
-              via,
-              outputs: res.outputs,
-              ...(isRender && firstOut ? { markdown: mdImage('3D render', firstOut) } : {}),
-              stdout: res.stdout.trim(),
-            }),
-          },
-        ];
-        if (args.return_image !== false && firstOut) {
-          const img = await inlineImageFromFile(firstOut);
-          if (img) content.push(img);
-        }
-        return { content };
-      } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
+      const res = await offloadBobPipe({
+        device,
+        via,
+        pipe,
+        outPath,
+        width: w,
+        height: h,
+        spp,
+        solid: Boolean(args.solid),
+        timeoutMs: typeof args.timeout_seconds === 'number' && args.timeout_seconds > 0 ? args.timeout_seconds * 1000 : undefined,
+        signal,
+      });
+      const firstOut = res.outputs[0];
+      const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
+        {
+          type: 'text',
+          text: toJson({
+            ok: true,
+            device,
+            via,
+            ran_on: res.ranOn,
+            ...(res.runId ? { run_id: res.runId } : {}),
+            ...(res.fallbackReason ? { fallback_reason: res.fallbackReason } : {}),
+            outputs: res.outputs,
+            ...(isRender && firstOut ? { markdown: mdImage('3D render', firstOut) } : {}),
+            stdout: res.stdout.trim(),
+          }),
+        },
+      ];
+      if (args.return_image !== false && firstOut) {
+        const img = await inlineImageFromFile(firstOut);
+        if (img) content.push(img);
       }
+      return { content };
     }
 
     if (name === 'compute_run') {
@@ -2155,14 +2152,16 @@ async function callTool(
       const res = await offloadViaComputerLink({
         device,
         via,
-        sshUser: typeof args.ssh_user === 'string' && args.ssh_user.trim() ? args.ssh_user.trim() : undefined,
+        kind: typeof args.kind === 'string' && args.kind.trim() ? args.kind.trim() : undefined,
+        timeoutMs: typeof args.timeout_seconds === 'number' && args.timeout_seconds > 0 ? args.timeout_seconds * 1000 : undefined,
+        localFallback: args.local_fallback === true,
         localInputFiles: Array.isArray(args.input_files) ? args.input_files.map((f: unknown) => asString(f, 'input_files[]')) : [],
         remoteCommand: command,
         expectedOutputNames: Array.isArray(args.expected_outputs) ? args.expected_outputs.map((f: unknown) => asString(f, 'expected_outputs[]')) : [],
         localOutputDir: outputDir,
         signal,
       });
-      return { content: [{ type: 'text', text: toJson({ ok: true, device, via, outputDir, outputs: res.outputs, stdout: res.stdout.trim(), stderr: res.stderr.trim() }) }] };
+      return { content: [{ type: 'text', text: toJson({ ok: true, device, via, ran_on: res.target, run_id: res.runId, outputDir, outputs: res.outputs, stdout: res.stdout.trim(), stderr: res.stderr.trim() }) }] };
     }
 
     // ---------- Memory-Aware Async Job Queue tools ----------

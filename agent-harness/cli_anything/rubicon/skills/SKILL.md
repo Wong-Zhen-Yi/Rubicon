@@ -120,6 +120,7 @@ node src/mcp.ts
     npm run compute -- run <device> --cmd "uname -a" --via auto
     ```
   - MCP tools (`node src/mcp.ts`): `compute_route`, `compute_discover`, `compute_offload_3d`, `compute_run`
+  - Offloaded jobs go through the Computer Link compute pool (`cl pool submit` / `cl pool wait`): `<device>` is a pool worker name from `cl pool status` (Windows or Unix), the job uses that computer's shared locks and memory guard, shows in `cl pool jobs`, and `--timeout SECONDS` ends it. An unreachable worker runs small 3D jobs locally and fails heavy ones with a clear error.
 
 ## Small Local Jobs vs. Heavy Offload Policy
 
