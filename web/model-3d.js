@@ -632,47 +632,201 @@ function verticalSliceBounds(model, yMin, yMax, filterFn = null) {
 }
 
 /**
- * Temporarily dims all visible renderables NOT matching `highlight` patterns so target meshes stand out clearly
- * during visual inspection. Restores original materials and disposes cloned materials on cleanup.
+ * Temporarily turns all visible renderables NOT matching `highlight` patterns into a dark, plain matte clay material
+ * so target meshes stand out unmistakably during visual inspection. Restores original materials on cleanup.
  */
-function applyHighlightFilter(model, highlight, dimFactor = 0.28) {
+function applyHighlightFilter(model, highlight, dimFactor = 0.28, highlightColor = null) {
   const patterns = normalizeNamePatterns(highlight);
   if (!patterns.length) return () => {};
   const scale = Math.max(0.05, Math.min(1.0, Number(dimFactor) || 0.28));
+  const lum = 0.012 + 0.10 * scale;
+  const accentColor = typeof highlightColor === 'string' && highlightColor.trim() ? new T.Color(highlightColor.trim()) : null;
   const saved = new Map();
-  const clones = [];
+  const created = [];
   let matched = 0;
   model.traverse((o) => {
     if (!isRenderable(o) || !isEffectivelyVisible(o, model)) return;
     const names = ancestorNames(o, model);
     if (matchesPatterns(names, patterns)) {
       matched++;
+      if (accentColor && o.material) {
+        saved.set(o, o.material);
+        const accentOne = (mat) => {
+          if (!mat || typeof mat.clone !== 'function') return mat;
+          const c = mat.clone();
+          created.push(c);
+          if ('emissive' in c && c.emissive) {
+            c.emissive = accentColor.clone();
+            c.emissiveIntensity = Math.max(c.emissiveIntensity || 0, 0.42);
+          } else if (c.color) {
+            c.color.lerp(accentColor, 0.45);
+          }
+          c.needsUpdate = true;
+          return c;
+        };
+        o.material = Array.isArray(o.material) ? o.material.map(accentOne) : accentOne(o.material);
+      }
       return;
     }
     if (!o.material) return;
     saved.set(o, o.material);
     const dimOne = (mat) => {
-      if (!mat || typeof mat.clone !== 'function') return mat;
-      const c = mat.clone();
-      clones.push(c);
-      if (c.color) c.color.multiplyScalar(scale);
-      if (c.emissive) c.emissive.multiplyScalar(scale * 0.5);
-      if ('metalness' in c && typeof c.metalness === 'number') c.metalness = Math.min(c.metalness, 0.2);
-      if ('roughness' in c && typeof c.roughness === 'number') c.roughness = Math.max(c.roughness, 0.75);
-      c.needsUpdate = true;
-      return c;
+      if (!mat) return mat;
+      // Preserve alpha-cutout cards (e.g. hair/eyelashes) by cloning and stripping specular/brightness.
+      if (mat.alphaTest > 0 && mat.map && !mat.alphaMap && typeof mat.clone === 'function') {
+        const c = mat.clone();
+        created.push(c);
+        if (c.color) c.color.setRGB(lum, lum, lum);
+        if (c.emissive) c.emissive.setRGB(0, 0, 0);
+        if ('metalness' in c) c.metalness = 0;
+        if ('roughness' in c) c.roughness = 0.96;
+        if ('envMapIntensity' in c) c.envMapIntensity = 0.1;
+        c.needsUpdate = true;
+        return c;
+      }
+      const plain = new T.MeshStandardMaterial({
+        color: new T.Color(lum * 0.92, lum * 0.95, lum * 1.04),
+        roughness: 0.96,
+        metalness: 0.0,
+        envMapIntensity: 0.1,
+        side: mat.side ?? T.FrontSide,
+        transparent: Boolean(mat.transparent),
+        opacity: mat.transparent ? Math.min(mat.opacity ?? 1, 0.45) : 1.0,
+        alphaTest: mat.alphaTest ?? 0,
+        ...(mat.alphaMap ? { alphaMap: mat.alphaMap } : {}),
+      });
+      created.push(plain);
+      return plain;
     };
     o.material = Array.isArray(o.material) ? o.material.map(dimOne) : dimOne(o.material);
   });
   const restore = () => {
     for (const [o, mat] of saved) o.material = mat;
-    for (const c of clones) c.dispose?.();
+    for (const c of created) c.dispose?.();
   };
   if (matched === 0) {
     restore();
     throw new Error(`No visible meshes matched "highlight" filter ${JSON.stringify(highlight)}. Available: ${formatAvailableNames(model)}`);
   }
   return restore;
+}
+
+/**
+ * Collects world-space posed vertices driven by bones matching `bonePatterns` (weight >= 0.25) plus any
+ * renderables parented under those bones, falling back to bone joint positions when unweighted.
+ */
+function sampleBoneFocusPoints(model, bonePatterns, fullSpan, maxPoints = 60_000) {
+  updatePoseMatrices(model);
+  const rig = collectRig(model);
+  const matchedBones = new Set();
+  for (const b of rig.bones) {
+    const bn = typeof b.name === 'string' ? b.name.trim() : '';
+    if (bn && matchesPatterns([bn], bonePatterns)) matchedBones.add(b);
+  }
+  // Also match non-renderable named locator/empty nodes.
+  const matchedNodes = new Set(matchedBones);
+  model.traverse((o) => {
+    if (isRenderable(o)) return;
+    const n = typeof o.name === 'string' ? o.name.trim() : '';
+    if (n && matchesPatterns([n], bonePatterns)) matchedNodes.add(o);
+  });
+  if (matchedNodes.size === 0) return null;
+
+  let coords = new Float32Array(3072);
+  let count = 0;
+  const box = new T.Box3();
+  const v = new T.Vector3();
+  const pushPt = (x, y, z) => {
+    if (count * 3 + 3 > coords.length) {
+      const next = new Float32Array(coords.length * 2);
+      next.set(coords);
+      coords = next;
+    }
+    const off = count * 3;
+    coords[off] = x; coords[off + 1] = y; coords[off + 2] = z;
+    count++;
+    v.set(x, y, z);
+    box.expandByPoint(v);
+  };
+
+  if (matchedBones.size > 0) {
+    // 1. Collect posed vertices weighted >= 0.25 to any matched bone.
+    model.traverse((o) => {
+      if (!o.isSkinnedMesh || !o.skeleton || !isEffectivelyVisible(o, model)) return;
+      const boneIdxSet = new Set();
+      o.skeleton.bones.forEach((b, idx) => {
+        if (matchedBones.has(b)) boneIdxSet.add(idx);
+      });
+      if (boneIdxSet.size === 0) return;
+      const pos = o.geometry?.attributes?.position;
+      const si = o.geometry?.attributes?.skinIndex;
+      const sw = o.geometry?.attributes?.skinWeight;
+      if (!pos || !si || !sw) return;
+      const mask = referencedVertexMask(o.geometry);
+      const stride = pos.count > maxPoints ? Math.ceil(pos.count / maxPoints) : 1;
+      for (let i = 0; i < pos.count; i += stride) {
+        if (mask && !mask[i]) continue;
+        let wSum = 0;
+        if (boneIdxSet.has(si.getX(i))) wSum += sw.getX(i);
+        if (boneIdxSet.has(si.getY(i))) wSum += sw.getY(i);
+        if (boneIdxSet.has(si.getZ(i))) wSum += sw.getZ(i);
+        if (boneIdxSet.has(si.getW(i))) wSum += sw.getW(i);
+        if (wSum < 0.25) continue;
+        if (o.getVertexPosition) o.getVertexPosition(i, v);
+        else v.fromBufferAttribute(pos, i);
+        v.applyMatrix4(o.matrixWorld);
+        pushPt(v.x, v.y, v.z);
+      }
+    });
+  }
+
+  // 2. Also include vertices of any non-skinned renderable attached directly to a matched node/bone
+  // (walking through non-bone wrapper groups, but stopping at any other bone so Chest doesn't pull in HandR's rifle).
+  const isDirectlyUnderMatched = (obj) => {
+    let cur = obj.parent;
+    while (cur && cur !== model) {
+      if (matchedNodes.has(cur)) return true;
+      if (cur.isBone) return false;
+      cur = cur.parent;
+    }
+    return false;
+  };
+  model.traverse((o) => {
+    if (!isRenderable(o) || o.isSkinnedMesh || !isEffectivelyVisible(o, model)) return;
+    if (!isDirectlyUnderMatched(o)) return;
+    const pos = o.geometry?.attributes?.position;
+    if (!pos) return;
+    const mask = referencedVertexMask(o.geometry);
+    const stride = pos.count > maxPoints ? Math.ceil(pos.count / maxPoints) : 1;
+    for (let i = 0; i < pos.count; i += stride) {
+      if (mask && !mask[i]) continue;
+      v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld);
+      pushPt(v.x, v.y, v.z);
+    }
+  });
+
+  // 3. Fallback to matched bone/node positions (and immediate child bones) when no vertices are attached.
+  if (count === 0) {
+    for (const node of matchedNodes) {
+      node.getWorldPosition(v);
+      pushPt(v.x, v.y, v.z);
+      for (const ch of node.children ?? []) {
+        if (ch.isBone) {
+          ch.getWorldPosition(v);
+          pushPt(v.x, v.y, v.z);
+        }
+      }
+    }
+    if (!box.isEmpty()) {
+      const sz = box.getSize(new T.Vector3());
+      const minPad = fullSpan * 0.08;
+      if (Math.max(sz.x, sz.y, sz.z) < minPad) {
+        box.expandByScalar(fullSpan * 0.12);
+        return { coords: boxToCoords(box), count: 8, box };
+      }
+    }
+  }
+  return { coords, count, box };
 }
 
 /** Applies `only` and `hide` visibility filters to renderables in `model`, returning a restore callback. */
@@ -1471,13 +1625,17 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     /**
      * Captures a single studio-lit shot of the loaded model from a named preset or custom (azimuth, elevation)
      * angle in degrees, at arbitrary width x height, as a PNG or JPEG data URL.
-     * Supports mesh filtering (`only`, `hide`) and close-up framing (`focus`, `yRange`, `target`, `zoom`).
+     * Supports per-view tight framing (`margin`), orthographic camera (`ortho`), mesh filtering (`only`, `hide`),
+     * dark-plain highlighting (`highlight`, `highlightDim`, `highlightColor`), and close-up framing on meshes or bones
+     * (`focus`, `yRange`, `target`, `zoom`).
      */
     async captureShot({
       width = 1024,
       height = width,
       azimuth = 38,
       elevation = 24,
+      ortho = false,
+      margin = 0.05,
       format = 'png',
       quality = 0.92,
       wireframe = false,
@@ -1495,6 +1653,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       exposure = null,
       highlight = null,
       highlightDim = 0.28,
+      highlightColor = null,
+      sampledPoints = null,
     } = {}) {
       const size = renderer.getSize(new T.Vector2());
       const ratio = renderer.getPixelRatio();
@@ -1515,7 +1675,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       const restoreVis = applyMeshVisibilityFilter(model, only, hide);
       let restoreHighlight = () => {};
       try {
-        restoreHighlight = applyHighlightFilter(model, highlight, highlightDim);
+        restoreHighlight = applyHighlightFilter(model, highlight, highlightDim, highlightColor);
         if (exposure !== null && exposure !== undefined) {
           const ex = Number(exposure);
           if (!Number.isFinite(ex) || ex <= 0) throw new Error(`Invalid exposure "${exposure}". Expected a positive number.`);
@@ -1537,8 +1697,17 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         }
         if (mixer) {
           if (animation !== null && animation !== undefined) {
-            const targetIdx = resolveClipIndex(animation);
-            if (targetIdx >= 0) activateClip(targetIdx, animationTime ?? 0);
+            const wantBind = typeof animation === 'string' && /^(none|bind)$/i.test(animation.trim());
+            if (wantBind) {
+              mixer.stopAllAction();
+              model.traverse((o) => {
+                if (o.isSkinnedMesh && o.skeleton) o.skeleton.pose();
+              });
+              updatePoseMatrices(model);
+            } else {
+              const targetIdx = resolveClipIndex(animation);
+              if (targetIdx >= 0) activateClip(targetIdx, animationTime ?? 0);
+            }
           } else if (animationTime != null && Number.isFinite(animationTime)) {
             mixer.setTime(animationTime);
             updatePoseMatrices(model);
@@ -1558,31 +1727,43 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         const fullSize = fullBox.getSize(new T.Vector3());
         const fullSpan = Math.max(fullSize.x, fullSize.y, fullSize.z, 1e-4);
 
-        const focusPatterns = normalizeNamePatterns(focus);
+        const rawFocusPatterns = normalizeNamePatterns(focus);
         let focusFilter = null;
         let framingBox = fullBox;
-        if (focusPatterns.length) {
-          focusFilter = (o) => matchesPatterns(ancestorNames(o, model), focusPatterns);
-          const fBox = visibleRenderableBounds(model, focusFilter);
-          if (fBox.isEmpty()) {
-            // Fall back to matching non-mesh nodes (such as bones or empty locators).
-            const nodeBox = new T.Box3();
-            const wp = new T.Vector3();
-            model.traverse((o) => {
-              if (isRenderable(o)) return;
-              const name = typeof o.name === 'string' ? o.name.trim() : '';
-              if (name && matchesPatterns([name], focusPatterns)) {
-                nodeBox.expandByPoint(o.getWorldPosition(wp));
-              }
-            });
-            if (nodeBox.isEmpty()) {
-              throw new Error(`No visible mesh or node matched "focus" ${JSON.stringify(focus)}. Available: ${formatAvailableNames(model)}`);
+        let focusPoints = null;
+
+        if (rawFocusPatterns.length) {
+          const boneExplicit = rawFocusPatterns
+            .filter((p) => p.startsWith('bone:'))
+            .map((p) => p.slice(5).trim())
+            .filter(Boolean);
+          const meshCandidates = rawFocusPatterns.filter((p) => !p.startsWith('bone:'));
+
+          if (boneExplicit.length && !meshCandidates.length) {
+            const bp = sampleBoneFocusPoints(model, boneExplicit, fullSpan);
+            if (!bp || bp.box.isEmpty()) {
+              const bNames = collectRig(model).bones.map((b) => b.name).filter(Boolean).slice(0, 30).join(', ');
+              throw new Error(`No bone matched "focus" ${JSON.stringify(focus)}. Available bones: ${bNames || '(none)'}`);
             }
-            if (nodeBox.min.equals(nodeBox.max)) nodeBox.expandByScalar(fullSpan * 0.12);
-            focusFilter = null;
-            framingBox = nodeBox;
+            focusPoints = bp;
+            framingBox = bp.box;
           } else {
-            framingBox = fBox;
+            focusFilter = (o) => matchesPatterns(ancestorNames(o, model), meshCandidates);
+            const fBox = visibleRenderableBounds(model, focusFilter);
+            if (fBox.isEmpty()) {
+              const bp = sampleBoneFocusPoints(model, rawFocusPatterns.map((p) => p.replace(/^bone:/, '')), fullSpan);
+              if (!bp || bp.box.isEmpty()) {
+                const bNames = collectRig(model).bones.map((b) => b.name).filter(Boolean).slice(0, 20).join(', ');
+                throw new Error(
+                  `No visible mesh or bone matched "focus" ${JSON.stringify(focus)}. Available meshes: ${formatAvailableNames(model)}${bNames ? `; bones: ${bNames}` : ''}`,
+                );
+              }
+              focusFilter = null;
+              focusPoints = bp;
+              framingBox = bp.box;
+            } else {
+              framingBox = fBox;
+            }
           }
         }
 
@@ -1612,41 +1793,63 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
             }
             framingBox = sBox;
           }
+          focusPoints = null;
         }
 
-        const orbit = computeOrbit(aspect, {
-          tight: true,
-          box: framingBox,
-          filterFn: focusFilter,
-          yClip,
-        });
-        if (!orbit) return null;
-
-        let orbitCenter = orbit.center;
+        let targetOverride = null;
         if (target !== null && target !== undefined) {
           if (!Array.isArray(target) || target.length !== 3 || !target.every((n) => typeof n === 'number' && Number.isFinite(n))) {
             throw new Error('target must be a 3-element numeric array [x, y, z].');
           }
-          orbitCenter = new T.Vector3(target[0], target[1], target[2]);
+          targetOverride = new T.Vector3(target[0], target[1], target[2]);
         }
-
-        let distance = orbit.distance;
         if (zoom !== null && zoom !== undefined) {
           const z = Number(zoom);
           if (!Number.isFinite(z) || z <= 0) throw new Error(`Invalid zoom "${zoom}". Expected a positive number.`);
-          distance = orbit.distance / Math.max(0.05, Math.min(50, z));
         }
 
-        const az = (azimuth * Math.PI) / 180;
-        const el = (Math.max(-89, Math.min(89, elevation)) * Math.PI) / 180;
-        const cosEl = Math.cos(el);
-        const dir = new T.Vector3(Math.sin(az) * cosEl, Math.sin(el), Math.cos(az) * cosEl).normalize();
-        camera.position.copy(orbitCenter).addScaledVector(dir, distance);
-        camera.near = Math.max(Math.min(distance / 200, fullSpan / 500), 1e-4);
-        camera.far = Math.max(distance * 50, fullSpan * 20);
-        camera.lookAt(orbitCenter);
-        camera.updateProjectionMatrix();
-        renderer.render(scene, camera);
+        const pts = focusPoints
+          ?? (!focusFilter && !yClip && sampledPoints ? sampledPoints : sampleModelWorldPoints(model, { filterFn: focusFilter, yClip }));
+
+        const fitCam = computeViewCameraFit({
+          coords: pts.coords,
+          count: pts.count,
+          fallbackBox: framingBox,
+          azimuth,
+          elevation,
+          aspect,
+          fovDeg: camera.fov,
+          ortho: !!ortho,
+          margin: margin ?? 0.05,
+          targetOverride,
+          zoom,
+        });
+        if (!fitCam) return null;
+
+        let activeCam;
+        if (fitCam.ortho) {
+          orthoCamera.left = -fitCam.orthoHalfW;
+          orthoCamera.right = fitCam.orthoHalfW;
+          orthoCamera.top = fitCam.orthoHalfH;
+          orthoCamera.bottom = -fitCam.orthoHalfH;
+          orthoCamera.near = fitCam.near;
+          orthoCamera.far = fitCam.far;
+          orthoCamera.up.copy(fitCam.basis.worldUp);
+          orthoCamera.position.copy(fitCam.center).addScaledVector(fitCam.basis.dir, fitCam.distance);
+          orthoCamera.lookAt(fitCam.center);
+          orthoCamera.updateProjectionMatrix();
+          activeCam = orthoCamera;
+        } else {
+          camera.aspect = aspect;
+          camera.near = Math.max(Math.min(fitCam.near, fullSpan / 500), 1e-4);
+          camera.far = Math.max(fitCam.far, fullSpan * 20);
+          camera.up.copy(fitCam.basis.worldUp);
+          camera.position.copy(fitCam.center).addScaledVector(fitCam.basis.dir, fitCam.distance);
+          camera.lookAt(fitCam.center);
+          camera.updateProjectionMatrix();
+          activeCam = camera;
+        }
+        renderer.render(scene, activeCam);
         const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
         return format === 'jpeg'
           ? renderer.domElement.toDataURL(mime, quality)
@@ -1658,6 +1861,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         renderer.setPixelRatio(ratio);
         renderer.setSize(size.x || width, size.y || height, false);
         scene.background = saved.bg;
+        camera.up.set(0, 1, 0);
         camera.aspect = saved.aspect;
         camera.near = saved.near;
         camera.far = saved.far;
@@ -2034,8 +2238,9 @@ export async function renderModelShots(model, opts = {}) {
   const height = Math.max(128, Math.min(4096, Math.round(Number(opts.height ?? opts.size ?? width))));
   const format = opts.format === 'jpeg' ? 'jpeg' : 'png';
   const quality = Math.max(0.1, Math.min(1, Number(opts.quality ?? 0.92)));
+  const ortho = Boolean(opts.ortho);
   const rawViews = Array.isArray(opts.views) && opts.views.length ? opts.views : ['iso'];
-  const views = rawViews.map(resolveViewSpec);
+  const views = rawViews.map((v) => resolveViewSpec(v, ortho));
   const { object, animations } = await loadModel(model, { full: opts.full !== false });
   const stage = acquireThumbStage(Math.max(width, height));
   try {
@@ -2049,6 +2254,8 @@ export async function renderModelShots(model, opts = {}) {
         height,
         azimuth: view.azimuth,
         elevation: view.elevation,
+        ortho,
+        margin: opts.margin ?? 0.05,
         format,
         quality,
         wireframe: !!opts.wireframe,
@@ -2066,6 +2273,7 @@ export async function renderModelShots(model, opts = {}) {
         exposure: opts.exposure ?? null,
         highlight: opts.highlight ?? null,
         highlightDim: opts.highlightDim ?? 0.28,
+        highlightColor: opts.highlightColor ?? null,
       });
       if (!dataUrl) throw new Error('Model has no visible geometry to render.');
       shots.push({ view: view.name, dataUrl, width, height });

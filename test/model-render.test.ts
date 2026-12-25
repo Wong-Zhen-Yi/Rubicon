@@ -728,3 +728,93 @@ test('compare_3d_models draws 2+ models side by side at shared orthographic scal
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('render_3d_model fits a standing figure tightly at 700x900 (>82% height), supports ortho, bone focus, and dark-plain highlight', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-item2-test-'));
+  const figureObj = path.join(tmp, 'standing.obj');
+  const riggedGlb = path.join(tmp, 'rigged.glb');
+  // Standing figure proportions: 0.50m wide x 1.80m tall x 0.30m deep.
+  fs.writeFileSync(figureObj, [
+    objBox('Legs', -0.22, 0.0, -0.14, 0.22, 0.9, 0.14, 0),
+    objBox('Torso', -0.25, 0.9, -0.15, 0.25, 1.5, 0.15, 8),
+    objBox('Head', -0.12, 1.5, -0.12, 0.12, 1.8, 0.12, 16),
+  ].join('\n') + '\n');
+  fs.writeFileSync(riggedGlb, glbMultiPose());
+
+  const session = new ModelRenderSession({ idleMs: 0 });
+  try {
+    // Render standing figure at 700x900 with transparent background so we can measure exact pixel height fill.
+    const persp = await session.render({
+      file: figureObj,
+      views: ['front'],
+      width: 700,
+      height: 900,
+      background: 'transparent',
+      includeData: true,
+    });
+    const ortho = await session.render({
+      file: figureObj,
+      views: ['front'],
+      width: 700,
+      height: 900,
+      ortho: true,
+      background: 'transparent',
+      includeData: true,
+    });
+    assert.notEqual(persp.images[0].base64, ortho.images[0].base64, 'ortho and perspective must differ');
+
+    // Measure exact vertical fill fraction using the session's browser canvas.
+    const measureFill = async (b64: string) => {
+      const dataUrl = `data:image/png;base64,${b64}`;
+      return (session as any).evalJs(`(async () => {
+        const img = new Image();
+        await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = ${JSON.stringify(dataUrl)}; });
+        const c = document.createElement('canvas');
+        c.width = img.width; c.height = img.height;
+        const ctx = c.getContext('2d');
+        ctx.drawImage(img, 0, 0);
+        const d = ctx.getImageData(0, 0, c.width, c.height).data;
+        let minY = c.height, maxY = -1;
+        for (let y = 0; y < c.height; y++) {
+          for (let x = 0; x < c.width; x++) {
+            if (d[(y * c.width + x) * 4 + 3] > 16) {
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+              break;
+            }
+          }
+        }
+        return (maxY - minY + 1) / c.height;
+      })()`);
+    };
+    const perspFill = await measureFill(persp.images[0].base64!);
+    const orthoFill = await measureFill(ortho.images[0].base64!);
+    assert.ok(perspFill >= 0.82 && perspFill <= 0.96, `expected perspective standing fill 82-96%, got ${(perspFill * 100).toFixed(1)}%`);
+    assert.ok(orthoFill >= 0.85 && orthoFill <= 0.95, `expected ortho standing fill 85-95%, got ${(orthoFill * 100).toFixed(1)}%`);
+
+    // Bone close-up focus via MCP on rigged GLB.
+    const handle = createMcpHandler(session);
+    const fullRig = await handle({
+      jsonrpc: '2.0',
+      id: 50,
+      method: 'tools/call',
+      params: { name: 'render_3d_model', arguments: { path: riggedGlb, views: ['front'], width: 160, height: 160, animation: 'UprightPose' } },
+    });
+    const boneFocus = await handle({
+      jsonrpc: '2.0',
+      id: 51,
+      method: 'tools/call',
+      params: { name: 'render_3d_model', arguments: { path: riggedGlb, views: ['front'], width: 160, height: 160, animation: 'UprightPose', focus: 'bone:Upper', ortho: true } },
+    });
+    assert.notEqual((boneFocus?.result as any)?.isError, true, (boneFocus?.result as any)?.content?.[0]?.text);
+    assert.notEqual((fullRig?.result as any).content[1].data, (boneFocus?.result as any).content[1].data);
+
+    // Highlight with highlight_color renders distinctly from plain highlight and unhighlighted.
+    const hlPlain = await session.render({ file: figureObj, views: ['front'], width: 160, height: 160, highlight: 'Torso', includeData: true });
+    const hlColor = await session.render({ file: figureObj, views: ['front'], width: 160, height: 160, highlight: 'Torso', highlightColor: '#ffaa22', includeData: true });
+    assert.notEqual(hlPlain.images[0].base64, hlColor.images[0].base64);
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

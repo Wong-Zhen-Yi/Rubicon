@@ -91,6 +91,12 @@ export interface RenderModelOptions {
   highlight?: string | string[];
   /** Brightness multiplier for non-highlighted meshes when `highlight` is set (0.05..1.0, default 0.28). */
   highlightDim?: number;
+  /** Optional accent color hex (e.g. "#ffaa22") applied to highlighted meshes for extra contrast. */
+  highlightColor?: string;
+  /** Use an orthographic camera instead of perspective (default false). */
+  ortho?: boolean;
+  /** Fractional framing margin on each side around the posed silhouette (0.0..0.4, default 0.05 -> ~90% fill). */
+  margin?: number;
   /** Tone-mapping exposure multiplier (0.1..4.0, default 1.0). */
   exposure?: number;
   /** Blender .blend timeline frame to evaluate before exporting. */
@@ -262,6 +268,12 @@ export interface RenderTurntableOptions {
   highlight?: string | string[];
   /** Brightness multiplier for non-highlighted meshes when `highlight` is set (0.05..1.0, default 0.28). */
   highlightDim?: number;
+  /** Optional accent color hex (e.g. "#ffaa22") applied to highlighted meshes for extra contrast. */
+  highlightColor?: string;
+  /** Use an orthographic camera instead of perspective (default false). */
+  ortho?: boolean;
+  /** Fractional framing margin on each side around the posed silhouette (0.0..0.4, default 0.05 -> ~90% fill). */
+  margin?: number;
   /** Tone-mapping exposure multiplier (0.1..4.0, default 1.0). */
   exposure?: number;
   /** Blender .blend timeline frame to evaluate before exporting. */
@@ -853,6 +865,9 @@ export class ModelRenderSession {
           hide: opts.hide ?? null,
           highlight: opts.highlight ?? null,
           highlightDim: opts.highlightDim ?? 0.28,
+          highlightColor: opts.highlightColor ?? null,
+          ortho: !!opts.ortho,
+          margin: opts.margin ?? 0.05,
           exposure: opts.exposure ?? null,
           full: true,
         };
@@ -1209,7 +1224,10 @@ Options:
       --zoom <factor>       Camera zoom multiplier (e.g. 2.0 = 2x closer)
       --only <names>        Only render meshes/objects matching these names or substrings
       --hide <names>        Hide meshes/objects matching these names or substrings
-      --highlight <names>   Highlight matching meshes/objects while dimming all others
+      --highlight <names>   Highlight matching meshes/objects while the rest goes dark & plain
+      --highlight-color <c> Optional accent hex color on highlighted meshes (e.g. #ffaa22)
+      --ortho               Use an orthographic camera (level cardinal views, zero perspective distortion)
+      --margin <frac>       Fractional margin on each side of the posed silhouette (default: 0.05)
       --exposure <factor>   Tone-mapping exposure multiplier (0.1-4.0, default: 1.0)
       --frame <n>           Blender .blend timeline frame to evaluate before exporting
       --view-layer <name>   Blender .blend view layer name to export visible objects from
@@ -1263,6 +1281,9 @@ async function runCli(argv: string[]) {
   let only: string[] | undefined;
   let hide: string[] | undefined;
   let highlight: string[] | undefined;
+  let highlightColor: string | undefined;
+  let ortho = false;
+  let margin: number | undefined;
   let exposure: number | undefined;
   let frame: number | undefined;
   let viewLayer: string | undefined;
@@ -1318,6 +1339,9 @@ async function runCli(argv: string[]) {
     if (a === '--only') { only = [...(only ?? []), ...parseCsvList(nextVal(i++, a))]; continue; }
     if (a === '--hide') { hide = [...(hide ?? []), ...parseCsvList(nextVal(i++, a))]; continue; }
     if (a === '--highlight') { highlight = [...(highlight ?? []), ...parseCsvList(nextVal(i++, a))]; continue; }
+    if (a === '--highlight-color') { highlightColor = nextVal(i++, a); continue; }
+    if (a === '--ortho') { ortho = true; continue; }
+    if (a === '--margin') { margin = Number(nextVal(i++, a)); continue; }
     if (a === '--exposure') { exposure = Number(nextVal(i++, a)); continue; }
     if (a === '--frame') { frame = Number(nextVal(i++, a)); continue; }
     if (a === '--view-layer') { viewLayer = nextVal(i++, a); continue; }
@@ -1379,7 +1403,8 @@ async function runCli(argv: string[]) {
   }
   const out = await renderModelFile({
     file, outputPath, outputDir, views, contactSheet, layout, columns, labels, width, height, format,
-    wireframe, rig, grid, background, animation, animationTime, focus, yRange, target, zoom, only, hide, highlight, exposure, frame, viewLayer,
+    wireframe, rig, grid, background, animation, animationTime, focus, yRange, target, zoom, only, hide,
+    highlight, highlightColor, ortho, margin, exposure, frame, viewLayer,
   });
   if (json) {
     console.log(JSON.stringify(out));
