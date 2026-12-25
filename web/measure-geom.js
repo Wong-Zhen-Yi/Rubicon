@@ -419,7 +419,55 @@ export function buildTriBvh(tris, leafSize = 6) {
     return dot >= 0 ? 1 : -1;
   };
 
-  return { closest, side, count, nodes };
+  /**
+   * First hit of the ray from (ox, oy, oz) along unit direction (dx, dy, dz), both face sides counted.
+   * Returns the distance along the ray, or -1 when nothing is hit within `tMax`.
+   */
+  const raycast = (ox, oy, oz, dx, dy, dz, tMax = Infinity) => {
+    if (!count) return -1;
+    const ix = 1 / dx, iy = 1 / dy, iz = 1 / dz;
+    let best = tMax;
+    let found = false;
+    let top = 0;
+    todo[top++] = 0;
+    while (top) {
+      const id = todo[--top];
+      const o = id * 6;
+      let t0 = 0, t1 = best;
+      let a = (box[o] - ox) * ix, b = (box[o + 3] - ox) * ix;
+      if (a > b) { const t = a; a = b; b = t; }
+      if (a > t0) t0 = a; if (b < t1) t1 = b;
+      a = (box[o + 1] - oy) * iy; b = (box[o + 4] - oy) * iy;
+      if (a > b) { const t = a; a = b; b = t; }
+      if (a > t0) t0 = a; if (b < t1) t1 = b;
+      a = (box[o + 2] - oz) * iz; b = (box[o + 5] - oz) * iz;
+      if (a > b) { const t = a; a = b; b = t; }
+      if (a > t0) t0 = a; if (b < t1) t1 = b;
+      // NaN from 0 * Infinity (ray lying in a box face) compares false and so keeps the box, which is the safe side.
+      if (t0 > t1) continue;
+      if (nb[id] >= 0) { todo[top++] = na[id]; todo[top++] = nb[id]; continue; }
+      for (let i = na[id], end = na[id] - nb[id]; i < end; i++) {
+        const p = order[i] * 9;
+        const e1x = tris[p + 3] - tris[p], e1y = tris[p + 4] - tris[p + 1], e1z = tris[p + 5] - tris[p + 2];
+        const e2x = tris[p + 6] - tris[p], e2y = tris[p + 7] - tris[p + 1], e2z = tris[p + 8] - tris[p + 2];
+        const hx = dy * e2z - dz * e2y, hy = dz * e2x - dx * e2z, hz = dx * e2y - dy * e2x;
+        const det = e1x * hx + e1y * hy + e1z * hz;
+        if (det > -1e-14 && det < 1e-14) continue;
+        const f = 1 / det;
+        const sx = ox - tris[p], sy = oy - tris[p + 1], sz = oz - tris[p + 2];
+        const u = f * (sx * hx + sy * hy + sz * hz);
+        if (u < 0 || u > 1) continue;
+        const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
+        const v = f * (dx * qx + dy * qy + dz * qz);
+        if (v < 0 || u + v > 1) continue;
+        const t = f * (e2x * qx + e2y * qy + e2z * qz);
+        if (t >= 0 && t < best) { best = t; found = true; }
+      }
+    }
+    return found ? best : -1;
+  };
+
+  return { closest, side, raycast, count, nodes };
 }
 
 /**

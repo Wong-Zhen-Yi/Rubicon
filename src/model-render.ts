@@ -9,6 +9,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writeGlb } from './glb-write.ts';
 import { resolveBinary, run } from './ffmpeg.ts';
 import { markExternalToolActive } from './idle.ts';
 import { BLENDER_MODEL_FORMATS, blenderToGlbScript, BROWSER_MODEL_FORMATS, MODEL_RESOURCE_EXTENSIONS, modelFormat } from './model-meta.ts';
@@ -360,6 +361,54 @@ export interface MeasureModelResult {
   attachments: { name: string; bone: string | null }[];
   /** One entry per requested measurement, each with `ok`, its numbers, and an `accuracy` sentence. */
   results: Record<string, unknown>[];
+}
+
+export interface FitPlateOptions {
+  /** The body: path to the model the plate must follow (e.g. the character). */
+  file: string;
+  /** The plate: a closed solid modelled flat, placed where it should sit (file, bone, position, rotation, scale). */
+  plate: ModelAttachment;
+  /** Where to write the fitted plate (.glb). */
+  outputPath: string;
+  /** Distance to keep between the body and the plate's inner face, in model units (default 0.005). */
+  offset?: number;
+  /** Direction from the body out through the plate: "auto" (default), "+x"/"-x"/"+y"/"-y"/"+z"/"-z" in the plate's own axes, or [x, y, z] in scene space. */
+  outward?: string | [number, number, number];
+  /** "quadratic" (default: one even bend each way), "plane" (tilt only) or "smooth" (a blurred copy of the body). */
+  curve?: 'quadratic' | 'plane' | 'smooth';
+  /** For curve "smooth": blur width as a fraction of the plate (0.05..1, default 0.3). Larger is gentler. */
+  smooth?: number;
+  /** Body samples across the plate (8..96, default 40). */
+  grid?: number;
+  /** Longest edge allowed in the fitted plate; shorter means a smoother bend and more triangles (default: 1/24 of the plate). */
+  maxEdge?: number;
+  /** Keep the plate's size along the bend instead of stretching it over its old footprint (default true). */
+  keepSize?: boolean;
+  /** How far in front of and behind the plate to look for the body (default: 0.75 x the plate's width). */
+  reach?: number;
+  /** Body meshes to fit to (names or substrings; default: all of the body). */
+  body?: string | string[];
+  /** Body meshes to leave out (e.g. a weapon held in front of the chest). */
+  hide?: string | string[];
+  /** Pose to fit in: clip name, index, or "none"/"bind" (default: first clip at time 0). */
+  animation?: string | number;
+  animationTime?: number;
+  frame?: number;
+  viewLayer?: string;
+}
+
+export interface FitPlateResult {
+  file: string;
+  plate: string;
+  output: string;
+  bytes: number;
+  animation: string | null;
+  outward: { direction: [number, number, number]; from: string };
+  stats: Record<string, unknown>;
+  /** The fitted plate measured against the real body surface. */
+  check: { overlapping: boolean; minGap: number | null; overlapDepth: number; tolerance: number };
+  /** Plain-words verdict on the result, including anything that is not good enough. */
+  quality: string;
 }
 
 /** Field reference for `measure`, shared by the MCP tool description and the CLI help. */
@@ -1163,6 +1212,76 @@ export class ModelRenderSession {
         if (!out?.ok) throw new Error(out?.error || '3D model measurement failed.');
         const { ok: _ok, ...rest } = out;
         return { file: slot.file, format: slot.format, ...rest } as MeasureModelResult;
+      } finally {
+        await attMount.cleanup();
+        await cleanup();
+        this.bumpIdle();
+      }
+    });
+  }
+
+  /** Bends a flat-modelled plate so it follows the posed body at a set distance, and writes it as a GLB. */
+  fitPlate(opts: FitPlateOptions): Promise<FitPlateResult> {
+    return this.runSerialized(async () => {
+      if (this.idleTimer) clearTimeout(this.idleTimer);
+      if (!opts.outputPath || path.extname(opts.outputPath).toLowerCase() !== '.glb') {
+        throw new Error('fit needs an output path ending in .glb.');
+      }
+      const { slot, summary, cleanup } = await this.mountFile(opts.file, { frame: opts.frame, viewLayer: opts.viewLayer });
+      const attMount = await this.mountAttachments([opts.plate]);
+      try {
+        const fitOpts = {
+          plate: attMount.payloads[0],
+          animation: opts.animation ?? null,
+          animationTime: opts.animationTime ?? null,
+          hide: opts.hide ?? null,
+          body: opts.body ?? null,
+          offset: opts.offset,
+          outward: opts.outward ?? 'auto',
+          curve: opts.curve,
+          smooth: opts.smooth,
+          grid: opts.grid,
+          maxEdge: opts.maxEdge,
+          keepSize: opts.keepSize,
+          reach: opts.reach,
+        };
+        await this.ensureBrowser();
+        const out = await this.evalJs(`window.__fitPlate(${JSON.stringify(summary)}, ${JSON.stringify(fitOpts)})`);
+        if (!out?.ok) throw new Error(out?.error || 'Plate fit failed.');
+        const posBuf = Buffer.from(out.positions, 'base64');
+        const idxBuf = Buffer.from(out.indices, 'base64');
+        const positions = new Float32Array(posBuf.buffer, posBuf.byteOffset, posBuf.byteLength / 4);
+        const indices = new Uint32Array(idxBuf.buffer, idxBuf.byteOffset, idxBuf.byteLength / 4);
+        const output = path.resolve(opts.outputPath);
+        const bytes = await writeGlb(output, positions.slice(), indices.slice(), {
+          name: sanitizeStem(output),
+          color: out.material?.color,
+          metallic: out.material?.metallic,
+          roughness: out.material?.roughness,
+        });
+        const st = out.stats;
+        const notes: string[] = [];
+        if (out.check.overlapping) notes.push(`NOT GOOD: the fitted plate still lies ${out.check.overlapDepth} behind the body's surface somewhere. Fit in a pose where nothing else is in front of this body part, or use "hide".`);
+        else notes.push(`Clears the body everywhere by at least ${out.check.minGap} (asked for ${st.offset}; measured to within ${out.check.tolerance}).`);
+        if (!st.watertight) notes.push(st.watertightBefore ? 'NOT GOOD: the plate is no longer watertight.' : 'The plate was not watertight to begin with and still is not.');
+        else notes.push('Watertight.');
+        if (st.selfOverlapRisk) notes.push(`NOT GOOD: the bend (radius ${st.tightestBendRadius}) is tighter than the plate is thick (${st.thickness}), so its outer faces may fold into each other. Use a thinner plate, curve "quadratic" or a larger "smooth".`);
+        if (st.curve === 'smooth' && st.tightestBendRadius !== null && st.tightestBendRadius < Math.max(...st.footprint)) notes.push(`The bend is uneven (tightest radius ${st.tightestBendRadius}), so it may look wavy: raise "smooth" or use curve "quadratic".`);
+        if (st.standOff.max > Math.max(4 * st.offset, 0.02)) notes.push(`The surface is one smooth sheet, so it stands off the body by up to ${st.standOff.max} where the body dips (about ${st.standOff.mean} on average). For a closer follow use curve "smooth" with a small "smooth" value, at the cost of a less even bend.`);
+        if (st.coveragePercent < 85) notes.push(`Only ${st.coveragePercent}% of the plate lies over the body; the rest continues the same curve past its edge.`);
+        if (st.steepestDegrees > 55) notes.push(`The plate wraps steeply (up to ${st.steepestDegrees} degrees from its flat position); split it into two plates for a cleaner result.`);
+        notes.push('UVs, textures and vertex colours of the source plate are not carried over; the result has one plain material.');
+        return {
+          file: slot.file,
+          plate: path.resolve(opts.plate.file),
+          output,
+          bytes,
+          animation: out.animation,
+          outward: out.outward,
+          stats: st,
+          check: out.check,
+          quality: notes.join(' '),
+        };
       } finally {
         await attMount.cleanup();
         await cleanup();

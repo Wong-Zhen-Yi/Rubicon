@@ -1317,5 +1317,6 @@ export function studio3dSpec(): string {
     '  compare_3d_models -> 2-8 models side by side at one scale, ground line, height_lines, outline_overlay',
     '  attachments:[{path,name,bone,position,rotation,scale}] on any of them -> put a part on a bone so it follows the pose',
     '  measure_3d_model -> distance (bones/points), size (mesh box), girth (level cut or square to a limb), clearance (gap/overlap of a part vs the body)',
+    '  fit_3d_plate -> bend a flat closed plate so it follows a body at a set distance (same thickness, watertight), saved as a new .glb',
   ].join('\n');
 }

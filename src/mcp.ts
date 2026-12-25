@@ -484,6 +484,40 @@ export const MCP_TOOLS = [
       required: ['path', 'measurements'],
     },
   },
+  {
+    name: 'fit_3d_plate',
+    annotations: ANNOT_LOCAL_WRITE,
+    description:
+      'Bend an armour plate so it follows a body at a set distance, and save it as a new .glb. Model the plate flat as a closed solid (studio3d_pipe), place it roughly where it belongs with bone / position / rotation exactly as for an attachment, and this tool curves it over the posed body: one smooth, even bend (never wavy), same thickness, same size, still watertight, cleared from the body by "offset" everywhere. The fitted plate is saved in the plate\'s own space, so the same bone / position / rotation attach it afterwards. Returns numbers, a plain-words "quality" verdict that says when the result is not good enough, and a preview picture with the plate highlighted. Fit in a pose where nothing else is in front of that body part (usually "bind" or an idle pose, with a held weapon in "hide"). Takes about 1-5 s. Limits: UVs and textures of the source plate are not kept; a plate that wraps more than about 60 degrees should be split.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Path to the body model (e.g. the rigged character).' },
+        plate: { type: 'string', description: 'Path to the plate model: a closed solid, modelled flat.' },
+        output_path: { type: 'string', description: 'Where to write the fitted plate (.glb).' },
+        bone: { type: 'string', description: 'Bone the plate is attached to (same meaning as in attachments).' },
+        position: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: 'Plate offset [x, y, z]: in the bone\'s axes with "bone", else in grounded scene space.' },
+        rotation: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: 'Plate rotation [rx, ry, rz] in degrees.' },
+        scale: { oneOf: [{ type: 'number', exclusiveMinimum: 0 }, { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 }], description: 'Plate scale.' },
+        offset: { type: 'number', minimum: 0, default: 0.005, description: 'Distance to keep between the body and the plate\'s inner face, in model units (default 0.005 = 5 mm).' },
+        outward: { description: 'Which way is out, from the body through the plate: "auto" (default: the plate\'s thinnest side, away from the body), "+x" / "-x" / "+y" / "-y" / "+z" / "-z" in the plate\'s own axes, or [x, y, z] in scene space.' },
+        curve: { type: 'string', enum: ['quadratic', 'plane', 'smooth'], default: 'quadratic', description: '"quadratic": one even bend each way, the smoothest and the default. "plane": tilt only, stays flat. "smooth": a blurred copy of the body, follows it closer but less evenly.' },
+        smooth: { type: 'number', minimum: 0.05, maximum: 1, default: 0.3, description: 'For curve "smooth": blur width as a fraction of the plate. Larger is gentler.' },
+        keep_size: { type: 'boolean', default: true, description: 'Keep the plate\'s own length along the bend (default). False stretches it over its old footprint.' },
+        max_edge: { type: 'number', exclusiveMinimum: 0, description: 'Longest edge in the fitted plate (default 1/24 of its width). Smaller = smoother bend, more triangles.' },
+        grid: { type: 'integer', minimum: 8, maximum: 96, default: 40, description: 'Body samples across the plate.' },
+        reach: { type: 'number', exclusiveMinimum: 0, description: 'How far in front of and behind the plate to look for the body (default 0.75 x the plate\'s width).' },
+        body: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Body meshes to fit to (default: all).' },
+        hide: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Body meshes to leave out, e.g. a held weapon.' },
+        animation: { oneOf: [{ type: 'string' }, { type: 'integer', minimum: 0 }], description: 'Pose to fit in: clip name, index, or "none"/"bind" (default: first clip at time 0).' },
+        animation_time: { type: 'number', description: 'Timestamp in seconds within the clip.' },
+        preview: { type: 'boolean', default: true, description: 'Also render the fitted plate on the body, highlighted, from in front and from the side.' },
+        preview_path: { type: 'string', description: 'Where to write the preview picture (default: next to output_path).' },
+        return_images: { type: 'boolean', default: true, description: 'Include the preview as an inline image.' },
+      },
+      required: ['path', 'plate', 'output_path'],
+    },
+  },
 
   // ---------- Rubicon 3D Studio (Blender + Bob Hybrid Modeling & Path-Tracing) ----------
   {
@@ -1380,6 +1414,74 @@ async function callTool(
         viewLayer: typeof args.view_layer === 'string' && args.view_layer.trim() ? args.view_layer.trim() : undefined,
       });
       return { content: [{ type: 'text', text: toJson(out) }] };
+    }
+
+    if (name === 'fit_3d_plate') {
+      const file = asString(args.path, 'path');
+      const scaleRaw = args.scale;
+      const plate: ModelAttachment = {
+        file: asString(args.plate, 'plate'),
+        name: 'plate',
+        bone: typeof args.bone === 'string' && args.bone.trim() ? args.bone.trim() : undefined,
+        position: asNumberTriple(args.position, 'position'),
+        rotation: asNumberTriple(args.rotation, 'rotation'),
+        scale: typeof scaleRaw === 'number' && scaleRaw > 0 ? scaleRaw : asNumberTriple(scaleRaw, 'scale'),
+      };
+      const hide = (typeof args.hide === 'string' || Array.isArray(args.hide)) ? args.hide as string | string[] : undefined;
+      const animation = (typeof args.animation === 'string' || typeof args.animation === 'number') ? args.animation : undefined;
+      const animationTime = typeof args.animation_time === 'number' ? args.animation_time : undefined;
+      const out = await session.fitPlate({
+        file,
+        plate,
+        outputPath: asString(args.output_path, 'output_path'),
+        offset: typeof args.offset === 'number' ? args.offset : undefined,
+        outward: typeof args.outward === 'string' ? args.outward : asNumberTriple(args.outward, 'outward'),
+        curve: args.curve === 'plane' || args.curve === 'smooth' || args.curve === 'quadratic' ? args.curve : undefined,
+        smooth: typeof args.smooth === 'number' ? args.smooth : undefined,
+        grid: typeof args.grid === 'number' ? args.grid : undefined,
+        maxEdge: typeof args.max_edge === 'number' ? args.max_edge : undefined,
+        keepSize: typeof args.keep_size === 'boolean' ? args.keep_size : undefined,
+        reach: typeof args.reach === 'number' ? args.reach : undefined,
+        body: (typeof args.body === 'string' || Array.isArray(args.body)) ? args.body as string | string[] : undefined,
+        hide,
+        animation,
+        animationTime,
+      });
+      const attach = { path: out.output, name: 'plate', ...(plate.bone ? { bone: plate.bone } : {}), ...(plate.position ? { position: plate.position } : {}), ...(plate.rotation ? { rotation: plate.rotation } : {}), ...(plate.scale ? { scale: plate.scale } : {}) };
+      const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [];
+      let preview: string | undefined;
+      if (args.preview !== false) {
+        const d = out.outward.direction;
+        const az = (Math.atan2(d[0], d[2]) * 180) / Math.PI;
+        const el = Math.max(-60, Math.min(60, (Math.asin(Math.max(-1, Math.min(1, d[1]))) * 180) / Math.PI));
+        const returnImages = args.return_images !== false;
+        const shot = await session.render({
+          file,
+          views: [{ name: 'facing', azimuth: az, elevation: el }, { name: 'side', azimuth: az + 80, elevation: el }, { name: 'above', azimuth: az + 25, elevation: Math.min(80, el + 55) }],
+          contactSheet: true,
+          layout: 'row',
+          ortho: true,
+          width: 480,
+          height: 480,
+          animation,
+          animationTime,
+          hide,
+          attachments: [{ ...plate, file: out.output }],
+          focus: ['plate'],
+          zoom: 0.45,
+          highlight: ['plate'],
+          highlightDim: 0.45,
+          outputPath: typeof args.preview_path === 'string' && args.preview_path.trim()
+            ? args.preview_path
+            : out.output.replace(/\.glb$/i, '-fit.png'),
+          includeData: returnImages,
+        });
+        preview = shot.sheet?.path ?? shot.images[0]?.path;
+        const payload = shot.sheet?.inline ?? (shot.sheet?.base64 ? { base64: shot.sheet.base64, mimeType: shot.sheet.mimeType } : null);
+        if (returnImages && payload) content.push({ type: 'image', data: payload.base64, mimeType: payload.mimeType });
+      }
+      content.unshift({ type: 'text', text: toJson({ ...out, attachment: attach, ...(preview ? { preview, markdown: mdImage('fitted plate', preview) } : {}) }) });
+      return { content };
     }
 
     // ---------- Rubicon 3D Studio tools ----------

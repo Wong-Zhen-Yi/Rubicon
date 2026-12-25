@@ -1,7 +1,8 @@
 // Drawing 3D models with three.js, which is kept in web/vendor/three.js (see scripts/three/README.md) so nothing is
 // loaded from the internet. This module is imported only when a model is opened or a thumbnail is drawn.
 import * as T from './vendor/three.js';
-import { crossSection, meshClearance, pickLoop } from './measure-geom.js';
+import { buildTriBvh, crossSection, meshClearance, pickLoop } from './measure-geom.js';
+import { checkFit, cropSoup, fitPlate, liftMesh } from './fit-geom.js';
 
 /** The background behind models, the colour of the app's tiles; thumbnails are drawn on it too. */
 const BACKDROP = 0x1d2027;
@@ -2730,6 +2731,195 @@ export async function measureModel(model, opts = {}) {
       meshNames,
       attachments: attached,
       results,
+    };
+  } finally {
+    dispose(object);
+  }
+}
+
+function bytesToBase64(typed) {
+  const bytes = new Uint8Array(typed.buffer, typed.byteOffset, typed.byteLength);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+/**
+ * Bends a plate so it follows the posed body at a set distance (see fitPlate in fit-geom.js). `opts.plate` is one
+ * attachment ({ model, name, bone, position, rotation, scale }). The fitted mesh comes back in the plate's own
+ * space, so the same attachment settings put it in the same place.
+ */
+export async function fitPlateModel(model, opts = {}) {
+  const { object, animations } = await loadModel(model, { full: true });
+  try {
+    let activeAnimation = null;
+    const animSpec = opts.animation;
+    const hasSpec = animSpec !== undefined && animSpec !== null && animSpec !== '';
+    const wantBind = typeof animSpec === 'string' && /^(none|bind)$/i.test(animSpec.trim());
+    if (!wantBind && animations.length > 0) {
+      const idx = hasSpec ? resolveClipIndexInList(animations, animSpec) : 0;
+      if (idx < 0) {
+        const avail = animations.map((c, i) => c.name || `Animation ${i + 1}`).slice(0, 20).join(', ');
+        throw new Error(`Animation "${animSpec}" not found. Available: ${avail}`);
+      }
+      activeAnimation = animations[idx].name || `Animation ${idx + 1}`;
+      const mixer = new T.AnimationMixer(object);
+      mixer.clipAction(animations[idx]).reset().play();
+      const t = Number.isFinite(opts.animationTime) ? Math.max(0, Number(opts.animationTime)) : 0;
+      if (t > 0 && (animations[idx].duration || 0) > 0) mixer.setTime(t);
+      else mixer.update(0);
+    }
+    updatePoseMatrices(object);
+    applyMeshVisibilityFilter(object, null, opts.hide ?? null);
+    const rig = collectRig(object);
+    const baseBox = objectBounds(object, rig.bones);
+    if (baseBox.isEmpty()) throw new Error('Model has no visible geometry to fit to.');
+    const c0 = baseBox.getCenter(new T.Vector3());
+    object.position.sub(new T.Vector3(c0.x, baseBox.min.y, c0.z));
+    updatePoseMatrices(object);
+    const plateName = '__fit_plate__';
+    await attachModelsToScene(object, [{ ...opts.plate, name: plateName, color: null }]);
+    const holder = object.getObjectByName(plateName);
+    const inPlate = (o) => {
+      for (let cur = o; cur && cur !== object; cur = cur.parent) if (cur === holder) return true;
+      return false;
+    };
+    const bodyPatterns = normalizeNamePatterns(opts.body);
+    const bodyFilter = (o) => !inPlate(o) && (!bodyPatterns.length || matchesPatterns(ancestorNames(o, object), bodyPatterns));
+    const plate = collectPosedTriangles(object, inPlate);
+    const wholeBody = collectPosedTriangles(object, bodyFilter);
+    if (!plate.length) throw new Error('The plate file has no triangles.');
+    if (!wholeBody.length) throw new Error(`No body mesh matched ${JSON.stringify(opts.body)}. Available: ${formatAvailableNames(object)}`);
+
+    // The plate's own axes in the scene, and its size along each.
+    holder.updateWorldMatrix(true, false);
+    const toLocal = holder.matrixWorld.clone().invert();
+    const local = new T.Box3();
+    const world = new T.Box3();
+    const p = new T.Vector3();
+    for (let i = 0; i < plate.length; i += 3) {
+      world.expandByPoint(p.set(plate[i], plate[i + 1], plate[i + 2]));
+      local.expandByPoint(p.applyMatrix4(toLocal));
+    }
+    // Only the body near the plate matters; leaving the rest out keeps a 600,000-triangle character fast.
+    const margin = Math.max(world.getSize(new T.Vector3()).length(), Number(opts.reach) || 0);
+    const body = cropSoup(
+      wholeBody,
+      [world.min.x - margin, world.min.y - margin, world.min.z - margin],
+      [world.max.x + margin, world.max.y + margin, world.max.z + margin],
+    );
+    if (!body.length) throw new Error('The plate is not near the body. Check its position and bone.');
+    const bodyBvh = buildTriBvh(body);
+    const localSize = local.getSize(new T.Vector3());
+    const centre = world.getCenter(new T.Vector3());
+    const axisDir = (k) => new T.Vector3().setFromMatrixColumn(holder.matrixWorld, k).normalize();
+    let outward;
+    let outwardFrom;
+    const spec = opts.outward;
+    if (Array.isArray(spec) && spec.length === 3) {
+      outward = new T.Vector3(Number(spec[0]), Number(spec[1]), Number(spec[2])).normalize();
+      outwardFrom = 'given direction';
+    } else {
+      const m = typeof spec === 'string' ? /^([+-]?)([xyz])$/i.exec(spec.trim()) : null;
+      if (m) {
+        outward = axisDir('xyz'.indexOf(m[2].toLowerCase())).multiplyScalar(m[1] === '-' ? -1 : 1);
+        outwardFrom = `plate ${m[1] || '+'}${m[2].toLowerCase()} axis`;
+      } else {
+        // Thinnest side of the plate, pointing away from the body that lies near it.
+        const sizes = [localSize.x, localSize.y, localSize.z];
+        const k = sizes.indexOf(Math.min(...sizes));
+        outward = axisDir(k);
+        const radius = world.getSize(new T.Vector3()).length();
+        const near = new T.Vector3();
+        let n = 0;
+        for (let i = 0; i < body.length; i += 3) {
+          const dx = body[i] - centre.x, dy = body[i + 1] - centre.y, dz = body[i + 2] - centre.z;
+          if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
+          near.x += body[i]; near.y += body[i + 1]; near.z += body[i + 2];
+          n++;
+        }
+        if (n) near.multiplyScalar(1 / n);
+        else {
+          // A body with big faces may have no corner nearby, so ask for the nearest point of its surface.
+          const hit = bodyBvh.closest(centre.x, centre.y, centre.z, radius);
+          if (!hit) throw new Error('The plate is not near the body. Check its position, or pass "outward".');
+          near.set(hit.q[0], hit.q[1], hit.q[2]);
+        }
+        const sign = centre.clone().sub(near).dot(outward) >= 0 ? 1 : -1;
+        outward.multiplyScalar(sign);
+        outwardFrom = `auto: plate ${sign < 0 ? '-' : '+'}${'xyz'[k]} axis (its thinnest side), away from the body`;
+      }
+    }
+    const dir = [outward.x, outward.y, outward.z];
+    const offset = Number.isFinite(opts.offset) ? Math.max(0, Number(opts.offset)) : 0.005;
+    const fit = fitPlate(plate, body, {
+      bvh: bodyBvh,
+      outward: dir,
+      offset,
+      curve: opts.curve,
+      smooth: opts.smooth,
+      grid: opts.grid,
+      maxEdge: opts.maxEdge,
+      keepSize: opts.keepSize,
+      reach: opts.reach,
+    });
+    // Check the result against the real body surface and lift it if a detail between samples still comes too close.
+    const span = Math.max(fit.stats.footprint[0], fit.stats.footprint[1]);
+    let check = null;
+    let lifted = 0;
+    for (let pass = 0; pass < 5; pass++) {
+      check = checkFit(fit.mesh, dir, bodyBvh, { spacing: span / 100, reach: fit.stats.reach });
+      if (!check.overlapping && check.minGap === null) break;
+      // Too close: lift a little more than the shortfall. Too far (the tightest spot lay outside the bent plate):
+      // lower by the surplus, which can never overshoot because a shift moves no point's distance by more than itself.
+      const short = check.overlapping ? offset + check.overlapDepth : offset - check.minGap;
+      if (Math.abs(short) <= offset * 0.03 + 1e-6 || pass === 4) break;
+      const shift = short > 0 ? short * 1.02 : short;
+      liftMesh(fit.mesh, dir, shift);
+      lifted += shift;
+    }
+    const out = new Float32Array(fit.mesh.positions.length);
+    for (let i = 0; i < out.length; i += 3) {
+      p.set(fit.mesh.positions[i], fit.mesh.positions[i + 1], fit.mesh.positions[i + 2]).applyMatrix4(toLocal);
+      out[i] = p.x; out[i + 1] = p.y; out[i + 2] = p.z;
+    }
+    let colour = null;
+    holder.traverse((o) => {
+      if (colour || !o.isMesh) return;
+      const mat = [o.material].flat()[0];
+      if (mat?.color) colour = { color: [mat.color.r, mat.color.g, mat.color.b], metallic: mat.metalness ?? 0, roughness: mat.roughness ?? 0.6 };
+    });
+    const round = (n) => Math.round(n * 100000) / 100000;
+    const st = fit.stats;
+    return {
+      positions: bytesToBase64(out),
+      indices: bytesToBase64(fit.mesh.indices),
+      material: colour,
+      animation: activeAnimation,
+      outward: { direction: [round(dir[0]), round(dir[1]), round(dir[2])], from: outwardFrom },
+      stats: {
+        curve: st.curve,
+        offset: round(offset),
+        thickness: round(st.thickness),
+        footprint: [round(st.footprint[0]), round(st.footprint[1])],
+        coveragePercent: Math.round(st.coverage * 100),
+        standOff: { mean: round(Math.max(0, st.standOff.mean + lifted)), max: round(Math.max(0, st.standOff.max + lifted)) },
+        steepestDegrees: Math.round(st.steepest * 10) / 10,
+        tightestBendRadius: st.tightestRadius === null ? null : round(st.tightestRadius),
+        sizeKept: st.sizeKept,
+        triangles: st.triangles,
+        vertices: st.vertices,
+        watertightBefore: st.watertightBefore,
+        watertight: st.watertight,
+        selfOverlapRisk: st.selfOverlapRisk,
+        liftedAfterCheck: round(lifted),
+      },
+      check: {
+        overlapping: check.overlapping,
+        minGap: check.minGap === null ? null : round(check.minGap),
+        overlapDepth: round(check.overlapDepth),
+        tolerance: round(check.tolerance),
+      },
     };
   } finally {
     dispose(object);

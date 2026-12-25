@@ -15,6 +15,7 @@ All of these work on plain files on disk. None of them reads Rubicon's media lib
 | Take pictures of a model in a pose | `render_3d_model` | 1-4 s |
 | Show two or more models (or poses, or versions) side by side | `compare_3d_models` | 1-5 s |
 | Numbers: distance, size, girth, gap or overlap | `measure_3d_model` | 0.1-4 s |
+| Bend a flat plate so it follows the body | `fit_3d_plate` | 2-8 s with preview |
 
 Times are for a warm server on a desktop GPU. The first call starts a headless browser (about 1 s more), and a large
 model (the 86 MB, 670,000-triangle test character) takes about 2 s to load on each call.
@@ -110,6 +111,37 @@ Notes:
   ]
 } }
 ```
+
+## Fitting a plate to a body: `fit_3d_plate`
+
+Model the plate flat as a closed solid, place it roughly in front of the body with `bone` / `position` / `rotation`
+(the same meaning as in `attachments`), and call the tool. It writes a new `.glb` in the plate's own space, so the
+same settings attach it afterwards; the result's `attachment` field is ready to paste into a render.
+
+```json
+{ "name": "fit_3d_plate", "arguments": {
+  "path": "character.glb", "plate": "thigh-flat.glb", "output_path": "thigh-fit.glb",
+  "bone": "ThighL", "position": [0, 0.25, 0.1], "animation": "Idle", "hide": ["Rifle"], "offset": 0.004
+} }
+```
+
+How it works: the body under the plate is read as a height map along `outward`, one smooth surface is fitted to it
+and lifted until nothing of the body lies in front of the plate and the closest point is `offset` away. The plate is
+then bent onto that surface, keeping its thickness and its length along the bend. Only vertices move and long edges
+are split on both sides, so a watertight plate stays watertight.
+
+- `curve: "quadratic"` (default) is one even bend each way and is never wavy. Because it is so even, it stands off
+  the body wherever the body dips; `stats.standOff` says by how much.
+- `curve: "smooth"` follows the body closer. With a small `smooth` value it picks up folds and looks wavy; the
+  `quality` text warns when that is likely.
+- Read `quality`. It says "NOT GOOD" when the plate does not clear the body, folds into itself or lost its
+  watertightness, and look at the preview.
+
+Limits: it is one sheet seen from one direction, so it suits plates that wrap up to about 60 degrees; make a full
+sleeve or a shin guard from two or three plates. UVs, textures and vertex colours are not carried over. The result
+has more triangles than the flat plate (roughly 6,000-17,000; raise `max_edge` for fewer). It fits one pose: check the others with
+`compare_3d_models` and `measure_3d_model`. On loose single-sided cloth, `measure_3d_model` clearance can report an
+overlap where this tool's own check, which does not depend on face direction, finds none.
 
 ## From the command line
 

@@ -978,3 +978,73 @@ test('measure_3d_model returns distance, size, girth and clearance with accuracy
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('fit_3d_plate bends a flat plate over a body, writes a watertight GLB that re-attaches with the same settings', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-fit-test-'));
+  const bodyObj = path.join(tmp, 'body.obj');
+  const plateObj = path.join(tmp, 'plate.obj');
+  const fitted = path.join(tmp, 'out', 'plate-fit.glb');
+  // A round "Torso": 48-sided column, radius 0.25, 1.8 tall, faces outward.
+  const n = 48;
+  const lines = ['o Torso'];
+  for (let i = 0; i < n; i++) {
+    const a = (2 * Math.PI * i) / n;
+    lines.push(`v ${(0.25 * Math.sin(a)).toFixed(6)} 0 ${(0.25 * Math.cos(a)).toFixed(6)}`, `v ${(0.25 * Math.sin(a)).toFixed(6)} 1.8 ${(0.25 * Math.cos(a)).toFixed(6)}`);
+  }
+  for (let i = 0; i < n; i++) {
+    const a = 2 * i + 1, b = 2 * ((i + 1) % n) + 1;
+    lines.push(`f ${a} ${b} ${b + 1} ${a + 1}`);
+  }
+  lines.push(`f ${Array.from({ length: n }, (_, i) => 2 * (n - 1 - i) + 1).join(' ')}`, `f ${Array.from({ length: n }, (_, i) => 2 * i + 2).join(' ')}`);
+  fs.writeFileSync(bodyObj, lines.join('\n') + '\n');
+  fs.writeFileSync(plateObj, objBox('Plate', -0.14, -0.1, -0.008, 0.14, 0.1, 0.008, 0) + '\n');
+
+  const session = new ModelRenderSession({ idleMs: 0 });
+  try {
+    const handle = createMcpHandler(session);
+    const res = await handle({
+      jsonrpc: '2.0',
+      id: 80,
+      method: 'tools/call',
+      params: { name: 'fit_3d_plate', arguments: { path: bodyObj, plate: plateObj, output_path: fitted, position: [0, 1.2, 0.32], offset: 0.004 } },
+    });
+    const result = res?.result as any;
+    assert.notEqual(result?.isError, true, result?.content?.[0]?.text);
+    const out = JSON.parse(result.content[0].text);
+    assert.equal(result.content[1].type, 'image');
+    assert.ok(fs.existsSync(out.preview));
+    assert.deepEqual(out.outward.direction, [0, 0, 1]);
+    assert.equal(out.stats.watertight, true);
+    assert.equal(out.check.overlapping, false);
+    assert.ok(out.check.minGap > 0.003 && out.check.minGap < 0.0052, `gap ${out.check.minGap}`);
+    assert.ok(out.stats.standOff.max < 0.012, `stand-off ${out.stats.standOff.max}`);
+    assert.match(out.quality, /Clears the body everywhere/);
+    assert.doesNotMatch(out.quality, /NOT GOOD/);
+    assert.equal(fs.readFileSync(fitted).subarray(0, 4).toString('latin1'), 'glTF');
+
+    // The fitted file, attached with the same position, measures the same gap, and is curved (deeper than the flat plate).
+    const measured = await session.measure({
+      file: bodyObj,
+      attachments: [{ file: fitted, name: 'plate', position: [0, 1.2, 0.32] }],
+      measurements: [{ type: 'clearance', a: 'plate' }, { type: 'size', mesh: 'plate' }],
+    });
+    const [gap, size] = measured.results as any[];
+    assert.equal(gap.overlapping, false);
+    assert.ok(Math.abs(gap.minGap - out.check.minGap) < 0.002, `re-attached gap ${gap.minGap} vs ${out.check.minGap}`);
+    assert.ok(size.depth > 0.04, `curved depth ${size.depth}`);
+    assert.ok(Math.abs(size.height - 0.2) < 0.003, `height ${size.height}`);
+
+    // A plate that is nowhere near the body fails with a reason instead of a bad file.
+    const far = await handle({
+      jsonrpc: '2.0',
+      id: 81,
+      method: 'tools/call',
+      params: { name: 'fit_3d_plate', arguments: { path: bodyObj, plate: plateObj, output_path: path.join(tmp, 'far.glb'), position: [3, 1.2, 0], preview: false } },
+    });
+    assert.equal((far?.result as any)?.isError, true);
+    assert.match((far?.result as any).content[0].text, /not near the body|lies over the body/);
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

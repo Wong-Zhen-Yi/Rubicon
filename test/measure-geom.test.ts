@@ -140,3 +140,56 @@ test('surface samples are never further apart than the spacing reported', () => 
   assert.ok(capped.points.length / 3 <= 5000 * 1.6);
   assert.ok(capped.spacing > 0.0001);
 });
+
+test('fitPlate bends a flat plate round a cylinder: even gap, same thickness and size, still watertight', async () => {
+  // @ts-ignore Plain browser module shared with the headless render page.
+  const { checkFit, cropSoup, fitPlate, manifoldReport, meshToSoup, subdivideLongEdges, weldSoup } = await import('../web/fit-geom.js');
+  const body = new Float32Array(cylinder(0.25, 2, 128));
+  // 0.3 wide, 0.3 tall, 0.02 thick, floating in front of the cylinder (+Z side).
+  const plate = new Float32Array(box([-0.15, 0.9, 0.3], [0.15, 1.2, 0.32]));
+  assert.equal(manifoldReport(weldSoup(plate).indices).watertight, true);
+  const fine = subdivideLongEdges(weldSoup(plate), 0.02);
+  assert.equal(manifoldReport(fine.indices).watertight, true, 'splitting long edges keeps the mesh closed');
+
+  const fit = fitPlate(plate, body, { outward: [0, 0, 1], offset: 0.005 });
+  assert.equal(fit.stats.watertight, true);
+  assert.equal(fit.stats.selfOverlapRisk, false);
+  assert.ok(Math.abs(fit.stats.thickness - 0.02) < 1e-6);
+  const soup = meshToSoup(fit.mesh);
+  const check = meshClearance(soup, body);
+  assert.equal(check.overlapping, false);
+  assert.ok(check.minGap > 0.003 && check.minGap < 0.0075, `gap ${check.minGap}`);
+
+  // Every inner-face point sits close to radius 0.25 + gap, every outer-face point one thickness further out.
+  let rMin = Infinity, rMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+  for (let i = 0; i < fit.mesh.positions.length; i += 3) {
+    const r = Math.hypot(fit.mesh.positions[i], fit.mesh.positions[i + 2]);
+    rMin = Math.min(rMin, r); rMax = Math.max(rMax, r);
+    yMin = Math.min(yMin, fit.mesh.positions[i + 1]); yMax = Math.max(yMax, fit.mesh.positions[i + 1]);
+  }
+  assert.ok(rMin > 0.253 && rMin < 0.258, `inner radius ${rMin}`);
+  assert.ok(rMax - rMin > 0.019 && rMax - rMin < 0.026, `thickness across the bend ${rMax - rMin}`);
+  assert.ok(Math.abs(yMax - yMin - 0.3) < 0.002, `height ${yMax - yMin}`);
+  // Size kept: the arc along the inner face is the plate's old width (0.3), not its old footprint stretched.
+  let arcMax = 0;
+  for (let i = 0; i < fit.mesh.positions.length; i += 3) {
+    const r = Math.hypot(fit.mesh.positions[i], fit.mesh.positions[i + 2]);
+    if (r < rMin + 0.004) arcMax = Math.max(arcMax, Math.abs(Math.atan2(fit.mesh.positions[i], fit.mesh.positions[i + 2])) * r);
+  }
+  assert.ok(Math.abs(arcMax * 2 - 0.3) < 0.012, `arc width ${arcMax * 2}`);
+
+  // A flat fit of the same plate cannot follow the curve: it stands well off at the sides.
+  const flat = fitPlate(plate, body, { outward: [0, 0, 1], offset: 0.005, curve: 'plane' });
+  assert.ok(flat.stats.standOff.max > 0.04);
+  assert.ok(fit.stats.standOff.max < 0.01);
+  // The fit check does not care which way the body faces: a lone inside-out cloth sheet in front still counts.
+  const sheet = new Float32Array([-1, 0, 0.4, 0, 2, 0.4, 1, 0, 0.4]);
+  const clear = checkFit(fit.mesh, [0, 0, 1], buildTriBvh(body), { spacing: 0.01, reach: 0.3 });
+  assert.equal(clear.overlapping, false);
+  assert.ok(Math.abs(clear.minGap - 0.005) < 0.001, `checked gap ${clear.minGap}`);
+  const covered = checkFit(fit.mesh, [0, 0, 1], buildTriBvh(sheet), { spacing: 0.01, reach: 0.3 });
+  assert.equal(covered.overlapping, true);
+  assert.equal(cropSoup(body, [-1, 5, -1], [1, 6, 1]).length, 0);
+
+  assert.throws(() => fitPlate(plate, body, { outward: [0, 1, 0] }), /lies over the body/);
+});
