@@ -14,6 +14,9 @@ import { writeGlb } from './glb-write.ts';
 import { resolveBinary, run } from './ffmpeg.ts';
 import { markExternalToolActive } from './idle.ts';
 import { BLENDER_MODEL_FORMATS, blenderToGlbScript, BROWSER_MODEL_FORMATS, MODEL_RESOURCE_EXTENSIONS, modelFormat } from './model-meta.ts';
+import { evalBobPipe } from './studio3d/engine.ts';
+import { colorToRgb } from './studio3d/scene.ts';
+import { checkScriptFree, readOutlines, wrapPlateScript, type WrapShell } from './wrap-plate.ts';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WEB_DIR = path.join(APP_ROOT, 'web');
@@ -431,6 +434,66 @@ export interface FitPlateResult {
   quality: string;
 }
 
+export interface WrapPlateOptions {
+  /** The body: path to the model with the limb. */
+  file: string;
+  /** Where to write the plate (.glb). Its Bob script goes next to it (.pipe). */
+  outputPath: string;
+  /** The limb's bone; the centre line runs from it to `toBone` (default: its furthest child bone) or to `to`. */
+  bone?: string;
+  toBone?: string;
+  /** Ends of the centre line in grounded scene space, instead of (or on top of) the bones. */
+  from?: [number, number, number];
+  to?: [number, number, number];
+  /** Where the plate starts and ends, as fractions of the centre line (default 0.1 and 0.9). */
+  start?: number;
+  end?: number;
+  /** Which way the middle of the plate faces: front (default), back, left, right, up, down or a direction in scene space. */
+  facing?: string | [number, number, number];
+  /** Degrees round the limb (default 180, 360 = a closed sleeve), or [from, to] counted from `facing`. */
+  arc?: number | [number, number];
+  /** Smallest distance between the body and the plate, and the plate's thickness, in model units. */
+  gap?: number;
+  thickness?: number;
+  /** Facets round the whole limb (default 12), or their directions in degrees from `facing`. */
+  facets?: number;
+  facetAngles?: number[];
+  /** Rows of facets along the limb (default 2), or where the creases between them lie, as fractions of the centre line. */
+  rows?: number;
+  rowAt?: number[];
+  /** The plate's own outline: points, or shapes { view, points, cut }. */
+  outline?: unknown;
+  /** Bones whose surface counts as the limb (default: the bone and those along the centre line). */
+  bones?: string[];
+  reach?: number;
+  body?: string | string[];
+  hide?: string | string[];
+  animation?: string | number;
+  animationTime?: number;
+  color?: string | [number, number, number];
+  frame?: number;
+  viewLayer?: string;
+}
+
+export interface WrapPlateResult {
+  file: string;
+  output: string;
+  script: string;
+  bytes: number;
+  animation: string | null;
+  /** Ready to use in `attachments`. */
+  attachment: ModelAttachment;
+  /** What the numbers in `outline` refer to: the plate's own space. */
+  size: Record<string, unknown>;
+  limb: Record<string, unknown>;
+  thickness: number;
+  /** Distance from the plate's inner face to the limb. */
+  standOff: { least: number; mean: number; most: number } | null;
+  check: Record<string, unknown>;
+  facing: [number, number, number];
+  quality: string;
+}
+
 /** Field reference for `measure`, shared by the MCP tool description and the CLI help. */
 export const MEASUREMENT_HELP = [
   'distance: { type:"distance", from, to } - from/to are "bone:Name", "mesh:Name" (centre of its box) or [x,y,z]. Exact.',
@@ -453,6 +516,8 @@ export interface InspectModelResult {
   format: string;
   size: number;
   meta: ModelGeometryMeta | null;
+  /** For a .pipe script: solids that are not closed, and Bob's messages. */
+  build?: { open: string[]; messages: string[] };
 }
 
 const MIME: Record<string, string> = {
@@ -543,12 +608,26 @@ interface MountedModel {
   name: string;
   convertedGlb?: string;
   cachedBlend?: boolean;
+  /** For a .pipe script: what Bob said about the parts it built. */
+  build?: { open: string[]; messages: string[] };
 }
 
 /**
  * Reusable headless Chromium + ephemeral loopback HTTP session for rendering arbitrary local 3D model files.
  * Keeps the browser warm across consecutive calls (e.g. MCP tool calls) and auto-closes after idle.
  */
+/** Throws when an output would replace one of the files it is made from. */
+function refuseInput(output: string, inputs: string[]): void {
+  const real = (file: string) => {
+    try {
+      return fs.realpathSync.native(path.resolve(file)).toLowerCase();
+    } catch {
+      return path.resolve(file).toLowerCase();
+    }
+  };
+  if (inputs.some((file) => real(file) === real(output))) throw new Error(`${path.basename(output)} is one of the input files and would be lost. Choose another output path.`);
+}
+
 export class ModelRenderSession {
   private server: http.Server | null = null;
   private origin: string | null = null;
@@ -857,8 +936,8 @@ export class ModelRenderSession {
     const st = await fs.promises.stat(abs).catch(() => null);
     if (!st?.isFile()) throw new Error(`Model file not found: ${abs}`);
     const format = modelFormat(abs);
-    if (!BROWSER_MODEL_FORMATS.has(format) && !BLENDER_MODEL_FORMATS.has(format)) {
-      throw new Error(`Unsupported 3D model format ".${format || '(none)'}". Supported: ${[...BROWSER_MODEL_FORMATS, ...BLENDER_MODEL_FORMATS].join(', ')}.`);
+    if (!BROWSER_MODEL_FORMATS.has(format) && !BLENDER_MODEL_FORMATS.has(format) && format !== 'pipe') {
+      throw new Error(`Unsupported 3D model format ".${format || '(none)'}". Supported: ${[...BROWSER_MODEL_FORMATS, ...BLENDER_MODEL_FORMATS, 'pipe'].join(', ')}.`);
     }
     const id = this.nextSlot++;
     const slot: MountedModel = {
@@ -913,12 +992,31 @@ export class ModelRenderSession {
         slot.cachedBlend = true;
       }
     }
+    if (format === 'pipe') {
+      // A Bob-Pipe script is built for this call only: it may include other files, so an earlier build can't be trusted.
+      this.tempDir ??= await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-work-'));
+      const outGlb = path.join(this.tempDir, `pipe-${id}-${randomBytes(4).toString('hex')}.glb`);
+      const built = await evalBobPipe({ pipe: await fs.promises.readFile(abs, 'utf8'), cwd: slot.dir, outGlb });
+      if (!built.ok || !fs.existsSync(outGlb)) {
+        await fs.promises.rm(outGlb, { force: true }).catch(() => {});
+        throw new Error(`Could not build ${slot.name}: ${built.error ?? 'the script made no parts.'}`);
+      }
+      if (!Object.keys(built.parts).length) {
+        await fs.promises.rm(outGlb, { force: true }).catch(() => {});
+        throw new Error(`${slot.name} makes no parts, so there is nothing to show.`);
+      }
+      slot.convertedGlb = outGlb;
+      slot.build = {
+        open: Object.entries(built.parts).filter(([, p]) => !p.watertight).map(([name]) => name),
+        messages: built.log.slice(0, 20),
+      };
+    }
     this.mounted.set(id, slot);
     const summary = {
       id,
-      format,
+      format: format === 'pipe' ? 'glb' : format,
       size: st.size,
-      view: format === 'blend'
+      view: slot.convertedGlb
         ? `/api/models/${id}/view.glb`
         : `/api/models/${id}/files/${encodeURIComponent(slot.name)}`,
     };
@@ -1207,7 +1305,7 @@ export class ModelRenderSession {
           if (!out?.ok) throw new Error(out?.error || '3D model inspection failed.');
           return out;
         });
-        return { file: slot.file, format: slot.format, size: slot.size, meta: res.meta ?? null };
+        return { file: slot.file, format: slot.format, size: slot.size, meta: res.meta ?? null, ...(slot.build ? { build: slot.build } : {}) };
       } finally {
         await attMount.cleanup();
         await cleanup();
@@ -1254,6 +1352,7 @@ export class ModelRenderSession {
       if (!opts.outputPath || path.extname(opts.outputPath).toLowerCase() !== '.glb') {
         throw new Error('fit needs an output path ending in .glb.');
       }
+      refuseInput(opts.outputPath, [opts.file, opts.plate.file]);
       const { slot, summary, cleanup } = await this.mountFile(opts.file, { frame: opts.frame, viewLayer: opts.viewLayer });
       const attMount = await this.mountAttachments([opts.plate]);
       try {
@@ -1315,6 +1414,145 @@ export class ModelRenderSession {
         this.bumpIdle();
       }
     });
+  }
+
+  /** Builds a plate of flat facets that wraps a limb of the posed body, as a Bob script and a GLB. */
+  async wrapPlate(opts: WrapPlateOptions): Promise<WrapPlateResult> {
+    const output = path.resolve(opts.outputPath ?? '');
+    if (path.extname(output).toLowerCase() !== '.glb') throw new Error('wrap needs an output path ending in .glb.');
+    const script = output.replace(/\.glb$/i, '.pipe');
+    for (const out of [output, script]) refuseInput(out, [opts.file]);
+    checkScriptFree(script);
+    if (fs.existsSync(output) && !fs.existsSync(script)) {
+      throw new Error(`${path.basename(output)} is already there and was not made by this tool. Choose another output_path, or move that file away.`);
+    }
+    const outlines = readOutlines(opts.outline);
+    const gap = opts.gap ?? 0.005;
+    const thickness = opts.thickness ?? 0.004;
+    if (!(gap >= 0)) throw new Error('"gap" must be 0 or more.');
+    if (!(thickness > 0)) throw new Error('"thickness" must be more than 0.');
+    const start = opts.start ?? 0.1;
+    const end = opts.end ?? 0.9;
+    if (!(end > start) || start < -1 || end > 2) throw new Error('"start" and "end" are fractions of the centre line, with start before end.');
+    const rows = opts.rows ?? 2;
+    if (!Number.isInteger(rows) || rows < 1 || rows > 12) throw new Error('"rows" must be 1 to 12.');
+    const rowAt = [...(opts.rowAt ?? [])].sort((a, b) => a - b);
+    if (rowAt.length > 11 || rowAt.some((f, i) => !(f > (i ? rowAt[i - 1] : start) && f < end))) {
+      throw new Error('"row_at" needs up to 11 different fractions between start and end.');
+    }
+
+    const limb = await this.runSerialized(async () => {
+      if (this.idleTimer) clearTimeout(this.idleTimer);
+      const { slot, summary, cleanup } = await this.mountFile(opts.file, { frame: opts.frame, viewLayer: opts.viewLayer });
+      try {
+        await this.ensureBrowser();
+        const pageOpts = {
+          bone: opts.bone ?? null, toBone: opts.toBone ?? null, from: opts.from ?? null, to: opts.to ?? null,
+          start, end, facing: opts.facing ?? 'front', arc: opts.arc ?? 180, gap, thickness,
+          facets: opts.facets ?? 12, facetAngles: opts.facetAngles ?? null, rows, rowAt,
+          bones: opts.bones ?? null, reach: opts.reach ?? null, body: opts.body ?? null, hide: opts.hide ?? null,
+          animation: opts.animation ?? null, animationTime: opts.animationTime ?? null,
+        };
+        const out = await this.evalJs(`window.__wrapLimb(${JSON.stringify(summary)}, ${JSON.stringify(pageOpts)})`);
+        if (!out?.ok) throw new Error(out?.error || 'Wrapping failed.');
+        return { ...out, file: slot.file };
+      } finally {
+        await cleanup();
+        this.bumpIdle();
+      }
+    });
+
+    // Lengths in the answer: five digits of the limb's own size.
+    const fine = 10 ** (Math.floor(Math.log10(limb.line.length)) - 4);
+    const round = (x: number, step = fine) => Number((Math.round(x / step) * step).toPrecision(9));
+    const pipe = wrapPlateScript(limb as WrapShell, {
+      name: 'plate',
+      color: colorToRgb(opts.color as string | undefined, [0.55, 0.57, 0.6]),
+      outlines,
+      about: [
+        `${limb.angles.length} facets round the limb, ${limb.stations.length - 1} row(s) along it, ${thickness} thick, ${gap} from the body.`,
+        '_outer and _inner are the same facets, moved out along their own normals, so the thickness is even.',
+      ],
+    });
+    await fs.promises.mkdir(path.dirname(output), { recursive: true });
+    // Built under another name first: a plate that fails leaves the last good one alone.
+    const fresh = output.replace(/\.glb$/i, `.${randomBytes(4).toString('hex')}.tmp.glb`);
+    let part;
+    try {
+      // Not `solid`: an outline may leave several pieces, which that refuses.
+      const built = await evalBobPipe({ pipe, outGlb: fresh });
+      if (!built.ok) throw new Error(`The plate could not be built: ${built.error ?? 'unknown error'}`);
+      part = Object.values(built.parts)[0];
+      if (part && part.volume > 0 && !part.watertight) throw new Error(`The plate has a hole: ${built.log.join(' ') || 'move the outline a little'}`);
+      if (!part || !(part.volume > 0)) throw new Error('Nothing of the plate is left inside the outline. Its points are in the plate\'s own space: see "outline" in the description.');
+      await fs.promises.rename(fresh, output);
+      await fs.promises.writeFile(script, pipe, 'utf8');
+    } finally {
+      await fs.promises.rm(fresh, { force: true }).catch(() => {});
+    }
+
+    const attachment: ModelAttachment = {
+      file: output,
+      name: 'plate',
+      ...(limb.attachment.bone ? { bone: limb.attachment.bone } : {}),
+      position: limb.attachment.position.map((x: number) => Number(x.toPrecision(9))),
+      rotation: limb.attachment.rotation.map((x: number) => round(x, 1e-6)),
+    };
+    const measured = await this.measure({
+      file: opts.file,
+      attachments: [{ ...attachment, name: '__new_plate__' }],
+      hide: opts.hide,
+      animation: opts.animation,
+      animationTime: opts.animationTime,
+      frame: opts.frame,
+      viewLayer: opts.viewLayer,
+      measurements: [{ type: 'clearance', a: '__new_plate__' }],
+    });
+    const check = measured.results[0] as any;
+    const standOff = limb.standOff && {
+      least: round(limb.standOff.least), mean: round(limb.standOff.mean), most: round(limb.standOff.most),
+    };
+    const notes: string[] = [];
+    if (!check.ok) notes.push(`The gap could not be checked: ${check.error}`);
+    else if (check.overlapping && check.overlapDepth <= (limb.radius as number) * 2e-4) notes.push('Touches the body and does not run into it.');
+    else if (check.overlapping) notes.push(`NOT GOOD: the plate runs into the model by ${check.overlapDepth} (at ${JSON.stringify(check.overlapPoints?.a ?? null)}). The surface it was fitted to is clear, so this is a neighbouring part, or something worn or held: shorten the plate with start / end, narrow "arc", cut it with "outline", or put what is in the way in "hide".`);
+    else notes.push(`Clears the body everywhere by at least ${check.minGap} (asked for ${gap}; measured to within ${check.tolerance}).`);
+    if (check.ok && !check.overlapping && check.minGap < gap * 0.95) notes.push('Something other than this limb is nearer than the gap you asked for: a neighbouring part, or something worn or held.');
+    notes.push('Watertight, flat facets, the same thickness everywhere.');
+    if (part.components > 1) notes.push(`The outline leaves ${part.components} separate pieces.`);
+    if (standOff && standOff.most > Math.max(4 * gap, 0.05 * limb.line.length)) notes.push(`The inside stands up to ${standOff.most} off the limb where the limb is hollow or changes width. More "rows" or "facets" follow it closer.`);
+    notes.push(...limb.notes);
+    if (!attachment.bone && opts.hide?.length) notes.push('Without "bone" its place counts from the middle of what is visible: attach it with the same "hide", or give a bone.');
+    const [min, max] = [part.bbox_min, part.bbox_max];
+    return {
+      file: limb.file,
+      output,
+      script,
+      bytes: (await fs.promises.stat(output)).size,
+      animation: limb.animation,
+      attachment,
+      size: {
+        along: [round(min[2]), round(max[2])],
+        side: [round(min[0]), round(max[0])],
+        out: [round(-max[1]), round(-min[1])],
+        directions: { along: limb.axis.map((x: number) => round(x, 1e-3)), side: limb.side.map((x: number) => round(x, 1e-3)), out: limb.facing.map((x: number) => round(x, 1e-3)) },
+      },
+      limb: {
+        ...(limb.line.bone ? { bone: limb.line.bone } : {}),
+        ...(limb.line.toBone ? { toBone: limb.line.toBone } : {}),
+        length: round(limb.line.length),
+        ...(limb.bones ? { bones: limb.bones } : {}),
+        facetAngles: limb.angles.map((a: number) => round(a, 0.01)),
+        creases: limb.stations.slice(1, -1).map((s: number) => round(s / limb.line.length, 1e-4)),
+        arc: limb.arc,
+        arcDirections: limb.arcDirections,
+      },
+      thickness,
+      standOff,
+      check,
+      facing: limb.facing.map((x: number) => round(x)),
+      quality: notes.join(' '),
+    };
   }
 
   compare(opts: CompareModelsOptions): Promise<CompareModelsResult> {
@@ -1830,6 +2068,8 @@ async function runCli(argv: string[]) {
         if (hasRig) console.log(`  Rig: ${boneCount} bones`);
         if (animations.length) console.log(`  Animations: ${animations.map((c) => `${c.name} (${c.duration}s)`).join(', ')}`);
       }
+      if (out.build?.open.length) console.log(`  Not closed: ${out.build.open.join(', ')}`);
+      for (const line of out.build?.messages ?? []) console.log(`  ${line}`);
     }
     return;
   }

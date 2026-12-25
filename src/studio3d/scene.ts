@@ -1279,8 +1279,8 @@ export function compileSceneToPipe(scene: Studio3DScene): { pipe: string; symbol
 /** One-screen reference cheat sheet for AI agents and CLI users (inspired by `bob spec`). */
 export function studio3dSpec(): string {
   return [
-    'Rubicon 3D Studio — Blender-style Scene Graph + Bob-Pipe Hybrid Engine',
-    'Axes: Z-up, metres by default, rotations in degrees. Every scene compiles to Bob-Pipe & GLB/STL/OBJ/BLEND.',
+    'Rubicon 3D Studio: scene graph + Bob-Pipe',
+    'Axes: Z-up, metres by default, rotations in degrees. Output: GLB/STL/OBJ/BLEND.',
     '',
     'Primitives (primitive.kind):',
     '  box { size:[sx,sy,sz] } | cylinder { radius, height, segments?, axis? } | cone { radiusBottom, radiusTop, height }',
@@ -1290,7 +1290,7 @@ export function studio3dSpec(): string {
     '  tube { points:[[x,y,z],...], radius } | terrain { width, depth, height, res?, seed?, octaves?, ridged?, scale? }',
     '  pipe_expr { expr:"raw bob-pipe expression" }',
     '',
-    'Modifier Stack (non-destructive, ordered):',
+    'Modifiers (in order):',
     '  bevel { edges: vertical|top_rim|bottom_rim|outer_rim|rim|convex|all, width, segments }',
     '  boolean { op: union|cut|intersect, target?:objId, primitive?:PrimitiveSpec, position?, rotation?, at?:[[x,y,z],...] }',
     '  mirror { axis: x|y|z } | array { count, step:[dx,dy,dz] } | radial { count, radius?, axis? }',
@@ -1310,11 +1310,12 @@ export function studio3dSpec(): string {
     '  units("mm") | _tmp = ... | def f(a=1)=expr | name = expr | op(...) | include("header.pipe") | vars:{k:v} | prepend:[...]',
     '  Prims: box(sx,sy,sz) cyl(r,h,segs=,axis=) cone(r0,r1,h) sphere(r,segs=,rings=) icosphere(r,subdiv) torus(R,r) pipe(ro,ri,h)',
     '         revolve([(r,z),...]) extrude2d([(x,y),...],z0,z1,holes=) polygon(n,r,h) tube(pts,r) arc_tube(...) plane(sx,sy) terrain(...)',
+    '         loft([outline,...],z=[...]) hull(a,[(x,y,z),...])',
     '  Ops: a+b a-b a*b | move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(axis,min|center|max,v) on(base)',
     '       mirror(axis) array(n,step) radial(n,r=,axis=) bevel(sel,w,segs=) shell(t) solidify(t) subsurf(n) smooth(angle=35) flat()',
     '  Query/Shade: bbox(p) volume(p) clearance(a,b) section(p,z) print(...) | mat("n", color=(r,g,b), round=m, wear=, space=part)',
-    '  Tip: use mat(..., round=m) or render(round=m) for instant zero-geometry-cost rounded edges during previews.',
+    '  Tip: round=m in mat() or render() rounds edges in pictures only, at no cost.',
     '',
-    'Posed models: rig/render/compare/measure_3d_model, fit_3d_plate (docs/agent-3d-tools.md)',
+    'Many parts: studio3d_build_parts | Models: rig/render/measure_3d_model, fit/wrap_3d_plate (docs/agent-3d-tools.md)',
   ].join('\n');
 }

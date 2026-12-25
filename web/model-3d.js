@@ -3,6 +3,7 @@
 import * as T from './vendor/three.js';
 import { buildTriBvh, crossSection, meshClearance, pickLoop } from './measure-geom.js';
 import { checkFit, cropSoup, fitPlate, liftMesh } from './fit-geom.js';
+import { aroundLine, fitShell, shellRings, shellSamples } from './wrap-geom.js';
 import { applyBobPatterns } from './bob-patterns.js';
 import { nearestNames } from './nearest-names.js';
 
@@ -3017,6 +3018,35 @@ function bytesToBase64(typed) {
   return btoa(binary);
 }
 
+/** Puts a model into the asked pose, hides what `opts.hide` names and stands it on the ground; returns the clip's name. */
+function poseToMeasure(object, animations, opts) {
+  let activeAnimation = null;
+  const animSpec = opts.animation;
+  const hasSpec = animSpec !== undefined && animSpec !== null && animSpec !== '';
+  const wantBind = typeof animSpec === 'string' && /^(none|bind)$/i.test(animSpec.trim());
+  if (!wantBind && animations.length > 0) {
+    const idx = hasSpec ? resolveClipIndexInList(animations, animSpec) : 0;
+    if (idx < 0) {
+      const avail = animations.map((c, i) => c.name || `Animation ${i + 1}`).slice(0, 20).join(', ');
+      throw new Error(`Animation "${animSpec}" not found. Available: ${avail}`);
+    }
+    activeAnimation = animations[idx].name || `Animation ${idx + 1}`;
+    const mixer = new T.AnimationMixer(object);
+    mixer.clipAction(animations[idx]).reset().play();
+    const t = Number.isFinite(opts.animationTime) ? Math.max(0, Number(opts.animationTime)) : 0;
+    if (t > 0 && (animations[idx].duration || 0) > 0) seekClip(mixer, t, animations[idx].duration);
+    else mixer.update(0);
+  }
+  updatePoseMatrices(object);
+  applyMeshVisibilityFilter(object, null, opts.hide ?? null);
+  const baseBox = objectBounds(object, collectRig(object).bones);
+  if (baseBox.isEmpty()) throw new Error('Model has no visible geometry to fit to.');
+  const c0 = baseBox.getCenter(new T.Vector3());
+  object.position.sub(new T.Vector3(c0.x, baseBox.min.y, c0.z));
+  updatePoseMatrices(object);
+  return activeAnimation;
+}
+
 /**
  * Bends a plate so it follows the posed body at a set distance (see fitPlate in fit-geom.js). `opts.plate` is one
  * attachment ({ model, name, bone, position, rotation, scale }). The fitted mesh comes back in the plate's own
@@ -3025,31 +3055,7 @@ function bytesToBase64(typed) {
 export async function fitPlateModel(model, opts = {}) {
   const { object, animations } = await loadModel(model, { full: true });
   try {
-    let activeAnimation = null;
-    const animSpec = opts.animation;
-    const hasSpec = animSpec !== undefined && animSpec !== null && animSpec !== '';
-    const wantBind = typeof animSpec === 'string' && /^(none|bind)$/i.test(animSpec.trim());
-    if (!wantBind && animations.length > 0) {
-      const idx = hasSpec ? resolveClipIndexInList(animations, animSpec) : 0;
-      if (idx < 0) {
-        const avail = animations.map((c, i) => c.name || `Animation ${i + 1}`).slice(0, 20).join(', ');
-        throw new Error(`Animation "${animSpec}" not found. Available: ${avail}`);
-      }
-      activeAnimation = animations[idx].name || `Animation ${idx + 1}`;
-      const mixer = new T.AnimationMixer(object);
-      mixer.clipAction(animations[idx]).reset().play();
-      const t = Number.isFinite(opts.animationTime) ? Math.max(0, Number(opts.animationTime)) : 0;
-      if (t > 0 && (animations[idx].duration || 0) > 0) seekClip(mixer, t, animations[idx].duration);
-      else mixer.update(0);
-    }
-    updatePoseMatrices(object);
-    applyMeshVisibilityFilter(object, null, opts.hide ?? null);
-    const rig = collectRig(object);
-    const baseBox = objectBounds(object, rig.bones);
-    if (baseBox.isEmpty()) throw new Error('Model has no visible geometry to fit to.');
-    const c0 = baseBox.getCenter(new T.Vector3());
-    object.position.sub(new T.Vector3(c0.x, baseBox.min.y, c0.z));
-    updatePoseMatrices(object);
+    const activeAnimation = poseToMeasure(object, animations, opts);
     const plateName = '__fit_plate__';
     await attachModelsToScene(object, [{ ...opts.plate, name: plateName, color: null }]);
     const holder = object.getObjectByName(plateName);
@@ -3193,6 +3199,265 @@ export async function fitPlateModel(model, opts = {}) {
         overlapDepth: round(check.overlapDepth),
         tolerance: round(check.tolerance),
       },
+    };
+  } finally {
+    dispose(object);
+  }
+}
+
+const WORLD_WAYS = { front: [0, 0, 1], back: [0, 0, -1], left: [1, 0, 0], right: [-1, 0, 0], up: [0, 1, 0], down: [0, -1, 0] };
+
+/** A point or direction given as [x, y, z]. */
+function asVector(v, field) {
+  if (!Array.isArray(v) || v.length !== 3 || !v.every((n) => Number.isFinite(Number(n)))) throw new Error(`"${field}" must be [x, y, z].`);
+  return new T.Vector3(Number(v[0]), Number(v[1]), Number(v[2]));
+}
+
+/**
+ * Posed triangles of the meshes that pass `filterFn` and hang on one of `bones`: skinned ones by the bone that moves a
+ * corner most, others by the bone they are parented to. World space, 9 numbers per triangle. `spans(a, b, c)` marks
+ * long triangles that bridge much of the limb: on a coarse body a corner that moves partly with the limb is enough.
+ */
+function collectBoneTriangles(model, filterFn, bones, boneSet, spans) {
+  const out = [];
+  const v = new T.Vector3();
+  model.traverse((o) => {
+    if (!o.isMesh || !isEffectivelyVisible(o, model) || !filterFn(o)) return;
+    const pos = o.geometry?.attributes?.position;
+    if (!pos) return;
+    const { skinIndex, skinWeight } = o.geometry.attributes;
+    let owns;
+    let partly = () => false;
+    if (o.isSkinnedMesh && o.skeleton && skinIndex && skinWeight) {
+      const mine = o.skeleton.bones.map((b) => bones.has(b));
+      owns = (i) => {
+        let best = -1;
+        let most = 0;
+        for (let k = 0; k < 4; k++) {
+          const w = skinWeight.getComponent(i, k);
+          if (w > most) { most = w; best = skinIndex.getComponent(i, k); }
+        }
+        return best >= 0 && mine[best];
+      };
+      partly = (i) => {
+        let sum = 0;
+        for (let k = 0; k < 4; k++) if (mine[skinIndex.getComponent(i, k)]) sum += skinWeight.getComponent(i, k);
+        return sum >= 0.2;
+      };
+    } else {
+      let holder = o;
+      while (holder && !boneSet.has(holder)) holder = holder.parent;
+      if (!holder || !bones.has(holder)) return;
+      owns = () => true;
+    }
+    const idx = o.geometry.index;
+    const n = idx ? idx.count : pos.count;
+    const deform = (o.isSkinnedMesh && o.skeleton) || (o.morphTargetInfluences?.length > 0);
+    for (let t = 0; t + 2 < n; t += 3) {
+      const c = [t, t + 1, t + 2].map((i) => (idx ? idx.getX(i) : i));
+      const mine = c.some(owns);
+      if (!mine && !c.some(partly)) continue;
+      const p = [];
+      for (const i of c) {
+        if (deform && o.getVertexPosition) o.getVertexPosition(i, v);
+        else v.fromBufferAttribute(pos, i);
+        v.applyMatrix4(o.matrixWorld);
+        p.push(v.x, v.y, v.z);
+      }
+      if (mine || spans(p)) out.push(...p);
+    }
+  });
+  return Float32Array.from(out);
+}
+
+/**
+ * Fits a shell of flat facets round a limb of the posed body (see wrap-geom.js). Gives the shell's outlines in limb
+ * space, where that space sits (as an attachment: bone, position, rotation), and how far the shell stands off.
+ */
+export async function wrapLimbModel(model, opts = {}) {
+  const { object, animations } = await loadModel(model, { full: true });
+  try {
+    const activeAnimation = poseToMeasure(object, animations, opts);
+    const rig = collectRig(object);
+    const findBone = (spec, field) => {
+      const found = findBoneOrNode(object, spec);
+      if (!found) throw new Error(`"${field}": bone "${spec}" not found. Available bones: ${formatBoneNames(object, spec)}`);
+      return found;
+    };
+    const bone = opts.bone ? findBone(opts.bone, 'bone') : null;
+    if (!bone && !opts.from) throw new Error('Give "bone" (the limb\'s bone) or "from" and "to" (two points of its centre line).');
+    const from = opts.from ? asVector(opts.from, 'from') : bone.getWorldPosition(new T.Vector3());
+    let toBone = opts.toBone ? findBone(opts.toBone, 'to_bone') : null;
+    let to;
+    if (opts.to) to = asVector(opts.to, 'to');
+    else {
+      if (!toBone && bone) {
+        let far = 0;
+        for (const child of bone.children) {
+          if (!rig.boneSet.has(child)) continue;
+          const d = child.getWorldPosition(new T.Vector3()).distanceTo(from);
+          if (d > far) { far = d; toBone = child; }
+        }
+      }
+      if (!toBone) throw new Error(bone ? `Bone "${bone.name}" has no child bone to end at. Give "to_bone" or "to".` : 'Give "to" as well: the other end of the centre line.');
+      to = toBone.getWorldPosition(new T.Vector3());
+    }
+    const length = to.distanceTo(from);
+    if (!(length > 1e-9)) throw new Error('The centre line has no length: its two ends are the same point.');
+    const axis = to.clone().sub(from).normalize();
+
+    // Which way the middle of the plate faces, square to the centre line.
+    const way = opts.facing ?? 'front';
+    if (typeof way === 'string' && !WORLD_WAYS[way]) throw new Error(`"facing" must be ${Object.keys(WORLD_WAYS).join(', ')} or [x, y, z].`);
+    const facing = typeof way === 'string' ? new T.Vector3(...WORLD_WAYS[way]) : asVector(way, 'facing');
+    facing.normalize().addScaledVector(axis, -facing.dot(axis));
+    if (facing.length() < 0.05) throw new Error('"facing" points along the limb. Choose a direction square to it.');
+    facing.normalize();
+    const side = axis.clone().cross(facing);
+
+    // The bones whose surface belongs to this limb: the bone itself and those along the line, such as twist bones.
+    const notes = [];
+    let bones = null;
+    if (opts.bones?.length) bones = new Set(opts.bones.map((b) => findBone(b, 'bones')));
+    else if (bone && rig.boneSet.has(bone)) {
+      bones = new Set([bone]);
+      const visit = (b) => {
+        for (const child of b.children) {
+          if (!rig.boneSet.has(child) || child === toBone) continue;
+          const d = child.getWorldPosition(new T.Vector3()).sub(from);
+          const s = d.dot(axis);
+          if (s > -0.02 * length && s < 0.98 * length && d.addScaledVector(axis, -s).length() < 0.15 * length) {
+            bones.add(child);
+            visit(child);
+          }
+        }
+      };
+      visit(bone);
+    }
+    const bodyPatterns = normalizeNamePatterns(opts.body);
+    const bodyFilter = (o) => !bodyPatterns.length || matchesPatterns(ancestorNames(o, object), bodyPatterns);
+    const start = (opts.start ?? 0.1) * length;
+    const end = (opts.end ?? 0.9) * length;
+    const alongOf = (p, i) => (p[i] - from.x) * axis.x + (p[i + 1] - from.y) * axis.y + (p[i + 2] - from.z) * axis.z;
+    const spans = (p) => {
+      const s = [alongOf(p, 0), alongOf(p, 3), alongOf(p, 6)];
+      return Math.min(end, Math.max(...s)) - Math.max(start, Math.min(...s)) > (end - start) * 0.3;
+    };
+    let world = bones ? collectBoneTriangles(object, bodyFilter, bones, rig.boneSet, spans) : null;
+    if (!world?.length) {
+      if (bones) notes.push('No surface is tied to this bone, so everything near the line was used.');
+      bones = null;
+      world = collectPosedTriangles(object, bodyFilter);
+    }
+    if (!world.length) throw new Error(`No body mesh matched ${JSON.stringify(opts.body)}. Available: ${formatAvailableNames(object, opts.body)}`);
+
+    // Limb space: u = facing, v = side, s = along the line from its start.
+    const reach = Number.isFinite(opts.reach) ? Number(opts.reach) : Infinity;
+    let near = [];
+    const p = new T.Vector3();
+    for (let t = 0; t < world.length; t += 9) {
+      const tri = [];
+      let close = false;
+      for (let i = 0; i < 9; i += 3) {
+        p.set(world[t + i], world[t + i + 1], world[t + i + 2]).sub(from);
+        const u = p.dot(facing);
+        const v = p.dot(side);
+        close ||= Math.hypot(u, v) <= reach;
+        tri.push(u, v, p.dot(axis));
+      }
+      if (close) near.push(...tri);
+    }
+    if (!bones && near.length && !Number.isFinite(opts.reach)) {
+      near = aroundLine(near, start, end);
+      if (!near) throw new Error('No surface runs round this line, so it is not clear what the limb is. Check "from" and "to", or give "reach": everything nearer than that to the line then counts.');
+    }
+    if (!near.length) throw new Error('No body surface lies near this line. Check "bone", "from" and "to", or raise "reach".');
+    const body = Float64Array.from(near);
+
+    const arc = Array.isArray(opts.arc) ? opts.arc.map(Number) : [-(opts.arc ?? 180) / 2, (opts.arc ?? 180) / 2];
+    if (!(arc[1] > arc[0]) || arc[1] - arc[0] > 360) throw new Error('"arc" must be up to 360 degrees, or [from, to] with from < to.');
+    const wanted = opts.rowAt?.length ? opts.rowAt.map((f) => f * length) : null;
+    const inner = opts.gap;
+    const outer = opts.gap + opts.thickness;
+    let rows = wanted ? wanted.length + 1 : opts.rows ?? 2;
+    let shell = null;
+    for (; rows >= 1 && !shell; rows--) {
+      const stations = wanted && rows === wanted.length + 1
+        ? [start, ...wanted, end]
+        : Array.from({ length: rows + 1 }, (_, i) => start + ((end - start) * i) / rows);
+      // Narrow facets can vanish when the shell moves out; wider ones then cost a little tightness.
+      for (const open of [0.01, 0.025, 0.05]) {
+        const fit = fitShell(body, { stations, facets: opts.facets, angles: opts.facetAngles, open, beyond: inner });
+        for (const part of [0.01, 0.001]) {
+          const over = (end - start) * part;
+          const rings = [inner, outer].map((d) => shellRings(fit.angles, stations, fit.rows, d, over));
+          if (rings.every(Boolean)) { shell = { ...fit, stations, inner: rings[0], outer: rings[1] }; break; }
+        }
+        if (shell) break;
+      }
+    }
+    if (!shell) throw new Error('No shell with this gap and thickness fits here. Use fewer facets, a thinner plate, or a shorter stretch of the limb.');
+    if (shell.stations.length - 1 < (wanted ? wanted.length + 1 : opts.rows ?? 2)) {
+      notes.push(`Only ${shell.stations.length - 1} row(s) of facets fit: with more, the creases of the outer face would cross.`);
+    }
+
+    // How far the inner face stands from the body, on the part that is kept.
+    const samples = shellSamples(shell.angles, shell.stations, shell.rows, inner, arc);
+    const bvh = buildTriBvh(Float32Array.from(body, (x, i) => (i % 3 === 0 ? x - shell.centre[0] : i % 3 === 1 ? x - shell.centre[1] : x)));
+    let sum = 0;
+    let most = 0;
+    let least = Infinity;
+    let count = 0;
+    for (let i = 0; i < samples.length; i += 3) {
+      const hit = bvh.closest(samples[i], samples[i + 1], samples[i + 2], length * 4);
+      if (!hit) continue;
+      sum += hit.d;
+      most = Math.max(most, hit.d);
+      least = Math.min(least, hit.d);
+      count++;
+    }
+
+    // The plate's own axes: x to the side, y along the limb, z the way it faces; its origin on the shifted line.
+    const origin = from.clone().addScaledVector(facing, shell.centre[0]).addScaledVector(side, shell.centre[1]);
+    const frame = new T.Matrix4().makeBasis(side, axis, facing).setPosition(origin);
+    if (bone) {
+      const ws = bone.getWorldScale(new T.Vector3());
+      const holder = bone.matrixWorld.clone().multiply(new T.Matrix4().makeScale(1 / (Math.abs(ws.x) || 1), 1 / (Math.abs(ws.y) || 1), 1 / (Math.abs(ws.z) || 1)));
+      frame.premultiply(holder.invert());
+    }
+    const position = new T.Vector3();
+    const turn = new T.Quaternion();
+    const scale = new T.Vector3();
+    frame.decompose(position, turn, scale);
+    if ([scale.x, scale.y, scale.z].some((k) => Math.abs(k - 1) > 1e-3)) throw new Error(`Bone "${bone?.name}" is mirrored or stretched unevenly, so a plate can't be fixed to it. Give "from" and "to" instead of "bone".`);
+    const holderNode = new T.Group();
+    holderNode.quaternion.copy(turn);
+    const euler = holderNode.rotation;
+    const ray = (a) => {
+      const r = (a * Math.PI) / 180;
+      return facing.clone().multiplyScalar(Math.cos(r)).addScaledVector(side, Math.sin(r)).toArray().map((x) => Math.round(x * 1000) / 1000);
+    };
+    return {
+      animation: activeAnimation,
+      attachment: {
+        ...(bone ? { bone: bone.name } : {}),
+        position: position.toArray(),
+        rotation: [euler.x, euler.y, euler.z].map((a) => (a * 180) / Math.PI),
+      },
+      line: { from: from.toArray(), to: to.toArray(), length, ...(bone ? { bone: bone.name } : {}), ...(toBone && !opts.to ? { toBone: toBone.name } : {}) },
+      bones: bones ? [...bones].map((b) => b.name) : null,
+      start, end, arc,
+      arcDirections: { from: ray(arc[0]), middle: ray((arc[0] + arc[1]) / 2), to: ray(arc[1]) },
+      facing: facing.toArray(),
+      side: side.toArray(),
+      axis: axis.toArray(),
+      angles: shell.angles,
+      stations: shell.stations,
+      inner: shell.inner,
+      outer: shell.outer,
+      radius: Math.max(...shell.outer.flatMap((r) => r.points.map((q) => Math.hypot(q[0], q[1])))),
+      standOff: count ? { least, mean: sum / count, most } : null,
+      notes,
     };
   } finally {
     dispose(object);
