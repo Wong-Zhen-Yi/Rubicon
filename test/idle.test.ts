@@ -18,6 +18,7 @@ import {
   PcIdleMonitor,
 } from '../src/idle.ts';
 import { Scanner } from '../src/scanner.ts';
+import { cleanupStack } from './cleanup.ts';
 
 function fakeCpus(user: number, idle: number): os.CpuInfo[] {
   return [{
@@ -219,7 +220,8 @@ test('PcIdleMonitor headless fallback requires sustained low CPU and quiet Rubic
 
 test('Scanner defers automatic scans until idle, yields immediately on Rubicon activity, and still runs manual scans right away', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-idle-scan-'));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const mediaDir = path.join(tmp, 'Movies');
   fs.mkdirSync(mediaDir, { recursive: true });
   for (let i = 1; i <= 6; i++) {
@@ -227,7 +229,7 @@ test('Scanner defers automatic scans until idle, yields immediately on Rubicon a
   }
 
   const db = openDb(path.join(tmp, 'library.db'));
-  t.after(() => db.close());
+  cleanup.defer(() => db.close());
   const catalog = new Catalog(db);
   const lib = catalog.createLibrary('Movies', 'movies', [mediaDir]);
 
@@ -256,7 +258,7 @@ test('Scanner defers automatic scans until idle, yields immediately on Rubicon a
       yieldCheckMs: 10_000,
     },
   });
-  t.after(() => scanner.stop());
+  cleanup.defer(() => scanner.stop());
 
   // 1. Automatic scan queues and waits while PC is busy.
   scanner.enqueueAll({ automatic: true });

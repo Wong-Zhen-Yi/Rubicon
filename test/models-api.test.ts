@@ -80,7 +80,10 @@ test('models are served with the files beside them, and nothing else from the di
   assert.equal(texture.status, 200);
   assert.equal(texture.headers['content-type'], 'image/png');
   assert.equal((await request(base, `${files}/textures%2Fwood.png`)).status, 200);
-  assert.equal((await request(base, `${files}/TEXTURES/WOOD.PNG`)).status, 404, 'only the last part may differ in case');
+  // Only the last part may differ in case, unless the disk itself ignores case, as Windows does.
+  const shouted = await request(base, `${files}/TEXTURES/WOOD.PNG`);
+  if (fs.existsSync(path.join(ships, 'TEXTURES'))) assert.deepEqual(shouted.body, texture.body);
+  else assert.equal(shouted.status, 404, 'only the last part may differ in case');
   assert.equal((await request(base, `${files}/textures/WOOD.PNG`)).status, 200);
 
   // Nothing else: other kinds of file, files above the folder, links out of it.

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { openDb, SCHEMA_VERSION } from '../src/db.ts';
+import { cleanupStack } from './cleanup.ts';
 
 /** The tables a version 2 database had, with the cascading links that make rebuilding `libraries` risky. */
 const V2_SCHEMA = `
@@ -42,7 +43,8 @@ function count(db: DatabaseSync, table: string) {
 
 test('migration 3 allows photos libraries and keeps every video row', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-photos-db-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'library.db');
 
   const old = new DatabaseSync(file);
@@ -65,7 +67,7 @@ test('migration 3 allows photos libraries and keeps every video row', (t) => {
   old.close();
 
   const db = openDb(file);
-  t.after(() => db.close());
+  cleanup.defer(() => db.close());
   assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION);
   assert.equal(SCHEMA_VERSION, 5);
   for (const [table, n] of [['libraries', 2], ['series', 1], ['items', 2], ['progress', 2], ['root_scans', 1], ['root_mounts', 1]] as const) {
@@ -102,7 +104,8 @@ test('a fresh database has the photo tables', (t) => {
 
 test('migration 4 allows 3D model libraries and keeps photo libraries whole', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-models-db-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'library.db');
   const old = new DatabaseSync(file);
   old.exec('PRAGMA foreign_keys = ON;');
@@ -127,7 +130,7 @@ test('migration 4 allows 3D model libraries and keeps photo libraries whole', (t
   old.close();
 
   const db = openDb(file);
-  t.after(() => db.close());
+  cleanup.defer(() => db.close());
   assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 5);
   assert.equal(count(db, 'photos'), 1, 'photos survive the rebuild');
   assert.equal(count(db, 'albums'), 1);
