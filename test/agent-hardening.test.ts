@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -8,9 +8,13 @@ import { test } from 'node:test';
 import { parseFlags as parseComputeFlags } from '../src/compute-cli.ts';
 import { shellQuote } from '../src/compute-link.ts';
 import { startServer } from '../src/main.ts';
+import { createMcpHandler, MCP_INSTRUCTIONS, MCP_TOOLS } from '../src/mcp.ts';
+import type { ModelRenderSession } from '../src/model-render.ts';
 import { parseFlags as parsePhotoFlags } from '../src/photo-edit-cli.ts';
 import { parseFlags as parseStudio3DFlags } from '../src/studio3d/cli.ts';
+import { findBobBinary } from '../src/studio3d/engine.ts';
 import { cleanupStack } from './cleanup.ts';
+import { hasFfmpeg, makeImage } from './photo-fixtures.ts';
 
 test('CLI parseFlags does not swallow positional arguments after boolean flags', () => {
   const s3d = parseStudio3DFlags(['--solid', '/tmp/part.pipe', '--out', '/tmp/part.glb']);
@@ -102,4 +106,113 @@ test('Studio3D ops route returns 400 on empty ops and SSE events call keepOpen',
   // Wait slightly over the 2s idle threshold and confirm server is idle despite open SSE stream.
   await new Promise((r) => setTimeout(r, 2200));
   assert.equal(app.isIdle(), true);
+});
+
+test('MCP initialize returns instructions, all tools have annotations, and mcp:config prints T3 Code JSON', async () => {
+  const handle = createMcpHandler({} as unknown as ModelRenderSession);
+  const init = await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } });
+  const initRes = init?.result as { instructions?: string; serverInfo?: { name: string } };
+  assert.equal(initRes.serverInfo?.name, 'rubicon');
+  assert.equal(initRes.instructions, MCP_INSTRUCTIONS);
+  assert.ok((initRes.instructions?.length ?? 0) > 100);
+
+  for (const tool of MCP_TOOLS) {
+    assert.ok('annotations' in tool && tool.annotations, `tool ${tool.name} missing annotations`);
+    assert.equal(typeof tool.annotations.readOnlyHint, 'boolean', `tool ${tool.name} readOnlyHint`);
+    assert.equal(typeof tool.annotations.destructiveHint, 'boolean', `tool ${tool.name} destructiveHint`);
+  }
+
+  const videoSt = await handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'studio_video_status', arguments: {} } });
+  const st = JSON.parse((videoSt?.result as any).content[0].text);
+  assert.equal(typeof st.present, 'boolean');
+  assert.equal(typeof st.running, 'boolean');
+
+  const cfgOut = execFileSync(process.execPath, ['scripts/mcp-config.ts', '--t3', '--offload-device', 'room-pc'], { encoding: 'utf8' });
+  const cfg = JSON.parse(cfgOut);
+  assert.equal(cfg.name, 'rubicon');
+  assert.equal(cfg.env.RUBICON_OFFLOAD_DEVICE, 'room-pc');
+  assert.ok(cfg.args[0].endsWith(path.join('src', 'mcp.ts')));
+});
+
+test('MCP one-call workflows: studio3d_pipe preview, compact responses, photo_edit compare, and HTML slider', { skip: !hasFfmpeg && 'ffmpeg not installed' }, async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-mcp-onecall-'));
+  cleanupStack(t).defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const handle = createMcpHandler({} as unknown as ModelRenderSession);
+
+  // Compact studio3d_create (omits full scene unless include_scene=true)
+  const scenePath = path.join(tmp, 'part.r3d.json');
+  const created = await handle({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'studio3d_create', arguments: { path: scenePath, name: 'Part', preset: 'empty' } },
+  });
+  const createdJson = JSON.parse((created?.result as any).content[0].text);
+  assert.equal(createdJson.ok, true);
+  assert.equal(createdJson.scene, undefined, 'compact default omits full scene');
+
+  // studio3d_pipe preview=true auto-renders a temp PNG, omits echoed pipe, and returns T3 Code markdown
+  if (findBobBinary()) {
+    const piped = await handle({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'studio3d_pipe',
+        arguments: {
+          pipe: 'b = box(0.4, 0.4, 0.4) | mat("brass")',
+          preview: true,
+          width: 256,
+          height: 192,
+          spp: 4,
+        },
+      },
+    });
+    const content = (piped?.result as any).content;
+    const pipeJson = JSON.parse(content[0].text);
+    assert.equal(pipeJson.ok, true);
+    assert.equal(pipeJson.pipe, undefined, 'compact default omits echoed pipe');
+    assert.ok(pipeJson.renderPath && fs.existsSync(pipeJson.renderPath));
+    assert.match(pipeJson.markdown, /^!\[.*\]\(.+\.png\)$/);
+    assert.equal(content[1]?.type, 'image');
+    fs.rmSync(pipeJson.renderPath, { force: true });
+  }
+
+  // photo_edit with compare=true returns edited photo + side-by-side comparison in 1 call
+  const src = makeImage(path.join(tmp, 'in.png'), 240, 160, 'royalblue');
+  const out = path.join(tmp, 'out.jpg');
+  const edited = await handle({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: {
+      name: 'photo_edit',
+      arguments: { path: src, output_path: out, preset: 'vivid', compare: true },
+    },
+  });
+  const editContent = (edited?.result as any).content;
+  const editJson = JSON.parse(editContent[0].text);
+  assert.equal(editJson.ok, true);
+  assert.match(editJson.markdown, /^!\[.*\]\(.+\.jpg\)$/);
+  assert.ok(editJson.comparePath && fs.existsSync(editJson.comparePath));
+  assert.match(editJson.compareMarkdown, /^!\[Before \| After\]\(.+\)$/);
+  assert.equal(editContent[1]?.type, 'image');
+  fs.rmSync(editJson.comparePath, { force: true });
+
+  // photo_compare with html=true generates self-contained interactive slider HTML
+  const htmlPath = path.join(tmp, 'compare.html');
+  const cmp = await handle({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'tools/call',
+    params: {
+      name: 'photo_compare',
+      arguments: { before_path: src, after_path: out, output_path: path.join(tmp, 'cmp.jpg'), html: true, html_path: htmlPath },
+    },
+  });
+  const cmpJson = JSON.parse((cmp?.result as any).content[0].text);
+  assert.equal(cmpJson.htmlPath, htmlPath);
+  const htmlText = fs.readFileSync(htmlPath, 'utf8');
+  assert.match(htmlText, /type="range"/);
+  assert.ok(htmlText.includes(src) && htmlText.includes(out));
 });

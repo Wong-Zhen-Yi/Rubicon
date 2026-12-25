@@ -18,6 +18,7 @@ import {
   type ExecutionTarget,
   type RouteVia,
 } from './compute-link.ts';
+import { writeModelGalleryHtml, writePhotoCompareHtml } from './mcp-html.ts';
 import {
   batchEditPhotos,
   comparePhotoFiles,
@@ -29,6 +30,7 @@ import {
   type PhotoOutputFormat,
   type PhotoPreset,
 } from './photo-edit.ts';
+import { VideoStudioManager } from './studio-video.ts';
 import {
   buildStudio3DScene,
   evalBobPipe,
@@ -48,6 +50,20 @@ import {
 } from './studio3d/scene.ts';
 
 const PROTOCOL_VERSION = '2024-11-05';
+
+export const MCP_INSTRUCTIONS = [
+  'Rubicon provides fast local 3D modeling/rendering, 3D model photography, non-destructive photo editing, embedded Video Studio control, and Tailscale/Computer Link compute offloading.',
+  'Routing: prefer local Rubicon for small jobs—studio3d_pipe builds solids in ~3–20 ms, quick previews (<=1024x768, spp<=32, 1 frame) and photo_edit run in <2s with zero transfer overhead. Offload heavy renders (>1024x768, spp>32, multi-frame) or large photo batches (>5 files) via execution="auto" (uses RUBICON_OFFLOAD_DEVICE when set) or compute_offload_3d.',
+  'One-call shortcuts: pass preview=true (or "bob"/"three") to studio3d_pipe, studio3d_create, or studio3d_edit to build and visually verify in one call; pass compare=true to photo_edit for an instant before/after preview; pass html=true to photo_compare or render_3d_model for an interactive HTML viewer ready for T3 Code html_preview.',
+  'T3 Code output: visual tools return absolute file paths and a ready-to-paste `markdown` image tag (`![...](/abs/path.png)`)—embed those directly in replies.',
+  'Privacy: this MCP server never touches Rubicon\'s private media library DB, config, or port 8420. Never access PIN-locked folders.',
+].join('\n');
+
+const ANNOT_READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
+const ANNOT_READ_NET = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true } as const;
+const ANNOT_LOCAL_WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } as const;
+const ANNOT_HYBRID_WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true } as const;
+const ANNOT_REMOTE_EXEC = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } as const;
 
 function readVersion(): string {
   try {
@@ -139,8 +155,9 @@ export const MCP_TOOLS = [
   // ---------- 3D Model Inspection & Three.js Studio Rendering ----------
   {
     name: 'render_3d_model',
+    annotations: ANNOT_LOCAL_WRITE,
     description:
-      'Take studio-lit PNG/JPEG pictures of a local 3D model (.glb, .gltf, .obj, .stl, .ply, .fbx, .dae, .3mf, .amf, .3ds, .usdz, .wrl, .vox, .lwo, .blend) using Rubicon\'s Three.js renderer. Supports named camera angles, custom azimuth/elevation, close-up region/mesh framing (focus, y_range, target, zoom), mesh visibility filters (only, hide), Blender .blend frame and view_layer selection, grid or horizontal-row contact sheets, wireframe, X-ray rig/bones, floor grid, and transparent backgrounds. Saves full-resolution image files to disk and returns bounded inline previews.',
+      'Take studio-lit PNG/JPEG pictures of a local 3D model (.glb, .gltf, .obj, .stl, .ply, .fbx, .dae, .3mf, .amf, .3ds, .usdz, .wrl, .vox, .lwo, .blend) using Rubicon\'s Three.js renderer. Supports named camera angles, custom azimuth/elevation, close-up framing (focus, y_range, target, zoom), mesh filters (only, hide), Blender .blend frame/view_layer, contact sheets, wireframe, X-ray rig, grid, transparent backgrounds, and optional T3 Code HTML gallery (html=true).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -189,13 +206,16 @@ export const MCP_TOOLS = [
         return_images: { type: 'boolean', description: 'Include inline MCP image content blocks (default: true).', default: true },
         inline_max_size: { type: 'integer', minimum: 64, maximum: 4096, description: 'Maximum longest pixel dimension for inline MCP image previews.' },
         inline_format: { type: 'string', enum: ['auto', 'png', 'jpeg'], default: 'auto', description: 'Inline MCP preview encoding.' },
+        html: { type: 'boolean', description: 'Generate a self-contained HTML gallery file ready for T3 Code html_preview.', default: false },
+        html_path: { type: 'string', description: 'Optional output path for the generated HTML gallery.' },
       },
       required: ['path'],
     },
   },
   {
     name: 'render_3d_turntable',
-    description: 'Render a looping 360-degree animated turntable GIF of a local 3D model file and return the saved file path.',
+    annotations: ANNOT_LOCAL_WRITE,
+    description: 'Render a looping 360-degree animated turntable GIF of a local 3D model file and return the saved file path and Markdown tag.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -214,6 +234,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'inspect_3d_model',
+    annotations: ANNOT_READ_ONLY,
     description:
       'Inspect a local 3D model file and return its format, file size, bounding box dimensions, mesh/triangle/vertex counts, mesh and group names (for focus/only/hide filtering), rig/bone count, and animation clips.',
     inputSchema: {
@@ -230,14 +251,16 @@ export const MCP_TOOLS = [
   // ---------- Rubicon 3D Studio (Blender + Bob Hybrid Modeling & Path-Tracing) ----------
   {
     name: 'studio3d_spec',
+    annotations: ANNOT_READ_ONLY,
     description:
       'Return the compact 1-screen Rubicon 3D Studio reference covering primitives, Blender-style modifier stack, material presets, scene operations, Bob-Pipe fast syntax, and available local engines (Bob / Blender).',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'studio3d_create',
+    annotations: ANNOT_LOCAL_WRITE,
     description:
-      'Create a new Rubicon 3D Studio scene file (.r3d.json) from empty or a starter preset, compiling it to Bob-Pipe and returning its structure.',
+      'Create a new Rubicon 3D Studio scene file (.r3d.json) from empty or a starter preset. Pass preview=true (or "bob"/"three") to also render an inline preview in the same call.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -249,12 +272,15 @@ export const MCP_TOOLS = [
           description: `Starter preset: ${STUDIO3D_PRESETS.join(', ')} (default: "empty").`,
           default: 'empty',
         },
+        preview: { oneOf: [{ type: 'boolean' }, { type: 'string', enum: ['bob', 'three'] }], description: 'Render a quick inline preview in the same call.' },
+        include_scene: { type: 'boolean', description: 'Include full scene JSON and compiled pipe in response (default: false for compact output).', default: false },
       },
       required: ['path'],
     },
   },
   {
     name: 'studio3d_inspect',
+    annotations: ANNOT_READ_ONLY,
     description:
       'Inspect a Rubicon 3D Studio .r3d.json scene or Bob .pipe script. Evaluates geometry with watertight/non-manifold/volume/bbox checks per named part.',
     inputSchema: {
@@ -262,14 +288,16 @@ export const MCP_TOOLS = [
       properties: {
         path: { type: 'string', description: 'Path to a .r3d.json or .pipe file.' },
         solid: { type: 'boolean', description: 'Require one watertight closed solid per named part.', default: false },
+        include_scene: { type: 'boolean', description: 'Include full scene JSON in response (default: false).', default: false },
       },
       required: ['path'],
     },
   },
   {
     name: 'studio3d_edit',
+    annotations: ANNOT_LOCAL_WRITE,
     description:
-      'Apply one or more atomic Blender-style scene operations (add_object, update_object, transform_object, duplicate_object, delete_object, add_modifier, update_modifier, remove_modifier, reorder_modifier, set_material, boolean_op, add_light, update_light, delete_light, set_camera, set_world, set_render, set_animation, set_pipe, set_meta, load_preset, clear_scene) to a .r3d.json file and run solid geometry checks.',
+      'Apply one or more atomic Blender-style scene operations to a .r3d.json file and run solid geometry checks. Pass preview=true (or "bob"/"three") to edit and visually verify in one call.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -279,14 +307,16 @@ export const MCP_TOOLS = [
         expected_revision: { type: 'integer', description: 'Optional optimistic-concurrency revision check.' },
         solid: { type: 'boolean', description: 'Verify every named part is a watertight solid.', default: false },
         out_glb: { type: 'string', description: 'Optional path to immediately export the updated scene as GLB.' },
+        preview: { oneOf: [{ type: 'boolean' }, { type: 'string', enum: ['bob', 'three'] }], description: 'Render a quick inline preview right after editing.' },
       },
       required: ['path'],
     },
   },
   {
     name: 'studio3d_pipe',
+    annotations: ANNOT_HYBRID_WRITE,
     description:
-      'PREFERRED FOR SMALL 3D JOBS: Ultra-fast local Rubicon/Bob modeling & rendering (~3-20ms for solid builds, <2s for quick previews). Evaluates a concise Bob-Pipe script with optional --solid watertight checks, exports .glb/.stl/.obj/.blend, and optionally renders PNG/GIF with an inline preview. Supports execution="auto" (default: runs small builds/previews locally on Rubicon, and offloads heavy high-SPP/4K/animated renders to offload_device via Computer Link when provided).',
+      'PREFERRED FOR SMALL 3D JOBS: Ultra-fast local Rubicon/Bob modeling & rendering (~3-20ms for solid builds, <2s for quick previews). Evaluates a Bob-Pipe script with --solid watertight checks, exports .glb/.stl/.obj/.blend, and renders PNG/GIF (or pass preview=true to auto-save a temp PNG preview). Supports execution="auto" (uses offload_device or RUBICON_OFFLOAD_DEVICE for heavy renders).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -298,21 +328,24 @@ export const MCP_TOOLS = [
         out_obj: { type: 'string', description: 'Optional output .obj path.' },
         out_blend: { type: 'string', description: 'Optional output editable Blender .blend path (requires Blender).' },
         render_path: { type: 'string', description: 'Optional path-traced render output (.png or .gif).' },
+        preview: { type: 'boolean', description: 'When true and render_path is omitted, auto-renders a temp PNG preview and returns an inline image + markdown tag.', default: false },
         width: { type: 'integer', minimum: 128, maximum: 4096, default: 800 },
         height: { type: 'integer', minimum: 128, maximum: 4096, default: 600 },
         spp: { type: 'integer', minimum: 1, maximum: 512, default: 24 },
         frames: { type: 'integer', minimum: 1, maximum: 240 },
         fps: { type: 'integer', minimum: 1, maximum: 60 },
-        execution: { type: 'string', enum: ['auto', 'local', 'offload'], default: 'auto', description: '"auto" (default) runs small builds/previews locally on Rubicon and offloads heavy renders when offload_device is set.' },
-        offload_device: { type: 'string', description: 'Optional Computer Link / Tailscale device name used when execution routes to offload.' },
-        return_image: { type: 'boolean', description: 'Return inline MCP image preview when render_path is produced (default: true).', default: true },
+        execution: { type: 'string', enum: ['auto', 'local', 'offload'], default: 'auto', description: '"auto" (default) runs small builds/previews locally and offloads heavy renders when offload_device or RUBICON_OFFLOAD_DEVICE is set.' },
+        offload_device: { type: 'string', description: 'Optional Computer Link / Tailscale device name (defaults to RUBICON_OFFLOAD_DEVICE env var).' },
+        return_image: { type: 'boolean', description: 'Return inline MCP image preview when render_path or preview=true is used (default: true).', default: true },
+        include_pipe: { type: 'boolean', description: 'Echo the input pipe string in the JSON response (default: false to save tokens).', default: false },
       },
     },
   },
   {
     name: 'studio3d_render',
+    annotations: ANNOT_LOCAL_WRITE,
     description:
-      'Render a Rubicon 3D Studio scene (.r3d.json) or .pipe script using either Bob\'s photoreal path tracer (engine: "bob") or Rubicon\'s fast Three.js multi-view studio contact sheet (engine: "three"). Returns saved file paths and inline image previews.',
+      'Render a Rubicon 3D Studio scene (.r3d.json) or .pipe script using either Bob\'s photoreal path tracer (engine: "bob") or Rubicon\'s fast Three.js multi-view studio contact sheet (engine: "three"). Returns saved file paths, Markdown tag, and inline image previews.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -331,6 +364,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'studio3d_export',
+    annotations: ANNOT_LOCAL_WRITE,
     description: 'Export a .r3d.json scene to .glb, .stl, .obj, .pipe, or editable Blender .blend.',
     inputSchema: {
       type: 'object',
@@ -346,6 +380,7 @@ export const MCP_TOOLS = [
   // ---------- Rubicon Local Photo Studio ----------
   {
     name: 'photo_inspect',
+    annotations: ANNOT_READ_ONLY,
     description:
       'Inspect a local photo file and return dimensions, EXIF display orientation/size, format, file size, camera metadata, and aspect ratio.',
     inputSchema: {
@@ -358,8 +393,9 @@ export const MCP_TOOLS = [
   },
   {
     name: 'photo_edit',
+    annotations: ANNOT_LOCAL_WRITE,
     description:
-      'PREFERRED FOR SMALL PHOTO JOBS: Fast local non-destructive photo editing on Rubicon (<500ms, zero external dependencies). Supports crop, rotate/straighten, flip, resize, exposure/brightness/contrast/saturation/gamma/temperature/tint/highlights/shadows/hue, auto-levels, sharpen, blur, denoise, vignette, artistic presets, border, text/watermark, and format conversion. Saves to a new output file and returns an inline visual preview.',
+      'PREFERRED FOR SMALL PHOTO JOBS: Fast local non-destructive photo editing on Rubicon (<500ms, zero external dependencies). Pass compare=true to also generate a side-by-side Before | After preview in the same call.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -368,6 +404,7 @@ export const MCP_TOOLS = [
         overwrite: { type: 'boolean', description: 'Allow replacing an existing output_path (default: false).', default: false },
         return_image: { type: 'boolean', description: 'Include bounded inline image preview so you can visually verify the edit (default: true).', default: true },
         preview_max_size: { type: 'integer', minimum: 128, maximum: 2048, default: 1024 },
+        compare: { type: 'boolean', description: 'Also generate a side-by-side Before | After comparison image in the same call.', default: false },
         ...PHOTO_RECIPE_PROPERTIES,
       },
       required: ['path'],
@@ -375,8 +412,9 @@ export const MCP_TOOLS = [
   },
   {
     name: 'photo_compare',
+    annotations: ANNOT_LOCAL_WRITE,
     description:
-      'Create a side-by-side Before | After comparison image of two local photos and return an inline preview so you can visually inspect edits.',
+      'Create a side-by-side Before | After comparison image of two local photos and return an inline preview. Pass html=true for an interactive drag-slider HTML file ready for T3 Code html_preview.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -385,12 +423,15 @@ export const MCP_TOOLS = [
         output_path: { type: 'string', description: 'Optional output comparison image path.' },
         height: { type: 'integer', minimum: 128, maximum: 2048, default: 720 },
         return_image: { type: 'boolean', default: true },
+        html: { type: 'boolean', description: 'Also generate an interactive before/after slider HTML file for T3 Code html_preview.', default: false },
+        html_path: { type: 'string', description: 'Optional output path for the generated HTML comparison.' },
       },
       required: ['before_path', 'after_path'],
     },
   },
   {
     name: 'photo_batch',
+    annotations: ANNOT_LOCAL_WRITE,
     description: 'Apply a photo edit recipe across multiple local photo files into an output directory.',
     inputSchema: {
       type: 'object',
@@ -405,9 +446,30 @@ export const MCP_TOOLS = [
     },
   },
 
+  // ---------- Rubicon Video Studio (Embedded OpenCutStudio) ----------
+  {
+    name: 'studio_video_status',
+    annotations: ANNOT_READ_ONLY,
+    description: 'Check whether Rubicon\'s embedded Video Studio (OpenCutStudio) is installed, built, and running, returning its local URL and MCP endpoint when running.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'studio_video_start',
+    annotations: ANNOT_HYBRID_WRITE,
+    description: 'Lazily start Rubicon\'s embedded Video Studio (OpenCutStudio) on 127.0.0.1 and return its web URL, authenticated `/mcp` endpoint, bearer token, and ready-to-use T3 Code MCP server config.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'studio_video_stop',
+    annotations: ANNOT_LOCAL_WRITE,
+    description: 'Stop the embedded Video Studio (OpenCutStudio) process started by this MCP server.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+
   // ---------- Computer Link & Tailscale Job Offloading ----------
   {
     name: 'compute_route',
+    annotations: ANNOT_READ_ONLY,
     description:
       'Classify a 3D, photo, or video workload as a small local Rubicon job vs. a heavy Computer Link / Tailscale offload job, returning the recommended target ("local" or "offload"), tier, reason, and estimated local latency.',
     inputSchema: {
@@ -427,18 +489,21 @@ export const MCP_TOOLS = [
   },
   {
     name: 'compute_discover',
+    annotations: ANNOT_READ_NET,
     description:
-      'Discover peers on the same Tailscale network and check which computers are hosting Computer Link (`cl`) or running Rubicon so you can offload heavy 3D/photo/command jobs.',
+      'Discover peers on the same Tailscale network and check which computers are hosting Computer Link (`cl`) or running Rubicon so you can offload heavy 3D/photo/command jobs. Results are cached for 30s unless refresh=true.',
     inputSchema: {
       type: 'object',
       properties: {
         probe_rubicon: { type: 'boolean', description: 'Probe online Tailscale peers for a running Rubicon server (default: true).', default: true },
         rubicon_port: { type: 'integer', default: 8420, description: 'Port to probe for peer Rubicon instances.' },
+        refresh: { type: 'boolean', description: 'Bypass the 30s discovery cache and re-probe peers.', default: false },
       },
     },
   },
   {
     name: 'compute_offload_3d',
+    annotations: ANNOT_HYBRID_WRITE,
     description:
       'Offload a heavy 3D Bob-Pipe or .r3d.json build/path-trace render to another computer via Computer Link (`cl send` / `cl run` / `cl get`) over Tailscale or LAN, retrieve outputs locally, and return an inline preview.',
     inputSchema: {
@@ -461,6 +526,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'compute_run',
+    annotations: ANNOT_REMOTE_EXEC,
     description:
       'Offload a command to another computer over Computer Link (`cl run`) on Tailscale/LAN, with optional input file staging (`cl send`) and output file retrieval (`cl get`).',
     inputSchema: {
@@ -498,8 +564,44 @@ function asString(value: unknown, field: string): string {
   return value.trim();
 }
 
-export function createMcpHandler(session: ModelRenderSession) {
+interface McpRuntime {
+  videoStudio: () => VideoStudioManager;
+  stopVideoStudio: () => Promise<void>;
+  discoverCache: Map<string, { at: number; value: Awaited<ReturnType<typeof discoverPeers>> }>;
+}
+
+const DISCOVER_CACHE_TTL_MS = 30_000;
+
+function toJson(value: unknown): string {
+  return JSON.stringify(value);
+}
+
+function mdImage(alt: string, filePath: string): string {
+  return `![${alt.replace(/[\[\]]/g, '')}](${path.resolve(filePath)})`;
+}
+
+function compactEval(res: Awaited<ReturnType<typeof evalBobPipe>>, includePipe = false) {
+  const { pipe, ...rest } = res;
+  return includePipe ? { ...rest, pipe } : rest;
+}
+
+export function createMcpHandler(session: ModelRenderSession, opts: { onCleanup?: (fn: () => Promise<void>) => void } = {}) {
   const serverInfo = { name: 'rubicon', version: readVersion() };
+  let videoMgr: VideoStudioManager | null = null;
+  const runtime: McpRuntime = {
+    videoStudio: () => {
+      if (!videoMgr) {
+        const dir = process.env.RUBICON_VIDEO_STUDIO_DIR?.trim() || path.join(os.tmpdir(), 'rubicon-mcp-video-studio');
+        videoMgr = new VideoStudioManager(dir, () => '', () => '');
+      }
+      return videoMgr;
+    },
+    stopVideoStudio: async () => {
+      if (videoMgr) await videoMgr.stop();
+    },
+    discoverCache: new Map(),
+  };
+  opts.onCleanup?.(() => runtime.stopVideoStudio());
 
   return async function handleMessage(msg: JsonRpcRequest): Promise<JsonRpcResponse | null> {
     const hasId = msg.id !== undefined && msg.id !== null;
@@ -519,6 +621,7 @@ export function createMcpHandler(session: ModelRenderSession) {
             protocolVersion: clientVersion,
             capabilities: { tools: {} },
             serverInfo,
+            instructions: MCP_INSTRUCTIONS,
           },
         };
       }
@@ -531,7 +634,7 @@ export function createMcpHandler(session: ModelRenderSession) {
       if (method === 'tools/call') {
         const name = typeof msg.params?.name === 'string' ? msg.params.name : '';
         const args = (msg.params?.arguments && typeof msg.params.arguments === 'object') ? msg.params.arguments : {};
-        const result = await callTool(session, name, args);
+        const result = await callTool(session, runtime, name, args);
         return { jsonrpc: '2.0', id, result };
       }
       return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${String(method)}` } };
@@ -646,7 +749,47 @@ async function inlineImageFromFile(filePath: string): Promise<{ type: 'image'; d
   }
 }
 
-async function callTool(session: ModelRenderSession, name: string, args: Record<string, any>) {
+async function renderScenePreview(
+  session: ModelRenderSession,
+  scene: Studio3DScene,
+  mode: true | 'bob' | 'three',
+): Promise<{ path: string; engine: 'bob' | 'three'; inline: { type: 'image'; data: string; mimeType: string } | null } | null> {
+  const engine: 'bob' | 'three' = mode === 'three' ? 'three' : (mode === 'bob' || findBobBinary() ? 'bob' : 'three');
+  if (engine === 'bob') {
+    const outPath = path.join(os.tmpdir(), `rubicon-preview-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
+    const { pipe } = compileSceneToPipe(scene);
+    const res = await evalBobPipe({ pipe, renderPath: outPath, size: [640, 480], spp: 16 });
+    if (!res.ok || !fs.existsSync(outPath)) return null;
+    return { path: outPath, engine: 'bob', inline: await inlineImageFromFile(outPath) };
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-mcp-prev-'));
+  try {
+    const glb = path.join(tmpDir, 'scene.glb');
+    const built = await buildStudio3DScene(scene, { outGlb: glb });
+    if (!built.ok) return null;
+    const outPath = path.join(os.tmpdir(), `rubicon-preview-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
+    const rendered = await session.render({
+      file: glb,
+      views: ['iso'],
+      width: 640,
+      height: 480,
+      outputPath: outPath,
+      includeData: true,
+      inlineFormat: 'auto',
+    });
+    const primary = rendered.images[0];
+    const payload = primary?.inline ?? (primary?.base64 ? { base64: primary.base64, mimeType: primary.mimeType } : null);
+    return {
+      path: primary?.path ?? outPath,
+      engine: 'three',
+      inline: payload ? { type: 'image', data: payload.base64, mimeType: payload.mimeType } : null,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: string, args: Record<string, any>) {
   try {
     // ---------- Existing Three.js model render/inspect tools ----------
     if (name === 'render_3d_model') {
@@ -688,15 +831,26 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
         } : {}),
       });
 
+      const primaryPath = out.sheet?.path ?? out.images[0]?.path;
+      const htmlPath = (args.html || typeof args.html_path === 'string')
+        ? writeModelGalleryHtml({
+            modelFile: out.file,
+            images: out.sheet ? [{ view: 'contact_sheet', path: out.sheet.path, width: out.sheet.width, height: out.sheet.height }] : out.images,
+            meta: out.meta,
+            htmlPath: typeof args.html_path === 'string' && args.html_path.trim() ? args.html_path : undefined,
+          })
+        : undefined;
       const summary = {
         file: out.file,
         format: out.format,
         ...(out.sheet ? { sheet: summarizeImage({ ...out.sheet, view: undefined }) } : {}),
         images: out.images.map((img) => summarizeImage(img)),
+        ...(primaryPath ? { markdown: mdImage(path.basename(out.file), primaryPath) } : {}),
+        ...(htmlPath ? { htmlPath } : {}),
         meta: out.meta,
       };
       const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
-        { type: 'text', text: JSON.stringify(summary, null, 2) },
+        { type: 'text', text: toJson(summary) },
       ];
       if (returnImages) {
         if (out.sheet) {
@@ -725,7 +879,7 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
         frame: typeof args.frame === 'number' ? args.frame : undefined,
         viewLayer: typeof args.view_layer === 'string' && args.view_layer.trim() ? args.view_layer.trim() : undefined,
       });
-      return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] };
+      return { content: [{ type: 'text', text: toJson({ ...out, markdown: mdImage(`${path.basename(file)} turntable`, out.output) }) }] };
     }
 
     if (name === 'inspect_3d_model') {
@@ -734,7 +888,7 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
         frame: typeof args.frame === 'number' ? args.frame : undefined,
         viewLayer: typeof args.view_layer === 'string' && args.view_layer.trim() ? args.view_layer.trim() : undefined,
       });
-      return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] };
+      return { content: [{ type: 'text', text: toJson(out) }] };
     }
 
     // ---------- Rubicon 3D Studio tools ----------
@@ -758,10 +912,25 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
       const scene = createPresetScene(preset, sceneName);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, JSON.stringify(scene, null, 2) + '\n', 'utf8');
-      const { pipe } = compileSceneToPipe(scene);
-      return {
-        content: [{ type: 'text', text: JSON.stringify({ ok: true, path: file, scene, pipe }, null, 2) }],
+      const previewMode = args.preview === 'bob' || args.preview === 'three' ? args.preview : args.preview ? true : null;
+      const preview = previewMode ? await renderScenePreview(session, scene, previewMode) : null;
+      const includeScene = Boolean(args.include_scene);
+      const summary = {
+        ok: true,
+        path: file,
+        id: scene.id,
+        name: scene.name,
+        preset,
+        revision: scene.revision,
+        objectCount: scene.objects.length,
+        ...(preview ? { previewPath: preview.path, previewEngine: preview.engine, markdown: mdImage(scene.name, preview.path) } : {}),
+        ...(includeScene ? { scene, pipe: compileSceneToPipe(scene).pipe } : {}),
       };
+      const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
+        { type: 'text', text: toJson(summary) },
+      ];
+      if (preview?.inline) content.push(preview.inline);
+      return { content };
     }
 
     if (name === 'studio3d_inspect') {
@@ -769,11 +938,24 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
       if (file.endsWith('.pipe')) {
         const pipe = fs.readFileSync(file, 'utf8');
         const res = await evalBobPipe({ pipe, solid: Boolean(args.solid) });
-        return { isError: !res.ok, content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+        return { isError: !res.ok, content: [{ type: 'text', text: toJson(compactEval(res)) }] };
       }
       const scene = JSON.parse(fs.readFileSync(file, 'utf8')) as Studio3DScene;
       const res = await buildStudio3DScene(scene, { solid: Boolean(args.solid) });
-      return { isError: !res.ok, content: [{ type: 'text', text: JSON.stringify({ ok: res.ok, scene, eval: res }, null, 2) }] };
+      return {
+        isError: !res.ok,
+        content: [{
+          type: 'text',
+          text: toJson({
+            ok: res.ok,
+            name: scene.name,
+            revision: scene.revision,
+            objectCount: scene.objects.length,
+            eval: compactEval(res),
+            ...(args.include_scene ? { scene } : {}),
+          }),
+        }],
+      };
     }
 
     if (name === 'studio3d_edit') {
@@ -792,13 +974,21 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
         solid: Boolean(args.solid),
         outGlb: typeof args.out_glb === 'string' && args.out_glb.trim() ? path.resolve(args.out_glb) : undefined,
       });
-      return {
-        isError: !evalRes.ok,
-        content: [{
-          type: 'text',
-          text: JSON.stringify({ ok: evalRes.ok, path: file, revision: scene.revision, objectCount: scene.objects.length, eval: evalRes }, null, 2),
-        }],
-      };
+      const previewMode = evalRes.ok && (args.preview === 'bob' || args.preview === 'three' ? args.preview : args.preview ? true : null);
+      const preview = previewMode ? await renderScenePreview(session, scene, previewMode) : null;
+      const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [{
+        type: 'text',
+        text: toJson({
+          ok: evalRes.ok,
+          path: file,
+          revision: scene.revision,
+          objectCount: scene.objects.length,
+          eval: compactEval(evalRes),
+          ...(preview ? { previewPath: preview.path, previewEngine: preview.engine, markdown: mdImage(scene.name, preview.path) } : {}),
+        }),
+      }];
+      if (preview?.inline) content.push(preview.inline);
+      return { isError: !evalRes.ok, content };
     }
 
     if (name === 'studio3d_pipe') {
@@ -808,7 +998,11 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
           ? fs.readFileSync(path.resolve(args.path), 'utf8')
           : '';
       if (!pipe) throw new Error('Provide either "pipe" (script text) or "path" (path to .pipe file).');
-      const renderPath = typeof args.render_path === 'string' && args.render_path.trim() ? path.resolve(args.render_path) : undefined;
+      const renderPath = typeof args.render_path === 'string' && args.render_path.trim()
+        ? path.resolve(args.render_path)
+        : args.preview
+          ? path.join(os.tmpdir(), `rubicon-pipe-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`)
+          : undefined;
       const outGlb = typeof args.out_glb === 'string' && args.out_glb.trim() ? path.resolve(args.out_glb) : undefined;
       const outStl = typeof args.out_stl === 'string' && args.out_stl.trim() ? path.resolve(args.out_stl) : undefined;
       const outObj = typeof args.out_obj === 'string' && args.out_obj.trim() ? path.resolve(args.out_obj) : undefined;
@@ -817,7 +1011,9 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
       const spp = Math.max(1, Math.min(512, Math.round(typeof args.spp === 'number' && Number.isFinite(args.spp) ? args.spp : 24)));
       const frames = Math.max(1, Math.min(240, Math.round(typeof args.frames === 'number' && Number.isFinite(args.frames) ? args.frames : 1)));
       const fps = typeof args.fps === 'number' && Number.isFinite(args.fps) ? Math.max(1, Math.min(60, Math.round(args.fps))) : undefined;
-      const offloadDevice = typeof args.offload_device === 'string' && args.offload_device.trim() ? args.offload_device.trim() : undefined;
+      const offloadDevice = (typeof args.offload_device === 'string' && args.offload_device.trim() ? args.offload_device.trim() : '')
+        || process.env.RUBICON_OFFLOAD_DEVICE?.trim()
+        || undefined;
       const preference: ExecutionTarget = args.execution === 'local' || args.execution === 'offload' ? args.execution : 'auto';
       const routing = classifyWorkload({
         kind: renderPath ? 'studio3d_render' : 'studio3d_build',
@@ -874,7 +1070,18 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
             written.push(blendInfo.path);
           }
           const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
-            { type: 'text', text: JSON.stringify({ ok: true, routing, device: offloadDevice, written, stdout: off.stdout.trim(), ...(blendInfo ? { blend: blendInfo } : {}) }, null, 2) },
+            {
+              type: 'text',
+              text: toJson({
+                ok: true,
+                routing,
+                device: offloadDevice,
+                written,
+                ...(renderPath && fs.existsSync(renderPath) ? { renderPath, markdown: mdImage('3D render', renderPath) } : {}),
+                stdout: off.stdout.trim(),
+                ...(blendInfo ? { blend: blendInfo } : {}),
+              }),
+            },
           ];
           if (args.return_image !== false && renderPath && fs.existsSync(renderPath)) {
             const img = await inlineImageFromFile(renderPath);
@@ -909,8 +1116,17 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
           fs.rmSync(tmpPipe, { force: true });
         }
       }
+      const compact = compactEval(res, Boolean(args.include_pipe));
       const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
-        { type: 'text', text: JSON.stringify({ ...res, routing, ...(blendInfo ? { blend: blendInfo } : {}) }, null, 2) },
+        {
+          type: 'text',
+          text: toJson({
+            ...compact,
+            routing,
+            ...(res.ok && renderPath && fs.existsSync(renderPath) ? { renderPath, markdown: mdImage('3D render', renderPath) } : {}),
+            ...(blendInfo ? { blend: blendInfo } : {}),
+          }),
+        },
       ];
       if (res.ok && renderPath && args.return_image !== false) {
         const img = await inlineImageFromFile(renderPath);
@@ -932,7 +1148,7 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
           : compileSceneToPipe(JSON.parse(fs.readFileSync(file, 'utf8')) as Studio3DScene).pipe;
         const outPath = typeof args.output_path === 'string' && args.output_path.trim()
           ? path.resolve(args.output_path)
-          : path.join(os.tmpdir(), `rubicon-studio3d-${Date.now()}.png`);
+          : path.join(os.tmpdir(), `rubicon-studio3d-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
         const res = await evalBobPipe({
           pipe,
           renderPath: outPath,
@@ -940,7 +1156,13 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
           spp: typeof args.spp === 'number' ? args.spp : 24,
         });
         const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
-          { type: 'text', text: JSON.stringify(res, null, 2) },
+          {
+            type: 'text',
+            text: toJson({
+              ...compactEval(res),
+              ...(res.ok && fs.existsSync(outPath) ? { renderPath: outPath, markdown: mdImage(path.basename(file), outPath) } : {}),
+            }),
+          },
         ];
         if (res.ok && returnImages) {
           const img = await inlineImageFromFile(outPath);
@@ -955,7 +1177,7 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
         const built = file.endsWith('.pipe')
           ? await evalBobPipe({ pipe: fs.readFileSync(file, 'utf8'), outGlb: glb })
           : await buildStudio3DScene(JSON.parse(fs.readFileSync(file, 'utf8')) as Studio3DScene, { outGlb: glb });
-        if (!built.ok) return { isError: true, content: [{ type: 'text', text: JSON.stringify(built, null, 2) }] };
+        if (!built.ok) return { isError: true, content: [{ type: 'text', text: toJson(compactEval(built)) }] };
         const views: ViewSpec[] = Array.isArray(args.views) && args.views.length ? args.views : ['iso', 'front', 'right', 'top'];
         const rendered = await session.render({
           file: glb,
@@ -967,11 +1189,21 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
           includeData: returnImages,
           inlineFormat: 'auto',
         });
+        const primary = rendered.sheet ?? rendered.images[0];
         const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
-          { type: 'text', text: JSON.stringify({ ok: true, engine: 'three', parts: built.parts, sheet: rendered.sheet ? summarizeImage(rendered.sheet) : undefined, images: rendered.images.map(summarizeImage) }, null, 2) },
+          {
+            type: 'text',
+            text: toJson({
+              ok: true,
+              engine: 'three',
+              parts: built.parts,
+              sheet: rendered.sheet ? summarizeImage(rendered.sheet) : undefined,
+              images: rendered.images.map(summarizeImage),
+              ...(primary ? { markdown: mdImage(path.basename(file), primary.path) } : {}),
+            }),
+          },
         ];
         if (returnImages) {
-          const primary = rendered.sheet ?? rendered.images[0];
           const payload = primary?.inline ?? (primary?.base64 ? { base64: primary.base64, mimeType: primary.mimeType } : null);
           if (payload) content.push({ type: 'image', data: payload.base64, mimeType: payload.mimeType });
         }
@@ -1017,34 +1249,50 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
         outStl: ext === '.stl' ? out : undefined,
         outObj: ext === '.obj' ? out : undefined,
       });
-      return { isError: !res.ok, content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+      return { isError: !res.ok, content: [{ type: 'text', text: toJson(compactEval(res)) }] };
     }
 
     // ---------- Rubicon Local Photo Studio tools ----------
     if (name === 'photo_inspect') {
       const file = asString(args.path, 'path');
       const info = await inspectPhotoFile(file);
-      return { content: [{ type: 'text', text: JSON.stringify(info, null, 2) }] };
+      return { content: [{ type: 'text', text: toJson(info) }] };
     }
 
     if (name === 'photo_edit') {
       const file = asString(args.path, 'path');
       const returnImage = args.return_image !== false;
+      const wantCompare = Boolean(args.compare);
       const recipe = extractPhotoRecipe(args);
       const out = await editPhotoFile({
         ...recipe,
         inputPath: file,
         outputPath: typeof args.output_path === 'string' && args.output_path.trim() ? args.output_path : undefined,
         overwrite: Boolean(args.overwrite),
-        includePreview: returnImage,
+        includePreview: returnImage && !wantCompare,
         previewMaxSize: typeof args.preview_max_size === 'number' ? args.preview_max_size : 1024,
       });
       const { preview, ...summary } = out;
+      const cmp = wantCompare
+        ? await comparePhotoFiles({
+            beforePath: file,
+            afterPath: out.outputPath,
+            includePreview: returnImage,
+          })
+        : null;
       const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
-        { type: 'text', text: JSON.stringify(summary, null, 2) },
+        {
+          type: 'text',
+          text: toJson({
+            ...summary,
+            markdown: mdImage(path.basename(out.outputPath), out.outputPath),
+            ...(cmp ? { comparePath: cmp.outputPath, compareMarkdown: mdImage('Before | After', cmp.outputPath) } : {}),
+          }),
+        },
       ];
-      if (returnImage && preview) {
-        content.push({ type: 'image', data: preview.base64, mimeType: preview.mimeType });
+      if (returnImage) {
+        const imgPayload = cmp?.preview ?? preview;
+        if (imgPayload) content.push({ type: 'image', data: imgPayload.base64, mimeType: imgPayload.mimeType });
       }
       return { content };
     }
@@ -1060,9 +1308,23 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
         height: typeof args.height === 'number' ? args.height : 720,
         includePreview: returnImage,
       });
+      const htmlPath = (args.html || typeof args.html_path === 'string')
+        ? writePhotoCompareHtml({
+            beforePath,
+            afterPath,
+            htmlPath: typeof args.html_path === 'string' && args.html_path.trim() ? args.html_path : undefined,
+          })
+        : undefined;
       const { preview, ...summary } = out;
       const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
-        { type: 'text', text: JSON.stringify(summary, null, 2) },
+        {
+          type: 'text',
+          text: toJson({
+            ...summary,
+            markdown: mdImage('Before | After', out.outputPath),
+            ...(htmlPath ? { htmlPath } : {}),
+          }),
+        },
       ];
       if (returnImage && preview) {
         content.push({ type: 'image', data: preview.base64, mimeType: preview.mimeType });
@@ -1081,7 +1343,29 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
         suffix: typeof args.suffix === 'string' ? args.suffix : '-edited',
         overwrite: Boolean(args.overwrite),
       });
-      return { isError: !res.ok, content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+      return { isError: !res.ok, content: [{ type: 'text', text: toJson(res) }] };
+    }
+
+    // ---------- Rubicon Video Studio tools ----------
+    if (name === 'studio_video_status') {
+      const st = runtime.videoStudio().status(true);
+      return { content: [{ type: 'text', text: toJson(st) }] };
+    }
+
+    if (name === 'studio_video_start') {
+      const st = await runtime.videoStudio().start(true);
+      const t3McpConfig = st.running && st.mcpUrl && st.mcpToken
+        ? { name: 'rubicon-video', url: st.mcpUrl, headers: { Authorization: `Bearer ${st.mcpToken}` } }
+        : null;
+      return {
+        isError: !st.running,
+        content: [{ type: 'text', text: toJson({ ...st, ...(t3McpConfig ? { t3McpConfig } : {}) }) }],
+      };
+    }
+
+    if (name === 'studio_video_stop') {
+      await runtime.stopVideoStudio();
+      return { content: [{ type: 'text', text: toJson(runtime.videoStudio().status(false)) }] };
     }
 
     // ---------- Computer Link & Tailscale offload tools ----------
@@ -1097,15 +1381,20 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
         hasOffloadPeer: Boolean(args.has_offload_peer),
         preference: args.preference === 'local' || args.preference === 'offload' ? args.preference : 'auto',
       });
-      return { content: [{ type: 'text', text: JSON.stringify(decision, null, 2) }] };
+      return { content: [{ type: 'text', text: toJson(decision) }] };
     }
 
     if (name === 'compute_discover') {
-      const res = await discoverPeers({
-        probeRubicon: args.probe_rubicon !== false,
-        rubiconPort: typeof args.rubicon_port === 'number' ? args.rubicon_port : 8420,
-      });
-      return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+      const probeRubicon = args.probe_rubicon !== false;
+      const rubiconPort = typeof args.rubicon_port === 'number' ? args.rubicon_port : 8420;
+      const cacheKey = `${probeRubicon}:${rubiconPort}`;
+      const cached = !args.refresh ? runtime.discoverCache.get(cacheKey) : undefined;
+      if (cached && Date.now() - cached.at < DISCOVER_CACHE_TTL_MS) {
+        return { content: [{ type: 'text', text: toJson({ ...cached.value, cached: true }) }] };
+      }
+      const res = await discoverPeers({ probeRubicon, rubiconPort });
+      runtime.discoverCache.set(cacheKey, { at: Date.now(), value: res });
+      return { content: [{ type: 'text', text: toJson({ ...res, cached: false }) }] };
     }
 
     if (name === 'compute_offload_3d') {
@@ -1147,11 +1436,22 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
           expectedOutputNames: [outName],
           localOutputDir: path.dirname(outPath),
         });
+        const firstOut = res.outputs[0];
         const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
-          { type: 'text', text: JSON.stringify({ ok: true, device, via, outputs: res.outputs, stdout: res.stdout.trim() }, null, 2) },
+          {
+            type: 'text',
+            text: toJson({
+              ok: true,
+              device,
+              via,
+              outputs: res.outputs,
+              ...(isRender && firstOut ? { markdown: mdImage('3D render', firstOut) } : {}),
+              stdout: res.stdout.trim(),
+            }),
+          },
         ];
-        if (args.return_image !== false && res.outputs[0]) {
-          const img = await inlineImageFromFile(res.outputs[0]);
+        if (args.return_image !== false && firstOut) {
+          const img = await inlineImageFromFile(firstOut);
           if (img) content.push(img);
         }
         return { content };
@@ -1176,7 +1476,7 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
         expectedOutputNames: Array.isArray(args.expected_outputs) ? args.expected_outputs.map((f: unknown) => asString(f, 'expected_outputs[]')) : [],
         localOutputDir: outputDir,
       });
-      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, device, via, outputDir, outputs: res.outputs, stdout: res.stdout.trim(), stderr: res.stderr.trim() }, null, 2) }] };
+      return { content: [{ type: 'text', text: toJson({ ok: true, device, via, outputDir, outputs: res.outputs, stdout: res.stdout.trim(), stderr: res.stderr.trim() }) }] };
     }
 
     return {
@@ -1193,12 +1493,14 @@ async function callTool(session: ModelRenderSession, name: string, args: Record<
 
 async function runStdioServer() {
   const session = new ModelRenderSession();
-  const handle = createMcpHandler(session);
+  const cleanups: (() => Promise<void>)[] = [];
+  const handle = createMcpHandler(session, { onCleanup: (fn) => cleanups.push(fn) });
   let shuttingDown = false;
+  const closeAll = () => Promise.allSettled([session.close(), ...cleanups.map((fn) => fn())]);
   const shutdown = (code = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    void session.close().finally(() => process.exit(code));
+    void closeAll().finally(() => process.exit(code));
   };
   const writeResponse = (resp: JsonRpcResponse) => {
     if (shuttingDown || process.stdout.destroyed || process.stdout.writableEnded) return;
@@ -1247,7 +1549,7 @@ async function runStdioServer() {
   });
 
   if (inFlight.size) await Promise.allSettled(inFlight);
-  await session.close();
+  await closeAll();
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

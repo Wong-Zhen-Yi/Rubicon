@@ -22,6 +22,7 @@
     "compute": "node src/compute-cli.ts",
     "bench:efficacy": "node scripts/bench-efficacy.ts",
     "setup:video-studio": "npm --prefix studio/video ci && npm --prefix studio/video run build",
-    "mcp": "node src/mcp.ts"
+    "mcp": "node src/mcp.ts",
+    "mcp:config": "node scripts/mcp-config.ts"
   }
 }
