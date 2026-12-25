@@ -22,7 +22,8 @@ function pairingStatus(entry: PairingCode | null): PairingStatus {
   return { status: 'waiting' };
 }
 
-export function registerPairingRoutes(r: Router, d: Deps, revoke: (token: string) => Promise<void>) {
+/** Needs nothing of the library, so a headless server can pair a device without loading it. */
+export function registerPairingRoutes(r: Router, d: Pick<Deps, 'auth' | 'pairing' | 'host'>, revoke: (token: string) => Promise<void>) {
   const { auth, pairing } = d;
 
   function pairingOut<Qr>(origins: { origin: string; label: string }[], reset: boolean, qr: (url: string) => Qr) {

@@ -50,8 +50,10 @@ export function thumbUrl(src, animated) {
   return `${src}${src.includes('?') ? '&' : '?'}animated=1`;
 }
 
+/** Something covers the page: a viewer, or "Pair a device", behind which nothing may use the graphics card. */
 function viewerOpen() {
-  return document.documentElement.classList.contains('photo-open');
+  const { classList } = document.documentElement;
+  return classList.contains('photo-open') || classList.contains('pairing-open');
 }
 
 function thumbTargets(id) {

@@ -1,11 +1,11 @@
 // Pre-renders 3D model folder covers in the background using headless Chromium/Chrome/Edge over CDP,
 // reusing web/model-3d.js so every device gets cached turntable GIFs on first visit.
-import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Catalog } from '../catalog.ts';
+import { startHelper } from '../child-limits.ts';
 import type { ModelRow } from '../db.ts';
 import { run } from '../ffmpeg.ts';
 import type { Locks } from '../lock.ts';
@@ -26,6 +26,9 @@ const LIGHT_THUMB_MAX_BYTES = 300 * 1024 * 1024;
 const MAX_COVER_TRIES = 4;
 /** Time budget per model render before assuming the renderer stalled. */
 const MODEL_TIMEOUT_MS = 90_000;
+/** A hidden browser is replaced after this long, and ended whatever it is doing a little later. */
+const SESSION_MS = 8 * 60_000;
+const SESSION_MAX_MS = 10 * 60_000;
 /** Brief rest between models so background pre-warming stays light. */
 const REST_MS = 150;
 
@@ -131,20 +134,18 @@ async function openHeadlessSession(bin: string, origin: string, token: string, s
     ...SOFTWARE_WEBGL,
     url,
   ];
-  const child = spawn(...limitCores(bin, args), { stdio: ['ignore', 'ignore', 'pipe'] });
-  if (child.pid) {
-    try {
-      os.setPriority(child.pid, os.constants.priority.PRIORITY_LOW);
-    } catch {
-      // Not allowed on this system: keep default priority.
-    }
-  }
+  const child = await startHelper(...limitCores(bin, args), ['ignore', 'ignore', 'pipe'], { heavy: true, maxMs: SESSION_MAX_MS, signal })
+    .catch(async (err) => {
+      await fs.promises.rm(profile, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    });
   let ws: WebSocket | null = null;
   let closed = false;
 
   const close = async () => {
     if (closed) return;
     closed = true;
+    clearTimeout(hardStop);
     try { ws?.close(); } catch {}
     ws = null;
     if (child.exitCode === null && !child.killed) {
@@ -155,6 +156,7 @@ async function openHeadlessSession(bin: string, origin: string, token: string, s
     await fs.promises.rm(profile, { recursive: true, force: true }).catch(() => {});
   };
 
+  const hardStop = setTimeout(() => { void close(); }, SESSION_MAX_MS).unref();
   const onAbort = () => { void close(); };
   signal.addEventListener('abort', onAbort, { once: true });
 
@@ -380,12 +382,10 @@ export class ModelThumbs {
   }
 
   /** Albums whose cover hasn't been drawn yet, with the models to try for each. */
-  private async pendingCovers(): Promise<ModelRow[][]> {
+  private async pendingCovers(canConvertBlend = true): Promise<ModelRow[][]> {
     const groups = this.catalog.modelCoverCandidates(MAX_COVER_TRIES)
       .map((list) => list.filter((m) => !this.locks?.isLocked(m.path, m.library_id) && !this.stalled.has(stallKey(m))))
       .filter((list) => list.length > 0);
-    if (!groups.length) return [];
-    const canConvertBlend = await this.models.canConvert();
     // Filter to albums whose top candidate does not already have its target thumbnail cached.
     return groups.filter(([top]) => {
       if (this.models.hasAnimatedThumb(top)) return false;
@@ -447,9 +447,10 @@ export class ModelThumbs {
     const signal = this.controller.signal;
     const origin = this.auth?.origin();
     if (!origin || !this.auth) return;
+    // Asking whether Blender is here starts it, so that waits for our turn too.
     if (!(await this.pendingCovers()).length) return;
     if (!(await this.waitForTurn(false))) return;
-    const pending = await this.pendingCovers(); // The library may have changed during the wait.
+    const pending = await this.pendingCovers(await this.models.canConvert());
     if (!pending.length) return;
 
     let browser = await this.findBrowser();
@@ -459,6 +460,7 @@ export class ModelThumbs {
     this.total = pending.length;
 
     let session: HeadlessSession | null = null;
+    let openedAt = 0;
     const closeSession = async () => {
       const open = session;
       session = null;
@@ -497,8 +499,12 @@ export class ModelThumbs {
             if (!(await this.waitForTurn(!!session, closeSession))) return;
             // It may have been locked during the wait.
             if (this.locks?.isLocked(model.path, model.library_id)) break;
+            if (Date.now() - openedAt > SESSION_MS) await closeSession();
             try {
-              session ??= await (this.options.openSession ?? openHeadlessSession)(browser, origin, this.auth.token, signal);
+              if (!session) {
+                session = await (this.options.openSession ?? openHeadlessSession)(browser, origin, this.auth.token, signal);
+                openedAt = Date.now();
+              }
             } catch {
               browser = null; // It doesn't start: leave the rest for the next pass.
               break;

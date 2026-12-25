@@ -46,7 +46,7 @@ export class MediaService {
   readonly captions: Captions;
   readonly captionSetup: CaptionSetup;
 
-  constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore, locks?: Locks, prewarm?: ModelPrewarmAuth, coversMayRun?: ModelThumbOptions['mayRun']) {
+  constructor(catalog: Catalog, ff: FFmpeg, store: ConfigStore, locks?: Locks, prewarm?: ModelPrewarmAuth, coversMayRun?: ModelThumbOptions['mayRun'], quiet?: () => boolean) {
     this.catalog = catalog;
     this.ff = ff;
     this.locks = locks;
@@ -55,12 +55,10 @@ export class MediaService {
     this.sessions = new PlaySessions(ff, store, this.transcoder, locks);
     this.artwork = new Artwork(catalog, ff, store, locks);
     this.photos = new PhotoArt(ff, store);
-    this.models = new ModelArt(ff, store, locks);
+    this.models = new ModelArt(ff, store, locks, quiet);
     this.modelThumbs = new ModelThumbs(catalog, this.models, locks, prewarm, () => this.transcoder.busy, { mayRun: coversMayRun });
-    this.captions = new Captions(catalog, ff, store, locks);
+    this.captions = new Captions(catalog, ff, store, locks, quiet);
     this.captionSetup = new CaptionSetup(store, () => this.captions.schedule());
-    // Only probe Vulkan/libplacebo eagerly at startup when upscaling is enabled; otherwise probe lazily on demand.
-    if (store.config.upscale) void this.refreshUpscale();
   }
 
   get transcodes() {
@@ -72,6 +70,12 @@ export class MediaService {
       sessions: this.sessions.activity(auth), previews: this.artwork.previews, photos: this.photos.count, models: this.models.count,
       modelThumbs: this.modelThumbs.activity, captions: this.captions.activity,
     };
+  }
+
+  /** Someone is pairing a device: stop the heavy background work in progress. It carries on afterwards. */
+  yieldToPairing() {
+    this.modelThumbs.yieldToUser();
+    this.captions.yieldToPairing();
   }
 
   pauseBackground(paused: boolean) {

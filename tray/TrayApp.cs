@@ -719,8 +719,21 @@ namespace Rubicon
             public UIntPtr PeakJobMemoryUsed;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct MemoryStatus
+        {
+            public uint Length, MemoryLoad;
+            public ulong TotalPhysical, AvailablePhysical, TotalPageFile, AvailablePageFile;
+            public ulong TotalVirtual, AvailableVirtual, AvailableExtendedVirtual;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
+
         const int JobObjectExtendedLimitInformation = 9;
-        const uint KillOnJobClose = 0x2000;
+        const uint KillOnJobClose = 0x2000, JobMemory = 0x200, ActiveProcess = 0x8;
+        /// <summary>The server with all its ffmpeg, browser and Blender processes; far more than it ever needs.</summary>
+        const uint MaxProcesses = 100;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern IntPtr CreateJobObject(IntPtr attributes, string name);
@@ -740,7 +753,16 @@ namespace Rubicon
             handle = CreateJobObject(IntPtr.Zero, null);
             if (handle == IntPtr.Zero) return;
             var info = new ExtendedLimits();
-            info.Basic.LimitFlags = KillOnJobClose;
+            info.Basic.LimitFlags = KillOnJobClose | ActiveProcess;
+            info.Basic.ActiveProcessLimit = MaxProcesses;
+            // Together they may use half of the computer's memory, so that they can never freeze it.
+            var memory = new MemoryStatus();
+            memory.Length = (uint)Marshal.SizeOf(typeof(MemoryStatus));
+            if (GlobalMemoryStatusEx(ref memory))
+            {
+                info.Basic.LimitFlags |= JobMemory;
+                info.JobMemoryLimit = (UIntPtr)Math.Max(4UL << 30, memory.TotalPhysical / 2);
+            }
             SetInformationJobObject(handle, JobObjectExtendedLimitInformation, ref info, Marshal.SizeOf(typeof(ExtendedLimits)));
         }
 

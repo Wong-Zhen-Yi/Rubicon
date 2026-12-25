@@ -130,7 +130,7 @@ namespace Rubicon
         string code;          // The active permanent code on screen; null while loading.
         string pairedDevice;
         long lastPairedAt;
-        bool requesting;
+        bool requesting, polling;
 
         public PairForm(string baseUrl, string token, Icon icon)
         {
@@ -374,10 +374,12 @@ namespace Rubicon
 
         void Poll()
         {
-            if (code == null) return;
+            if (code == null || polling) return; // A slow server gets one question at a time.
+            polling = true;
             string polled = code;
             client.Send("GET", "/api/control/pair/" + polled, null, delegate(object result)
             {
+                polling = false;
                 var s = result as Dictionary<string, object>;
                 if (s == null || polled != code) return;
                 string status = (string)s["status"];
@@ -398,7 +400,7 @@ namespace Rubicon
                         SetStatus("✓ Paired " + pairedDevice + ". This link does not expire.", Ok);
                     }
                 }
-            }, null);
+            }, delegate { polling = false; });
         }
 
         void DrawQr()

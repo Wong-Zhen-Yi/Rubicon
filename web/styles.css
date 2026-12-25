@@ -506,6 +506,9 @@ dialog.confirm { width: min(440px, calc(100vw - 32px)); }
 }
 
 /* ---------- Pairing ---------- */
+/* The backdrop hides the page behind it, so its artwork, moving covers and effects needn't be drawn either. */
+html.pairing-open #app { visibility: hidden; }
+html.pairing-open #app * { visibility: hidden !important; animation: none !important; transition: none !important; }
 dialog.pair { width: min(620px, calc(100vw - 32px)); }
 dialog.pair::backdrop,
 dialog.pair-focus::backdrop { background: var(--booth); backdrop-filter: none; }

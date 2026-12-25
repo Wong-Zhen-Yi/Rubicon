@@ -1,8 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { startHelper } from './child-limits.ts';
 import type { Config, UpscalePreset } from './config.ts';
 import { encoderFor, encoderOrder, EncoderRegistry, SOFTWARE, type EncoderAdapter, type EncoderNeeds } from './encoders.ts';
 
@@ -39,54 +39,26 @@ export interface RunResult {
 export interface RunOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
-  /** Background work: the lowest process priority, so it gives way to playback and everything else. */
+  /** Background work: counts towards the shared limit in child-limits.ts, at the lowest process priority. */
   lowPriority?: boolean;
+  /** Background work that can use gigabytes, such as Blender. Rejects when the computer is low on memory. */
+  heavy?: boolean;
 }
 
 export function run(bin: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    if (opts.lowPriority && child.pid) {
-      try {
-        os.setPriority(child.pid, os.constants.priority.PRIORITY_LOW);
-      } catch {
-        // Not allowed on this system: run at normal priority.
-      }
-    }
-    const out: Buffer[] = [];
-    let err = '';
-    let timer: NodeJS.Timeout | undefined;
-    if (opts.timeoutMs) timer = setTimeout(() => child.kill('SIGKILL'), opts.timeoutMs);
-    const abort = () => child.kill('SIGKILL');
-    if (opts.signal?.aborted) abort();
-    else opts.signal?.addEventListener('abort', abort, { once: true });
-    child.stdout.on('data', (d: Buffer) => out.push(d));
-    child.stderr.on('data', (d: Buffer) => {
-      err += d.toString();
-      if (err.length > 20000) err = err.slice(-20000);
-    });
-    child.on('error', (e) => {
-      clearTimeout(timer);
-      reject(e);
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      opts.signal?.removeEventListener('abort', abort);
-      resolve({ code, stdout: Buffer.concat(out), stderr: err });
-    });
-  });
+  return runChild(bin, args, null, opts);
 }
 
 export function runPiped(bin: string, args: string[], input: Buffer, opts: RunOptions = {}): Promise<RunResult> {
+  return runChild(bin, args, input, opts);
+}
+
+async function runChild(bin: string, args: string[], input: Buffer | null, opts: RunOptions): Promise<RunResult> {
+  const stdio: ('ignore' | 'pipe')[] = [input ? 'pipe' : 'ignore', 'pipe', 'pipe'];
+  const child = opts.lowPriority || opts.heavy
+    ? await startHelper(bin, args, stdio, { heavy: opts.heavy, maxMs: opts.timeoutMs, signal: opts.signal })
+    : spawn(bin, args, { windowsHide: true, stdio });
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-    if (opts.lowPriority && child.pid) {
-      try {
-        os.setPriority(child.pid, os.constants.priority.PRIORITY_LOW);
-      } catch {
-        // Not allowed on this system: run at normal priority.
-      }
-    }
     const out: Buffer[] = [];
     let err = '';
     let timer: NodeJS.Timeout | undefined;
@@ -94,9 +66,9 @@ export function runPiped(bin: string, args: string[], input: Buffer, opts: RunOp
     const abort = () => child.kill('SIGKILL');
     if (opts.signal?.aborted) abort();
     else opts.signal?.addEventListener('abort', abort, { once: true });
-    child.stdin.on('error', () => {});
-    child.stdout.on('data', (d: Buffer) => out.push(d));
-    child.stderr.on('data', (d: Buffer) => {
+    child.stdin?.on('error', () => {});
+    child.stdout!.on('data', (d: Buffer) => out.push(d));
+    child.stderr!.on('data', (d: Buffer) => {
       err += d.toString();
       if (err.length > 20000) err = err.slice(-20000);
     });
@@ -109,7 +81,7 @@ export function runPiped(bin: string, args: string[], input: Buffer, opts: RunOp
       opts.signal?.removeEventListener('abort', abort);
       resolve({ code, stdout: Buffer.concat(out), stderr: err });
     });
-    child.stdin.end(input);
+    if (input) child.stdin?.end(input);
   });
 }
 
@@ -391,7 +363,8 @@ export class FFmpeg {
     const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', input, '-vn', '-an', '-dn'];
     if (streamIndex !== null) args.push('-map', `0:${streamIndex}`);
     args.push('-f', 'webvtt', tmp);
-    const r = await run(this.ffmpeg, args, { timeoutMs: 10 * 60000, lowPriority: true });
+    // Someone is waiting to watch, so this doesn't queue behind thumbnails.
+    const r = await run(this.ffmpeg, args, { timeoutMs: 10 * 60000 });
     if (r.code !== 0 || !fs.existsSync(tmp)) {
       fs.rmSync(tmp, { force: true });
       throw new Error(`subtitle conversion failed: ${r.stderr.trim().split('\n').pop()}`);
