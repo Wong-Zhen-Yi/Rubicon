@@ -238,6 +238,24 @@ test('a job offloaded to a Windows worker goes through cl pool and returns only 
   assert.ok(fake.calls().every((c) => c[0] === 'pool'));
 });
 
+test('the pictures a script names are sent to the worker, and a missing one stops the job first', { skip: fakeClSkip }, async (t) => {
+  const fake = installFakeCl(t);
+  process.env.FAKE_CL_MODE = 'ok';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-pool-out-'));
+  cleanupStack(t).defer(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'grit.hdr'), 'grit');
+  fs.writeFileSync(path.join(dir, 'shapes.pipe'), 'c = box(1,1,1) | mat(texture="grit.hdr")');
+  const job = { device: 'fake-pc', cwd: dir, outPath: path.join(dir, 'shot.png'), width: 1920, height: 1080, spp: 64 };
+  await offloadBobPipe({ ...job, pipe: 'include("shapes.pipe")' });
+  const submit = fake.calls().find((c) => c[1] === 'submit')!;
+  const sent = submit.flatMap((a, i) => (submit[i - 1] === '--file' ? [path.basename(a)] : []));
+  assert.deepEqual(sent, ['scene.pipe', 'pic1-grit.hdr']);
+  assert.equal(submit[submit.indexOf('--cwd') + 1], '{in}');
+
+  await assert.rejects(offloadBobPipe({ ...job, pipe: 'c = box(1,1,1) | mat(texture="lost.hdr")' }), /not found: "lost\.hdr" \(line 1\)/);
+  assert.equal(fake.calls().filter((c) => c[1] === 'submit').length, 1);
+});
+
 test('the worker\'s own reason is reported when an offloaded job fails', { skip: fakeClSkip }, async (t) => {
   installFakeCl(t);
   process.env.FAKE_CL_MODE = 'missing';

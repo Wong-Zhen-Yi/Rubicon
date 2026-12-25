@@ -58,6 +58,7 @@ import {
   findBobBinary,
   preprocessBobPipe,
 } from './studio3d/engine.ts';
+import { bundlePipeFiles } from './studio3d/pipe-files.ts';
 import {
   applyStudio3DOp,
   compileSceneToPipe,
@@ -784,7 +785,7 @@ export const MCP_TOOLS = [
     name: 'compute_offload_3d',
     annotations: ANNOT_HYBRID_WRITE,
     description:
-      'Offload a heavy 3D Bob-Pipe or .r3d.json build/path-trace render to a Computer Link pool worker (Windows or Unix) through `cl pool`, so it uses that computer\'s shared GPU lock and memory guard and shows in `pool_jobs`. Retrieves outputs locally and returns an inline preview. If the worker can\'t be reached, a small job runs on this computer and a heavy one fails with a clear error.',
+      'Offload a heavy 3D Bob-Pipe or .r3d.json build/path-trace render to a Computer Link pool worker (Windows or Unix) through `cl pool`, so it uses that computer\'s shared GPU lock and memory guard and shows in `pool_jobs`. Picture files the script names (texture=, rough_tex=, bump_tex=, hdri=; looked up from the script\'s folder) are sent along, and a missing one is reported before anything is sent. Retrieves outputs locally and returns an inline preview. If the worker can\'t be reached, a small job runs on this computer and a heavy one fails with a clear error.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1650,7 +1651,8 @@ async function callTool(
         const pullDir = path.join(tmpDir, 'out');
         try {
           const pipeFile = path.join(tmpDir, 'scene.pipe');
-          fs.writeFileSync(pipeFile, pipe, 'utf8');
+          const bundle = bundlePipeFiles(pipe, { cwd, stageDir: tmpDir });
+          fs.writeFileSync(pipeFile, bundle.pipe, 'utf8');
           const remoteTargets: { remoteName: string; localPath: string; flag: '--out' | '--render' }[] = [];
           if (outGlb) remoteTargets.push({ remoteName: 'output.glb', localPath: outGlb, flag: '--out' });
           if (outStl) remoteTargets.push({ remoteName: 'output.stl', localPath: outStl, flag: '--out' });
@@ -1670,7 +1672,7 @@ async function callTool(
           const off = await offloadViaComputerLink({
             device: offloadDevice,
             via: 'auto',
-            localInputFiles: [pipeFile],
+            localInputFiles: [pipeFile, ...bundle.files],
             remoteCommand: cmdParts.filter(Boolean).join(' '),
             kind: renderPath ? 'render' : 'build',
             expectedOutputNames: remoteTargets.map((t) => t.remoteName),
@@ -1793,12 +1795,13 @@ async function callTool(
           const pullDir = path.join(tmpDir, 'out');
           try {
             const pipeFile = path.join(tmpDir, 'scene.pipe');
-            fs.writeFileSync(pipeFile, pipe, 'utf8');
+            const bundle = bundlePipeFiles(pipe, { cwd: path.dirname(file), stageDir: tmpDir });
+            fs.writeFileSync(pipeFile, bundle.pipe, 'utf8');
             const remoteName = path.extname(outPath).toLowerCase() === '.gif' ? 'render.gif' : 'render.png';
             const off = await offloadViaComputerLink({
               device: offloadDevice,
               via: 'auto',
-              localInputFiles: [pipeFile],
+              localInputFiles: [pipeFile, ...bundle.files],
               remoteCommand: `bob codex --render ${remoteName} --size ${width}x${height} --spp ${spp} scene.pipe`,
               kind: 'render',
               expectedOutputNames: [remoteName],
@@ -2110,6 +2113,7 @@ async function callTool(
         device,
         via,
         pipe,
+        cwd: typeof args.path === 'string' && args.path.trim() ? path.dirname(path.resolve(args.path)) : undefined,
         outPath,
         width: w,
         height: h,

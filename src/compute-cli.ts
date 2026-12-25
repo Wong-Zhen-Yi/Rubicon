@@ -135,6 +135,7 @@ async function main() {
       device,
       via,
       pipe,
+      cwd: path.dirname(abs),
       outPath,
       width,
       height,
