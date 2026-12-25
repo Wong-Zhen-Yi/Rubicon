@@ -81,9 +81,58 @@ npm run render -- /path/to/model.glb --turntable -o /tmp/spin.gif
 cli-anything-rubicon --json model render /path/to/model.glb --views iso,front,right,top --sheet -o /tmp/sheet.png
 cli-anything-rubicon --json model inspect /path/to/model.glb
 
-# MCP stdio server (tools: render_3d_model, render_3d_turntable, inspect_3d_model)
+# MCP stdio server (3D Studio, 3D model render/inspect, and local Photo Studio tools)
 node src/mcp.ts
 ```
+
+## Rubicon Studios (3D Studio, Photo Studio, Video Studio — CLI, MCP & Web UI)
+
+- **3D Studio (Blender-style scenes + Bob fast solid/path-tracing engine):**
+  - Web UI: `#/studio/3d` (interactive Three.js viewport, Outliner, Modifier Stack, PBR Materials, live Bob-Pipe script editor, path-trace render, `.glb`/`.stl`/`.obj`/`.pipe`/`.blend` export, SSE live sync)
+  - Node CLI (never touches Rubicon's library or port 8420):
+    ```sh
+    npm run studio3d -- spec
+    npm run studio3d -- create /tmp/part.r3d.json --preset mechanical_bracket
+    npm run studio3d -- edit /tmp/part.r3d.json --op '{"type":"add_modifier","objectId":"plate","modifier":{"type":"bevel","edges":"all","width":0.004,"segments":3}}'
+    npm run studio3d -- pipe - --solid --out /tmp/part.glb --render /tmp/part.png <<'PIPE'
+    plate = box(0.12, 0.08, 0.012) | bevel(vertical, 0.008, segs=4) | mat("brushed_steel")
+    PIPE
+    ```
+  - MCP tools (`node src/mcp.ts`): `studio3d_spec`, `studio3d_create`, `studio3d_inspect`, `studio3d_edit`, `studio3d_pipe`, `studio3d_render`, `studio3d_export`
+- **Local Photo Studio (non-destructive local photo editing):**
+  - Web UI: `#/studio/photo` (plus **Edit** button inside Rubicon's photo viewer)
+  - Node CLI (never overwrites originals unless `--overwrite`):
+    ```sh
+    npm run photo -- inspect /tmp/in.jpg
+    npm run photo -- edit /tmp/in.jpg --out /tmp/out.jpg --crop 0.1,0.1,0.8,0.8 --crop-norm --preset cinematic --contrast 15 --sharpen 25
+    npm run photo -- compare /tmp/in.jpg /tmp/out.jpg --out /tmp/compare.jpg
+    ```
+  - MCP tools (`node src/mcp.ts`): `photo_inspect`, `photo_edit`, `photo_compare`, `photo_batch`
+- **Video Studio (embedded OpenCutStudio in `studio/video/`):**
+  - Web UI: `#/studio/video` (plus **Edit video** button on video pages; launches lazily on demand and exposes its own authenticated `/mcp` endpoint)
+- **Compute & Tailscale Link (Computer Link `cl` job offloading + same-Tailscale peer linking):**
+  - Web UI: `#/studio/compute` (toggle same-Tailscale network linking, scan Tailscale & Computer Link peers, probe remote Bob/Blender/FFmpeg/Rubicon capabilities, offload 3D renders or commands; 3D Studio also has a Render Target selector to offload path-tracing directly to any linked computer)
+  - Node CLI:
+    ```sh
+    npm run compute -- status
+    npm run compute -- discover
+    npm run compute -- offload-3d <device> /tmp/scene.r3d.json --out /tmp/render.png --spp 32 --via auto
+    npm run compute -- run <device> --cmd "uname -a" --via auto
+    ```
+  - MCP tools (`node src/mcp.ts`): `compute_route`, `compute_discover`, `compute_offload_3d`, `compute_run`
+
+## Small Local Jobs vs. Heavy Offload Policy
+
+Agents should always prefer **local Rubicon** for small jobs (zero network transfer overhead, millisecond turnaround) and only offload heavy jobs over Computer Link / Tailscale:
+
+- **Run locally on Rubicon (`execution="auto"` default):**
+  - 3D solid modeling, booleans, watertight checks, GLB/STL/OBJ exports (`studio3d_pipe`, `studio3d_edit`) — ~3–20 ms via Bob
+  - Quick 3D previews (`<= 1024x768`, `spp <= 32`, `1` frame) and Three.js multi-view inspection (`studio3d_render`, `render_3d_model`, `inspect_3d_model`)
+  - Single photo inspect/edit/compare (`photo_inspect`, `photo_edit`, `photo_compare`) and small batches (`<= 5` files)
+- **Offload via Computer Link / Tailscale (when a peer is linked):**
+  - High-resolution (`> 1024x768`), high-SPP (`> 32`), or multi-frame animated 3D renders
+  - Large photo batches (`> 5` files) and full video exports
+- Call `compute_route` (or `npm run compute -- route`) to classify any workload automatically.
 
 ## Examples
 

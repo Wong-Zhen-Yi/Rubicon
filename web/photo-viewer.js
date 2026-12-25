@@ -17,6 +17,7 @@ function build() {
   const position = h('div.pv-position');
   const close = h('button.pv-btn', { type: 'button', 'aria-label': 'Close photo', title: 'Close (Esc)' }, icon('close'));
   const infoBtn = h('button.pv-btn', { type: 'button', 'aria-label': 'Photo details', title: 'Details (I)', 'aria-pressed': 'false' }, icon('info'));
+  const editBtn = h('button.pv-btn', { type: 'button', 'aria-label': 'Edit in Photo Studio', title: 'Edit in Photo Studio (E)' }, icon('edit'));
   const download = h('a.pv-btn', { 'aria-label': 'Download original', title: 'Download original', download: '' }, icon('download'));
   const prev = h('button.pv-btn.pv-side.pv-prev', { type: 'button', 'aria-label': 'Previous photo', title: 'Previous (←)' }, icon('left'));
   const next = h('button.pv-btn.pv-side.pv-next', { type: 'button', 'aria-label': 'Next photo', title: 'Next (→)' }, icon('right'));
@@ -24,16 +25,20 @@ function build() {
   const status = h('div.pv-status', { role: 'status' });
   const el = h('div.photo-viewer', { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Photo viewer', tabIndex: -1 },
     stage,
-    h('div.pv-top', close, h('div.pv-title', name, position), h('div.pv-actions', infoBtn, download)),
+    h('div.pv-top', close, h('div.pv-title', name, position), h('div.pv-actions', infoBtn, editBtn, download)),
     prev, next, info, status,
   );
   const s = {
-    el, stage, img, name, position, close, infoBtn, download, prev, next, info, status,
+    el, stage, img, name, position, close, editBtn, infoBtn, download, prev, next, info, status,
     photo: null, scope: 'album', seq: 0, returnFocus: null, idleTimer: 0,
     zoom: 1, x: 0, y: 0, pointers: new Map(), gesture: null,
   };
 
   close.addEventListener('click', () => leave(s));
+  editBtn.addEventListener('click', () => {
+    if (!s.photo) return;
+    go(`/studio/photo?photoId=${s.photo.id}`);
+  });
   prev.addEventListener('click', () => step(s, -1));
   next.addEventListener('click', () => step(s, 1));
   infoBtn.addEventListener('click', () => toggleInfo(s));

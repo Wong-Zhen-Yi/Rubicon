@@ -7,3 +7,9 @@ bin/*
 !bin/README.txt
 /Rubicon.exe
 tray/icon.ico
+
+studio/video/node_modules/
+studio/video/dist/
+studio/video/dist-electron/
+studio/video/.data/
+studio/video/release/

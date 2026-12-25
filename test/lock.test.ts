@@ -289,6 +289,8 @@ test('locked folders are hidden from every route until a device enters the PIN',
     `/api/fs?path=${encodeURIComponent(path.join(media, 'Movies'))}&files=1`,
     `/api/fs/search?path=${encodeURIComponent(media)}&q=a`,
     '/api/fs/locations', '/api/fs/mounts', '/api/lock',
+    '/api/studio/3d/status', '/api/studio/3d/projects', '/api/studio/photo/status', '/api/studio/video/status',
+    '/api/compute/status',
   ];
   /** Routes that take the id of something locked, with the name of what it is. */
   const itemRoutes = (id: number) => [
@@ -299,7 +301,7 @@ test('locked folders are hidden from every route until a device enters the PIN',
     ...itemRoutes(zebra).map((u): [string, string] => ['Zebra', u]),
     ...itemRoutes(quokka).map((u): [string, string] => ['Quokka', u]),
     ...[...itemRoutes(walrusEpisode), `/api/series/${walrus}`, `/api/series/${walrus}/image`].map((u): [string, string] => ['Walrus', u]),
-    ...[`/api/albums/${narwhalAlbum}`, `/api/photos/${narwhal}`, `/api/photos/${narwhal}/thumb`, `/api/photos/${narwhal}/full`]
+    ...[`/api/albums/${narwhalAlbum}`, `/api/photos/${narwhal}`, `/api/photos/${narwhal}/thumb`, `/api/photos/${narwhal}/full`, `/api/studio/photo/library/${narwhal}`]
       .map((u): [string, string] => ['Narwhal', u]),
     ...[`/api/albums/${okapiAlbum}`, `/api/models/${okapi}`, `/api/models/${okapi}/thumb`, `/api/models/${okapi}/files/okapi.stl`,
       `/api/models/${okapi}/view.glb`, `/api/models/${okapi}/view.glb?light=1`, `/api/models/${okapi}/download`].map((u): [string, string] => ['Okapi', u]),
@@ -324,7 +326,10 @@ test('locked folders are hidden from every route until a device enters the PIN',
   } as unknown as Deps);
   const registeredGets = probeRouter.list().filter((r) => r.method === 'GET').map((r) => r.pattern);
   const notSwept = registeredGets.filter(
-    (r) => !covered.has(r) && !/^\/api\/(me|pair|devices|control|play|hls|events|upscale|settings|captions|translate|updates)\b/.test(r),
+    (r) => !covered.has(r)
+      && !/^\/api\/(me|pair|devices|control|play|hls|events|upscale|settings|captions|translate|updates)\b/.test(r)
+      && !/^\/api\/studio\/(3d\/(projects\/:id|events)|photo\/file\/:name)/.test(r)
+      && !/^\/api\/compute\/(discover|jobs)/.test(r),
   );
   assert.deepEqual(notSwept, [], 'every registered GET route that can show library contents is swept');
 
@@ -881,7 +886,9 @@ test('agents cannot unlock, reset, or read locked folders even with a valid unlo
   const lockedMovie = items.find((m: any) => m.title.startsWith('Locked Movie')).id;
 
   // Lock the subfolder and lock PrivateVault as a whole library.
-  assert.equal((await request(base, '/api/lock/folders', { method: 'POST', body: { item: lockedMovie, pin: '135791' } })).status, 200);
+  const lockedFolderRes = await request(base, '/api/lock/folders', { method: 'POST', body: { item: lockedMovie, pin: '135791' } });
+  assert.equal(lockedFolderRes.status, 200);
+  const lockedFolderId = lockedFolderRes.json.id;
   assert.equal((await request(base, '/api/lock/folders', { method: 'POST', body: { library: privateLib.id, pin: '246802' } })).status, 200);
 
   // 1. Agent / CLI requests get 403 AGENT_FORBIDDEN on unlock & reset, and cannot see locked folders even with a valid token.
@@ -912,6 +919,30 @@ test('agents cannot unlock, reset, or read locked folders even with a valid unlo
   assert.deepEqual((await request(base, '/api/lock', {
     headers: { 'X-Rubicon-Agent': '1', 'X-Rubicon-Unlock': unlockTokenValue },
   })).json.unlocked, []);
+
+  // Agent requests carrying a valid unlock token cannot change PINs or delete folder locks.
+  const changePinBlocked = await request(base, `/api/lock/folders/${lockedFolderId}`, {
+    method: 'PUT',
+    body: { pin: '999999' },
+    headers: { 'X-Rubicon-Agent': '1', 'X-Rubicon-Unlock': unlockTokenValue },
+  });
+  assert.equal(changePinBlocked.status, 403);
+  assert.equal(changePinBlocked.json.code, 'AGENT_FORBIDDEN');
+
+  const deleteLockBlocked = await request(base, `/api/lock/folders/${lockedFolderId}`, {
+    method: 'DELETE',
+    headers: { 'X-Requested-With': 'cli-anything-rubicon', 'X-Rubicon-Unlock': unlockTokenValue },
+  });
+  assert.equal(deleteLockBlocked.status, 403);
+  assert.equal(deleteLockBlocked.json.code, 'AGENT_FORBIDDEN');
+
+  // Agent requests cannot exfiltrate locked files via POST /api/compute/jobs inputFiles.
+  const computeLockedInput = await request(base, '/api/compute/jobs', {
+    method: 'POST',
+    body: { kind: 'command', command: 'echo ok', inputFiles: [path.join(lockedDir, 'Locked Movie (2002).mp4')] },
+    headers: { 'X-Rubicon-Agent': '1', 'X-Rubicon-Unlock': unlockTokenValue },
+  });
+  assert.equal(computeLockedInput.status, 404);
 
   // 2. Active playback session serves with Cache-Control: no-store while unlocked, then immediately returns 404 after POST /api/lock/lock.
   const session = await request(base, `/api/items/${lockedMovie}/play`, {

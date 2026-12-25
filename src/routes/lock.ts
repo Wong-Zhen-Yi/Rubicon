@@ -39,6 +39,9 @@ export function registerLockRoutes(r: Router, d: Deps) {
 
   /** A folder this device unlocked, or 404: one it hasn't unlocked might as well not exist. */
   function unlockedFolder(ctx: Ctx) {
+    if (isAgentRequest(ctx.req)) {
+      throw new HttpError(403, 'Models and agents cannot unlock or reset locked folders.', 'AGENT_FORBIDDEN' as ErrorCode);
+    }
     const id = intParam(ctx, 'id');
     const found = locks.unlockedFolders(unlockToken(ctx.req), lockOwner(ctx)).find((f) => f.id === id);
     if (!found) throw new HttpError(404, 'Unlock that folder first.');

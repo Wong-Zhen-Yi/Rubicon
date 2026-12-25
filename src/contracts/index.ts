@@ -5,6 +5,7 @@ import * as lock from './lock.ts';
 import * as pairing from './pairing.ts';
 import * as playback from './playback.ts';
 import * as settings from './settings.ts';
+import * as studios from './studios.ts';
 import { ContractError, object, optional, string, type Infer, type Schema } from './schema.ts';
 
 export { ContractError } from './schema.ts';
@@ -14,6 +15,7 @@ export type * from './lock.ts';
 export type * from './pairing.ts';
 export type * from './playback.ts';
 export type * from './settings.ts';
+export type * from './studios.ts';
 
 /** What any route sends when it fails. The message can be shown to people. */
 export const errorResponse = object({ error: string, code: optional(string) });
@@ -91,6 +93,18 @@ export const api = {
   'GET /api/fs/mounts': { response: settings.mounts },
   'POST /api/fs/mounts': { request: settings.mountRequest, response: settings.mount },
   'DELETE /api/fs/mounts/:id': { response: pairing.ok },
+  // Studios and Compute Link
+  'GET /api/studio/3d/status': { response: studios.studio3dStatus },
+  'GET /api/studio/3d/projects': { response: studios.studio3dProjects },
+  'POST /api/studio/3d/projects': { request: studios.studio3dCreateRequest, response: studios.studio3dProjectDetail },
+  'GET /api/studio/3d/projects/:id': { response: studios.studio3dProjectDetail },
+  'DELETE /api/studio/3d/projects/:id': { response: pairing.ok },
+  'GET /api/studio/photo/status': { response: studios.photoStudioStatus },
+  'GET /api/studio/photo/library/:id': { response: studios.photoStudioLibraryItem },
+  'GET /api/studio/video/status': { response: studios.videoStudioStatus },
+  'GET /api/compute/status': { response: studios.computeStatus },
+  'PUT /api/compute/settings': { request: studios.computeSettingsRequest, response: studios.computeSettings },
+  'GET /api/compute/jobs': { response: studios.computeJobs },
 } satisfies Record<string, Contract>;
 
 export type RouteKey = keyof typeof api;

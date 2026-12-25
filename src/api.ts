@@ -1,12 +1,16 @@
 import { WatchEvents } from './events.ts';
 import type { Router } from './http.ts';
-import { lockOwner, unlockToken } from './lock.ts';
+import { isAgentRequest, lockOwner, unlockToken } from './lock.ts';
 import { registerCatalogRoutes } from './routes/catalog.ts';
+import { registerComputeRoutes } from './routes/compute.ts';
 import type { Deps } from './routes/helpers.ts';
 import { registerLockRoutes } from './routes/lock.ts';
 import { registerPairingRoutes } from './routes/pairing.ts';
+import { registerPhotoStudioRoutes } from './routes/photo-studio.ts';
 import { registerPlaybackRoutes } from './routes/playback.ts';
 import { registerSettingsRoutes } from './routes/settings.ts';
+import { registerStudio3DRoutes } from './routes/studio3d.ts';
+import { registerVideoStudioRoutes } from './routes/video-studio.ts';
 
 export type { Deps } from './routes/helpers.ts';
 
@@ -18,7 +22,7 @@ export function registerRoutes(r: Router, d: Deps) {
     undefined,
     (ctx, items) => {
       if (!locks.any) return items;
-      const token = unlockToken(ctx.req);
+      const token = isAgentRequest(ctx.req) ? undefined : unlockToken(ctx.req);
       const owner = lockOwner(ctx);
       return items.filter((i) => {
         const loc = catalog.itemLocation(i.itemId);
@@ -40,4 +44,8 @@ export function registerRoutes(r: Router, d: Deps) {
   registerPlaybackRoutes(r, d);
   registerLockRoutes(r, d);
   registerSettingsRoutes(r, d);
+  registerStudio3DRoutes(r, d);
+  registerPhotoStudioRoutes(r, d);
+  registerVideoStudioRoutes(r, d);
+  registerComputeRoutes(r, d);
 }

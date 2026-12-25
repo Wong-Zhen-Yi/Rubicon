@@ -272,6 +272,11 @@ test('every playback and pairing route answers in the shape clients rely on', { 
       previous: 'null', next: 'number', previousMtime: 'null', nextMtime: 'number', index: 'number', total: 'number',
     };
     await expect(detail, 'GET /api/photos/:id', { id: albumPage.photos[0].id });
+    await expect(
+      { id: 'number', name: 'string', width: 'number', height: 'number', format: 'string', full: 'string', thumb: 'string' },
+      'GET /api/studio/photo/library/:id',
+      { id: albumPage.photos[0].id },
+    );
     await call('GET /api/photos/:id', { id: 999 }, { status: 404 });
     const { json: home } = await call('GET /api/home');
     assert.equal(JSON.stringify(shapeOf(home.recent.find((r: any) => r.library.id === created.id))), JSON.stringify({ library: scanned, photos: [photo] }));
@@ -408,6 +413,29 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     await expect(OK, 'DELETE /api/lock/folders/:id', { id: locked.id }, { cookie: again });
     await call('GET /api/items/:id', { id: movie });
     await expect({ removed: 'boolean' }, 'POST /api/lock/reset', {}, { body: { path: path.join(tmp, 'Movies') } });
+  });
+
+  await t.test('studios and compute', async () => {
+    await expect(
+      { bobAvailable: 'boolean', blenderAvailable: 'boolean', presets: ['string'], materials: ['string'], shaders: ['string'], spec: 'string' },
+      'GET /api/studio/3d/status',
+    );
+    await expect({ projects: [] }, 'GET /api/studio/3d/projects');
+    const created = await call('POST /api/studio/3d/projects', {}, { body: { name: 'Contract Box', preset: 'empty' } });
+    assert.equal(typeof created.json.scene.id, 'string');
+    assert.equal(typeof created.json.pipe, 'string');
+    await call('GET /api/studio/3d/projects/:id', { id: created.json.scene.id });
+    await expect(OK, 'DELETE /api/studio/3d/projects/:id', { id: created.json.scene.id });
+    await expect({ available: 'boolean', presets: ['string'], formats: ['string'] }, 'GET /api/studio/photo/status');
+    await expect(
+      { present: 'boolean', installed: 'boolean', built: 'boolean', running: 'boolean', port: 'null', url: 'null', mcpUrl: 'null', mcpToken: 'null', error: 'null' },
+      'GET /api/studio/video/status',
+    );
+    const computeStatus = await call('GET /api/compute/status');
+    assert.equal(typeof computeStatus.json.trustTailnet, 'boolean');
+    const updatedCompute = await call('PUT /api/compute/settings', {}, { body: { trustTailnet: false } });
+    assert.equal(updatedCompute.json.trustTailnetSaved, false);
+    await expect({ jobs: [] }, 'GET /api/compute/jobs');
   });
 
   assert.deepEqual(Object.keys(api).filter((key) => !seen.has(key)), [], 'every route in the contract is tried above');

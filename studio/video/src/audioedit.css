@@ -1,0 +1,159 @@
+.mic-button {
+  margin-top: 8px;
+}
+.modal.audio-edit-modal {
+  width: min(660px, 95vw);
+  font-variant-numeric: tabular-nums;
+}
+.audio-edit-modal h2,
+.audio-edit-modal button,
+.sound-heading,
+.sound-effects,
+.sound-actions,
+.sound-sliders span {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.audio-edit-modal h2 svg,
+.sound-heading strong,
+.sound-sliders strong,
+.sound-actions button[aria-pressed='true'] {
+  color: var(--green);
+}
+.sound-heading,
+.sound-effects,
+.sound-sliders span {
+  justify-content: space-between;
+  font-size: 12px;
+  color: #adb7be;
+}
+.sound-heading {
+  margin: 12px 0;
+}
+.sound-heading span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sound-heading strong {
+  flex: none;
+}
+.sound-wave {
+  height: 116px;
+  overflow: hidden;
+  position: relative;
+  border-radius: 6px;
+  background: #14191c;
+  cursor: ew-resize;
+  touch-action: none;
+  user-select: none;
+  display: grid;
+  place-items: center;
+}
+.sound-wave .waveform {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: var(--green);
+  opacity: 1;
+}
+.sound-wave span {
+  font-size: 12px;
+  color: #bac2c7;
+}
+.sound-selection,
+.sound-wave i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  pointer-events: none;
+}
+.sound-selection {
+  background: #c6fc8812;
+  border: 2px solid var(--green);
+  box-shadow: 0 0 0 700px #11171bd1;
+}
+.sound-selection::before,
+.sound-selection::after {
+  content: '';
+  position: absolute;
+  top: 35%;
+  height: 30%;
+  width: 6px;
+  background: var(--green);
+  border-radius: 2px;
+}
+.sound-selection::before {
+  left: -2px;
+}
+.sound-selection::after {
+  right: -2px;
+}
+.sound-wave i {
+  width: 2px;
+  background: white;
+}
+.sound-times,
+.sound-sliders {
+  display: grid;
+  gap: 16px;
+  margin-top: 21px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.sound-times .select-field,
+.sound-actions .select-field {
+  margin: 0;
+  font-size: 12px;
+}
+.sound-times input,
+.sound-actions select {
+  font-size: 13px;
+  border-radius: 5px;
+}
+.sound-sliders {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 24px;
+}
+.sound-sliders input {
+  width: 100%;
+  margin: 14px 0 0;
+  accent-color: var(--green);
+}
+.sound-effects {
+  margin: 20px 0;
+}
+.sound-effects .check-field {
+  margin-top: 0;
+}
+.sound-effects button:hover {
+  color: white;
+}
+.sound-actions {
+  border-top: 1px solid #414950;
+  padding-top: 20px;
+  flex-wrap: wrap;
+}
+.sound-actions label {
+  margin-left: auto !important;
+}
+.sound-actions button {
+  height: 34px;
+  padding: 0 15px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.sound-actions button[aria-pressed] {
+  border: 1px solid #515c64;
+}
+.sound-actions button[aria-pressed]:hover {
+  background: #30373b;
+}
+.audio-edit-modal p {
+  margin: 12px 0 0;
+  font-size: 11px;
+}
+.audio-edit-modal [role='alert'] {
+  color: #f5abae;
+}

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
@@ -198,6 +199,19 @@ export async function startServer(opts: StartOptions = {}) {
   let lastUserActivity = 0;
   const isRubiconActive = (cooldownMs: number) =>
     activeUserRequests > 0 || (lastUserActivity > 0 && Date.now() - lastUserActivity < cooldownMs);
+  let tailnetCache: { checkedAt: number; enabled: boolean } = { checkedAt: 0, enabled: false };
+  const tailnetTrustEnabled = () => {
+    if (process.env.RUBICON_TRUST_TAILNET === '1') return true;
+    const nowMs = Date.now();
+    if (nowMs - tailnetCache.checkedAt < 1000) return tailnetCache.enabled;
+    let enabled = false;
+    try {
+      const raw = fs.readFileSync(store.path('compute-links.json'), 'utf8');
+      enabled = (JSON.parse(raw) as { trustTailnet?: unknown }).trustTailnet === true;
+    } catch {}
+    tailnetCache = { checkedAt: nowMs, enabled };
+    return enabled;
+  };
 
   /** Loads the library stack once, checks ffmpeg and starts scans. A failed load is retried by the next request. */
   const loadOnce = () => loading ??= (async () => {
@@ -265,9 +279,10 @@ export async function startServer(opts: StartOptions = {}) {
       // No accounts: this computer is trusted, and other devices are trusted once paired.
       const local = !prewarm && isLocalRequest(req, store.config.trustLocal);
       const device = local || prewarm ? null : auth.deviceForToken(token);
-      // RUBICON_TRUST_TAILNET=1: other devices on the Tailscale network get the household profile without pairing,
-      // but not the host-only powers of `local`. Devices on the local network still pair.
-      const tailnet = !local && !device && !prewarm && process.env.RUBICON_TRUST_TAILNET === '1' && isTailnetRequest(req);
+      // Tailscale network linking: either RUBICON_TRUST_TAILNET=1 or opt-in trustTailnet in Compute & Link settings.
+      // Gives other devices on the same Tailscale network the household profile without manual pairing codes,
+      // while keeping host-only powers (`local`) and locked folders strictly protected.
+      const tailnet = !local && !device && !prewarm && tailnetTrustEnabled() && isTailnetRequest(req);
       let user = local || device || tailnet || prewarm ? auth.household : null;
       const routeKey = `${method} ${url.pathname}`;
       const control = url.pathname.startsWith('/api/control/');
@@ -318,11 +333,12 @@ export async function startServer(opts: StartOptions = {}) {
       };
       // Each request sees only the locked folders its device has unlocked (src/lock.ts). Status polling and the
       // event stream don't count as using the device, so an open page alone doesn't keep folders unlocked.
-      const renew = !polling && !prewarm && routeKey !== 'GET /api/lock' && url.pathname !== '/api/events';
+      const isEventStream = url.pathname === '/api/events' || url.pathname === '/api/studio/3d/events';
+      const renew = !polling && !prewarm && routeKey !== 'GET /api/lock' && !isEventStream;
       // Real user/CLI/agent activity immediately pauses any running automatic background scan.
       const passiveRead = (method === 'GET' || method === 'HEAD') && (
         polling || url.pathname === '/api/scan' || url.pathname === '/api/lock'
-        || url.pathname === '/api/events' || control
+        || isEventStream || control
       );
       if (!prewarm && !passiveRead) {
         userCounted = true;

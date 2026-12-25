@@ -15,6 +15,10 @@ import { closePhotoViewer, showPhoto } from './photo-viewer.js';
 import { modelCard, modelGridView, modelsLibraryView } from './models.js';
 import { closeModelViewer, showModel } from './model-viewer.js';
 import { lockButton, lockNow, lockState, onLockChange, openUnlock, refreshLock } from './lock.js';
+import { studio3dView } from './studio-3d.js';
+import { photoStudioView } from './studio-photo.js';
+import { videoStudioView } from './studio-video.js';
+import { computeLinkView } from './studio-compute.js';
 
 export { canGoBack, emptyState, frameCard, go, movieCard, refreshLibraries, seriesCard, state };
 
@@ -35,6 +39,10 @@ const routes = [
   [/^\/photo\/(\d+)$/, photoView],
   [/^\/models\/(\d+)$/, (ctx) => modelGridView(ctx, 'all')],
   [/^\/model\/(\d+)$/, modelView],
+  [/^\/studio\/3d$/, studio3dView],
+  [/^\/studio\/photo$/, photoStudioView],
+  [/^\/studio\/video$/, videoStudioView],
+  [/^\/studio\/compute$/, computeLinkView],
   [/^\/search$/, searchView],
   [/^\/settings(?:\/(\w+))?$/, async (ctx) => {
     await librariesReady.catch(() => {});
@@ -563,6 +571,12 @@ function renderRail() {
     h('a', { href: `#/library/${l.id}`, 'data-path': `/library/${l.id}` }, icon(libraryIcon(l.type)), l.name, h('span.count', String(l.count))),
     h('button.rail-hide', { type: 'button', title: 'Hide on every device', 'aria-label': `Hide ${l.name}`, onclick: () => setLibraryHidden(l, true) }, icon('eyeOff')),
   ));
+  const studios = [
+    h('a', { href: '#/studio/3d', 'data-path': '/studio/3d' }, icon('cube'), '3D Studio'),
+    h('a', { href: '#/studio/photo', 'data-path': '/studio/photo' }, icon('edit'), 'Photo Studio'),
+    h('a', { href: '#/studio/video', 'data-path': '/studio/video' }, icon('scissors'), 'Video Studio'),
+    h('a', { href: '#/studio/compute', 'data-path': '/studio/compute' }, icon('link'), 'Compute & Link'),
+  ];
   const activity = h('a', { href: '#/activity', 'data-path': '/activity' }, icon('activity'), 'Activity');
   const saved = h('a', { href: '#/watchlist', 'data-path': '/watchlist' }, icon('list'), 'Watchlist');
   const settings = h('a', { href: '#/settings', 'data-path': '/settings' }, icon('gear'), 'Settings');
@@ -580,14 +594,17 @@ function renderRail() {
   if (compactNavigation.matches) {
     fill(rail, primary,
       railDisclosure('Libraries', 'film', libraries.length ? libraries : [h('a', { href: '#/settings/libraries' }, 'Manage libraries')]),
-      railDisclosure('More', 'gear', [saved, activity, lockEntry, settings, pair]),
+      railDisclosure('More', 'gear', [...studios, saved, activity, lockEntry, settings, pair]),
     );
   } else {
     fill(rail,
       h('a.brand', { href: '#/' }, h('img', { src: '/icon.svg', alt: '' }), 'Rubicon'),
       primary, saved,
       libraries.length ? h('div.rail-group', 'Libraries') : null,
-      libraries, h('div.spacer'), activity, lockEntry, pair, settings,
+      libraries,
+      h('div.rail-group', 'Studio'),
+      studios,
+      h('div.spacer'), activity, lockEntry, pair, settings,
     );
   }
   markRail(currentRoute().path);
@@ -1580,6 +1597,7 @@ async function itemView({ params }) {
       resume ? h('a.btn.primary', { href: `#/watch/${it.id}?t=${Math.floor(it.position)}` }, icon('play'), `Resume from ${clock(it.position)}`) : null,
       h(resume ? 'a.btn' : 'a.btn.primary', { href: `#/watch/${it.id}` }, icon('play'), resume ? 'Play from start' : 'Play'),
       canUpscale ? upscaleToggle(upscale) : null,
+      state.me?.local ? h('a.btn', { href: `#/studio/video?itemId=${it.id}` }, icon('scissors'), 'Edit video') : null,
       saveButton(it), watchBtn,
       isEp ? null : lockButton({ item: it.id }, 'movie'),
     );

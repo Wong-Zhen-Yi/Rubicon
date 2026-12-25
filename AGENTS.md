@@ -63,3 +63,16 @@ npm run describe-api           # Print machine-readable JSON manifest of contrac
 - **`--headless` lazy-load boundary:** `src/server.ts` loads the library stack on the first trusted request under `--headless`. Lazily loaded modules must not depend on newly added exports from the eager startup set (`server.ts`, `http.ts`, `auth.ts`, `pairing.ts`, `network.ts`, `config.ts`, `db.ts`).
 - **API contracts & lock sweep:** Register JSON routes through `src/contracts/index.ts` and keep `test/contracts.test.ts` updated. Any new `GET` route that can expose library contents must be included in the locked-folder sweep in `test/lock.test.ts`.
 - **Skill mirror parity:** Keep `skills/cli-anything-rubicon/SKILL.md` and `agent-harness/cli_anything/rubicon/skills/SKILL.md` byte-for-byte identical (`npm run check` verifies this).
+
+## Agent routing policy: Use Rubicon locally for small jobs
+
+AI agents should use Rubicon's fast local MCP/CLI tools (`node src/mcp.ts`, `npm run studio3d`, `npm run photo`, `npm run render`) directly for small jobs instead of spawning heavyweight external tools (such as full Blender startups) or incurring remote offload transfer overhead:
+
+| Job class | Default target | Why |
+| --- | --- | --- |
+| 3D parametric build, boolean, watertight check, GLB/STL/OBJ export | **Local Rubicon (`studio3d_pipe` / `studio3d_edit`)** | Bob completes solid builds in ~3–20 ms locally (20x–200x faster than Blender, faster than any network round-trip) |
+| Quick 3D preview (`<= 1024x768`, `spp <= 32`, `1` frame) or Three.js contact sheet | **Local Rubicon (`studio3d_render` / `render_3d_model`)** | Sub-second to ~2s locally with bounded inline previews |
+| Single photo inspect/edit/compare or small batch (`<= 5` files) | **Local Rubicon (`photo_inspect` / `photo_edit` / `photo_compare`)** | Completes in <500 ms locally, non-destructive, zero upload overhead |
+| Heavy 3D renders (`> 1024x768` or `spp > 32` or multi-frame animations), large photo batches (`> 5` files), video exports | **Offload via Computer Link / Tailscale (`compute_offload_3d` / `execution="auto"`)** | Network transfer pays off once a linked peer is available; gracefully falls back to local if no peer is linked |
+
+Use `compute_route` (or `npm run compute -- route`) and `npm run bench:efficacy` to verify routing and latency efficacy.
