@@ -15,6 +15,7 @@ import { decide } from '../src/media/decision.ts';
 import { writeLightGlb } from '../src/media/glb-light.ts';
 import { PhotoArt } from '../src/media/photos.ts';
 import { TitleTranslator } from '../src/translate.ts';
+import { cleanupStack } from './cleanup.ts';
 import { glbTextured } from './model-fixtures.ts';
 import { hasFfmpeg, jpegBytes } from './photo-fixtures.ts';
 
@@ -67,11 +68,12 @@ test('MSE HLS stream-copies HEVC MKV with hvc1 tag when the client advertises HE
 
 test('MediaService defers upscale GPU probing when upscaling is disabled at startup', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lazy-upscale-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(dir, { recursive: true, force: true }));
   const store = new ConfigStore(path.join(dir, 'data'));
   assert.equal(store.config.upscale, false);
   const db = openDb(store.path('library.db'));
-  t.after(() => db.close());
+  cleanup.defer(() => db.close());
   const catalog = new Catalog(db);
   const ff = new FFmpeg(() => store.config);
   let probes = 0;
@@ -81,7 +83,7 @@ test('MediaService defers upscale GPU probing when upscaling is disabled at star
   };
 
   const media = new MediaService(catalog, ff, store);
-  t.after(() => media.stopAll());
+  cleanup.defer(() => media.stopAll());
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(probes, 0, 'startup must not spawn Vulkan probe when upscale=false');
 
@@ -95,9 +97,10 @@ test('MediaService defers upscale GPU probing when upscaling is disabled at star
 
 test('Catalog batched savedTitles, listItemIds, getHome shows fast-path, and joined model album queries', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-cat-eff-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(dir, { recursive: true, force: true }));
   const db = openDb(path.join(dir, 'library.db'));
-  t.after(() => db.close());
+  cleanup.defer(() => db.close());
   const user = Number(db.prepare("INSERT INTO users (username, password_hash, created_at) VALUES ('household', '!', 0)").run().lastInsertRowid);
   const catalog = new Catalog(db);
 
@@ -255,9 +258,10 @@ test('writeLightGlb shrinks oversized JPEGs via piped ffmpeg without temp dirs',
 
 test('TitleTranslator skips newly locked titles mid-run with targeted O(1) lock check', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-trans-eff-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(dir, { recursive: true, force: true }));
   const db = openDb(path.join(dir, 'library.db'));
-  t.after(() => db.close());
+  cleanup.defer(() => db.close());
   const catalog = new Catalog(db);
   const locks = new Locks(db);
   const lib = catalog.createLibrary('Movies', 'movies', ['/m']);

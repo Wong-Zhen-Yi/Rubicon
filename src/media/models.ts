@@ -239,8 +239,13 @@ export class ModelArt {
    */
   async file(req: IncomingMessage, res: ServerResponse, model: ModelRow, rel: string) {
     const file = await findModelResource(model.path, rel);
-    if (!file || this.locks?.hidden(file)) throw new HttpError(404, 'That file is not beside this model.');
+    if (!file) throw new HttpError(404, 'That file is not beside this model.');
     const isModel = path.resolve(file) === path.resolve(model.path);
+    // `file` is the real path. Locks carry the library's own path, which differs when the library is reached through
+    // a link or a mapped drive, so both are checked.
+    const folder = path.dirname(model.path);
+    const named = isModel ? file : path.join(folder, path.relative(await fs.promises.realpath(folder), file));
+    if (this.locks?.hidden(file) || this.locks?.hidden(named)) throw new HttpError(404, 'That file is not beside this model.');
     sendFile(req, res, file, {
       type: TYPES[path.extname(file).toLowerCase()] ?? 'application/octet-stream',
       cache: isModel ? 'private, max-age=86400' : 'private, no-cache',

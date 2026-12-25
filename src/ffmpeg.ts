@@ -403,9 +403,13 @@ export function shaderPath(name: string): string {
   return path.join(APP_ROOT, 'shaders', name);
 }
 
-/** Escape a filesystem path for use inside an ffmpeg filtergraph option value (Linux & Windows). */
+/**
+ * Escape a filesystem path for use inside an ffmpeg filtergraph option value (Linux & Windows). ffmpeg reads it
+ * twice: the graph is split at `[],;` and then the filter's options at `:`, each time taking one level of escapes
+ * away. A drive's colon escaped only once would end the option, and `C` be taken for the whole path.
+ */
 export function escapeFilterPath(filePath: string): string {
-  return filePath.replaceAll('\\', '/').replaceAll(':', '\\:').replaceAll("'", "\\'");
+  return filePath.replaceAll('\\', '/').replace(/[:']/g, '\\$&').replace(/[\\'[\],;]/g, '\\$&');
 }
 
 const UPSCALE_PRESET_PARAMS: Record<UpscalePreset, { params: string[]; shader?: string }> = {

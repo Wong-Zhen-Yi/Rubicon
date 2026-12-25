@@ -713,7 +713,21 @@ test('ModelArt.file blocks textures inside locked subfolders', async (t) => {
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 
   assert.equal((await request(base, '/textures/wood.png')).status, 200);
-  assert.equal((await request(base, '/private/secret.png')).status, 404);
+  // Other spellings of the locked folder: where the disk takes them for the same folder (Windows ignores case and
+  // a dot at the end), they must not get around the lock.
+  for (const url of ['/private/secret.png', '/PRIVATE/SECRET.PNG', '/private./secret.png', '/private%5Csecret.png']) {
+    assert.equal((await request(base, url)).status, 404, url);
+  }
+
+  // The same model in a library reached through a link (a junction or mapped drive on Windows): the lock carries
+  // the library's path, not the one the disk gives.
+  const linked = path.join(tmp, 'Linked');
+  fs.symlinkSync(path.join(tmp, 'Models'), linked, 'junction');
+  assert.ok(locks.removePath(secretTex));
+  await locks.add(path.join(linked, 'Hero', 'private'), '112233');
+  modelRow.path = path.join(linked, 'Hero', 'hero.gltf');
+  assert.equal((await request(base, '/textures/wood.png')).status, 200);
+  assert.equal((await request(base, '/private/secret.png')).status, 404, 'locked by the linked path');
 });
 
 test('Captions skips movies in locked folders and locked libraries', async (t) => {
@@ -729,7 +743,7 @@ test('Captions skips movies in locked folders and locked libraries', async (t) =
   const db = openDb(store.path('library.db'));
   cleanup.defer(() => db.close());
   const catalog = new Catalog(db);
-  const locks = new Locks(db, { platform: 'linux' });
+  const locks = new Locks(db);
 
   const openLib = Number(db.prepare("INSERT INTO libraries (name, type, paths, created_at) VALUES ('Movies', 'movies', '[]', ?)").run(now()).lastInsertRowid);
   const lockedLib = Number(db.prepare("INSERT INTO libraries (name, type, paths, created_at) VALUES ('Private', 'movies', '[]', ?)").run(now()).lastInsertRowid);
