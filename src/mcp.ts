@@ -49,6 +49,7 @@ import {
   type PhotoOutputFormat,
   type PhotoPreset,
 } from './photo-edit.ts';
+import { rigGlbFile, type RigSpec } from './glb-rig.ts';
 import { VideoStudioManager } from './studio-video.ts';
 import {
   buildStudio3DScene,
@@ -487,6 +488,81 @@ export const MCP_TOOLS = [
         view_layer: { type: 'string', description: 'Optional Blender .blend view layer name.' },
       },
       required: ['path', 'measurements'],
+    },
+  },
+  {
+    name: 'rig_3d_model',
+    annotations: ANNOT_LOCAL_WRITE,
+    description:
+      'Give a .glb a skeleton and moving clips, or add, replace, merge into, read and remove clips of one that has them. '
+      + 'Joints have a name, a parent and a rest position; a rigid part follows one joint ("bone"), a flexible part (sleeve, hose, neck) bends between several ("bones", with a soft zone "blend" wide). '
+      + 'Clips are keyframes in degrees and model units away from the rest pose; 0 to 360 is one full turn. The result is an ordinary skinned .glb: draw a moment with render_3d_model (animation, animation_time) or a loop with render_3d_turntable, and check clearances with measure_3d_model. '
+      + 'With only "path" it lists the joints, parts and clips the file has. Takes well under a second; nothing is written unless something changes. Build flexible parts with rings along their length, or they crease.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'The .glb to rig or edit.' },
+        output_path: { type: 'string', description: 'Where to write the result (.glb). May be the input itself, to change it in place. Needed when anything changes.' },
+        up: { type: 'string', enum: ['y', 'z'], default: 'y', description: 'Which axis points up in every position, rotation and move here: "y" as stored in a .glb, or "z" to use the coordinates of the Bob script the model was built from.' },
+        joints: {
+          type: 'array',
+          maxItems: 1024,
+          description: 'The skeleton, for a model without one.',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string', description: 'Letters, digits, _ and -. Must differ from every part name.' },
+              parent: { type: 'string', description: 'Joint it hangs from; leave out for the root.' },
+              position: { description: 'Place at rest: [x, y, z] in the file\'s own coordinates, or "part:Name" for the middle of that part.', oneOf: [{ type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 }, { type: 'string' }] },
+            },
+            required: ['name', 'position'],
+          },
+        },
+        bind: {
+          type: 'array',
+          description: 'Which parts follow which joints. The first entry that fits a part counts, an exact name beats a pattern, and every part must be bound; end with {"parts":"*","bone":"…"} for the rest.',
+          items: {
+            type: 'object',
+            properties: {
+              parts: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Part names; * is a wildcard ("plate_*").' },
+              bone: { type: 'string', description: 'Rigid: the one joint to follow.' },
+              bones: { type: 'array', items: { type: 'string' }, minItems: 2, description: 'Flexible: the joints to bend between, e.g. ["upper_arm","forearm"].' },
+              blend: { type: 'number', exclusiveMinimum: 0, description: 'Flexible: width of the soft zone in model units (default: half the shortest gap between the joints).' },
+              by: { type: 'string', enum: ['joint', 'distance'], description: 'Flexible: "joint" blends across each joint of a chain (default for a chain); "distance" blends by how near each bone is (hips, shoulders).' },
+            },
+            required: ['parts'],
+          },
+        },
+        clips: {
+          type: 'array',
+          description: 'Clips to write. A clip of the same name is replaced, or with mode "merge" only the tracks given are changed.',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              ease: { type: 'string', enum: ['linear', 'smooth', 'step'], default: 'linear', description: 'Between keys: even speed, slowing into and out of every key, or holding and jumping.' },
+              mode: { type: 'string', enum: ['replace', 'merge'], default: 'replace' },
+              tracks: {
+                type: 'object',
+                description: 'Joint name -> { rotation: [[seconds, x, y, z], …] in degrees round x, then y, then z; move: [[seconds, x, y, z], …]; scale: [[seconds, size] or [seconds, x, y, z], …] }. All count from the rest pose. Example: {"elbow":{"rotation":[[0,0,0,0],[0.5,0,0,60],[1,0,0,0]]}}',
+                additionalProperties: {
+                  type: 'object',
+                  properties: {
+                    rotation: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
+                    move: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
+                    scale: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
+                  },
+                },
+              },
+            },
+            required: ['name', 'tracks'],
+          },
+        },
+        remove_clips: { type: 'array', items: { type: 'string' }, description: 'Clips to take out, by name.' },
+        read_clips: { type: 'array', items: { type: 'string' }, description: 'Return these clips as keyframes in the format of "clips", ready to edit and send back.' },
+        replace_rig: { type: 'boolean', default: false, description: 'Drop the skeleton and all clips the file has and build the ones given here.' },
+      },
+      required: ['path'],
     },
   },
   {
@@ -1432,6 +1508,16 @@ async function callTool(
         frame: typeof args.frame === 'number' ? args.frame : undefined,
         viewLayer: typeof args.view_layer === 'string' && args.view_layer.trim() ? args.view_layer.trim() : undefined,
       });
+      return { content: [{ type: 'text', text: toJson(out) }] };
+    }
+
+    if (name === 'rig_3d_model') {
+      const { path: _file, output_path: _out, ...spec } = args;
+      const out = await rigGlbFile(
+        asString(args.path, 'path'),
+        spec as RigSpec,
+        typeof args.output_path === 'string' && args.output_path.trim() ? args.output_path : undefined,
+      );
       return { content: [{ type: 'text', text: toJson(out) }] };
     }
 

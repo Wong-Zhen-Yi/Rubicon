@@ -18,6 +18,7 @@
     "reset-locks": "node scripts/reset-locks.ts",
     "render": "node src/model-render.ts",
     "studio3d": "node src/studio3d/cli.ts",
+    "rig": "node src/rig-cli.ts",
     "photo": "node src/photo-edit-cli.ts",
     "compute": "node src/compute-cli.ts",
     "bench:efficacy": "node scripts/bench-efficacy.ts",

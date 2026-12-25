@@ -3,6 +3,7 @@
 import * as T from './vendor/three.js';
 import { buildTriBvh, crossSection, meshClearance, pickLoop } from './measure-geom.js';
 import { checkFit, cropSoup, fitPlate, liftMesh } from './fit-geom.js';
+import { applyBobPatterns } from './bob-patterns.js';
 
 /** The background behind models, the colour of the app's tiles; thumbnails are drawn on it too. */
 const BACKDROP = 0x1d2027;
@@ -62,6 +63,7 @@ export async function loadModel(model, { onProgress, full = false, quick = false
       object = gltf.scene ?? gltf.scenes?.[0];
       animations = gltf.animations ?? [];
       light = !!gltf.asset?.extras?.rubiconLight;
+      if (object) applyBobPatterns(object);
       break;
     }
     case 'obj': {
