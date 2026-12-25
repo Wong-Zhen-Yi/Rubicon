@@ -1,6 +1,16 @@
 // Entry point for server-side headless cover pre-warming and agent 3D snapshots (loaded by web/model-prewarm.html).
 import { compareModels, drawTurntable, fitPlateModel, inspectModel, makeImagePreview, measureModel, probeWebgl, renderModelShots } from './model-3d.js';
 
+window.__compareDrawing = async (entry, pictureUrl, opts = {}) => {
+  try {
+    const { compareModelToDrawing } = await import('./drawing-compare.js');
+    const result = await compareModelToDrawing(entry, pictureUrl, opts);
+    return { ok: true, ...result };
+  } catch (err) {
+    return { ok: false, error: String(err?.message ?? err ?? 'Compare failed.') };
+  }
+};
+
 window.__probeWebgl = () => probeWebgl();
 
 window.__compareModels = async (entries, opts = {}) => {
@@ -81,6 +91,7 @@ window.__captureTurntable = async (model, opts = {}) => {
       frames: Math.max(8, Math.min(72, Math.round(Number(opts.frames ?? 30)))),
       full: true,
       animation: opts.animation ?? null,
+      animationTime: opts.animationTime ?? null,
       only: opts.only ?? null,
       hide: opts.hide ?? null,
       yieldMs: 0,

@@ -14,6 +14,7 @@ All of these work on plain files on disk. None of them reads Rubicon's media lib
 | What meshes, bones and animation clips does a model have? | `inspect_3d_model` | 0.5-2 s |
 | Take pictures of a model in a pose | `render_3d_model` | 1-4 s |
 | Show two or more models (or poses, or versions) side by side | `compare_3d_models` | 1-5 s |
+| Compare a model's outline with a drawing or photo | `compare_3d_to_drawing` | 1-4 s |
 | Numbers: distance, size, girth, gap or overlap | `measure_3d_model` | 0.1-4 s |
 | Bend a flat plate so it follows the body | `fit_3d_plate` | 2-8 s with preview |
 | Give a model joints and moving clips, or edit its clips | `rig_3d_model` | 0.1 s |
@@ -52,9 +53,15 @@ the ground: its lowest point is y = 0 and it is centred on X and Z.
 } }
 ```
 
+- The answer leaves out name lists longer than 30 (`namesLeftOut` says how long they are); `names: true` or
+  `inspect_3d_model` gives them.
+
+`render_3d_turntable` plays a clip while the model turns. `animation_time` holds that moment still instead, and
+`animation: "none"` holds the bind pose.
+
 ## Several models in one scene: `attachments`
 
-`render_3d_model`, `inspect_3d_model`, `measure_3d_model` and each model of `compare_3d_models` take `attachments`:
+`render_3d_model`, `inspect_3d_model`, `measure_3d_model`, `compare_3d_to_drawing` and each model of `compare_3d_models` take `attachments`:
 a list of `{ path, name?, bone?, position?, rotation?, scale?, color? }`.
 
 - With `bone`, the part is parented to that bone and follows every pose. `position` (metres) and `rotation` (degrees,
@@ -65,7 +72,7 @@ a list of `{ path, name?, bone?, position?, rotation?, scale?, color? }`.
 - `color` tints an untextured part so it stands out.
 
 A bone's own axes are rarely the world's. Find a good offset by rendering once with `highlight` on the part, then
-adjust. A wrong bone name fails with the list of bones.
+adjust. A wrong bone name fails with the nearest bone names.
 
 ## Side by side: `compare_3d_models`
 
@@ -78,11 +85,63 @@ line, so sizes can be compared by eye.
 - `outline_overlay: true` (or `{ source, target, color, width }`) draws the outline of one model over another.
 - `views`, `width`, `height` (per panel), `margin`, `labels`, `ground_line`, `unit`.
 
+## A model against a drawing: `compare_3d_to_drawing`
+
+For concept art, a sketch or a photo (PNG, JPEG, WebP). The posed model is drawn without perspective from `view`, the
+figure is taken out of the picture, and both are scaled to the same height. The image shows both as solid black
+outlines, then both on top of each other: grey is shared, blue is only the model, orange is only the drawing. The
+numbered lines are the entries of `differences`; plus means the model is wider there.
+
+```json
+{ "name": "compare_3d_to_drawing", "arguments": {
+  "path": "character.glb", "drawing": "concept.jpg", "view": "front",
+  "animation": "Idle", "animation_time": 0, "hide": ["Rifle"],
+  "crop": { "left": 170, "top": 220, "width": 350, "height": 700 },
+  "erase": [[[442, 548], [520, 560], [520, 800], [466, 730]]],
+  "show_picture": true
+} }
+```
+
+**Getting the figure out.** Transparency decides when the picture has any. Otherwise the background is the area that
+can be reached from the border and has the border's colour, which may change evenly across the picture. Then:
+
+1. Call once with `show_picture: true`. It adds the picture with the outline that was found and a ruler in its pixels.
+2. `crop` to the figure when the picture shows more than one.
+3. `erase` what is not part of the body (weapon, text, a line under the feet) with polygons read off that ruler.
+   `add` marks parts that were lost, such as a white sleeve on white paper.
+4. `tolerance` (default 24 of 255): raise it when background is left over, lower it when the figure has bites.
+
+All coordinates are pixels of the whole upright picture, also with `crop`; `normalized: true` takes fractions instead.
+`mirror` flips the drawing. `pieces: "all"` keeps separate shapes. `holes: "fill"` (default) fills closed-in gaps,
+such as the one between arm and body, in both shapes; `"keep"` leaves them open in both.
+
+**Read `warnings` first.** `drawing.reliable` is false when the figure touches the picture's edge, covers nearly
+nothing or nearly everything, has a border of several colours, is very small, or when other big shapes were left out.
+A warning also says when the shapes share less than half, or when the mirrored drawing fits better.
+
+**The numbers.**
+
+- `overlap` is the shared area divided by the area either shape covers. 1 is the same outline.
+- `differences` lists the largest differences of the outermost edge, on the `left` and `right` side of the *picture*
+  (a figure seen from the front has its own left on the right). `percent` is of the figure's height, `metres` is on
+  the model. `at` is the height of the largest difference; between `from` and `to` it is at least half as large.
+  Heights count from the lowest point, as a `fraction` and in `metres`. Steps lower than about 1 % of the height and
+  differences below `min_difference` (default 0.01) are left out.
+- `shift` is how far the drawing was moved sideways, from having the middles of both shapes on one line to where they
+  share the most area. `align: "center"` skips that move.
+- `profile: 20` adds both widths at 20 heights. `...WidthPercent` is from edge to edge, `...SolidPercent` only what is
+  filled, which shows a narrower waist behind hanging arms.
+
+Limits: heights are always made equal, so a drawing with a crest, a raised weapon or cut-off feet is scaled wrongly
+until that is erased or cropped, or hidden on the model. A drawing with perspective or another pose differs for that
+reason alone. Only outlines are compared, never what lies inside them. "Metres" are the model's own units.
+
 ## Numbers: `measure_3d_model`
 
 One call takes a list of `measurements` on one posed model (with optional `attachments`, `animation`,
 `animation_time`, `hide`). Each result has `ok`, its numbers, and an `accuracy` sentence. One failing measurement
-does not fail the others; it comes back with `ok: false` and an `error` that lists the valid names.
+does not fail the others; it comes back with `ok: false` and an `error` with the nearest valid names. The answer gives
+the number of `meshes`; `names: true` adds every mesh and group name.
 
 | `type` | Fields | Result | How exact |
 | --- | --- | --- | --- |
@@ -207,4 +266,10 @@ has more triangles than the flat plate (roughly 6,000-17,000; raise `max_edge` f
 ## From the command line
 
 `npm run render -- <model> [options]` takes the same options as `render_3d_model` (`--help` lists them), plus
-`--inspect` and `--measure '<json list>'`.
+`--inspect` and `--measure '<json list>'` (`--names` adds the mesh names). `--turntable --animation-time <s>` turns a
+frozen moment. `--drawing <picture>` compares with a drawing; `--options '<json>'` takes the other settings of
+`compare_3d_to_drawing` by their names above, except `attachments`:
+
+```sh
+npm run render -- character.glb --drawing concept.jpg --views front --animation Idle --options '{"mirror":true,"show_picture":true}' -o out.png
+```
