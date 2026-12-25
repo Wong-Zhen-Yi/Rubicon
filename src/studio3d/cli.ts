@@ -13,6 +13,7 @@ import {
   findBlenderBinary,
   findBobBinary,
 } from './engine.ts';
+import { buildParts, shortPartsResult } from './parts.ts';
 import {
   applyStudio3DOp,
   compileSceneToPipe,
@@ -41,7 +42,7 @@ function parseSize(raw: string | undefined): [number, number] | undefined {
   return [Number(m[1]), Number(m[2])];
 }
 
-const BOOLEAN_FLAGS = new Set(['help', 'solid', 'stdin', 'contact-sheet']);
+const BOOLEAN_FLAGS = new Set(['help', 'solid', 'stdin', 'contact-sheet', 'force', 'allow-open', 'full']);
 
 export function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
@@ -98,6 +99,7 @@ Usage:
   npm run studio3d -- inspect <scene.r3d.json|script.pipe> [--solid]
   npm run studio3d -- edit <scene.r3d.json> --op '<json>' | --ops '<json[]>' | --stdin
   npm run studio3d -- pipe <script.pipe|-> [--solid] [--out model.glb|stl|obj|blend] [--render out.png|gif] [--size WxH] [--spp N] [--frames N] [--fps F]
+  npm run studio3d -- parts <folder> --out <dir> [--combined all.glb] [--prepend a.pipe,b.pipe] [--only name,other*] [--seconds 60] [--memory MB] [--workers N] [--force] [--allow-open] [--full]
   npm run studio3d -- build <scene.r3d.json> [--solid] [--out model.glb|stl|obj|pipe|blend] [--render out.png|gif] [--size WxH] [--spp N]
   npm run studio3d -- render <scene.r3d.json|script.pipe|model.glb> [--engine bob|three] [--views iso,front,right,top] [--contact-sheet] [--out out.png] [--size WxH] [--spp N]
 `;
@@ -230,6 +232,40 @@ async function main() {
       fps,
     });
     console.log(JSON.stringify(res, null, 2));
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'parts') {
+    const folder = positional[0];
+    if (!folder || typeof flags.out !== 'string') throw new Error('Usage: parts <folder of .pipe files> --out <dir>');
+    const text = (key: string) => (typeof flags[key] === 'string' ? flags[key] as string : undefined);
+    const list = (key: string) => text(key)?.split(',').map((s) => s.trim()).filter(Boolean);
+    const num = (key: string) => {
+      const raw = text(key);
+      if (raw === undefined) return undefined;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0) throw new Error(`--${key} needs a number above 0.`);
+      return n;
+    };
+    const stop = new AbortController();
+    process.once('SIGINT', () => stop.abort());
+    const res = await buildParts({
+      folder,
+      outDir: flags.out,
+      cwd: process.cwd(),
+      prepend: list('prepend'),
+      only: list('only'),
+      combined: text('combined'),
+      seconds: num('seconds'),
+      memoryMb: num('memory'),
+      workers: num('workers'),
+      force: Boolean(flags.force),
+      solid: !flags['allow-open'],
+      signal: stop.signal,
+      onProgress: process.stderr.isTTY ? (done, total, name) => process.stderr.write(`${done}/${total} ${name}\n`) : undefined,
+    });
+    console.log(JSON.stringify(flags.full ? res : shortPartsResult(res), null, 2));
     if (!res.ok) process.exitCode = 1;
     return;
   }

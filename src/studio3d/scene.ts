@@ -1310,11 +1310,12 @@ export function studio3dSpec(): string {
     '  units("mm") | _tmp = ... | def f(a=1)=expr | name = expr | op(...) | include("header.pipe") | vars:{k:v} | prepend:[...]',
     '  Prims: box(sx,sy,sz) cyl(r,h,segs=,axis=) cone(r0,r1,h) sphere(r,segs=,rings=) icosphere(r,subdiv) torus(R,r) pipe(ro,ri,h)',
     '         revolve([(r,z),...]) extrude2d([(x,y),...],z0,z1,holes=) polygon(n,r,h) tube(pts,r) arc_tube(...) plane(sx,sy) terrain(...)',
+    '         loft([[(x,y),...],...],z=[...]): outlines joined corner to corner | hull(a,b,[(x,y,z),...]): smallest convex solid round them',
     '  Ops: a+b a-b a*b | move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(axis,min|center|max,v) on(base)',
     '       mirror(axis) array(n,step) radial(n,r=,axis=) bevel(sel,w,segs=) shell(t) solidify(t) subsurf(n) smooth(angle=35) flat()',
     '  Query/Shade: bbox(p) volume(p) clearance(a,b) section(p,z) print(...) | mat("n", color=(r,g,b), round=m, wear=, space=part)',
     '  Tip: use mat(..., round=m) or render(round=m) for instant zero-geometry-cost rounded edges during previews.',
     '',
-    'Posed models: rig/render/compare/measure_3d_model, fit_3d_plate (docs/agent-3d-tools.md)',
+    '  Many scripts at once: studio3d_build_parts | Posed models: rig/render/compare/measure_3d_model, fit_3d_plate, wrap_3d_plate (docs/agent-3d-tools.md)',
   ].join('\n');
 }

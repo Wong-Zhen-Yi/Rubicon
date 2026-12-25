@@ -236,6 +236,11 @@ export function estimateWorkloadProfile(
     };
   }
 
+  if (kind === 'studio3d_build_parts') {
+    // Uses several processor threads and watches the free memory itself; never beside another heavy job.
+    return { lane: 'local_heavy', estimatedMemMb: 1024, timeoutMs: 30 * 60_000 };
+  }
+
   if (kind === 'studio3d_pipe' || kind === 'studio3d_render') {
     const wantsRender = kind === 'studio3d_render'
       || Boolean(args.render_path)

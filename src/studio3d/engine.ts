@@ -47,6 +47,8 @@ export interface Eval3DResult {
   written: string[];
   renderPath?: string;
   error?: string;
+  /** Bob ended the build because a part passed its time or memory limit. */
+  stopped?: boolean;
 }
 
 export interface EvalPipeOptions {
@@ -66,6 +68,9 @@ export interface EvalPipeOptions {
   /** Optional scalar variable overrides injected into the `.pipe` script. */
   vars?: Record<string, number | string | boolean>;
   timeoutMs?: number;
+  /** Time and memory one named part may take; Bob then stops with the part's name (default 100 s, 3072 MB). */
+  partSeconds?: number;
+  partMemoryMb?: number;
   /** Optional abort signal to terminate the Bob subprocess cleanly on cancellation. */
   signal?: AbortSignal;
 }
@@ -203,21 +208,40 @@ export function findBobBinary(): string | null {
   return null;
 }
 
-const bobKnowsPartSpace = new Map<string, Promise<boolean>>();
+const bobSpecs = new Map<string, Promise<string>>();
+
+/** What the installed Bob says it can do (`bob spec`), read once per version of the program. */
+function bobSpec(bob: string): Promise<string> {
+  const key = `${bob}:${fs.statSync(bob).mtimeMs}`;
+  let spec = bobSpecs.get(key);
+  if (!spec) {
+    spec = spawnCapture(bob, ['spec'], { timeoutMs: 10_000 }).then((r) => r.stdout, () => '');
+    bobSpecs.set(key, spec);
+  }
+  return spec;
+}
+
+/** True when this Bob can end one part that takes too long or too much memory. */
+export async function bobHasPartLimits(bob = findBobBinary()): Promise<boolean> {
+  return Boolean(bob) && /--part-seconds/.test(await bobSpec(bob!));
+}
 
 /**
  * Why this Bob can't draw the script as written, or null. A Bob from before `mat(space=part)` ignores the word and
- * lets the pattern slide, which looks like a fault in the model, so it is refused here instead.
+ * lets the pattern slide, which looks like a fault in the model, so it is refused here instead. The shapes loft() and
+ * hull() are only looked for when the script doesn't define its own.
  */
 async function bobTooOldFor(bob: string, pipe: string): Promise<string | null> {
-  if (!/^[^#\n]*\bspace\s*=\s*["']?part\b/m.test(pipe)) return null;
-  const key = `${bob}:${fs.statSync(bob).mtimeMs}`;
-  if (!bobKnowsPartSpace.has(key)) {
-    bobKnowsPartSpace.set(key, spawnCapture(bob, ['spec'], { timeoutMs: 10_000 }).then((r) => /\bspace=/.test(r.stdout), () => false));
+  if (/^[^#\n]*\bspace\s*=\s*["']?part\b/m.test(pipe) && !/\bspace=/.test(await bobSpec(bob))) {
+    return 'This script fixes patterns to their part (space=part), which the installed Bob is too old for. Update Bob, or leave out space=part.';
   }
-  return (await bobKnowsPartSpace.get(key)!)
-    ? null
-    : 'This script fixes patterns to their part (space=part), which the installed Bob is too old for. Update Bob, or leave out space=part.';
+  for (const shape of ['loft', 'hull']) {
+    const used = new RegExp(`^[^#\\n]*\\b${shape}\\s*\\(`, 'm').test(pipe) && !new RegExp(`^\\s*def\\s+${shape}\\b`, 'm').test(pipe);
+    if (used && !new RegExp(`\\b${shape}\\(`).test(await bobSpec(bob))) {
+      return `This script uses ${shape}(), which the installed Bob is too old for. Update Bob.`;
+    }
+  }
+  return null;
 }
 
 export function findBlenderBinary(configured = ''): string | null {
@@ -334,6 +358,13 @@ export async function evalBobPipe(opts: EvalPipeOptions): Promise<Eval3DResult> 
   if (opts.spp !== undefined) args.push('--spp', String(Math.max(1, Math.round(opts.spp))));
   if (opts.frames !== undefined && opts.frames > 1) args.push('--frames', String(Math.round(opts.frames)));
   if (opts.fps !== undefined) args.push('--fps', String(Math.round(opts.fps)));
+  const timeoutMs = opts.timeoutMs ?? 120_000;
+  if (await bobHasPartLimits(bob)) {
+    // Below the limit for the whole run, so the message that names the part comes first.
+    const seconds = opts.partSeconds ?? Math.max(1, Math.floor(timeoutMs / 1000 * 0.83));
+    args.push('--part-seconds', String(Math.max(0, Math.round(seconds))));
+    if (opts.partMemoryMb !== undefined) args.push('--part-memory', String(Math.max(0, Math.round(opts.partMemoryMb))));
+  }
   args.push('-');
 
   let processedPipe: string;
@@ -360,7 +391,7 @@ export async function evalBobPipe(opts: EvalPipeOptions): Promise<Eval3DResult> 
   const res = await spawnCapture(bob, args, {
     stdin: processedPipe,
     cwd: opts.cwd,
-    timeoutMs: opts.timeoutMs ?? 120_000,
+    timeoutMs,
     signal: opts.signal,
   });
   const elapsedMs = Number((performance.now() - t0).toFixed(2));
@@ -400,6 +431,7 @@ export async function evalBobPipe(opts: EvalPipeOptions): Promise<Eval3DResult> 
     log: Array.isArray(parsed.log) ? parsed.log : [],
     written: Array.isArray(parsed.written) ? parsed.written : [],
     ...(parsed.render ? { renderPath: String(parsed.render) } : {}),
+    ...(parsed.stopped ? { stopped: true } : {}),
     ...(parsed.error ? { error: String(parsed.error) } : res.code !== 0 ? { error: res.stderr.trim() || `bob exited with code ${res.code}` } : {}),
   };
 }

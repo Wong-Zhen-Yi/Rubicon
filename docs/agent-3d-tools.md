@@ -11,12 +11,14 @@ All of these work on plain files on disk. None of them reads Rubicon's media lib
 | Job | Tool | Typical time |
 | --- | --- | --- |
 | Build a solid part and check it has no holes | `studio3d_pipe` (`solid: true`, `out_glb`) | 0.01-0.1 s |
+| Build many parts, only the changed ones again | `studio3d_build_parts` | about 1 s for 70 parts, 0.2 s when nothing changed |
 | What meshes, bones and animation clips does a model have? | `inspect_3d_model` | 0.5-2 s |
 | Take pictures of a model in a pose | `render_3d_model` | 1-4 s |
 | Show two or more models (or poses, or versions) side by side | `compare_3d_models` | 1-5 s |
 | Compare a model's outline with a drawing or photo | `compare_3d_to_drawing` | 1-4 s |
 | Numbers: distance, size, girth, gap or overlap | `measure_3d_model` | 0.1-4 s |
 | Bend a flat plate so it follows the body | `fit_3d_plate` | 2-8 s with preview |
+| Make a plate that wraps an arm or leg | `wrap_3d_plate` | 1-5 s with preview, 10 s on a large character |
 | Give a model joints and moving clips, or edit its clips | `rig_3d_model` | 0.1 s |
 
 Times are for a warm server on a desktop GPU. The first call starts a headless browser (about 1 s more), and a large
@@ -24,6 +26,36 @@ model (the 86 MB, 670,000-triangle test character) takes about 2 s to load on ea
 
 Coordinates are the model's own units (metres for glTF), +Y up. Pictures and measurements stand the posed model on
 the ground: its lowest point is y = 0 and it is centred on X and Z.
+
+Every tool that takes a model file also takes a Bob script (`.pipe`): it is built first, into a temporary file.
+`inspect_3d_model` then adds `build`, with solids that are not closed and Bob's messages.
+
+## Many parts: `studio3d_build_parts`
+
+One `.pipe` script per part, one call for all of them. Each part becomes `<out_dir>/<name>.glb`.
+
+```json
+{ "name": "studio3d_build_parts", "arguments": {
+  "folder": "armour/parts", "out_dir": "armour/build", "combined": "armour/armour.glb"
+} }
+```
+
+- `folder` takes every `.pipe` file in it. Names that start with `_` are shared files, not parts; put them before every
+  script with `prepend`. `parts` gives scripts one by one, instead or as well.
+- A part is built again only when its script, a shared file, a picture it uses, its settings or Bob itself changed.
+  `force: true` builds all, `only: ["shin*"]` some.
+- Several parts are built at once, each in its own process with its own limits: `seconds` (60) and `memory_mb` (2048).
+  A part over its limit is stopped and reported by name, and the others still finish. How many run at once follows
+  the free memory.
+- A part that fails keeps its last good file, marked `outdated`. `combined` then says which parts are missing or old.
+- Parts must be closed solids unless `solid: false`. The answer lists only parts that failed, are not closed or have a
+  message; `full: true` lists all.
+
+The same from the command line: `npm run studio3d -- parts <folder> --out <dir>`.
+
+**When a build is slow or a part has holes.** Faces that nearly touch, a hair apart, are the usual cause. Bob closes
+gaps that are only rounding, and says so: "faces that almost touch", with the part and the place. Move the named
+faces clearly apart or make them meet exactly. `NOT CLOSED near (x, y, z)` gives the spot when it could not.
 
 ## Pictures: `render_3d_model`
 
@@ -258,10 +290,46 @@ are split on both sides, so a watertight plate stays watertight.
 - Read `quality`. It says "NOT GOOD" when the plate does not clear the body, folds into itself or lost its
   watertightness, and look at the preview.
 
-Limits: it is one sheet seen from one direction, so it suits plates that wrap up to about 60 degrees; make a full
-sleeve or a shin guard from two or three plates. UVs, textures and vertex colours are not carried over. The result
+Limits: it is one sheet seen from one direction, so it suits plates that wrap up to about 60 degrees. For a shin
+guard, a bracer or a full sleeve use `wrap_3d_plate`. UVs, textures and vertex colours are not carried over. The result
 has more triangles than the flat plate (roughly 6,000-17,000; raise `max_edge` for fewer). It fits one pose: check the others with
 `compare_3d_models` and `measure_3d_model`.
+
+## A plate round a limb: `wrap_3d_plate`
+
+Makes the plate from the body alone: no flat plate is needed. It suits hard-edged armour. Every facet is exactly flat,
+the thickness is the same everywhere, and the smallest gap to the body is the one you ask for.
+
+```json
+{ "name": "wrap_3d_plate", "arguments": {
+  "path": "character.glb", "output_path": "shin-l.glb", "bone": "ShinL", "animation": "Idle",
+  "facing": "front", "arc": 200, "facets": 8, "rows": 3, "gap": 0.006, "thickness": 0.004
+} }
+```
+
+- **Which limb.** `bone` starts the centre line and its child bone ends it (`to_bone` for another). Only the surface
+  those bones move counts, so the other leg or a hand beside the hip doesn't get in the way. For a model without
+  bones give `from` and `to`, two points in the grounded scene.
+- **How much of it.** `start` and `end` are fractions of that line. `arc` is the angle round the limb, 360 for a closed
+  sleeve, or `[from, to]` counted from `facing`. `limb.arcDirections` in the answer shows where the ends point.
+- **Facets.** `facets` counts them round the whole limb, `rows` along it. `facet_angles` and `row_at` place each edge
+  yourself, for instance to have a sharp ridge down the shin: `"facet_angles": [-40, 40, 100, 180, -100]`.
+- **Own outline.** Call once without `outline` and read `size`: the ranges `along`, `side` and `out` in the plate's own
+  space, and in `directions` which way they point. Then give the outline in those numbers, as `[[side, along], ...]`,
+  or as a list of `{ view, points, cut }` for shapes seen from the front, the side or the end. `cut: true` makes a
+  notch or a hole. The cuts are straight through the whole plate.
+- **Changing it by hand.** The answer's `script` is the Bob script of the plate. Add holes, bevels or a material there and
+  build it with `studio3d_pipe`; the tool won't write over a script you changed. `attachment` stays valid.
+- Read `quality`, as with `fit_3d_plate`. "NOT GOOD" here means that another part of the model is in the way, since the
+  plate always clears the limb it was made for.
+
+How it works: for every facet direction the lowest chain of straight lines over the body is calculated exactly, one
+piece per row. Inner and outer face are that same shell moved out by `gap` and by `gap` plus `thickness`, each plane
+along its own normal.
+
+Limits: facets run along the limb, so a plate that must follow a strong curve, like a bent finger, needs one plate per
+bone. The plate is rigid; check other poses with `measure_3d_model`. Where the limb is hollow the plate stands off
+(`standOff` says how far). It needs a Bob with `loft(...)` and says so when the installed one is too old.
 
 ## From the command line
 

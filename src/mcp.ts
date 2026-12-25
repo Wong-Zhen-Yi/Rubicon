@@ -61,6 +61,7 @@ import {
   findBobBinary,
   preprocessBobPipe,
 } from './studio3d/engine.ts';
+import { buildParts, shortPartsResult } from './studio3d/parts.ts';
 import { bundlePipeFiles } from './studio3d/pipe-files.ts';
 import {
   applyStudio3DOp,
@@ -178,6 +179,7 @@ const PHOTO_RECIPE_PROPERTIES = {
 
 export const QUEUEABLE_MCP_TOOLS = [
   'studio3d_pipe',
+  'studio3d_build_parts',
   'studio3d_render',
   'render_3d_model',
   'compare_3d_models',
@@ -211,7 +213,7 @@ const JOB_SPEC_SCHEMA = {
 
 const ATTACHMENT_SCHEMA = {
   type: 'array',
-  description: 'Optional extra 3D models (.glb, .obj, .stl, .blend, ...) to add to the same scene, placed in character space or attached to a named bone so they follow animations and poses.',
+  description: 'Optional extra 3D models (.glb, .obj, .stl, .blend, .pipe, ...) to add to the same scene, placed in character space or attached to a named bone so they follow animations and poses.',
   items: {
     type: 'object',
     properties: {
@@ -241,7 +243,7 @@ export const MCP_TOOLS = [
     name: 'render_3d_model',
     annotations: ANNOT_LOCAL_WRITE,
     description:
-      'Take studio-lit PNG/JPEG pictures of a local 3D model (.glb, .gltf, .obj, .stl, .ply, .fbx, .dae, .3mf, .amf, .3ds, .usdz, .wrl, .vox, .lwo, .blend) using Rubicon\'s Three.js renderer. Automatically fits the camera tightly to the posed silhouette in each view (filling ~90% of the frame with configurable margin). Supports orthographic camera (ortho=true), named angles or custom azimuth/elevation, close-ups on named meshes or bones (focus, "bone:<name>", y_range, target, zoom), hiding/filtering meshes (only, hide), dark-plain clay highlighting (highlight, highlight_color), one texture map shown alone without light (map_view: baked shadow/occlusion, base colour, roughness, normal, ...), back-facing triangles in a loud colour (backfaces), animation pose & timestamp, Blender .blend frame/view_layer, contact sheets, wireframe, X-ray rig, grid, transparent backgrounds, and optional HTML gallery (html=true).',
+      'Take studio-lit PNG/JPEG pictures of a local 3D model (.glb, .gltf, .obj, .stl, .ply, .fbx, .dae, .3mf, .amf, .3ds, .usdz, .wrl, .vox, .lwo, .blend, or a Bob .pipe script, which is built first) using Rubicon\'s Three.js renderer. Automatically fits the camera tightly to the posed silhouette in each view (filling ~90% of the frame with configurable margin). Supports orthographic camera (ortho=true), named angles or custom azimuth/elevation, close-ups on named meshes or bones (focus, "bone:<name>", y_range, target, zoom), hiding/filtering meshes (only, hide), dark-plain clay highlighting (highlight, highlight_color), one texture map shown alone without light (map_view: baked shadow/occlusion, base colour, roughness, normal, ...), back-facing triangles in a loud colour (backfaces), animation pose & timestamp, Blender .blend frame/view_layer, contact sheets, wireframe, X-ray rig, grid, transparent backgrounds, and optional HTML gallery (html=true).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -607,6 +609,47 @@ export const MCP_TOOLS = [
     },
   },
 
+  {
+    name: 'wrap_3d_plate',
+    annotations: ANNOT_LOCAL_WRITE,
+    description:
+      'Make an armour plate that wraps an arm, leg, neck or torso, from nothing but the body model: a shin guard, a bracer, a full sleeve. The plate has hard, flat facets, exactly even thickness, the smallest gap to the body you ask for, and your own outline. Name the limb with "bone" (or give two points) and the way it faces. Saves a watertight .glb, plus its editable Bob script (.pipe) next to it for holes, bevels and materials (build it again with studio3d_pipe). Returns "attachment", ready for the attachments of the other 3D tools, a plain-words "quality" verdict and a preview picture. For a plate modelled by hand that only needs a gentle bend, use fit_3d_plate. '
+      + 'Own outline: call once without it, read "size" (the plate\'s own space: "along" counts from the start of the limb\'s centre line, "side" and "out" from its middle; "directions" shows which way each points in the scene), then pass "outline" in those numbers. Takes about 1-5 s, up to 10 s on a large character. Needs a Bob with loft(...).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Path to the body model (e.g. the rigged character).' },
+        output_path: { type: 'string', description: 'Where to write the plate (.glb). The Bob script gets the same name with .pipe; one that was changed by hand is never overwritten.' },
+        bone: { type: 'string', description: 'The limb\'s bone, e.g. "ThighL". The centre line runs from it to its child bone.' },
+        to_bone: { type: 'string', description: 'Bone at the other end of the centre line (default: the furthest child of "bone").' },
+        from: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: 'Start of the centre line [x, y, z] in grounded scene space, for a model without bones.' },
+        to: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: 'End of the centre line [x, y, z] in grounded scene space.' },
+        start: { type: 'number', default: 0.1, description: 'Where the plate starts, as a fraction of the centre line.' },
+        end: { type: 'number', default: 0.9, description: 'Where the plate ends, as a fraction of the centre line.' },
+        facing: { description: 'Which way the middle of the plate faces: "front" (default), "back", "left" (the figure\'s own, +X), "right", "up", "down", or [x, y, z] in scene space.', oneOf: [{ type: 'string', enum: ['front', 'back', 'left', 'right', 'up', 'down'] }, { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 }] },
+        arc: { description: 'Degrees round the limb (default 180; 360 is a closed sleeve), or [from, to] counted from "facing", e.g. [-60, 120]. "arcDirections" in the result shows which way those ends point.', oneOf: [{ type: 'number', exclusiveMinimum: 0, maximum: 360 }, { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 }] },
+        gap: { type: 'number', minimum: 0, default: 0.005, description: 'Smallest distance between the body and the inside of the plate, in model units (default 0.005 = 5 mm).' },
+        thickness: { type: 'number', exclusiveMinimum: 0, default: 0.004, description: 'Thickness of the plate, square to every facet, in model units.' },
+        facets: { type: 'integer', minimum: 3, maximum: 48, default: 12, description: 'Facets round the whole limb, the first one in the middle of the plate. 6-8 looks hard-edged, 24 nearly round.' },
+        facet_angles: { type: 'array', items: { type: 'number' }, minItems: 1, maxItems: 48, description: 'Own facet directions in degrees from "facing", instead of "facets", e.g. [0, 50, -50, 110, -110, 180].' },
+        rows: { type: 'integer', minimum: 1, maximum: 12, default: 2, description: 'Rows of facets along the limb. 1 is a straight taper; more follow a calf or forearm closer.' },
+        row_at: { type: 'array', items: { type: 'number' }, maxItems: 11, description: 'Own places for the creases between rows, as fractions of the centre line, instead of "rows".' },
+        outline: { type: 'array', description: 'The plate\'s own outline as [[x, y], ...], seen from where it faces: x to the side, y along the limb. Or a list of shapes { view, points, cut }: "facing" [side, along], "side" [out, along], "end" [side, out]; cut: true removes the shape (a notch, a hole), otherwise only what is inside stays. Every shape goes straight through the whole plate.', items: {} },
+        color: { description: 'Colour as "#rrggbb" or [r, g, b] (default grey).' },
+        bones: { type: 'array', items: { type: 'string' }, description: 'Bones whose surface counts as the limb (default: "bone" and the bones along the centre line, such as twist bones).' },
+        reach: { type: 'number', exclusiveMinimum: 0, description: 'How far from the centre line to look for the limb (default: its length; half of it without a bone).' },
+        body: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Body meshes to wrap (default: all).' },
+        hide: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Body meshes to leave out, e.g. loose clothing or a held weapon.' },
+        animation: { oneOf: [{ type: 'string' }, { type: 'integer', minimum: 0 }], description: 'Pose to fit in: clip name, index, or "none"/"bind" (default: first clip at time 0).' },
+        animation_time: { type: 'number', description: 'Timestamp in seconds within the clip.' },
+        preview: { type: 'boolean', default: true, description: 'Also render the plate on the body, highlighted, from in front, the side and above.' },
+        preview_path: { type: 'string', description: 'Where to write the preview picture (default: next to output_path).' },
+        return_images: { type: 'boolean', default: true, description: 'Include the preview as an inline image.' },
+      },
+      required: ['path', 'output_path'],
+    },
+  },
+
   // ---------- Rubicon 3D Studio (Blender + Bob Hybrid Modeling & Path-Tracing) ----------
   {
     name: 'studio3d_spec',
@@ -700,6 +743,48 @@ export const MCP_TOOLS = [
         return_image: { type: 'boolean', description: 'Return inline MCP image preview when render_path or preview=true is used (default: true).', default: true },
         include_pipe: { type: 'boolean', description: 'Echo the input pipe string in the JSON response (default: false to save tokens).', default: false },
       },
+    },
+  },
+  {
+    name: 'studio3d_build_parts',
+    annotations: ANNOT_LOCAL_WRITE,
+    description:
+      'Build many parts in one call. Each part is its own Bob-Pipe script and becomes <out_dir>/<name>.glb. Several are built at once, each in its own process with its own time and memory limit, so one bad part is reported and the others still finish. Parts whose script, shared files and pictures did not change since the last call are skipped (a few ms each). Give "folder" (every .pipe file in it; names starting with "_" are shared helpers) or "parts". The answer lists only parts that need attention in full: failed, not closed, or with a message such as faces that almost touch.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        folder: { type: 'string', description: 'Folder of .pipe files, one per part.' },
+        parts: {
+          type: 'array',
+          maxItems: 1000,
+          description: 'Parts given one by one, instead of or besides "folder".',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string', description: 'Part name = file name (letters, digits, "-", "_", ".").' },
+              pipe: { type: 'string', description: 'The script itself.' },
+              path: { type: 'string', description: 'Or the .pipe file that holds it.' },
+              vars: { type: 'object', description: 'Variables for this part only.' },
+              solid: { type: 'boolean', description: 'false allows a part that is not closed.' },
+              seconds: { type: 'number', exclusiveMinimum: 0, description: 'Time limit for this part.' },
+              memory_mb: { type: 'number', minimum: 64, description: 'Memory limit for this part.' },
+            },
+            required: ['name'],
+          },
+        },
+        out_dir: { type: 'string', description: 'Folder for the .glb files. It also holds parts-build.json, which remembers what was built.' },
+        combined: { type: 'string', description: 'Also write all parts together into this .glb (names and materials kept).' },
+        prepend: { type: 'array', items: { type: 'string' }, description: 'Shared .pipe files put before every script.' },
+        vars: { type: 'object', description: 'Variables for every part.' },
+        only: { type: 'array', items: { type: 'string' }, description: 'Build only these parts ("arm*" works). The others keep their files.' },
+        force: { type: 'boolean', default: false, description: 'Build unchanged parts again too.' },
+        solid: { type: 'boolean', default: true, description: 'Every part must be a closed solid; one that is not counts as failed.' },
+        seconds: { type: 'number', exclusiveMinimum: 0, maximum: 3600, default: 60, description: 'Time limit per part.' },
+        memory_mb: { type: 'number', minimum: 64, maximum: 65536, default: 2048, description: 'Memory limit per part.' },
+        workers: { type: 'integer', minimum: 1, maximum: 16, description: 'Parts built at once (default: half the processor threads, at most 8, fewer when memory is short).' },
+        full: { type: 'boolean', default: false, description: 'List every part with its size, volume and triangles.' },
+      },
+      required: ['out_dir'],
     },
   },
   {
@@ -1045,6 +1130,55 @@ function stripJobImages(job: JobRecord<QueuedToolResult>): JobRecord<unknown> {
     ...job,
     result: r.summary !== undefined ? r.summary : r.text !== undefined ? { text: r.text } : undefined,
   };
+}
+
+/** The answer of fit_3d_plate and wrap_3d_plate: their numbers and a picture of the plate on the body. */
+async function platePreview(session: ModelRenderSession, args: Record<string, unknown>, p: {
+  file: string;
+  output: string;
+  plate: ModelAttachment;
+  facing: [number, number, number];
+  animation?: string | number;
+  animationTime?: number;
+  hide?: string | string[];
+  result: object;
+}) {
+  const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [];
+  let preview: string | undefined;
+  if (args.preview !== false) {
+    const d = p.facing;
+    const az = (Math.atan2(d[0], d[2]) * 180) / Math.PI;
+    const el = Math.max(-60, Math.min(60, (Math.asin(Math.max(-1, Math.min(1, d[1]))) * 180) / Math.PI));
+    const returnImages = args.return_images !== false;
+    const shot = await session.render({
+      file: p.file,
+      views: [{ name: 'facing', azimuth: az, elevation: el }, { name: 'side', azimuth: az + 80, elevation: el }, { name: 'above', azimuth: az + 25, elevation: Math.min(80, el + 55) }],
+      contactSheet: true,
+      layout: 'row',
+      ortho: true,
+      width: 480,
+      height: 480,
+      animation: p.animation,
+      animationTime: p.animationTime,
+      hide: p.hide,
+      // A name of its own: the body may have parts called "plate" as well.
+      attachments: [{ ...p.plate, name: '__new_plate__' }],
+      focus: ['__new_plate__'],
+      zoom: 0.45,
+      highlight: ['__new_plate__'],
+      highlightDim: 0.45,
+      exposure: 0.6,
+      outputPath: typeof args.preview_path === 'string' && args.preview_path.trim()
+        ? args.preview_path
+        : p.output.replace(/\.glb$/i, '-fit.png'),
+      includeData: returnImages,
+    });
+    preview = shot.sheet?.path ?? shot.images[0]?.path;
+    const payload = shot.sheet?.inline ?? (shot.sheet?.base64 ? { base64: shot.sheet.base64, mimeType: shot.sheet.mimeType } : null);
+    if (returnImages && payload) content.push({ type: 'image', data: payload.base64, mimeType: payload.mimeType });
+  }
+  content.unshift({ type: 'text', text: toJson({ ...p.result, ...(preview ? { preview, markdown: mdImage('fitted plate', preview) } : {}) }) });
+  return { content };
 }
 
 export function createMcpHandler(
@@ -1587,40 +1721,50 @@ async function callTool(
         animationTime,
       });
       const attach = { path: out.output, name: 'plate', ...(plate.bone ? { bone: plate.bone } : {}), ...(plate.position ? { position: plate.position } : {}), ...(plate.rotation ? { rotation: plate.rotation } : {}), ...(plate.scale ? { scale: plate.scale } : {}) };
-      const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [];
-      let preview: string | undefined;
-      if (args.preview !== false) {
-        const d = out.outward.direction;
-        const az = (Math.atan2(d[0], d[2]) * 180) / Math.PI;
-        const el = Math.max(-60, Math.min(60, (Math.asin(Math.max(-1, Math.min(1, d[1]))) * 180) / Math.PI));
-        const returnImages = args.return_images !== false;
-        const shot = await session.render({
-          file,
-          views: [{ name: 'facing', azimuth: az, elevation: el }, { name: 'side', azimuth: az + 80, elevation: el }, { name: 'above', azimuth: az + 25, elevation: Math.min(80, el + 55) }],
-          contactSheet: true,
-          layout: 'row',
-          ortho: true,
-          width: 480,
-          height: 480,
-          animation,
-          animationTime,
-          hide,
-          attachments: [{ ...plate, file: out.output }],
-          focus: ['plate'],
-          zoom: 0.45,
-          highlight: ['plate'],
-          highlightDim: 0.45,
-          outputPath: typeof args.preview_path === 'string' && args.preview_path.trim()
-            ? args.preview_path
-            : out.output.replace(/\.glb$/i, '-fit.png'),
-          includeData: returnImages,
-        });
-        preview = shot.sheet?.path ?? shot.images[0]?.path;
-        const payload = shot.sheet?.inline ?? (shot.sheet?.base64 ? { base64: shot.sheet.base64, mimeType: shot.sheet.mimeType } : null);
-        if (returnImages && payload) content.push({ type: 'image', data: payload.base64, mimeType: payload.mimeType });
-      }
-      content.unshift({ type: 'text', text: toJson({ ...out, attachment: attach, ...(preview ? { preview, markdown: mdImage('fitted plate', preview) } : {}) }) });
-      return { content };
+      return platePreview(session, args, { file, animation, animationTime, hide, facing: out.outward.direction, plate: { ...plate, file: out.output }, output: out.output, result: { ...out, attachment: attach } });
+    }
+
+    if (name === 'wrap_3d_plate') {
+      const file = asString(args.path, 'path');
+      const names = (v: unknown) => (typeof v === 'string' || Array.isArray(v)) ? v as string | string[] : undefined;
+      const number = (v: unknown) => typeof v === 'number' ? v : undefined;
+      const numbers = (v: unknown, field: string) => {
+        if (v === undefined || v === null) return undefined;
+        if (!Array.isArray(v) || !v.every((n) => typeof n === 'number' && Number.isFinite(n))) throw new Error(`${field} must be a list of numbers.`);
+        return v as number[];
+      };
+      const text = (v: unknown) => typeof v === 'string' && v.trim() ? v.trim() : undefined;
+      const hide = names(args.hide);
+      const animation = (typeof args.animation === 'string' || typeof args.animation === 'number') ? args.animation : undefined;
+      const animationTime = number(args.animation_time);
+      const { attachment, ...out } = await session.wrapPlate({
+        file,
+        outputPath: asString(args.output_path, 'output_path'),
+        bone: text(args.bone),
+        toBone: text(args.to_bone),
+        from: asNumberTriple(args.from, 'from'),
+        to: asNumberTriple(args.to, 'to'),
+        start: number(args.start),
+        end: number(args.end),
+        facing: typeof args.facing === 'string' ? args.facing : asNumberTriple(args.facing, 'facing'),
+        arc: Array.isArray(args.arc) ? numbers(args.arc, 'arc') as [number, number] : number(args.arc),
+        gap: number(args.gap),
+        thickness: number(args.thickness),
+        facets: number(args.facets),
+        facetAngles: numbers(args.facet_angles, 'facet_angles'),
+        rows: number(args.rows),
+        rowAt: numbers(args.row_at, 'row_at'),
+        outline: args.outline,
+        color: typeof args.color === 'string' ? args.color : asNumberTriple(args.color, 'color'),
+        bones: Array.isArray(args.bones) ? args.bones.map(String) : undefined,
+        reach: number(args.reach),
+        body: names(args.body),
+        hide,
+        animation,
+        animationTime,
+      });
+      const { file: glb, ...place } = attachment;
+      return platePreview(session, args, { file, animation, animationTime, hide, facing: out.facing, plate: attachment, output: out.output, result: { ...out, attachment: { path: glb, ...place } } });
     }
 
     // ---------- Rubicon 3D Studio tools ----------
@@ -1879,6 +2023,32 @@ async function callTool(
         if (img) content.push(img);
       }
       return { isError: !res.ok, content };
+    }
+
+    if (name === 'studio3d_build_parts') {
+      const vars = (raw: unknown) => (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, number | string | boolean> : undefined);
+      const positive = (raw: unknown) => (typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : undefined);
+      const names = (raw: unknown) => (Array.isArray(raw) ? raw.filter((p): p is string => typeof p === 'string' && Boolean(p.trim())) : undefined);
+      const res = await buildParts({
+        folder: typeof args.folder === 'string' && args.folder.trim() ? args.folder : undefined,
+        parts: Array.isArray(args.parts) ? args.parts.map((p: any) => ({
+          name: p?.name, pipe: p?.pipe, path: p?.path, vars: vars(p?.vars),
+          solid: typeof p?.solid === 'boolean' ? p.solid : undefined,
+          seconds: positive(p?.seconds), memoryMb: positive(p?.memory_mb),
+        })) : undefined,
+        outDir: asString(args.out_dir, 'out_dir'),
+        combined: typeof args.combined === 'string' && args.combined.trim() ? args.combined : undefined,
+        prepend: names(args.prepend),
+        vars: vars(args.vars),
+        only: names(args.only),
+        force: args.force === true,
+        solid: args.solid !== false,
+        seconds: positive(args.seconds),
+        memoryMb: positive(args.memory_mb),
+        workers: positive(args.workers),
+        signal,
+      });
+      return { isError: !res.ok, content: [{ type: 'text', text: toJson(args.full === true ? res : shortPartsResult(res)) }] };
     }
 
     if (name === 'studio3d_render') {
