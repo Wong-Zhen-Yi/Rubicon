@@ -616,6 +616,18 @@ interface MountedModel {
  * Reusable headless Chromium + ephemeral loopback HTTP session for rendering arbitrary local 3D model files.
  * Keeps the browser warm across consecutive calls (e.g. MCP tool calls) and auto-closes after idle.
  */
+/** Throws when an output would replace one of the files it is made from. */
+function refuseInput(output: string, inputs: string[]): void {
+  const real = (file: string) => {
+    try {
+      return fs.realpathSync.native(path.resolve(file)).toLowerCase();
+    } catch {
+      return path.resolve(file).toLowerCase();
+    }
+  };
+  if (inputs.some((file) => real(file) === real(output))) throw new Error(`${path.basename(output)} is one of the input files and would be lost. Choose another output path.`);
+}
+
 export class ModelRenderSession {
   private server: http.Server | null = null;
   private origin: string | null = null;
@@ -989,6 +1001,10 @@ export class ModelRenderSession {
         await fs.promises.rm(outGlb, { force: true }).catch(() => {});
         throw new Error(`Could not build ${slot.name}: ${built.error ?? 'the script made no parts.'}`);
       }
+      if (!Object.keys(built.parts).length) {
+        await fs.promises.rm(outGlb, { force: true }).catch(() => {});
+        throw new Error(`${slot.name} makes no parts, so there is nothing to show.`);
+      }
       slot.convertedGlb = outGlb;
       slot.build = {
         open: Object.entries(built.parts).filter(([, p]) => !p.watertight).map(([name]) => name),
@@ -1336,6 +1352,7 @@ export class ModelRenderSession {
       if (!opts.outputPath || path.extname(opts.outputPath).toLowerCase() !== '.glb') {
         throw new Error('fit needs an output path ending in .glb.');
       }
+      refuseInput(opts.outputPath, [opts.file, opts.plate.file]);
       const { slot, summary, cleanup } = await this.mountFile(opts.file, { frame: opts.frame, viewLayer: opts.viewLayer });
       const attMount = await this.mountAttachments([opts.plate]);
       try {
@@ -1404,7 +1421,11 @@ export class ModelRenderSession {
     const output = path.resolve(opts.outputPath ?? '');
     if (path.extname(output).toLowerCase() !== '.glb') throw new Error('wrap needs an output path ending in .glb.');
     const script = output.replace(/\.glb$/i, '.pipe');
+    for (const out of [output, script]) refuseInput(out, [opts.file]);
     checkScriptFree(script);
+    if (fs.existsSync(output) && !fs.existsSync(script)) {
+      throw new Error(`${path.basename(output)} is already there and was not made by this tool. Choose another output_path, or move that file away.`);
+    }
     const outlines = readOutlines(opts.outline);
     const gap = opts.gap ?? 0.005;
     const thickness = opts.thickness ?? 0.004;
@@ -1441,7 +1462,9 @@ export class ModelRenderSession {
       }
     });
 
-    const round = (x: number, step = 1e-5) => Number((Math.round(x / step) * step).toPrecision(9));
+    // Lengths in the answer: five digits of the limb's own size.
+    const fine = 10 ** (Math.floor(Math.log10(limb.line.length)) - 4);
+    const round = (x: number, step = fine) => Number((Math.round(x / step) * step).toPrecision(9));
     const pipe = wrapPlateScript(limb as WrapShell, {
       name: 'plate',
       color: colorToRgb(opts.color as string | undefined, [0.55, 0.57, 0.6]),
@@ -1472,7 +1495,7 @@ export class ModelRenderSession {
       file: output,
       name: 'plate',
       ...(limb.attachment.bone ? { bone: limb.attachment.bone } : {}),
-      position: limb.attachment.position.map((x: number) => round(x, 1e-7)),
+      position: limb.attachment.position.map((x: number) => Number(x.toPrecision(9))),
       rotation: limb.attachment.rotation.map((x: number) => round(x, 1e-6)),
     };
     const measured = await this.measure({
@@ -1491,13 +1514,15 @@ export class ModelRenderSession {
     };
     const notes: string[] = [];
     if (!check.ok) notes.push(`The gap could not be checked: ${check.error}`);
-    else if (check.overlapping) notes.push(`NOT GOOD: the plate runs into the model by ${check.overlapDepth}. It clears the limb itself, so this is another part of the body or something worn or held: shorten the plate with start / end, narrow "arc", cut it with "outline", or put what is in the way in "hide".`);
+    else if (check.overlapping && check.overlapDepth <= (limb.radius as number) * 2e-4) notes.push('Touches the body and does not run into it.');
+    else if (check.overlapping) notes.push(`NOT GOOD: the plate runs into the model by ${check.overlapDepth} (at ${JSON.stringify(check.overlapPoints?.a ?? null)}). The surface it was fitted to is clear, so this is a neighbouring part, or something worn or held: shorten the plate with start / end, narrow "arc", cut it with "outline", or put what is in the way in "hide".`);
     else notes.push(`Clears the body everywhere by at least ${check.minGap} (asked for ${gap}; measured to within ${check.tolerance}).`);
     if (check.ok && !check.overlapping && check.minGap < gap * 0.95) notes.push('Something other than this limb is nearer than the gap you asked for: a neighbouring part, or something worn or held.');
     notes.push('Watertight, flat facets, the same thickness everywhere.');
     if (part.components > 1) notes.push(`The outline leaves ${part.components} separate pieces.`);
-    if (standOff && standOff.most > Math.max(4 * gap, 0.02)) notes.push(`The inside stands up to ${standOff.most} off the limb where the limb is hollow or changes width. More "rows" or "facets" follow it closer.`);
+    if (standOff && standOff.most > Math.max(4 * gap, 0.05 * limb.line.length)) notes.push(`The inside stands up to ${standOff.most} off the limb where the limb is hollow or changes width. More "rows" or "facets" follow it closer.`);
     notes.push(...limb.notes);
+    if (!attachment.bone && opts.hide?.length) notes.push('Without "bone" its place counts from the middle of what is visible: attach it with the same "hide", or give a bone.');
     const [min, max] = [part.bbox_min, part.bbox_max];
     return {
       file: limb.file,

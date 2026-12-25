@@ -74,8 +74,35 @@ test('facet directions: even, own, and filled up where the shell would stay open
   const { facetAngles } = await geom();
   assert.deepEqual(facetAngles({ facets: 4 }), [0, 90, 180, 270]);
   assert.deepEqual(facetAngles({ angles: [-45, 0, 45] }), [0, 45, 135, 225, 315]);
+  assert.deepEqual(facetAngles({ angles: [0, 90, 180, 270, 359.99999999] }), [0, 90, 180, 270]);
   assert.throws(() => facetAngles({ angles: [0, 1, 90] }), /closer than 3/);
   assert.throws(() => facetAngles({ facets: 2 }), /3 to 48/);
+});
+
+test('many facets still close round an angular limb', async () => {
+  const { fitShell, shellRings } = await geom();
+  const box: number[] = [];
+  const at = (k: number, s: number) => [0.2 * Math.cos((k * Math.PI) / 2 + 0.3) * (1 + 0.2 * s), 0.14 * Math.sin((k * Math.PI) / 2 + 0.3) * (1 + 0.2 * s), s];
+  for (let k = 0; k < 4; k++) box.push(...at(k, 0), ...at(k + 1, 0), ...at(k + 1, 1), ...at(k, 0), ...at(k + 1, 1), ...at(k, 1));
+  for (const facets of [8, 16, 24, 48]) {
+    for (const rows of [1, 3]) {
+      const stations = Array.from({ length: rows + 1 }, (_, i) => 0.1 + (0.8 * i) / rows);
+      const fit = fitShell(box, { stations, facets, beyond: 0.01 });
+      for (const by of [0.01, 0.02]) assert.ok(shellRings(fit.angles, stations, fit.rows, by, 0.001), `${facets} facets, ${rows} rows`);
+      assert.ok(Math.max(...fit.rows.flat()) < 0.36, `${facets} facets stand off too far`);
+    }
+  }
+});
+
+test('without bones the limb is what runs round the line, and what is worn on it', async () => {
+  const { aroundLine } = await geom();
+  const tube = (r: number, u: number, sides = 6) => {
+    const at = (k: number, s: number) => [u + r * Math.cos((2 * Math.PI * k) / sides), r * Math.sin((2 * Math.PI * k) / sides), s];
+    return Array.from({ length: sides }, (_, k) => [...at(k, 0), ...at(k + 1, 0), ...at(k + 1, 1), ...at(k, 0), ...at(k + 1, 1), ...at(k, 1)]).flat();
+  };
+  const [arm, buckle, torso] = [tube(0.1, 0), tube(0.01, 0.08), tube(0.2, 0.35)];
+  assert.equal(aroundLine([...arm, ...buckle, ...torso], 0.1, 0.9).length, arm.length + buckle.length);
+  assert.equal(aroundLine(torso, 0.1, 0.9), null);
 });
 
 test('outlines are read in three forms, and a script changed by hand is never written over', () => {
@@ -85,6 +112,8 @@ test('outlines are read in three forms, and a script changed by hand is never wr
   assert.deepEqual(readOutlines({ view: 'side', points: tri, cut: true }), [{ view: 'side', points: tri, cut: true }]);
   assert.equal(readOutlines([{ points: tri }, { view: 'end', points: tri }]).length, 2);
   assert.throws(() => readOutlines([[0, 0], [1, 0]]), /at least 3 points/);
+  assert.throws(() => readOutlines([{ points: tri, cut: 'true' }]), /true or false/);
+  assert.throws(() => readOutlines([{ points: tri, hole: true }]), /unknown "hole"/);
   assert.throws(() => readOutlines([{ view: 'top', points: tri }]), /outline 1.*facing/);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-wrap-script-'));
@@ -204,6 +233,16 @@ test('wrap_3d_plate makes a faceted plate of even thickness round a bent limb', 
     assert.equal(free.out.check.overlapping, false);
     assert.match((await call({ output_path: plate, bone: 'Elbow' })).error!, /"bone".*Elbow.*Knee/);
     assert.match((await call({ output_path: plate })).error!, /Give "bone"/);
+    assert.match((await call({ output_path: plate, bone: 'Knee', gap: '0.02' })).error!, /"gap" must be a number/);
+    const body = fs.readFileSync(leg);
+    assert.match((await call({ output_path: leg, bone: 'Knee' })).error!, /one of the input files/);
+    assert.ok(fs.readFileSync(leg).equals(body));
+    fs.writeFileSync(path.join(dir, 'mine.glb'), 'mine');
+    assert.match((await call({ output_path: path.join(dir, 'mine.glb'), bone: 'Knee' })).error!, /not made by this tool/);
+    // A gap of nothing touches, which is what was asked for. A thigh is thicker than this stretch of it is long.
+    const tight = await call({ output_path: path.join(dir, 'tight.glb'), bone: 'Hip', animation: 'none', gap: 0, start: 0.3, end: 0.5, arc: 360 });
+    assert.equal(tight.error, null);
+    assert.doesNotMatch(tight.out.quality, /NOT GOOD/);
     fs.appendFileSync(plate.replace('.glb', '.pipe'), 'extra = box(1,1,1)\n');
     assert.match((await call({ output_path: plate, bone: 'Knee' })).error!, /changed by hand/);
   } finally {

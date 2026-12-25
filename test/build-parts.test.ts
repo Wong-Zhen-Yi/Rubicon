@@ -145,6 +145,40 @@ test('names that would collide or leave the folder are refused before anything i
   assert.equal(fs.existsSync(path.join(out, PARTS_MANIFEST)), false);
 });
 
+test('two calls at once on one folder never mix up their parts', { skip }, async (t) => {
+  const cleanup = cleanupStack(t);
+  const { src, out } = scratch(cleanup, { 'src/a.pipe': 'a = box(s,1,1)', 'src/b.pipe': 'b = box(s,1,1)', 'src/c d.pipe': 'c = box(s,1,1)' });
+  const run = (s: number) => buildParts({ folder: src, outDir: out, vars: { s } });
+  for (let i = 0; i < 4; i++) {
+    const both = await Promise.all([run(1), run(2)]);
+    assert.ok(both.every((r) => r.ok));
+    const r = await run(1);
+    assert.deepEqual(r.parts.map((p) => [p.status, p.volume]), [['built', 1], ['built', 1], ['built', 1]]);
+  }
+});
+
+test("files the tool didn't make are left alone, and old parts in the combined file are named", { skip }, async (t) => {
+  const cleanup = cleanupStack(t);
+  const { dir, src, out } = scratch(cleanup, { 'src/a.pipe': 'p = box(1,1,1)', 'src/b.pipe': 'p = box(1,1,2)', 'out/a.glb': 'mine', 'set.glb': 'mine' });
+  const combined = path.join(dir, 'set.glb');
+  const r = await buildParts({ folder: src, outDir: out, combined });
+  assert.match(r.parts[0].error!, /not made by this tool/);
+  assert.match(r.combined!.error!, /not made by this tool/);
+  assert.equal(r.parts[1].status, 'built');
+  assert.equal(fs.readFileSync(path.join(out, 'a.glb'), 'utf8'), 'mine');
+  assert.equal(fs.readFileSync(combined, 'utf8'), 'mine');
+  const forced = await buildParts({ folder: src, outDir: out, combined, force: true });
+  assert.equal(forced.ok, true);
+  // Both scripts call their solid "p": in the combined file the part names tell them apart.
+  assert.deepEqual(readGlbParts(fs.readFileSync(combined)).json.nodes.map((n: any) => n.name), ['a', 'b']);
+  fs.writeFileSync(path.join(src, 'b.pipe'), 'p = box(1,1,3)');
+  const some = await buildParts({ folder: src, outDir: out, combined, only: ['a'] });
+  assert.deepEqual([some.ok, some.combined!.outdated], [true, ['b']]);
+  await assert.rejects(buildParts({ folder: src, outDir: out, only: ['a', 'bb'] }), /No part matches "bb"/);
+  const empty = await buildParts({ parts: [{ name: 'none', pipe: 'none = box(1,1,1)-box(2,2,2)' }], outDir: out, solid: false });
+  assert.match(empty.parts[0].error!, /Nothing is left/);
+});
+
 test('a cancelled call stops at once and leaves no half-written files', { skip }, async (t) => {
   const cleanup = cleanupStack(t);
   const { src, out } = scratch(cleanup, FILES);

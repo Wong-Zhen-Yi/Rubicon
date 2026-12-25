@@ -13,7 +13,7 @@ export function facetAngles({ facets = 12, angles } = {}) {
   const norm = (a) => ((a % 360) + 360) % 360;
   let list;
   if (Array.isArray(angles) && angles.length) {
-    list = [...new Set(angles.map((a) => Math.round(norm(Number(a)) * 1e6) / 1e6))].sort((a, b) => a - b);
+    list = [...new Set(angles.map((a) => norm(Math.round(Number(a) * 1e6) / 1e6)))].sort((a, b) => a - b);
     if (list.some((a) => !Number.isFinite(a))) throw new Error('facet_angles must be numbers in degrees.');
     for (let i = 1; i < list.length; i++) if (list[i] - list[i - 1] < 3) throw new Error(`facet_angles ${list[i - 1]} and ${list[i]} are closer than 3 degrees.`);
   } else {
@@ -133,26 +133,38 @@ function edgeLength(angles, h, k) {
 
 /** Moves facets out just enough that every facet still shows at every station (`rows[station][facet]`). */
 export function openFacets(angles, rows, least) {
-  for (const h of rows) {
-    for (let round = 0; round < 4000; round++) {
-      let k = -1;
-      let worst = least * 0.999;
-      for (let i = 0; i < angles.length; i++) {
-        const len = edgeLength(angles, h, i);
-        if (len < worst) { worst = len; k = i; }
-      }
-      if (k < 0) break;
-      const n = angles.length;
+  const n = angles.length;
+  const turn = (a, b) => ((angles[b] - angles[a] + 360) % 360) * RAD;
+  const worst = (h) => {
+    let k = 0;
+    let len = Infinity;
+    for (let i = 0; i < n; i++) {
+      const e = edgeLength(angles, h, i);
+      if (e < len) { len = e; k = i; }
+    }
+    return [k, len];
+  };
+  return rows.map((row) => {
+    // One narrow facet after the other: push its two neighbours out. That keeps the shell tight, but on an angular
+    // limb with many facets the neighbours only take turns.
+    const h = [...row];
+    for (let round = 0; round < 20 * n; round++) {
+      const [k, len] = worst(h);
+      if (len >= least * 0.999) return h;
       const before = (k + n - 1) % n;
       const after = (k + 1) % n;
-      const a = Math.sin(((angles[k] - angles[before] + 360) % 360) * RAD);
-      const b = Math.sin(((angles[after] - angles[k] + 360) % 360) * RAD);
-      const lift = (least - worst) / (1 / a + 1 / b);
+      const lift = (least - len) / (1 / Math.sin(turn(before, k)) + 1 / Math.sin(turn(k, after)));
       h[before] += lift;
       h[after] += lift;
     }
-  }
-  return rows;
+    // Then all of them move out by the same amount, which widens every facet.
+    let more = 0;
+    for (let i = 0; i < n; i++) {
+      const wide = Math.tan(turn((i + n - 1) % n, i) / 2) + Math.tan(turn(i, (i + 1) % n) / 2);
+      more = Math.max(more, (least - edgeLength(angles, row, i)) / wide);
+    }
+    return row.map((x) => x + more);
+  });
 }
 
 /**
@@ -246,8 +258,63 @@ export function fitShell(tris, { stations, facets, angles, open = 0.01, beyond =
     for (let i = 0; i < n; i++) d[i] = (pts[i * 3] - centre[0]) * c + (pts[i * 3 + 1] - centre[1]) * e;
     return lowestChain(stations, s, d, size * 0.02);
   });
-  const rows = openFacets(dirs, stations.map((_, i) => columns.map((c) => c[i])), size * open);
+  const rows = openFacets(dirs, stations.map((_, i) => columns.map((c) => c[i])), size * Math.min(open, 0.8 / dirs.length));
   return { angles: dirs, rows, centre, size, points: n };
+}
+
+/**
+ * Without bones: which triangles are the limb round the line u = v = 0 between lo and hi? Connected surfaces that run
+ * round the line, and whatever lies no further out than those (buckles, straps). Null when nothing runs round it.
+ */
+export function aroundLine(tris, lo, hi) {
+  let size = 0;
+  for (let i = 0; i < tris.length; i++) size = Math.max(size, Math.abs(tris[i]));
+  const near = [];
+  for (let t = 0; t + 8 < tris.length; t += 9) {
+    if (Math.max(tris[t + 2], tris[t + 5], tris[t + 8]) >= lo && Math.min(tris[t + 2], tris[t + 5], tris[t + 8]) <= hi) near.push(t);
+  }
+  // Triangles that share a corner belong together.
+  const up = near.map((_, i) => i);
+  const root = (i) => {
+    while (up[i] !== i) { up[i] = up[up[i]]; i = up[i]; }
+    return i;
+  };
+  const at = new Map();
+  const grid = size * 1e-6 || 1;
+  near.forEach((t, i) => {
+    for (let k = 0; k < 9; k += 3) {
+      const key = `${Math.round(tris[t + k] / grid)},${Math.round(tris[t + k + 1] / grid)},${Math.round(tris[t + k + 2] / grid)}`;
+      const j = at.get(key);
+      if (j === undefined) at.set(key, i);
+      else up[root(i)] = root(j);
+    }
+  });
+  const BINS = 72;
+  const groups = new Map();
+  near.forEach((t, i) => {
+    const r = root(i);
+    let g = groups.get(r);
+    if (!g) groups.set(r, (g = { far: 0, seen: new Uint8Array(BINS), list: [] }));
+    g.list.push(t);
+    for (let k = 0; k < 9; k += 3) {
+      const [u, v] = [tris[t + k], tris[t + k + 1]];
+      const m = (k + 3) % 9;
+      g.far = Math.max(g.far, Math.hypot(u, v));
+      const a = Math.atan2(v, u);
+      let d = Math.atan2(tris[t + m + 1], tris[t + m]) - a;
+      if (d > Math.PI) d -= 2 * Math.PI;
+      if (d < -Math.PI) d += 2 * Math.PI;
+      const steps = Math.ceil((Math.abs(d) / (2 * Math.PI)) * BINS * 2) + 1;
+      for (let j = 0; j <= steps; j++) g.seen[Math.floor((((a + (d * j) / steps) / (2 * Math.PI) + 2) % 1) * BINS) % BINS] = 1;
+    }
+  });
+  const all = [...groups.values()];
+  const round = all.filter((g) => g.seen.reduce((n, x) => n + x, 0) >= BINS * 0.85);
+  if (!round.length) return null;
+  const far = Math.max(...round.map((g) => g.far));
+  const out = [];
+  for (const g of all) if (g.far <= far) for (const t of g.list) for (let k = 0; k < 9; k++) out.push(tris[t + k]);
+  return out;
 }
 
 /** Points spread over the shell at distance `by`, between two angles, for checking its distance to the body. */

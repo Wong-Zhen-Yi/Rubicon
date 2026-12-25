@@ -59,8 +59,15 @@ export function joinGlbs(files: { name: string; glb: Buffer }[]): Buffer {
   const bins: Buffer[] = [];
   const plain = new Map<string, number>();
   let length = 0;
-  for (const { name, glb } of files) {
-    const { json, bin } = readGlbParts(glb, name);
+  const read = files.map(({ name, glb }) => ({ name, ...readGlbParts(glb, name) }));
+  // Scripts often call their solid the same thing; then the file's name tells them apart.
+  const count = new Map<string, number>();
+  for (const { json } of read) for (const n of new Set<string>((json.nodes ?? []).map((x: any) => x.name))) count.set(n, (count.get(n) ?? 0) + 1);
+  for (const { name, json, bin } of read) {
+    const label = (own: string | undefined) => {
+      if (!own || (count.get(own) ?? 0) < 2) return own;
+      return json.nodes.length === 1 ? name : `${name}_${own}`;
+    };
     for (const key of ['skins', 'animations', 'cameras']) {
       if (json[key]?.length) throw new Error(`${name} has ${key}; only plain parts can be joined.`);
     }
@@ -97,6 +104,7 @@ export function joinGlbs(files: { name: string; glb: Buffer }[]): Buffer {
     for (const m of json.meshes ?? []) {
       out.meshes.push({
         ...m,
+        ...(m.name ? { name: label(m.name) } : {}),
         primitives: m.primitives.map((p: any) => ({
           ...p,
           attributes: Object.fromEntries(Object.entries(p.attributes).map(([k, v]) => [k, (v as number) + base.accessor])),
@@ -109,6 +117,7 @@ export function joinGlbs(files: { name: string; glb: Buffer }[]): Buffer {
     for (const n of json.nodes ?? []) {
       out.nodes.push({
         ...n,
+        ...(n.name ? { name: label(n.name) } : {}),
         ...(n.mesh === undefined ? {} : { mesh: n.mesh + base.mesh }),
         ...(n.children ? { children: n.children.map((c: number) => c + base.node) } : {}),
       });

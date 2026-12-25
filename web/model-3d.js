@@ -3,7 +3,7 @@
 import * as T from './vendor/three.js';
 import { buildTriBvh, crossSection, meshClearance, pickLoop } from './measure-geom.js';
 import { checkFit, cropSoup, fitPlate, liftMesh } from './fit-geom.js';
-import { fitShell, shellRings, shellSamples } from './wrap-geom.js';
+import { aroundLine, fitShell, shellRings, shellSamples } from './wrap-geom.js';
 import { applyBobPatterns } from './bob-patterns.js';
 import { nearestNames } from './nearest-names.js';
 
@@ -3215,9 +3215,10 @@ function asVector(v, field) {
 
 /**
  * Posed triangles of the meshes that pass `filterFn` and hang on one of `bones`: skinned ones by the bone that moves a
- * corner most, others by the bone they are parented to. World space, 9 numbers per triangle.
+ * corner most, others by the bone they are parented to. World space, 9 numbers per triangle. `spans(a, b, c)` marks
+ * long triangles that bridge much of the limb: on a coarse body a corner that moves partly with the limb is enough.
  */
-function collectBoneTriangles(model, filterFn, bones, boneSet) {
+function collectBoneTriangles(model, filterFn, bones, boneSet, spans) {
   const out = [];
   const v = new T.Vector3();
   model.traverse((o) => {
@@ -3226,6 +3227,7 @@ function collectBoneTriangles(model, filterFn, bones, boneSet) {
     if (!pos) return;
     const { skinIndex, skinWeight } = o.geometry.attributes;
     let owns;
+    let partly = () => false;
     if (o.isSkinnedMesh && o.skeleton && skinIndex && skinWeight) {
       const mine = o.skeleton.bones.map((b) => bones.has(b));
       owns = (i) => {
@@ -3236,6 +3238,11 @@ function collectBoneTriangles(model, filterFn, bones, boneSet) {
           if (w > most) { most = w; best = skinIndex.getComponent(i, k); }
         }
         return best >= 0 && mine[best];
+      };
+      partly = (i) => {
+        let sum = 0;
+        for (let k = 0; k < 4; k++) if (mine[skinIndex.getComponent(i, k)]) sum += skinWeight.getComponent(i, k);
+        return sum >= 0.2;
       };
     } else {
       let holder = o;
@@ -3248,13 +3255,16 @@ function collectBoneTriangles(model, filterFn, bones, boneSet) {
     const deform = (o.isSkinnedMesh && o.skeleton) || (o.morphTargetInfluences?.length > 0);
     for (let t = 0; t + 2 < n; t += 3) {
       const c = [t, t + 1, t + 2].map((i) => (idx ? idx.getX(i) : i));
-      if (!c.some(owns)) continue;
+      const mine = c.some(owns);
+      if (!mine && !c.some(partly)) continue;
+      const p = [];
       for (const i of c) {
         if (deform && o.getVertexPosition) o.getVertexPosition(i, v);
         else v.fromBufferAttribute(pos, i);
         v.applyMatrix4(o.matrixWorld);
-        out.push(v.x, v.y, v.z);
+        p.push(v.x, v.y, v.z);
       }
+      if (mine || spans(p)) out.push(...p);
     }
   });
   return Float32Array.from(out);
@@ -3326,7 +3336,14 @@ export async function wrapLimbModel(model, opts = {}) {
     }
     const bodyPatterns = normalizeNamePatterns(opts.body);
     const bodyFilter = (o) => !bodyPatterns.length || matchesPatterns(ancestorNames(o, object), bodyPatterns);
-    let world = bones ? collectBoneTriangles(object, bodyFilter, bones, rig.boneSet) : null;
+    const start = (opts.start ?? 0.1) * length;
+    const end = (opts.end ?? 0.9) * length;
+    const alongOf = (p, i) => (p[i] - from.x) * axis.x + (p[i + 1] - from.y) * axis.y + (p[i + 2] - from.z) * axis.z;
+    const spans = (p) => {
+      const s = [alongOf(p, 0), alongOf(p, 3), alongOf(p, 6)];
+      return Math.min(end, Math.max(...s)) - Math.max(start, Math.min(...s)) > (end - start) * 0.3;
+    };
+    let world = bones ? collectBoneTriangles(object, bodyFilter, bones, rig.boneSet, spans) : null;
     if (!world?.length) {
       if (bones) notes.push('No surface is tied to this bone, so everything near the line was used.');
       bones = null;
@@ -3335,8 +3352,8 @@ export async function wrapLimbModel(model, opts = {}) {
     if (!world.length) throw new Error(`No body mesh matched ${JSON.stringify(opts.body)}. Available: ${formatAvailableNames(object, opts.body)}`);
 
     // Limb space: u = facing, v = side, s = along the line from its start.
-    const reach = Number.isFinite(opts.reach) ? Number(opts.reach) : length * (bones ? 1 : 0.5);
-    const near = [];
+    const reach = Number.isFinite(opts.reach) ? Number(opts.reach) : Infinity;
+    let near = [];
     const p = new T.Vector3();
     for (let t = 0; t < world.length; t += 9) {
       const tri = [];
@@ -3350,11 +3367,13 @@ export async function wrapLimbModel(model, opts = {}) {
       }
       if (close) near.push(...tri);
     }
+    if (!bones && near.length && !Number.isFinite(opts.reach)) {
+      near = aroundLine(near, start, end);
+      if (!near) throw new Error('No surface runs round this line, so it is not clear what the limb is. Check "from" and "to", or give "reach": everything nearer than that to the line then counts.');
+    }
     if (!near.length) throw new Error('No body surface lies near this line. Check "bone", "from" and "to", or raise "reach".');
     const body = Float64Array.from(near);
 
-    const start = (opts.start ?? 0.1) * length;
-    const end = (opts.end ?? 0.9) * length;
     const arc = Array.isArray(opts.arc) ? opts.arc.map(Number) : [-(opts.arc ?? 180) / 2, (opts.arc ?? 180) / 2];
     if (!(arc[1] > arc[0]) || arc[1] - arc[0] > 360) throw new Error('"arc" must be up to 360 degrees, or [from, to] with from < to.');
     const wanted = opts.rowAt?.length ? opts.rowAt.map((f) => f * length) : null;

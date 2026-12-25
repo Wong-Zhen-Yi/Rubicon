@@ -27,7 +27,8 @@ model (the 86 MB, 670,000-triangle test character) takes about 2 s to load on ea
 Coordinates are the model's own units (metres for glTF), +Y up. Pictures and measurements stand the posed model on
 the ground: its lowest point is y = 0 and it is centred on X and Z.
 
-Every tool that takes a model file also takes a Bob script (`.pipe`): it is built first, into a temporary file.
+Rendering, inspecting, measuring, comparing and fitting also take a Bob script (`.pipe`) as the model: it is built
+first, into a temporary file. (`rig_3d_model` needs a `.glb`.)
 `inspect_3d_model` then adds `build`, with solids that are not closed and Bob's messages.
 
 ## Many parts: `studio3d_build_parts`
@@ -41,13 +42,15 @@ One `.pipe` script per part, one call for all of them. Each part becomes `<out_d
 ```
 
 - `folder` takes every `.pipe` file in it. Names that start with `_` are shared files, not parts; put them before every
-  script with `prepend`. `parts` gives scripts one by one, instead or as well.
+  script with `prepend` (looked up in `folder`; on the command line in the current folder). `parts` gives scripts one by one, instead or as well.
 - A part is built again only when its script, a shared file, a picture it uses, its settings or Bob itself changed.
   `force: true` builds all, `only: ["shin*"]` some.
 - Several parts are built at once, each in its own process with its own limits: `seconds` (60) and `memory_mb` (2048).
   A part over its limit is stopped and reported by name, and the others still finish. How many run at once follows
   the free memory.
-- A part that fails keeps its last good file, marked `outdated`. `combined` then says which parts are missing or old.
+- A part that fails keeps its last good file, marked `outdated`. `combined` then says which parts are missing or old,
+  also those left out by `only`.
+- A `.glb` that this tool didn't make is never written over, unless `force: true`.
 - Parts must be closed solids unless `solid: false`. The answer lists only parts that failed, are not closed or have a
   message; `full: true` lists all.
 
@@ -309,7 +312,8 @@ the thickness is the same everywhere, and the smallest gap to the body is the on
 
 - **Which limb.** `bone` starts the centre line and its child bone ends it (`to_bone` for another). Only the surface
   those bones move counts, so the other leg or a hand beside the hip doesn't get in the way. For a model without
-  bones give `from` and `to`, two points in the grounded scene.
+  bones give `from` and `to`, two points in the grounded scene; then every surface that runs round that line counts, or
+  with `reach` whatever is nearer than that.
 - **How much of it.** `start` and `end` are fractions of that line. `arc` is the angle round the limb, 360 for a closed
   sleeve, or `[from, to]` counted from `facing`. `limb.arcDirections` in the answer shows where the ends point.
 - **Facets.** `facets` counts them round the whole limb, `rows` along it. `facet_angles` and `row_at` place each edge
@@ -320,8 +324,8 @@ the thickness is the same everywhere, and the smallest gap to the body is the on
   notch or a hole. The cuts are straight through the whole plate.
 - **Changing it by hand.** The answer's `script` is the Bob script of the plate. Add holes, bevels or a material there and
   build it with `studio3d_pipe`; the tool won't write over a script you changed. `attachment` stays valid.
-- Read `quality`, as with `fit_3d_plate`. "NOT GOOD" here means that another part of the model is in the way, since the
-  plate always clears the limb it was made for.
+- Read `quality`, as with `fit_3d_plate`. "NOT GOOD" here usually means that a neighbouring part of the model is in
+  the way; the place is given.
 
 How it works: for every facet direction the lowest chain of straight lines over the body is calculated exactly, one
 piece per row. Inner and outer face are that same shell moved out by `gap` and by `gap` plus `thickness`, each plane

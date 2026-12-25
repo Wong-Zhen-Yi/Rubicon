@@ -44,6 +44,9 @@ export function readOutlines(raw: unknown): WrapOutline[] {
     if (!Array.isArray(item?.points) || item.points.length < 3 || !item.points.every(isPoint)) {
       throw new Error(`outline ${i + 1}: "points" must be at least 3 points [x, y].`);
     }
+    if (item.cut !== undefined && typeof item.cut !== 'boolean') throw new Error(`outline ${i + 1}: "cut" must be true or false.`);
+    const odd = Object.keys(item).filter((k) => !['view', 'points', 'cut'].includes(k));
+    if (odd.length) throw new Error(`outline ${i + 1}: unknown "${odd.join('", "')}". Use view, points and cut.`);
     return { view, points: item.points, cut: item.cut === true };
   });
 }

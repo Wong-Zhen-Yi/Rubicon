@@ -634,10 +634,10 @@ export const MCP_TOOLS = [
         facet_angles: { type: 'array', items: { type: 'number' }, minItems: 1, maxItems: 48, description: 'Own facet directions in degrees from "facing", instead of "facets", e.g. [0, 50, -50, 110, -110, 180].' },
         rows: { type: 'integer', minimum: 1, maximum: 12, default: 2, description: 'Rows of facets along the limb. 1 is a straight taper; more follow a calf or forearm closer.' },
         row_at: { type: 'array', items: { type: 'number' }, maxItems: 11, description: 'Own places for the creases between rows, as fractions of the centre line, instead of "rows".' },
-        outline: { type: 'array', description: 'The plate\'s own outline as [[x, y], ...], seen from where it faces: x to the side, y along the limb. Or a list of shapes { view, points, cut }: "facing" [side, along], "side" [out, along], "end" [side, out]; cut: true removes the shape (a notch, a hole), otherwise only what is inside stays. Every shape goes straight through the whole plate.', items: {} },
+        outline: { type: 'array', description: 'The plate\'s own outline as [[x, y], ...], seen from where it faces: x to the side, y along the limb. Or a list of shapes { view, points, cut }: "facing" [side, along], "side" [out, along], "end" [side, out]; cut: true removes the shape (a notch, a hole), otherwise only what is inside stays. Every shape goes straight through the whole plate.', items: { oneOf: [{ type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 }, { type: 'object', properties: { view: { type: 'string', enum: ['facing', 'side', 'end'], default: 'facing' }, points: { type: 'array', minItems: 3, items: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 } }, cut: { type: 'boolean', default: false } }, required: ['points'], additionalProperties: false }] } },
         color: { description: 'Colour as "#rrggbb" or [r, g, b] (default grey).' },
         bones: { type: 'array', items: { type: 'string' }, description: 'Bones whose surface counts as the limb (default: "bone" and the bones along the centre line, such as twist bones).' },
-        reach: { type: 'number', exclusiveMinimum: 0, description: 'How far from the centre line to look for the limb (default: its length; half of it without a bone).' },
+        reach: { type: 'number', exclusiveMinimum: 0, description: 'Leave out what is further than this from the centre line. By default the whole limb counts: the surface its bones move, or without a bone everything that runs round the line and what is worn on it.' },
         body: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Body meshes to wrap (default: all).' },
         hide: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Body meshes to leave out, e.g. loose clothing or a held weapon.' },
         animation: { oneOf: [{ type: 'string' }, { type: 'integer', minimum: 0 }], description: 'Pose to fit in: clip name, index, or "none"/"bind" (default: first clip at time 0).' },
@@ -774,10 +774,10 @@ export const MCP_TOOLS = [
         },
         out_dir: { type: 'string', description: 'Folder for the .glb files. It also holds parts-build.json, which remembers what was built.' },
         combined: { type: 'string', description: 'Also write all parts together into this .glb (names and materials kept).' },
-        prepend: { type: 'array', items: { type: 'string' }, description: 'Shared .pipe files put before every script.' },
+        prepend: { type: 'array', items: { type: 'string' }, description: 'Shared .pipe files put before every script (looked up in "folder" when not absolute).' },
         vars: { type: 'object', description: 'Variables for every part.' },
-        only: { type: 'array', items: { type: 'string' }, description: 'Build only these parts ("arm*" works). The others keep their files.' },
-        force: { type: 'boolean', default: false, description: 'Build unchanged parts again too.' },
+        only: { type: 'array', items: { type: 'string' }, description: 'Build only these parts ("arm*" works). The others keep their files; "combined" still holds them and names those that are old.' },
+        force: { type: 'boolean', default: false, description: 'Build unchanged parts again too, and write over .glb files this tool did not make.' },
         solid: { type: 'boolean', default: true, description: 'Every part must be a closed solid; one that is not counts as failed.' },
         seconds: { type: 'number', exclusiveMinimum: 0, maximum: 3600, default: 60, description: 'Time limit per part.' },
         memory_mb: { type: 'number', minimum: 64, maximum: 65536, default: 2048, description: 'Memory limit per part.' },
@@ -1269,6 +1269,13 @@ function asNumberPair(value: unknown, field: string): [number, number] | undefin
   return [value[0], value[1]];
 }
 
+/** A number, or undefined when left out. Anything else is an error, so a mistyped option is never skipped silently. */
+function asNumber(value: unknown, field: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`"${field}" must be a number, not ${JSON.stringify(value)}.`);
+  return value;
+}
+
 function asNumberTriple(value: unknown, field: string): [number, number, number] | undefined {
   if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value) || value.length !== 3 || !value.every((n) => typeof n === 'number' && Number.isFinite(n))) {
@@ -1727,7 +1734,6 @@ async function callTool(
     if (name === 'wrap_3d_plate') {
       const file = asString(args.path, 'path');
       const names = (v: unknown) => (typeof v === 'string' || Array.isArray(v)) ? v as string | string[] : undefined;
-      const number = (v: unknown) => typeof v === 'number' ? v : undefined;
       const numbers = (v: unknown, field: string) => {
         if (v === undefined || v === null) return undefined;
         if (!Array.isArray(v) || !v.every((n) => typeof n === 'number' && Number.isFinite(n))) throw new Error(`${field} must be a list of numbers.`);
@@ -1736,7 +1742,7 @@ async function callTool(
       const text = (v: unknown) => typeof v === 'string' && v.trim() ? v.trim() : undefined;
       const hide = names(args.hide);
       const animation = (typeof args.animation === 'string' || typeof args.animation === 'number') ? args.animation : undefined;
-      const animationTime = number(args.animation_time);
+      const animationTime = asNumber(args.animation_time, 'animation_time');
       const { attachment, ...out } = await session.wrapPlate({
         file,
         outputPath: asString(args.output_path, 'output_path'),
@@ -1744,20 +1750,20 @@ async function callTool(
         toBone: text(args.to_bone),
         from: asNumberTriple(args.from, 'from'),
         to: asNumberTriple(args.to, 'to'),
-        start: number(args.start),
-        end: number(args.end),
+        start: asNumber(args.start, 'start'),
+        end: asNumber(args.end, 'end'),
         facing: typeof args.facing === 'string' ? args.facing : asNumberTriple(args.facing, 'facing'),
-        arc: Array.isArray(args.arc) ? numbers(args.arc, 'arc') as [number, number] : number(args.arc),
-        gap: number(args.gap),
-        thickness: number(args.thickness),
-        facets: number(args.facets),
+        arc: Array.isArray(args.arc) ? numbers(args.arc, 'arc') as [number, number] : asNumber(args.arc, 'arc'),
+        gap: asNumber(args.gap, 'gap'),
+        thickness: asNumber(args.thickness, 'thickness'),
+        facets: asNumber(args.facets, 'facets'),
         facetAngles: numbers(args.facet_angles, 'facet_angles'),
-        rows: number(args.rows),
+        rows: asNumber(args.rows, 'rows'),
         rowAt: numbers(args.row_at, 'row_at'),
         outline: args.outline,
         color: typeof args.color === 'string' ? args.color : asNumberTriple(args.color, 'color'),
         bones: Array.isArray(args.bones) ? args.bones.map(String) : undefined,
-        reach: number(args.reach),
+        reach: asNumber(args.reach, 'reach'),
         body: names(args.body),
         hide,
         animation,
@@ -2027,25 +2033,34 @@ async function callTool(
 
     if (name === 'studio3d_build_parts') {
       const vars = (raw: unknown) => (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, number | string | boolean> : undefined);
-      const positive = (raw: unknown) => (typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : undefined);
-      const names = (raw: unknown) => (Array.isArray(raw) ? raw.filter((p): p is string => typeof p === 'string' && Boolean(p.trim())) : undefined);
+      const positive = (raw: unknown, field: string) => {
+        const n = asNumber(raw, field);
+        if (n !== undefined && !(n > 0)) throw new Error(`"${field}" must be more than 0.`);
+        return n;
+      };
+      const names = (raw: unknown, field: string) => {
+        if (raw === undefined || raw === null) return undefined;
+        const list = typeof raw === 'string' ? [raw] : raw;
+        if (!Array.isArray(list) || !list.every((p) => typeof p === 'string' && p.trim())) throw new Error(`"${field}" must be a list of names.`);
+        return list as string[];
+      };
       const res = await buildParts({
         folder: typeof args.folder === 'string' && args.folder.trim() ? args.folder : undefined,
         parts: Array.isArray(args.parts) ? args.parts.map((p: any) => ({
           name: p?.name, pipe: p?.pipe, path: p?.path, vars: vars(p?.vars),
           solid: typeof p?.solid === 'boolean' ? p.solid : undefined,
-          seconds: positive(p?.seconds), memoryMb: positive(p?.memory_mb),
+          seconds: positive(p?.seconds, 'seconds'), memoryMb: positive(p?.memory_mb, 'memory_mb'),
         })) : undefined,
         outDir: asString(args.out_dir, 'out_dir'),
         combined: typeof args.combined === 'string' && args.combined.trim() ? args.combined : undefined,
-        prepend: names(args.prepend),
+        prepend: names(args.prepend, 'prepend'),
         vars: vars(args.vars),
-        only: names(args.only),
+        only: names(args.only, 'only'),
         force: args.force === true,
         solid: args.solid !== false,
-        seconds: positive(args.seconds),
-        memoryMb: positive(args.memory_mb),
-        workers: positive(args.workers),
+        seconds: positive(args.seconds, 'seconds'),
+        memoryMb: positive(args.memory_mb, 'memory_mb'),
+        workers: positive(args.workers, 'workers'),
         signal,
       });
       return { isError: !res.ok, content: [{ type: 'text', text: toJson(args.full === true ? res : shortPartsResult(res)) }] };
