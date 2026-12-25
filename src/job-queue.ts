@@ -269,12 +269,13 @@ export function estimateWorkloadProfile(
     return { lane: 'local_heavy', estimatedMemMb: 1280, timeoutMs: 5 * 60_000 };
   }
 
-  if (kind === 'render_3d_model') {
+  if (kind === 'render_3d_model' || kind === 'compare_3d_models') {
     const p = typeof args.path === 'string' ? args.path.toLowerCase() : '';
-    const isBlend = p.endsWith('.blend');
+    const isBlend = p.endsWith('.blend')
+      || (Array.isArray(args.models) && args.models.some((m: any) => typeof m?.path === 'string' && m.path.toLowerCase().endsWith('.blend')));
     return {
       lane: 'local_heavy',
-      estimatedMemMb: isBlend ? 1280 : 768,
+      estimatedMemMb: kind === 'compare_3d_models' ? (isBlend ? 1536 : 1024) : (isBlend ? 1280 : 768),
       timeoutMs: isBlend ? 5 * 60_000 : 180_000,
     };
   }

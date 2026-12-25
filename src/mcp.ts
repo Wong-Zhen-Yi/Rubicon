@@ -9,7 +9,13 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { ModelRenderSession, VIEW_PRESETS, type ViewSpec } from './model-render.ts';
+import {
+  ModelRenderSession,
+  VIEW_PRESETS,
+  type CompareModelEntry,
+  type OutlineOverlaySpec,
+  type ViewSpec,
+} from './model-render.ts';
 import {
   classifyWorkload,
   discoverPeers,
@@ -165,6 +171,7 @@ export const QUEUEABLE_MCP_TOOLS = [
   'studio3d_pipe',
   'studio3d_render',
   'render_3d_model',
+  'compare_3d_models',
   'render_3d_turntable',
   'photo_edit',
   'photo_batch',
@@ -254,6 +261,109 @@ export const MCP_TOOLS = [
         html_path: { type: 'string', description: 'Optional output path for the generated HTML gallery.' },
       },
       required: ['path'],
+    },
+  },
+  {
+    name: 'compare_3d_models',
+    annotations: ANNOT_LOCAL_WRITE,
+    description:
+      'Compare two or more 3D models side by side in one call from the same views using one shared orthographic camera scale, feet aligned on one ground line, and per-model labels. Each model can specify its own animation clip, timestamp, mesh filters (only/hide/highlight), exposure, and scale. Optional silhouette outline_overlay draws one model\'s contour over another; optional height_lines draws horizontal metric height ticks and each model\'s exact peak height.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        models: {
+          type: 'array',
+          minItems: 2,
+          maxItems: 8,
+          description: 'Two to eight models to draw side by side at one shared scale.',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'Path to the local 3D model file.' },
+              label: { type: 'string', description: 'Column label for this model (defaults to filename stem).' },
+              animation: { oneOf: [{ type: 'string' }, { type: 'integer', minimum: 0 }], description: 'Animation clip name, 0-based index, or "none"/"bind" for bind pose.' },
+              animation_time: { type: 'number', description: 'Timestamp in seconds within the animation clip.' },
+              only: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Only render matching meshes/objects.' },
+              hide: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Hide matching meshes/objects.' },
+              highlight: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Highlight matching meshes while dimming all others.' },
+              highlight_dim: { type: 'number', minimum: 0.05, maximum: 1.0, default: 0.28 },
+              exposure: { type: 'number', minimum: 0.1, maximum: 4.0 },
+              scale: { type: 'number', exclusiveMinimum: 0, default: 1.0, description: 'Optional uniform scale multiplier (default 1.0 keeps true relative scale).' },
+              frame: { type: 'number', description: 'Blender .blend timeline frame.' },
+              view_layer: { type: 'string', description: 'Blender .blend view layer name.' },
+            },
+            required: ['path'],
+          },
+        },
+        views: {
+          type: 'array',
+          description: `Camera views to render (one row per view, default: ["front"]). Presets: ${VIEW_PRESETS.join(', ')} or { name?, azimuth, elevation }. Cardinal views use level 0° elevation in orthographic mode so ground and height lines are exact.`,
+          items: {
+            oneOf: [
+              { type: 'string', enum: [...VIEW_PRESETS] },
+              {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  azimuth: { type: 'number' },
+                  elevation: { type: 'number' },
+                },
+                required: ['azimuth', 'elevation'],
+              },
+            ],
+          },
+        },
+        width: { type: 'integer', minimum: 128, maximum: 2048, default: 512, description: 'Width of each individual model panel in pixels (default 512).' },
+        height: { type: 'integer', minimum: 128, maximum: 2048, default: 768, description: 'Height of each individual model panel in pixels (default 768).' },
+        ortho: { type: 'boolean', default: true, description: 'Use a shared-scale orthographic camera (default true).' },
+        margin: { type: 'number', minimum: 0.02, maximum: 0.35, default: 0.06, description: 'Fractional margin on each side around the tallest/widest model (default 0.06).' },
+        ground_line: { type: 'boolean', default: true, description: 'Draw a shared ground line at Y = 0 across all models (default true).' },
+        height_lines: {
+          oneOf: [
+            { type: 'boolean' },
+            { type: 'array', items: { type: 'number', exclusiveMinimum: 0 } },
+          ],
+          default: false,
+          description: 'Draw horizontal measurement height lines and each model\'s exact peak height. Pass true for automatic ticks or an array of heights (e.g. [0.5, 1.0, 1.5, 1.8]).',
+        },
+        unit: { type: 'string', default: 'm', description: 'Unit label printed next to height measurements (default "m").' },
+        outline_overlay: {
+          oneOf: [
+            { type: 'boolean' },
+            {
+              type: 'object',
+              properties: {
+                source: { oneOf: [{ type: 'integer', minimum: 0 }, { type: 'string' }], description: 'Source model index (default 0) or label substring.' },
+                target: {
+                  oneOf: [
+                    { type: 'integer', minimum: 0 },
+                    { type: 'string' },
+                    { type: 'array', items: { oneOf: [{ type: 'integer', minimum: 0 }, { type: 'string' }] } },
+                  ],
+                  description: 'Target model index, label substring, array, or "all" (default: model 1 for 2 models, or all others).',
+                },
+                color: { type: 'string', default: '#38e8ff', description: 'Hex outline color (default "#38e8ff").' },
+                width: { type: 'integer', minimum: 1, maximum: 5, default: 2, description: 'Outline stroke width in pixels (1-5, default 2).' },
+              },
+            },
+          ],
+          default: false,
+          description: 'Draw one model\'s exact orthographic silhouette outline over another model for direct proportion/fit comparison.',
+        },
+        labels: { type: 'boolean', default: true, description: 'Draw per-model labels, pose subtitles, and view badges (default true).' },
+        format: { type: 'string', enum: ['png', 'jpeg'], default: 'png' },
+        wireframe: { type: 'boolean', default: false },
+        rig: { type: 'boolean', default: false },
+        grid: { type: 'boolean', default: false },
+        background: { type: 'string', description: 'Background hex color (default "#1d2027").' },
+        output_path: { type: 'string', description: 'Optional output file path for the comparison image.' },
+        return_images: { type: 'boolean', default: true, description: 'Include inline MCP image preview (default true).' },
+        inline_max_size: { type: 'integer', minimum: 64, maximum: 4096 },
+        inline_format: { type: 'string', enum: ['auto', 'png', 'jpeg'], default: 'auto' },
+        html: { type: 'boolean', default: false, description: 'Also generate a self-contained HTML viewer for T3 Code html_preview.' },
+        html_path: { type: 'string' },
+      },
+      required: ['models'],
     },
   },
   {
@@ -1022,6 +1132,88 @@ async function callTool(
             if (payload) content.push({ type: 'image', data: payload.base64, mimeType: payload.mimeType });
           }
         }
+      }
+      return { content };
+    }
+
+    if (name === 'compare_3d_models') {
+      if (!Array.isArray(args.models) || args.models.length < 2) {
+        throw new Error('Provide "models" with at least 2 entries ({ path, label?, animation?, animation_time?, ... }).');
+      }
+      const models: CompareModelEntry[] = args.models.map((raw: any, i: number) => {
+        if (!raw || typeof raw !== 'object') throw new Error(`Invalid models[${i}]: expected an object with "path".`);
+        return {
+          file: asString(raw.path, `models[${i}].path`),
+          label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : undefined,
+          animation: (typeof raw.animation === 'string' || typeof raw.animation === 'number') ? raw.animation : undefined,
+          animationTime: typeof raw.animation_time === 'number' ? raw.animation_time : undefined,
+          only: asNameFilter(raw.only),
+          hide: asNameFilter(raw.hide),
+          highlight: asNameFilter(raw.highlight),
+          highlightDim: typeof raw.highlight_dim === 'number' ? raw.highlight_dim : undefined,
+          exposure: typeof raw.exposure === 'number' ? raw.exposure : undefined,
+          scale: typeof raw.scale === 'number' ? raw.scale : undefined,
+          frame: typeof raw.frame === 'number' ? raw.frame : undefined,
+          viewLayer: typeof raw.view_layer === 'string' && raw.view_layer.trim() ? raw.view_layer.trim() : undefined,
+        };
+      });
+      const returnImages = args.return_images !== false && args.return_image !== false;
+      const views = Array.isArray(args.views) && args.views.length ? (args.views as ViewSpec[]) : ['front'];
+      const inlineFormat = args.inline_format === 'png' || args.inline_format === 'jpeg' ? args.inline_format : 'auto';
+      const heightLines: boolean | number[] = Array.isArray(args.height_lines)
+        ? args.height_lines.filter((n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0)
+        : Boolean(args.height_lines);
+      const outlineOverlay: boolean | OutlineOverlaySpec = args.outline_overlay && typeof args.outline_overlay === 'object'
+        ? args.outline_overlay as OutlineOverlaySpec
+        : Boolean(args.outline_overlay);
+      const out = await session.compare({
+        models,
+        views,
+        width: typeof args.width === 'number' ? args.width : undefined,
+        height: typeof args.height === 'number' ? args.height : undefined,
+        ortho: args.ortho === undefined ? true : Boolean(args.ortho),
+        margin: typeof args.margin === 'number' ? args.margin : undefined,
+        groundLine: args.ground_line === undefined ? true : Boolean(args.ground_line),
+        heightLines,
+        unit: typeof args.unit === 'string' ? args.unit : undefined,
+        outlineOverlay,
+        labels: args.labels === undefined ? true : Boolean(args.labels),
+        format: args.format === 'jpeg' ? 'jpeg' : 'png',
+        wireframe: Boolean(args.wireframe),
+        rig: Boolean(args.rig),
+        grid: Boolean(args.grid),
+        background: typeof args.background === 'string' ? args.background : undefined,
+        outputPath: typeof args.output_path === 'string' ? args.output_path : undefined,
+        includeData: returnImages,
+        ...(returnImages ? {
+          inlineFormat,
+          inlineMaxSize: typeof args.inline_max_size === 'number' ? args.inline_max_size : undefined,
+        } : {}),
+      });
+      const htmlPath = (args.html || typeof args.html_path === 'string')
+        ? writeModelGalleryHtml({
+            modelFile: out.models.map((m) => m.label).join(' vs '),
+            images: [{ view: 'compare', path: out.image.path, width: out.image.width, height: out.image.height }],
+            meta: null,
+            htmlPath: typeof args.html_path === 'string' && args.html_path.trim() ? args.html_path : undefined,
+          })
+        : undefined;
+      const summary = {
+        image: summarizeImage(out.image),
+        views: out.views,
+        models: out.models,
+        sharedScale: out.sharedScale,
+        ...(out.heightLines ? { heightLines: out.heightLines } : {}),
+        ...(out.outlineOverlay ? { outlineOverlay: out.outlineOverlay } : {}),
+        markdown: mdImage(out.models.map((m) => m.label).join(' vs '), out.image.path),
+        ...(htmlPath ? { htmlPath } : {}),
+      };
+      const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
+        { type: 'text', text: toJson(summary) },
+      ];
+      if (returnImages) {
+        const payload = out.image.inline ?? (out.image.base64 ? { base64: out.image.base64, mimeType: out.image.mimeType } : null);
+        if (payload) content.push({ type: 'image', data: payload.base64, mimeType: payload.mimeType });
       }
       return { content };
     }

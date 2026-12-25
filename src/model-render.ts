@@ -133,7 +133,110 @@ export interface ModelGeometryMeta {
   groupNames?: string[];
   hasRig: boolean;
   boneCount: number;
+  boneNames?: string[];
   animations: { name: string; duration: number }[];
+}
+
+export interface CompareModelEntry {
+  /** Absolute or relative path to the 3D model file. */
+  file: string;
+  /** Optional column label (defaults to filename stem). */
+  label?: string;
+  /** Optional animation clip name or 0-based index (or "none"/"bind" for bind pose). */
+  animation?: string | number;
+  /** Optional animation timestamp in seconds. */
+  animationTime?: number;
+  /** Only render matching meshes/objects. */
+  only?: string | string[];
+  /** Hide matching meshes/objects. */
+  hide?: string | string[];
+  /** Highlight matching meshes while dimming all others. */
+  highlight?: string | string[];
+  /** Dim factor for non-highlighted meshes (0.05..1.0, default 0.28). */
+  highlightDim?: number;
+  /** Tone-mapping exposure override for this model. */
+  exposure?: number;
+  /** Uniform scale multiplier for this model (default 1.0). */
+  scale?: number;
+  /** Blender .blend timeline frame. */
+  frame?: number;
+  /** Blender .blend view layer name. */
+  viewLayer?: string;
+}
+
+export interface OutlineOverlaySpec {
+  /** Index (0-based) or label substring of the source model whose silhouette is drawn (default 0). */
+  source?: number | string;
+  /** Target index, label substring, array of targets, or "all" (default: the other model, or all others when >2). */
+  target?: number | string | (number | string)[] | 'all';
+  /** Hex outline color (default "#38e8ff"). */
+  color?: string;
+  /** Outline thickness in pixels (1..5, default 2). */
+  width?: number;
+}
+
+export interface CompareModelsOptions {
+  /** Two or more models to compare side by side. */
+  models: CompareModelEntry[];
+  /** Views to render (one row per view, default ["front"]). */
+  views?: ViewSpec[];
+  /** Per-panel width in pixels (128-2048, default 512). */
+  width?: number;
+  /** Per-panel height in pixels (128-2048, default 768). */
+  height?: number;
+  /** Use an orthographic camera with one shared scale (default true). */
+  ortho?: boolean;
+  /** Fractional margin on each side of the shared framing box (default 0.06). */
+  margin?: number;
+  /** Draw a shared ground line at Y = 0 across all models (default true). */
+  groundLine?: boolean;
+  /** Draw horizontal height measurement lines: true for automatic ticks + peak heights, or explicit numeric heights. */
+  heightLines?: boolean | number[];
+  /** Unit suffix printed on height measurements (default "m"). */
+  unit?: string;
+  /** Overlay one model's silhouette outline over another model. */
+  outlineOverlay?: boolean | OutlineOverlaySpec;
+  /** Draw column labels and view badges (default true). */
+  labels?: boolean;
+  /** Output image format: "png" (default) or "jpeg". */
+  format?: 'png' | 'jpeg';
+  /** JPEG quality (0.1..1.0, default 0.92). */
+  quality?: number;
+  /** Background hex color (default "#1d2027"). */
+  background?: string;
+  /** Wireframe overlay. */
+  wireframe?: boolean;
+  /** X-ray bone rig overlay. */
+  rig?: boolean;
+  /** Studio floor grid. */
+  grid?: boolean;
+  /** Output file path for the comparison sheet. */
+  outputPath?: string;
+  /** Include base64 image data on the returned image object. */
+  includeData?: boolean;
+  /** Max longest dimension in pixels for bounded inline MCP preview. */
+  inlineMaxSize?: number;
+  /** Inline preview format: "auto", "png", or "jpeg". */
+  inlineFormat?: 'auto' | 'png' | 'jpeg';
+}
+
+export interface CompareModelsResult {
+  image: RenderedImage;
+  views: string[];
+  models: {
+    label: string;
+    file: string;
+    format: string;
+    scale: number;
+    bounds: { width: number; height: number; depth: number };
+    animation: string | null;
+    animationTime: number | null;
+    boneCount: number;
+    triangles: number;
+  }[];
+  sharedScale: { ortho: boolean; pixelsPerUnit: number; orthoHeight: number; unit: string };
+  heightLines?: number[];
+  outlineOverlay?: { source: string; targets: string[]; color: string; width: number };
 }
 
 export interface RenderModelResult {
@@ -368,11 +471,16 @@ export class ModelRenderSession {
           return;
         }
         if (m[2] === 'view.glb') {
-          if (!slot.convertedGlb || !fs.existsSync(slot.convertedGlb)) {
+          const glbTarget = slot.convertedGlb && fs.existsSync(slot.convertedGlb)
+            ? slot.convertedGlb
+            : slot.format === 'glb'
+              ? slot.file
+              : null;
+          if (!glbTarget) {
             res.writeHead(404).end();
             return;
           }
-          await this.streamFile(res, slot.convertedGlb, 'model/gltf-binary');
+          await this.streamFile(res, glbTarget, 'model/gltf-binary');
           return;
         }
         const rel = m[3];
@@ -900,6 +1008,107 @@ export class ModelRenderSession {
     });
   }
 
+  compare(opts: CompareModelsOptions): Promise<CompareModelsResult> {
+    return this.runSerialized(async () => {
+      if (this.idleTimer) clearTimeout(this.idleTimer);
+      if (!Array.isArray(opts.models) || opts.models.length < 2) {
+        throw new Error('compare requires at least 2 models.');
+      }
+      if (opts.models.length > 8) {
+        throw new Error('compare supports at most 8 models in one call.');
+      }
+      const mounted: { entry: CompareModelEntry; slot: MountedModel; summary: object; cleanup: () => Promise<void> }[] = [];
+      try {
+        for (const entry of opts.models) {
+          const m = await this.mountFile(entry.file, { frame: entry.frame, viewLayer: entry.viewLayer });
+          mounted.push({ entry, ...m });
+        }
+        const format = opts.format === 'jpeg' ? 'jpeg' : 'png';
+        const ext = format === 'jpeg' ? 'jpg' : 'png';
+        const mimeType = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+        const payloadEntries = mounted.map(({ entry, slot, summary }) => ({
+          model: summary,
+          label: entry.label?.trim() || path.basename(slot.file, path.extname(slot.file)),
+          animation: entry.animation ?? null,
+          animationTime: entry.animationTime ?? null,
+          only: entry.only ?? null,
+          hide: entry.hide ?? null,
+          highlight: entry.highlight ?? null,
+          highlightDim: entry.highlightDim ?? 0.28,
+          exposure: entry.exposure ?? null,
+          scale: entry.scale ?? 1,
+        }));
+        const compareOpts = {
+          views: opts.views?.length ? opts.views : ['front'],
+          width: opts.width,
+          height: opts.height,
+          ortho: opts.ortho !== false,
+          margin: opts.margin,
+          groundLine: opts.groundLine !== false,
+          heightLines: opts.heightLines ?? false,
+          unit: opts.unit ?? 'm',
+          outlineOverlay: opts.outlineOverlay ?? false,
+          labels: opts.labels !== false,
+          format,
+          quality: opts.quality,
+          background: opts.background ?? null,
+          wireframe: !!opts.wireframe,
+          rig: !!opts.rig,
+          grid: !!opts.grid,
+        };
+        const res = await this.withWebglFallback(async () => {
+          const out = await this.evalJs(`window.__compareModels(${JSON.stringify(payloadEntries)}, ${JSON.stringify(compareOpts)})`);
+          if (!out?.ok) throw new Error(out?.error || '3D model comparison failed.');
+          return out;
+        });
+
+        const buf = decodeDataUrl(res.dataUrl);
+        const outPath = opts.outputPath
+          ? path.resolve(opts.outputPath)
+          : path.join(await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-compare-')), `compare-${sanitizeStem(mounted[0].slot.file)}.${ext}`);
+        await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
+        await fs.promises.writeFile(outPath, buf);
+
+        const image: RenderedImage = {
+          view: 'compare',
+          path: outPath,
+          width: res.width,
+          height: res.height,
+          mimeType,
+          bytes: buf.length,
+          ...(opts.includeData ? { base64: buf.toString('base64') } : {}),
+        };
+        const wantInlineOpt = Boolean(opts.includeData && (opts.inlineFormat !== undefined || opts.inlineMaxSize !== undefined));
+        if (wantInlineOpt) {
+          const inline = await this.maybeBuildInlinePreview(res.dataUrl, image, {
+            maxSize: opts.inlineMaxSize ?? 1280,
+            format: opts.inlineFormat ?? 'auto',
+            byteBudget: SINGLE_INLINE_MAX_BYTES,
+            background: opts.background,
+          });
+          if (inline) image.inline = inline;
+        }
+
+        const models = (res.models as any[]).map((m, idx) => ({
+          ...m,
+          file: mounted[idx].slot.file,
+          format: mounted[idx].slot.format,
+        }));
+        return {
+          image,
+          views: res.views,
+          models,
+          sharedScale: res.sharedScale,
+          ...(res.heightLines ? { heightLines: res.heightLines } : {}),
+          ...(res.outlineOverlay ? { outlineOverlay: res.outlineOverlay } : {}),
+        };
+      } finally {
+        for (const m of mounted) await m.cleanup();
+        this.bumpIdle();
+      }
+    });
+  }
+
   private async closeBrowser() {
     try { this.ws?.close(); } catch {}
     this.ws = null;
@@ -961,6 +1170,16 @@ export async function inspectModelFile(file: string, opts: InspectModelOptions =
   const session = new ModelRenderSession({ idleMs: 0 });
   try {
     return await session.inspect(file, opts);
+  } finally {
+    await session.close();
+  }
+}
+
+/** One-shot helper: renders a shared-scale orthographic side-by-side comparison of 2+ 3D models. */
+export async function compareModelFiles(opts: CompareModelsOptions): Promise<CompareModelsResult> {
+  const session = new ModelRenderSession({ idleMs: 0 });
+  try {
+    return await session.compare(opts);
   } finally {
     await session.close();
   }

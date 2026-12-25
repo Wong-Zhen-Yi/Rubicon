@@ -646,3 +646,85 @@ test('render_3d_model ignores unreferenced stray vertices in bounds and supports
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('compare_3d_models draws 2+ models side by side at shared orthographic scale with labels, poses, height lines, and outline overlay', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-compare-test-'));
+  const tallObj = path.join(tmp, 'tall.obj');
+  const shortObj = path.join(tmp, 'short.obj');
+  const riggedGlb = path.join(tmp, 'rigged.glb');
+  fs.writeFileSync(tallObj, objBox('TallPillar', -0.25, 0.5, -0.2, 0.25, 2.5, 0.2, 0) + '\n');
+  fs.writeFileSync(shortObj, objBox('ShortPillar', -0.3, -1.0, -0.2, 0.3, 0.0, 0.2, 0) + '\n');
+  fs.writeFileSync(riggedGlb, glbMultiPose());
+
+  const session = new ModelRenderSession({ idleMs: 0 });
+  try {
+    // 1. inspect reports boneNames for rigged models.
+    const rigInfo = await session.inspect(riggedGlb);
+    assert.ok(rigInfo.meta);
+    assert.deepEqual(rigInfo.meta.boneNames, ['Root', 'Upper']);
+
+    // 2. Compare tall (height 2.0) vs short (height 1.0) vs rigged (BentPose) with height lines and outline overlay via MCP.
+    const handle = createMcpHandler(session);
+    const outPath = path.join(tmp, 'lineup.png');
+    const mcp = await handle({
+      jsonrpc: '2.0',
+      id: 40,
+      method: 'tools/call',
+      params: {
+        name: 'compare_3d_models',
+        arguments: {
+          models: [
+            { path: tallObj, label: 'Tall' },
+            { path: shortObj, label: 'Short' },
+            { path: riggedGlb, label: 'Bent', animation: 'BentPose', animation_time: 0 },
+          ],
+          views: ['front', 'right'],
+          width: 240,
+          height: 360,
+          height_lines: true,
+          outline_overlay: { source: 'Tall', target: 'Short', color: '#ff6b35', width: 2 },
+          output_path: outPath,
+        },
+      },
+    });
+    assert.notEqual((mcp?.result as any)?.isError, true, (mcp?.result as any)?.content?.[0]?.text);
+    const content = (mcp?.result as any).content;
+    assert.equal(content[0].type, 'text');
+    assert.equal(content[1].type, 'image');
+    const data = JSON.parse(content[0].text);
+    assert.equal(data.models.length, 3);
+    assert.deepEqual(data.views, ['front', 'right']);
+    assert.equal(data.sharedScale.ortho, true);
+    assert.ok(data.sharedScale.pixelsPerUnit > 50);
+    assert.ok(Math.abs(data.models[0].bounds.height - 2.0) < 0.02);
+    assert.ok(Math.abs(data.models[1].bounds.height - 1.0) < 0.02);
+    assert.ok(data.models[2].bounds.height < 1.4);
+    assert.equal(data.models[2].animation, 'BentPose');
+    assert.ok(Array.isArray(data.heightLines) && data.heightLines.length > 0);
+    assert.equal(data.outlineOverlay.source, 'Tall');
+    assert.deepEqual(data.outlineOverlay.targets, ['Short']);
+    assert.ok(fs.existsSync(outPath));
+
+    // 3. Compare with and without outline_overlay must produce distinct pixels.
+    const noOverlay = await session.compare({
+      models: [{ file: tallObj, label: 'Tall' }, { file: shortObj, label: 'Short' }],
+      views: ['front'],
+      width: 200,
+      height: 300,
+      outlineOverlay: false,
+      includeData: true,
+    });
+    const withOverlay = await session.compare({
+      models: [{ file: tallObj, label: 'Tall' }, { file: shortObj, label: 'Short' }],
+      views: ['front'],
+      width: 200,
+      height: 300,
+      outlineOverlay: true,
+      includeData: true,
+    });
+    assert.notEqual(noOverlay.image.base64, withOverlay.image.base64, 'outline_overlay must modify the rendered comparison');
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

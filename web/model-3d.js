@@ -266,6 +266,30 @@ function formatAvailableNames(model) {
 }
 
 /**
+ * Returns a cached per-vertex boolean mask (`Uint8Array`) of vertices referenced by `geometry.index`,
+ * or `null` when the geometry is non-indexed. Prevents stray unreferenced vertices from inflating bounds.
+ */
+function referencedVertexMask(geometry) {
+  const pos = geometry?.attributes?.position;
+  const idx = geometry?.index;
+  if (!pos || !idx || !idx.count) return null;
+  const key = `${pos.count}:${idx.count}`;
+  if (geometry.userData?._refMaskKey === key && geometry.userData._refMask) {
+    return geometry.userData._refMask;
+  }
+  const mask = new Uint8Array(pos.count);
+  const arr = idx.array;
+  for (let i = 0; i < idx.count; i++) {
+    const vi = arr[i];
+    if (vi < pos.count) mask[vi] = 1;
+  }
+  geometry.userData ??= {};
+  geometry.userData._refMaskKey = key;
+  geometry.userData._refMask = mask;
+  return mask;
+}
+
+/**
  * Computes a geometry's tight bounding box over only vertices actually referenced by `geometry.index`
  * (preventing stray unreferenced vertices in cropped/exported GLBs from inflating auto-framing bounds).
  */
@@ -295,6 +319,255 @@ function referencedGeometryBounds(geometry) {
   geometry.userData._refBoundsKey = key;
   geometry.userData._refBounds = box;
   return box;
+}
+
+/**
+ * Samples world-space posed vertex positions from visible renderables (falling back to bones if armature-only).
+ * Respects indexed vertex references so stray unreferenced vertices are ignored.
+ */
+function sampleModelWorldPoints(model, { filterFn = null, yClip = null, maxPoints = 120_000 } = {}) {
+  updatePoseMatrices(model);
+  let totalVerts = 0;
+  model.traverse((o) => {
+    if (!isRenderable(o) || !isEffectivelyVisible(o, model)) return;
+    if (filterFn && !filterFn(o)) return;
+    const pos = o.geometry?.attributes?.position;
+    if (pos) totalVerts += pos.count;
+  });
+  const stride = totalVerts > maxPoints ? Math.ceil(totalVerts / maxPoints) : 1;
+  const approxCap = Math.min(totalVerts, maxPoints + 4096);
+  let coords = new Float32Array(Math.max(approxCap * 3, 24));
+  let count = 0;
+  const box = new T.Box3();
+  const v = new T.Vector3();
+
+  const pushPt = (x, y, z) => {
+    if (count * 3 + 3 > coords.length) {
+      const next = new Float32Array(coords.length * 2);
+      next.set(coords);
+      coords = next;
+    }
+    const off = count * 3;
+    coords[off] = x;
+    coords[off + 1] = y;
+    coords[off + 2] = z;
+    count++;
+    v.set(x, y, z);
+    box.expandByPoint(v);
+  };
+
+  model.traverse((o) => {
+    if (!isRenderable(o) || !isEffectivelyVisible(o, model)) return;
+    if (filterFn && !filterFn(o)) return;
+    const pos = o.geometry?.attributes?.position;
+    if (!pos) return;
+    const mask = referencedVertexMask(o.geometry);
+    const deform = (o.isSkinnedMesh && o.skeleton) || (o.isMesh && o.morphTargetInfluences?.length > 0);
+    for (let i = 0; i < pos.count; i += stride) {
+      if (mask && !mask[i]) continue;
+      if (deform && o.getVertexPosition) o.getVertexPosition(i, v);
+      else v.fromBufferAttribute(pos, i);
+      v.applyMatrix4(o.matrixWorld);
+      if (yClip && (v.y < yClip[0] || v.y > yClip[1])) continue;
+      pushPt(v.x, v.y, v.z);
+    }
+  });
+
+  if (count === 0 && !filterFn && !yClip) {
+    const bones = collectRig(model).bones;
+    for (const b of bones) {
+      b.getWorldPosition(v);
+      pushPt(v.x, v.y, v.z);
+    }
+  }
+  return { coords, count, box };
+}
+
+/** Right-handed camera orthonormal basis for a given (azimuth, elevation) in degrees. */
+function viewBasis(azimuthDeg, elevationDeg) {
+  const az = (azimuthDeg * Math.PI) / 180;
+  const el = (Math.max(-89.9, Math.min(89.9, elevationDeg)) * Math.PI) / 180;
+  const cosEl = Math.cos(el);
+  const dir = new T.Vector3(Math.sin(az) * cosEl, Math.sin(el), Math.cos(az) * cosEl).normalize();
+  const worldUp = Math.abs(dir.y) > 0.995
+    ? new T.Vector3(0, 0, dir.y > 0 ? -1 : 1)
+    : new T.Vector3(0, 1, 0);
+  const right = new T.Vector3().crossVectors(worldUp, dir).normalize();
+  const up = new T.Vector3().crossVectors(dir, right).normalize();
+  return { dir, right, up, worldUp };
+}
+
+/** Projects flat world-space coordinates onto a view basis (u = right, v = up, w = toward camera). */
+function projectPointsToView(coords, count, basis) {
+  let minU = Infinity;
+  let maxU = -Infinity;
+  let minV = Infinity;
+  let maxV = -Infinity;
+  let minW = Infinity;
+  let maxW = -Infinity;
+  const rx = basis.right.x; const ry = basis.right.y; const rz = basis.right.z;
+  const ux = basis.up.x; const uy = basis.up.y; const uz = basis.up.z;
+  const dx = basis.dir.x; const dy = basis.dir.y; const dz = basis.dir.z;
+  for (let i = 0; i < count; i++) {
+    const off = i * 3;
+    const x = coords[off];
+    const y = coords[off + 1];
+    const z = coords[off + 2];
+    const u = x * rx + y * ry + z * rz;
+    const v = x * ux + y * uy + z * uz;
+    const w = x * dx + y * dy + z * dz;
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+    if (w < minW) minW = w;
+    if (w > maxW) maxW = w;
+  }
+  return { minU, maxU, minV, maxV, minW, maxW };
+}
+
+/** Projects the 8 corners of a Box3 onto a view basis as a fallback when no vertices are available. */
+function boxToCoords(box) {
+  const { min, max } = box;
+  return new Float32Array([
+    min.x, min.y, min.z, max.x, min.y, min.z, min.x, max.y, min.z, max.x, max.y, min.z,
+    min.x, min.y, max.z, max.x, min.y, max.z, min.x, max.y, max.z, max.x, max.y, max.z,
+  ]);
+}
+
+/**
+ * Fits either an orthographic or perspective camera tightly to a set of world points in a specific view,
+ * leaving `margin` (fraction of viewport on each side, default 0.05 -> ~90% frame fill on the limiting axis).
+ */
+function computeViewCameraFit({
+  coords,
+  count,
+  fallbackBox = null,
+  azimuth = 38,
+  elevation = 24,
+  aspect = 1,
+  fovDeg = 40,
+  ortho = false,
+  margin = 0.05,
+  targetOverride = null,
+  zoom = null,
+}) {
+  let pts = coords;
+  let n = count;
+  if ((!pts || n <= 0) && fallbackBox && !fallbackBox.isEmpty()) {
+    pts = boxToCoords(fallbackBox);
+    n = 8;
+  }
+  if (!pts || n <= 0) return null;
+  const basis = viewBasis(azimuth, elevation);
+  const proj = projectPointsToView(pts, n, basis);
+  const rx = basis.right.x; const ry = basis.right.y; const rz = basis.right.z;
+  const ux = basis.up.x; const uy = basis.up.y; const uz = basis.up.z;
+  const dx = basis.dir.x; const dy = basis.dir.y; const dz = basis.dir.z;
+
+  const marginFrac = Math.max(0, Math.min(0.42, Number.isFinite(margin) ? margin : 0.05));
+  const padScale = 1 / (1 - 2 * marginFrac);
+  const safeAspect = Math.max(aspect || 1, 1e-4);
+  const zoomFactor = zoom != null && Number.isFinite(zoom) && zoom > 0 ? Math.max(0.05, Math.min(50, zoom)) : 1;
+
+  let cU = (proj.minU + proj.maxU) * 0.5;
+  let cV = (proj.minV + proj.maxV) * 0.5;
+  let cW = (proj.minW + proj.maxW) * 0.5;
+  let halfU = Math.max((proj.maxU - proj.minU) * 0.5, 1e-5);
+  let halfV = Math.max((proj.maxV - proj.minV) * 0.5, 1e-5);
+  const halfW = Math.max((proj.maxW - proj.minW) * 0.5, 1e-5);
+
+  if (targetOverride) {
+    cU = targetOverride.x * rx + targetOverride.y * ry + targetOverride.z * rz;
+    cV = targetOverride.x * ux + targetOverride.y * uy + targetOverride.z * uz;
+    cW = targetOverride.x * dx + targetOverride.y * dy + targetOverride.z * dz;
+    halfU = Math.max(Math.abs(proj.minU - cU), Math.abs(proj.maxU - cU), 1e-5);
+    halfV = Math.max(Math.abs(proj.minV - cV), Math.abs(proj.maxV - cV), 1e-5);
+  }
+
+  if (ortho) {
+    const orthoHalfH = (Math.max(halfV, halfU / safeAspect) * padScale) / zoomFactor;
+    const orthoHalfW = orthoHalfH * safeAspect;
+    const center = new T.Vector3()
+      .addScaledVector(basis.right, cU)
+      .addScaledVector(basis.up, cV)
+      .addScaledVector(basis.dir, cW);
+    const camDist = Math.max(halfW * 2 + 10, orthoHalfH * 4);
+    return {
+      ortho: true,
+      basis,
+      proj,
+      center,
+      orthoHalfH,
+      orthoHalfW,
+      distance: camDist,
+      near: 0.01,
+      far: camDist + halfW * 4 + 20,
+    };
+  }
+
+  const tanHalfY = Math.tan((fovDeg * Math.PI) / 360);
+  const tanHalfX = tanHalfY * safeAspect;
+  const minDistFor = (cu, cv, cw) => {
+    let best = halfW + 1e-4;
+    for (let i = 0; i < n; i++) {
+      const off = i * 3;
+      const x = pts[off]; const y = pts[off + 1]; const z = pts[off + 2];
+      const u = x * rx + y * ry + z * rz;
+      const v = x * ux + y * uy + z * uz;
+      const w = x * dx + y * dy + z * dz;
+      const du = Math.abs(u - cu);
+      const dv = Math.abs(v - cv);
+      const dw = w - cw;
+      const need = dw + Math.max((dv * padScale) / tanHalfY, (du * padScale) / tanHalfX);
+      if (need > best) best = need;
+    }
+    return best;
+  };
+
+  let dist = minDistFor(cU, cV, cW);
+  if (!targetOverride) {
+    // Two quick passes recenter perspective parallax so top/bottom and left/right margins are symmetric.
+    for (let pass = 0; pass < 2; pass++) {
+      let minNx = Infinity; let maxNx = -Infinity;
+      let minNy = Infinity; let maxNy = -Infinity;
+      for (let i = 0; i < n; i++) {
+        const off = i * 3;
+        const x = pts[off]; const y = pts[off + 1]; const z = pts[off + 2];
+        const u = x * rx + y * ry + z * rz;
+        const v = x * ux + y * uy + z * uz;
+        const w = x * dx + y * dy + z * dz;
+        const depth = Math.max(dist - (w - cW), 1e-5);
+        const nx = (u - cU) / (depth * tanHalfX);
+        const ny = (v - cV) / (depth * tanHalfY);
+        if (nx < minNx) minNx = nx;
+        if (nx > maxNx) maxNx = nx;
+        if (ny < minNy) minNy = ny;
+        if (ny > maxNy) maxNy = ny;
+      }
+      cU += ((minNx + maxNx) * 0.5) * dist * tanHalfX * 0.5;
+      cV += ((minNy + maxNy) * 0.5) * dist * tanHalfY * 0.5;
+      dist = minDistFor(cU, cV, cW);
+    }
+  }
+
+  dist /= zoomFactor;
+  const center = new T.Vector3()
+    .addScaledVector(basis.right, cU)
+    .addScaledVector(basis.up, cV)
+    .addScaledVector(basis.dir, cW);
+  const frontDepth = dist - (proj.maxW - cW);
+  const near = Math.max(Math.min(frontDepth > 0 ? frontDepth * 0.25 : dist / 200, dist / 200), 1e-4);
+  const far = Math.max(dist + (cW - proj.minW) * 4 + 10, dist * 50);
+  return {
+    ortho: false,
+    basis,
+    proj,
+    center,
+    distance: dist,
+    near,
+    far,
+  };
 }
 
 /** Bounding box of visible renderables (optionally filtered) in their current pose. */
@@ -673,6 +946,27 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
   fill.position.set(-1.2, 0.8, -1.5);
   scene.add(fill);
   const camera = new T.PerspectiveCamera(40, 1, 0.01, 1000);
+  const orthoCamera = (() => {
+    const c = new T.PerspectiveCamera(40, 1, 0.01, 1000);
+    c.type = 'OrthographicCamera';
+    c.isPerspectiveCamera = false;
+    c.isOrthographicCamera = true;
+    c.zoom = 1;
+    c.left = -1;
+    c.right = 1;
+    c.top = 1;
+    c.bottom = -1;
+    c.updateProjectionMatrix = function updateProjectionMatrix() {
+      const dx = (this.right - this.left) / (2 * this.zoom);
+      const dy = (this.top - this.bottom) / (2 * this.zoom);
+      const cx = (this.right + this.left) / 2;
+      const cy = (this.top + this.bottom) / 2;
+      this.projectionMatrix.makeOrthographic(cx - dx, cx + dx, cy + dy, cy - dy, this.near, this.far, this.coordinateSystem);
+      this.projectionMatrixInverse.copy(this.projectionMatrix).invert();
+    };
+    c.updateProjectionMatrix();
+    return c;
+  })();
   const controls = interactive ? new T.OrbitControls(camera, canvas) : null;
   if (controls) {
     controls.enableDamping = true;
@@ -883,6 +1177,52 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       clip = 0;
       clipDuration = 0;
       playing = false;
+    },
+    /** Temporarily mounts an already-posed, already-grounded model without modifying its transform or disposing it on detach. */
+    setPreparedModel(object, rig = null) {
+      if (model) this.clear();
+      model = object;
+      hasMeshes = false;
+      object.traverse((o) => {
+        if (o.isMesh || o.isPoints || o.isLine) hasMeshes = true;
+        if (o.isSkinnedMesh) o.frustumCulled = false;
+      });
+      scene.add(object);
+      const r = rig ?? collectRig(object);
+      const box = objectBounds(object, r.bones);
+      if (!box.isEmpty()) {
+        const size = box.getSize(new T.Vector3());
+        const rigSpan = Math.max(size.x, size.y, size.z, 1e-4);
+        const span = Math.max(size.x, size.z, size.y * 0.5) * 2;
+        const step = 10 ** Math.floor(Math.log10(span / 2 || 1));
+        const cells = Math.max(2, Math.min(40, Math.round(span / step)));
+        grid = new T.GridHelper(cells * step, cells, 0x5a606e, 0x353943);
+        grid.material.transparent = true;
+        grid.material.opacity = 0.7;
+        scene.add(grid);
+        if (r.bones.length) {
+          rigOverlay = createRigOverlay(object, r, rigSpan);
+          scene.add(rigOverlay.group);
+        }
+      }
+    },
+    detachPreparedModel() {
+      if (model) {
+        scene.remove(model);
+        model = null;
+      }
+      if (grid) {
+        scene.remove(grid);
+        grid.geometry.dispose();
+        grid.material.dispose();
+        grid = null;
+      }
+      if (rigOverlay) {
+        scene.remove(rigOverlay.group);
+        rigOverlay.dispose();
+        rigOverlay = null;
+      }
+      hasMeshes = false;
     },
     resize(width, height) {
       if (!width || !height) return;
@@ -1340,6 +1680,106 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         else request();
       }
     },
+    /**
+     * Renders the currently loaded model with explicit camera parameters (orthographic or perspective),
+     * used for shared-scale multi-model comparisons.
+     */
+    renderWithCamera({
+      width = 512,
+      height = 768,
+      ortho = true,
+      center,
+      basis,
+      orthoHalfH = 1,
+      distance = 5,
+      near = 0.01,
+      far = 1000,
+      format = 'png',
+      quality = 0.92,
+      wireframe = false,
+      rig = false,
+      grid: showGrid = false,
+      background = null,
+      exposure = null,
+      highlight = null,
+      highlightDim = 0.28,
+    }) {
+      const size = renderer.getSize(new T.Vector2());
+      const ratio = renderer.getPixelRatio();
+      const saved = {
+        grid: grid?.visible,
+        wire,
+        rig: rigOverlay?.group.visible,
+        bg: scene.background,
+        exposure: renderer.toneMappingExposure,
+      };
+      let restoreHighlight = () => {};
+      try {
+        restoreHighlight = applyHighlightFilter(model, highlight, highlightDim);
+        if (exposure !== null && exposure !== undefined) {
+          const ex = Number(exposure);
+          if (!Number.isFinite(ex) || ex <= 0) throw new Error(`Invalid exposure "${exposure}". Expected a positive number.`);
+          renderer.toneMappingExposure = Math.max(0.1, Math.min(4.0, ex));
+        }
+        renderer.setPixelRatio(1);
+        renderer.setSize(width, height, false);
+        const aspect = width / height;
+        if (grid) grid.visible = !!showGrid;
+        applyWireframe(!!wireframe);
+        if (background === 'transparent' && format === 'png') {
+          scene.background = null;
+          renderer.setClearColor(0x000000, 0);
+        } else if (typeof background === 'string' && background.trim()) {
+          scene.background = new T.Color(background.trim());
+        } else {
+          scene.background = new T.Color(BACKDROP);
+        }
+        if (rigOverlay) {
+          const wantRig = !!rig || !hasMeshes;
+          if (wantRig) rigOverlay.update();
+          rigOverlay.group.visible = wantRig;
+        }
+        let activeCam;
+        if (ortho) {
+          const halfW = orthoHalfH * aspect;
+          orthoCamera.left = -halfW;
+          orthoCamera.right = halfW;
+          orthoCamera.top = orthoHalfH;
+          orthoCamera.bottom = -orthoHalfH;
+          orthoCamera.near = near;
+          orthoCamera.far = far;
+          orthoCamera.up.copy(basis.worldUp);
+          orthoCamera.position.copy(center).addScaledVector(basis.dir, distance);
+          orthoCamera.lookAt(center);
+          orthoCamera.updateProjectionMatrix();
+          activeCam = orthoCamera;
+        } else {
+          camera.aspect = aspect;
+          camera.near = near;
+          camera.far = far;
+          camera.up.copy(basis.worldUp);
+          camera.position.copy(center).addScaledVector(basis.dir, distance);
+          camera.lookAt(center);
+          camera.updateProjectionMatrix();
+          activeCam = camera;
+        }
+        renderer.render(scene, activeCam);
+        const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+        return format === 'jpeg'
+          ? renderer.domElement.toDataURL(mime, quality)
+          : renderer.domElement.toDataURL(mime);
+      } finally {
+        restoreHighlight();
+        renderer.toneMappingExposure = saved.exposure;
+        renderer.setPixelRatio(ratio);
+        renderer.setSize(size.x || width, size.y || height, false);
+        scene.background = saved.bg;
+        camera.up.set(0, 1, 0);
+        if (grid && saved.grid !== undefined) grid.visible = saved.grid;
+        if (rigOverlay && saved.rig !== undefined) rigOverlay.group.visible = saved.rig;
+        applyWireframe(saved.wire);
+      }
+    },
     /** Geometry, bounding box, mesh/group names, rig, and animation summary of the loaded model. */
     metadata() {
       if (!model) return null;
@@ -1362,6 +1802,12 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         else if (pos) triangles += Math.floor(pos.count / 3);
       });
       const { meshNames, groupNames } = collectSceneNames(model);
+      const boneNameSet = new Set();
+      for (const b of collectRig(model).bones) {
+        const bn = typeof b.name === 'string' ? b.name.trim() : '';
+        if (bn) boneNameSet.add(bn);
+      }
+      const boneNames = [...boneNameSet];
       const round = (n) => Math.round(n * 10000) / 10000;
       return {
         bounds: {
@@ -1377,6 +1823,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         ...(groupNames.length ? { groupNames } : {}),
         hasRig: !!rigOverlay,
         boneCount: rigOverlay?.boneCount ?? 0,
+        ...(boneNames.length ? { boneNames } : {}),
         animations: clips.map((c, i) => ({
           name: c.name || `Animation ${i + 1}`,
           duration: round(c.duration || 0),
@@ -1432,8 +1879,8 @@ function releaseThumbStage() {
  * the server to turn into a looping GIF poster. Yields periodically so scrolling stays smooth, and returns null if
  * `shouldStop` becomes true before it finishes.
  */
-export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 12, shouldStop = null, compact = false, animation = null, only = null, hide = null } = {}) {
-  const { object, animations } = await loadModel(model, { quick: true, compact });
+export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 12, shouldStop = null, compact = false, full = false, animation = null, only = null, hide = null } = {}) {
+  const { object, animations } = await loadModel(model, { full, quick: !full, compact });
   if (shouldStop?.()) {
     dispose(object);
     return null;
@@ -1448,7 +1895,7 @@ export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 
   }
 }
 
-/** Named camera angles (azimuth, elevation in degrees) for agent snapshots. */
+/** Named camera angles (azimuth, elevation in degrees) for perspective snapshots. */
 const VIEW_PRESETS = {
   iso: { azimuth: 38, elevation: 24 },
   front: { azimuth: 0, elevation: 8 },
@@ -1460,20 +1907,33 @@ const VIEW_PRESETS = {
   'iso-back': { azimuth: -142, elevation: 24 },
 };
 
-function resolveViewSpec(v) {
+/** Named camera angles for orthographic shots and comparisons (true level elevations on cardinal views). */
+const VIEW_PRESETS_ORTHO = {
+  iso: { azimuth: 38, elevation: 24 },
+  front: { azimuth: 0, elevation: 0 },
+  back: { azimuth: 180, elevation: 0 },
+  left: { azimuth: -90, elevation: 0 },
+  right: { azimuth: 90, elevation: 0 },
+  top: { azimuth: 0, elevation: 89.9 },
+  bottom: { azimuth: 0, elevation: -89.9 },
+  'iso-back': { azimuth: -142, elevation: 24 },
+};
+
+function resolveViewSpec(v, ortho = false) {
+  const table = ortho ? VIEW_PRESETS_ORTHO : VIEW_PRESETS;
   if (typeof v === 'string') {
     const key = v.trim().toLowerCase();
-    const preset = VIEW_PRESETS[key];
+    const preset = table[key];
     if (!preset) throw new Error(`Unknown view "${v}". Valid views: ${Object.keys(VIEW_PRESETS).join(', ')}.`);
     return { name: key, ...preset };
   }
   if (v && typeof v === 'object') {
     const azimuth = Number(v.azimuth ?? 38);
-    const elevation = Number(v.elevation ?? 24);
+    const elevation = Number(v.elevation ?? (ortho ? 0 : 24));
     const name = typeof v.name === 'string' && v.name.trim() ? v.name.trim() : `az${Math.round(azimuth)}_el${Math.round(elevation)}`;
     return { name, azimuth, elevation };
   }
-  return { name: 'iso', ...VIEW_PRESETS.iso };
+  return { name: 'iso', ...table.iso };
 }
 
 function loadImage(dataUrl) {
@@ -1628,12 +2088,686 @@ export async function renderModelShots(model, opts = {}) {
 
 /** Loads a 3D model off screen and returns its bounding box, mesh/triangle count, rig, and animations. */
 export async function inspectModel(model) {
-  const { object, animations } = await loadModel(model, { full: false, quick: true });
+  const { object, animations } = await loadModel(model, { full: true });
   const stage = acquireThumbStage(128);
   try {
     stage.show(object, animations);
     return stage.metadata();
   } finally {
+    releaseThumbStage();
+  }
+}
+
+function parseHexRgb(hex, fallback = [56, 232, 255]) {
+  if (typeof hex !== 'string') return fallback;
+  const s = hex.trim().replace(/^#/, '');
+  if (/^[0-9a-f]{3}$/i.test(s)) {
+    return [parseInt(s[0] + s[0], 16), parseInt(s[1] + s[1], 16), parseInt(s[2] + s[2], 16)];
+  }
+  if (/^[0-9a-f]{6}$/i.test(s)) {
+    return [parseInt(s.slice(0, 2), 16), parseInt(s.slice(2, 4), 16), parseInt(s.slice(4, 6), 16)];
+  }
+  return fallback;
+}
+
+/**
+ * Extracts a crisp pixel-exact silhouette outline canvas (colored contour + 1px dark halo) from a transparent-background shot.
+ */
+async function extractSilhouetteOutline(transparentDataUrl, color = '#38e8ff', lineWidth = 2) {
+  const img = await loadImage(transparentDataUrl);
+  const w = img.naturalWidth || img.width;
+  const h = img.naturalHeight || img.height;
+  const srcCanvas = document.createElement('canvas');
+  srcCanvas.width = w;
+  srcCanvas.height = h;
+  const sctx = srcCanvas.getContext('2d');
+  sctx.drawImage(img, 0, 0, w, h);
+  const src = sctx.getImageData(0, 0, w, h).data;
+  const solid = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    if (src[i * 4 + 3] >= 64) solid[i] = 1;
+  }
+  const edge = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const idx = row + x;
+      if (!solid[idx]) continue;
+      if (x === 0 || x === w - 1 || y === 0 || y === h - 1
+        || !solid[idx - 1] || !solid[idx + 1] || !solid[idx - w] || !solid[idx + w]) {
+        edge[idx] = 1;
+      }
+    }
+  }
+  const r = Math.max(1, Math.min(5, Math.round(Number(lineWidth) || 2)));
+  const haloR = r + 1;
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = w;
+  outCanvas.height = h;
+  const octx = outCanvas.getContext('2d');
+  const outImg = octx.createImageData(w, h);
+  const dst = outImg.data;
+  const [cr, cg, cb] = parseHexRgb(color, [56, 232, 255]);
+  const r2 = r * r;
+  const haloR2 = haloR * haloR;
+
+  // Pass 1: dark halo for contrast against light materials.
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      if (!edge[row + x]) continue;
+      const y0 = Math.max(0, y - haloR);
+      const y1 = Math.min(h - 1, y + haloR);
+      const x0 = Math.max(0, x - haloR);
+      const x1 = Math.min(w - 1, x + haloR);
+      for (let yy = y0; yy <= y1; yy++) {
+        const dy2 = (yy - y) * (yy - y);
+        const drow = yy * w;
+        for (let xx = x0; xx <= x1; xx++) {
+          const d2 = dy2 + (xx - x) * (xx - x);
+          if (d2 <= haloR2) {
+            const p = (drow + xx) * 4;
+            if (dst[p + 3] < 140) {
+              dst[p] = 8;
+              dst[p + 1] = 10;
+              dst[p + 2] = 14;
+              dst[p + 3] = 150;
+            }
+          }
+        }
+      }
+    }
+  }
+  // Pass 2: crisp colored contour on top.
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      if (!edge[row + x]) continue;
+      const y0 = Math.max(0, y - r);
+      const y1 = Math.min(h - 1, y + r);
+      const x0 = Math.max(0, x - r);
+      const x1 = Math.min(w - 1, x + r);
+      for (let yy = y0; yy <= y1; yy++) {
+        const dy2 = (yy - y) * (yy - y);
+        const drow = yy * w;
+        for (let xx = x0; xx <= x1; xx++) {
+          const d2 = dy2 + (xx - x) * (xx - x);
+          if (d2 <= r2) {
+            const p = (drow + xx) * 4;
+            dst[p] = cr;
+            dst[p + 1] = cg;
+            dst[p + 2] = cb;
+            dst[p + 3] = 240;
+          }
+        }
+      }
+    }
+  }
+  octx.putImageData(outImg, 0, 0);
+  return outCanvas;
+}
+
+function pickHeightTicks(maxHeight) {
+  const h = Math.max(maxHeight, 1e-4);
+  const raw = h / 5;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const norm = raw / mag;
+  let step;
+  if (norm <= 1.2) step = 1 * mag;
+  else if (norm <= 2.2) step = 2 * mag;
+  else if (norm <= 3.0) step = 2.5 * mag;
+  else if (norm <= 6.0) step = 5 * mag;
+  else step = 10 * mag;
+  const ticks = [];
+  for (let v = step; v <= h + step * 0.25; v += step) {
+    const rounded = Math.round(v * 10000) / 10000;
+    if (rounded <= h * 1.08) ticks.push(rounded);
+  }
+  return ticks;
+}
+
+function formatMeasure(val, unit = 'm') {
+  const abs = Math.abs(val);
+  const decimals = abs >= 100 ? 0 : abs >= 10 ? 1 : 2;
+  const txt = val.toFixed(decimals);
+  return unit ? `${txt} ${unit}` : txt;
+}
+
+function resolveClipIndexInList(clips, spec) {
+  if (!clips.length || spec === null || spec === undefined || spec === '') return -1;
+  if (typeof spec === 'number' && Number.isInteger(spec)) {
+    return spec >= 0 && spec < clips.length ? spec : -1;
+  }
+  const raw = String(spec).trim();
+  if (/^\d+$/.test(raw)) {
+    const idx = Number(raw);
+    if (idx >= 0 && idx < clips.length) return idx;
+  }
+  const lower = raw.toLowerCase();
+  const exact = clips.findIndex((c, i) => (c.name || `Animation ${i + 1}`).toLowerCase() === lower);
+  if (exact >= 0) return exact;
+  return clips.findIndex((c, i) => (c.name || `Animation ${i + 1}`).toLowerCase().includes(lower));
+}
+
+function resolveCompareIndex(entries, ref, fallbackIdx) {
+  if (ref === undefined || ref === null || ref === '') return fallbackIdx;
+  if (typeof ref === 'number' && Number.isInteger(ref)) {
+    if (ref < 0 || ref >= entries.length) throw new Error(`outline_overlay index ${ref} out of range (0..${entries.length - 1}).`);
+    return ref;
+  }
+  const s = String(ref).trim().toLowerCase();
+  const exact = entries.findIndex((e) => e.label.toLowerCase() === s);
+  if (exact >= 0) return exact;
+  const sub = entries.findIndex((e) => e.label.toLowerCase().includes(s));
+  if (sub >= 0) return sub;
+  throw new Error(`outline_overlay reference "${ref}" did not match any model label (${entries.map((e) => e.label).join(', ')}).`);
+}
+
+/**
+ * Compares 2+ 3D models side-by-side from the same views using one shared orthographic camera scale,
+ * feet aligned on a single ground line, per-model poses/filters/labels, optional silhouette outline overlay,
+ * and optional metric height lines.
+ */
+export async function compareModels(entries, opts = {}) {
+  if (!Array.isArray(entries) || entries.length < 2) {
+    throw new Error('compareModels requires at least 2 models.');
+  }
+  const panelW = Math.max(128, Math.min(2048, Math.round(Number(opts.width ?? 512))));
+  const panelH = Math.max(128, Math.min(2048, Math.round(Number(opts.height ?? 768))));
+  const aspect = panelW / panelH;
+  const ortho = opts.ortho !== false;
+  const format = opts.format === 'jpeg' ? 'jpeg' : 'png';
+  const quality = Math.max(0.1, Math.min(1, Number(opts.quality ?? 0.92)));
+  const margin = Math.max(0.02, Math.min(0.35, Number.isFinite(opts.margin) ? Number(opts.margin) : 0.06));
+  const groundLine = opts.groundLine !== false;
+  const labels = opts.labels !== false;
+  const unit = typeof opts.unit === 'string' ? opts.unit.trim() : 'm';
+  const rawViews = Array.isArray(opts.views) && opts.views.length ? opts.views : ['front'];
+  const views = rawViews.map((v) => resolveViewSpec(v, ortho));
+  const bases = views.map((v) => viewBasis(v.azimuth, v.elevation));
+
+  // Resolve outline overlay configuration.
+  let overlayCfg = null;
+  if (opts.outlineOverlay) {
+    const raw = typeof opts.outlineOverlay === 'object' ? opts.outlineOverlay : {};
+    const srcIdx = resolveCompareIndex(entries, raw.source, 0);
+    let targetIdxs;
+    if (raw.target === 'all') {
+      targetIdxs = entries.map((_, i) => i).filter((i) => i !== srcIdx);
+    } else if (Array.isArray(raw.target)) {
+      targetIdxs = raw.target.map((t) => resolveCompareIndex(entries, t, -1)).filter((i) => i >= 0 && i !== srcIdx);
+    } else if (raw.target !== undefined && raw.target !== null) {
+      targetIdxs = [resolveCompareIndex(entries, raw.target, srcIdx === 0 ? 1 : 0)];
+    } else {
+      targetIdxs = entries.length === 2
+        ? [srcIdx === 0 ? 1 : 0]
+        : entries.map((_, i) => i).filter((i) => i !== srcIdx);
+    }
+    overlayCfg = {
+      source: srcIdx,
+      targets: [...new Set(targetIdxs)],
+      color: typeof raw.color === 'string' && raw.color.trim() ? raw.color.trim() : '#38e8ff',
+      width: Math.max(1, Math.min(5, Math.round(Number(raw.width ?? 2)))),
+    };
+  }
+
+  const totalBytes = entries.reduce((acc, e) => acc + (Number(e.model?.size) || 0), 0);
+  const streaming = entries.length > 2 && totalBytes > 120 * 1024 * 1024;
+
+  const prepareEntry = async (entry) => {
+    const { object, animations } = await loadModel(entry.model, { full: true });
+    const scale = Number.isFinite(entry.scale) && entry.scale > 0 ? Number(entry.scale) : 1;
+    if (scale !== 1) object.scale.multiplyScalar(scale);
+
+    let activeAnimation = null;
+    let activeTime = 0;
+    const animSpec = entry.animation;
+    const wantBind = typeof animSpec === 'string' && /^(none|bind)$/i.test(animSpec.trim());
+    if (!wantBind && animations.length > 0) {
+      const mixer = new T.AnimationMixer(object);
+      let idx = 0;
+      if (animSpec !== undefined && animSpec !== null && animSpec !== '') {
+        idx = resolveClipIndexInList(animations, animSpec);
+        if (idx < 0) {
+          dispose(object);
+          const avail = animations.map((c, i) => c.name || `Animation ${i + 1}`).slice(0, 20).join(', ');
+          throw new Error(`Animation "${animSpec}" not found in "${entry.label}". Available: ${avail}`);
+        }
+      }
+      const clipObj = animations[idx];
+      activeAnimation = clipObj.name || `Animation ${idx + 1}`;
+      const dur = clipObj.duration || 0;
+      const t = Number.isFinite(entry.animationTime) ? Math.max(0, Number(entry.animationTime)) : 0;
+      activeTime = t;
+      mixer.clipAction(clipObj).reset().play();
+      if (t > 0 && dur > 0) mixer.setTime(t);
+      else mixer.update(0);
+    } else if (!wantBind && animSpec !== undefined && animSpec !== null && animSpec !== '') {
+      dispose(object);
+      throw new Error(`Animation "${animSpec}" requested for "${entry.label}", but this model has no animation clips.`);
+    }
+
+    updatePoseMatrices(object);
+    applyMeshVisibilityFilter(object, entry.only ?? null, entry.hide ?? null);
+    const rig = collectRig(object);
+    const box = objectBounds(object, rig.bones);
+    if (box.isEmpty()) {
+      dispose(object);
+      throw new Error(`Model "${entry.label}" has no visible geometry to render.`);
+    }
+    const center = box.getCenter(new T.Vector3());
+    // Ground feet at Y = 0 and center horizontally on X/Z.
+    object.position.sub(new T.Vector3(center.x, box.min.y, center.z));
+    updatePoseMatrices(object);
+
+    const groundedBox = objectBounds(object, rig.bones);
+    const gSize = groundedBox.getSize(new T.Vector3());
+    const pts = sampleModelWorldPoints(object, { maxPoints: 100_000 });
+    const projections = bases.map((basis, vi) => {
+      const pr = pts.count > 0
+        ? projectPointsToView(pts.coords, pts.count, basis)
+        : projectPointsToView(boxToCoords(groundedBox), 8, basis);
+      // On level views, anchor vertical min/max to exact posed AABB so strided sampling never misses feet or crown.
+      if (Math.abs(views[vi].elevation) < 1) {
+        pr.minV = Math.min(pr.minV, groundedBox.min.y);
+        pr.maxV = Math.max(pr.maxV, groundedBox.max.y);
+      }
+      return pr;
+    });
+
+    let triangles = 0;
+    object.traverse((o) => {
+      if (!o.isMesh || !o.geometry) return;
+      const pos = o.geometry.attributes?.position;
+      if (o.geometry.index) triangles += Math.floor(o.geometry.index.count / 3);
+      else if (pos) triangles += Math.floor(pos.count / 3);
+    });
+    const round4 = (n) => Math.round(n * 10000) / 10000;
+    const summary = {
+      label: entry.label,
+      scale,
+      bounds: { width: round4(gSize.x), height: round4(gSize.y), depth: round4(gSize.z) },
+      animation: activeAnimation,
+      animationTime: activeAnimation ? round4(activeTime) : null,
+      boneCount: rig.bones.length,
+      triangles,
+    };
+    return { object, rig, groundedBox, projections, summary };
+  };
+
+  const prepared = [];
+  const loadedObjects = [];
+  const stage = acquireThumbStage(Math.max(panelW, panelH));
+  try {
+    for (let i = 0; i < entries.length; i++) {
+      const p = await prepareEntry(entries[i]);
+      if (streaming) {
+        prepared.push({ projections: p.projections, summary: p.summary, groundedBox: p.groundedBox, object: null, rig: null });
+        dispose(p.object);
+      } else {
+        prepared.push(p);
+        loadedObjects.push(p.object);
+      }
+    }
+
+    // Compute shared camera framing per view (and unify scale across all level views!).
+    const padScale = 1 / (1 - 2 * margin);
+    const viewCameras = views.map((v, vi) => {
+      let sharedMinV = Infinity;
+      let sharedMaxV = -Infinity;
+      let sharedMaxHalfU = 0;
+      let sharedMaxHalfW = 0;
+      for (const p of prepared) {
+        const pr = p.projections[vi];
+        if (pr.minV < sharedMinV) sharedMinV = pr.minV;
+        if (pr.maxV > sharedMaxV) sharedMaxV = pr.maxV;
+        const hu = (pr.maxU - pr.minU) * 0.5;
+        if (hu > sharedMaxHalfU) sharedMaxHalfU = hu;
+        const hw = (pr.maxW - pr.minW) * 0.5;
+        if (hw > sharedMaxHalfW) sharedMaxHalfW = hw;
+      }
+      const halfV = Math.max((sharedMaxV - sharedMinV) * 0.5, 1e-4);
+      const halfU = Math.max(sharedMaxHalfU, 1e-4);
+      const orthoHalfH = Math.max(halfV, halfU / aspect) * padScale;
+      const isLevel = Math.abs(v.elevation) < 1;
+      // On level views, keep feet anchored cleanly at the bottom margin even when width-limited (e.g. long rifles).
+      const camV = isLevel
+        ? sharedMinV + orthoHalfH * (1 - 2 * margin)
+        : (sharedMinV + sharedMaxV) * 0.5;
+      return { isLevel, sharedMinV, sharedMaxV, halfU, halfW: Math.max(sharedMaxHalfW, 1e-4), orthoHalfH, camV };
+    });
+
+    // Unify scale & vertical anchor across all level views so Front/Right/Back/Left align identically.
+    const levelCams = viewCameras.filter((c) => c.isLevel);
+    if (levelCams.length > 0) {
+      const globalOrthoHalfH = Math.max(...levelCams.map((c) => c.orthoHalfH));
+      const globalMinV = Math.min(...levelCams.map((c) => c.sharedMinV));
+      const globalCamV = globalMinV + globalOrthoHalfH * (1 - 2 * margin);
+      for (const c of levelCams) {
+        c.orthoHalfH = globalOrthoHalfH;
+        c.camV = globalCamV;
+      }
+    }
+
+    // Render all (model, view) panels and optional silhouette outlines.
+    const panels = Array.from({ length: views.length }, () => new Array(entries.length));
+    const outlines = new Array(views.length).fill(null);
+
+    const renderEntryPanels = async (mi, p) => {
+      const entry = entries[mi];
+      stage.setPreparedModel(p.object, p.rig);
+      try {
+        for (let vi = 0; vi < views.length; vi++) {
+          const vc = viewCameras[vi];
+          const basis = bases[vi];
+          const pr = p.projections[vi];
+          const uMid = (pr.minU + pr.maxU) * 0.5;
+          const wMid = (pr.minW + pr.maxW) * 0.5;
+          const center = new T.Vector3()
+            .addScaledVector(basis.right, uMid)
+            .addScaledVector(basis.up, vc.camV)
+            .addScaledVector(basis.dir, wMid);
+          const fovRad = (40 * Math.PI) / 180;
+          const dist = ortho
+            ? Math.max(vc.halfW * 2 + 10, vc.orthoHalfH * 4)
+            : vc.halfW + vc.orthoHalfH / Math.tan(fovRad / 2);
+          const shotUrl = stage.renderWithCamera({
+            width: panelW,
+            height: panelH,
+            ortho,
+            center,
+            basis,
+            orthoHalfH: vc.orthoHalfH,
+            distance: dist,
+            near: ortho ? 0.01 : Math.max(dist / 200, 1e-4),
+            far: dist + vc.halfW * 4 + 20,
+            format: 'png',
+            wireframe: !!opts.wireframe,
+            rig: !!opts.rig,
+            grid: !!opts.grid,
+            background: opts.background ?? null,
+            exposure: entry.exposure ?? null,
+            highlight: entry.highlight ?? null,
+            highlightDim: entry.highlightDim ?? 0.28,
+          });
+          panels[vi][mi] = await loadImage(shotUrl);
+
+          if (overlayCfg && overlayCfg.source === mi) {
+            const silUrl = stage.renderWithCamera({
+              width: panelW,
+              height: panelH,
+              ortho,
+              center,
+              basis,
+              orthoHalfH: vc.orthoHalfH,
+              distance: dist,
+              near: ortho ? 0.01 : Math.max(dist / 200, 1e-4),
+              far: dist + vc.halfW * 4 + 20,
+              format: 'png',
+              wireframe: false,
+              rig: false,
+              grid: false,
+              background: 'transparent',
+            });
+            outlines[vi] = await extractSilhouetteOutline(silUrl, overlayCfg.color, overlayCfg.width);
+          }
+        }
+      } finally {
+        stage.detachPreparedModel();
+      }
+    };
+
+    for (let mi = 0; mi < entries.length; mi++) {
+      if (streaming) {
+        const reloaded = await prepareEntry(entries[mi]);
+        try {
+          await renderEntryPanels(mi, reloaded);
+        } finally {
+          dispose(reloaded.object);
+        }
+      } else {
+        await renderEntryPanels(mi, prepared[mi]);
+      }
+    }
+
+    // Height lines configuration.
+    const wantHeightLines = Boolean(opts.heightLines);
+    const hasLevelView = viewCameras.some((c) => c.isLevel);
+    const maxHeight = Math.max(...prepared.map((p) => p.summary.bounds.height));
+    let heightTicks = [];
+    if (wantHeightLines && hasLevelView) {
+      if (Array.isArray(opts.heightLines)) {
+        heightTicks = opts.heightLines
+          .map(Number)
+          .filter((n) => Number.isFinite(n) && n > 0)
+          .sort((a, b) => a - b);
+      } else {
+        heightTicks = pickHeightTicks(maxHeight);
+      }
+    }
+
+    // Composite final labeled comparison image.
+    const pad = Math.max(8, Math.round(panelW * 0.02));
+    const headerH = labels ? Math.max(44, Math.round(panelW * 0.11)) : 0;
+    const footerH = Math.max(30, Math.round(panelW * 0.065));
+    const rulerW = wantHeightLines && hasLevelView ? Math.max(76, Math.round(panelW * 0.16)) : 0;
+    const totalW = rulerW + entries.length * panelW + (entries.length + 1) * pad;
+    const totalH = headerH + views.length * panelH + (views.length + 1) * pad + footerH;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = totalW;
+    canvas.height = totalH;
+    const ctx = canvas.getContext('2d');
+    const bgColor = typeof opts.background === 'string' && opts.background.trim() && opts.background !== 'transparent'
+      ? opts.background.trim()
+      : '#14171d';
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(0, 0, totalW, totalH);
+
+    const titleFont = Math.max(15, Math.round(panelW * 0.036));
+    const subFont = Math.max(11, Math.round(panelW * 0.024));
+    const badgeFont = Math.max(12, Math.round(panelW * 0.026));
+
+    // Column headers (per-model label, pose, and exact height).
+    if (labels) {
+      ctx.fillStyle = 'rgba(12, 15, 20, 0.85)';
+      ctx.fillRect(0, 0, totalW, headerH);
+      for (let mi = 0; mi < entries.length; mi++) {
+        const x = rulerW + pad + mi * (panelW + pad);
+        const s = prepared[mi].summary;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.font = `700 ${titleFont}px system-ui, -apple-system, sans-serif`;
+        ctx.fillStyle = '#f4f6fa';
+        ctx.fillText(s.label, x + panelW / 2, Math.round(headerH * 0.14), panelW - 16);
+
+        const poseStr = s.animation
+          ? `${s.animation}${s.animationTime ? ` @ ${s.animationTime}s` : ''}`
+          : 'Rest pose';
+        const subLine = `${poseStr}  ·  H ${formatMeasure(s.bounds.height, unit)}`;
+        ctx.font = `500 ${subFont}px system-ui, -apple-system, sans-serif`;
+        ctx.fillStyle = '#9aa6ba';
+        ctx.fillText(subLine, x + panelW / 2, Math.round(headerH * 0.56), panelW - 16);
+      }
+      ctx.textAlign = 'left';
+    }
+
+    const yToPixel = (worldY, vc, rowTop) => rowTop + panelH * (0.5 - (worldY - vc.camV) / (2 * vc.orthoHalfH));
+
+    // Rows (one row per view).
+    for (let vi = 0; vi < views.length; vi++) {
+      const vc = viewCameras[vi];
+      const rowTop = headerH + pad + vi * (panelH + pad);
+      const rowLeft = rulerW + pad;
+      const rowRight = totalW - pad;
+
+      // Draw each model panel.
+      for (let mi = 0; mi < entries.length; mi++) {
+        const x = rulerW + pad + mi * (panelW + pad);
+        ctx.drawImage(panels[vi][mi], x, rowTop, panelW, panelH);
+
+        // Subtle panel divider border.
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x + 0.5, rowTop + 0.5, panelW - 1, panelH - 1);
+
+        // Silhouette outline overlay if this model is a target.
+        if (overlayCfg && outlines[vi] && overlayCfg.targets.includes(mi)) {
+          ctx.drawImage(outlines[vi], x, rowTop, panelW, panelH);
+        }
+      }
+
+      // Metric height ticks across level orthographic views.
+      if (wantHeightLines && vc.isLevel && ortho) {
+        ctx.save();
+        ctx.font = `600 ${subFont}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        ctx.textBaseline = 'middle';
+        for (const hVal of heightTicks) {
+          const py = Math.round(yToPixel(hVal, vc, rowTop)) + 0.5;
+          if (py < rowTop + 4 || py > rowTop + panelH - 4) continue;
+          ctx.strokeStyle = 'rgba(210, 224, 248, 0.24)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([5, 5]);
+          ctx.beginPath();
+          ctx.moveTo(rowLeft, py);
+          ctx.lineTo(rowRight, py);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          // Left gutter label.
+          ctx.fillStyle = '#c5d0e4';
+          ctx.textAlign = 'right';
+          ctx.fillText(formatMeasure(hVal, unit), rulerW - 4, py);
+        }
+
+        // Per-model exact peak height callout line & pill badge.
+        for (let mi = 0; mi < entries.length; mi++) {
+          const hVal = prepared[mi].summary.bounds.height;
+          const py = Math.round(yToPixel(hVal, vc, rowTop)) + 0.5;
+          if (py < rowTop + 2 || py > rowTop + panelH - 2) continue;
+          const x = rulerW + pad + mi * (panelW + pad);
+          ctx.strokeStyle = 'rgba(255, 204, 77, 0.85)';
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x + 8, py);
+          ctx.lineTo(x + panelW - 8, py);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          const pillTxt = formatMeasure(hVal, unit);
+          ctx.font = `700 ${subFont}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+          const tw = ctx.measureText(pillTxt).width;
+          const pw = tw + 10;
+          const ph = subFont + 6;
+          const px = x + panelW - pw - 8;
+          const pillY = Math.max(rowTop + 4, py - ph - 3);
+          ctx.fillStyle = 'rgba(14, 17, 24, 0.82)';
+          ctx.fillRect(px, pillY, pw, ph);
+          ctx.strokeStyle = 'rgba(255, 204, 77, 0.7)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(px + 0.5, pillY + 0.5, pw - 1, ph - 1);
+          ctx.fillStyle = '#ffd56b';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(pillTxt, px + 5, pillY + ph / 2);
+        }
+        ctx.restore();
+      }
+
+      // Ground line at Y = 0 across the entire row.
+      if (groundLine && ortho && vc.isLevel) {
+        const pyGround = Math.round(yToPixel(0, vc, rowTop)) + 0.5;
+        if (pyGround >= rowTop && pyGround <= rowTop + panelH) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(130, 224, 170, 0.85)';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(rowLeft, pyGround);
+          ctx.lineTo(rowRight, pyGround);
+          ctx.stroke();
+          if (rulerW > 0) {
+            ctx.font = `700 ${subFont}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+            ctx.fillStyle = '#82e0aa';
+            ctx.textAlign = 'right';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(formatMeasure(0, unit), rulerW - 4, pyGround);
+          }
+          ctx.restore();
+        }
+      }
+
+      // View name badge on top-left of each row.
+      if (labels) {
+        const vLabel = views[vi].name.toUpperCase();
+        ctx.font = `700 ${badgeFont}px system-ui, -apple-system, sans-serif`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        const lpx = Math.round(badgeFont * 0.55);
+        const lpy = Math.round(badgeFont * 0.28);
+        const tw = ctx.measureText(vLabel).width;
+        ctx.fillStyle = 'rgba(12, 15, 22, 0.78)';
+        ctx.fillRect(rowLeft + 8, rowTop + 8, tw + lpx * 2, badgeFont + lpy * 2);
+        ctx.fillStyle = '#eef2f9';
+        ctx.fillText(vLabel, rowLeft + 8 + lpx, rowTop + 8 + lpy);
+      }
+    }
+
+    // Footer bar: shared scale & outline legend.
+    const refCam = levelCams[0] ?? viewCameras[0];
+    const pixelsPerUnit = Math.round((panelH / (2 * refCam.orthoHalfH)) * 100) / 100;
+    const footerY = totalH - footerH;
+    ctx.fillStyle = 'rgba(12, 15, 20, 0.85)';
+    ctx.fillRect(0, footerY, totalW, footerH);
+    ctx.font = `500 ${subFont}px system-ui, -apple-system, sans-serif`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    const scaleParts = [
+      ortho ? 'Orthographic' : 'Perspective',
+      `Shared scale: ${pixelsPerUnit.toFixed(1)} px/${unit || 'unit'}`,
+      groundLine ? 'Feet aligned on ground line (0)' : null,
+    ].filter(Boolean);
+    ctx.fillStyle = '#9aa6ba';
+    ctx.fillText(scaleParts.join('  ·  '), pad, footerY + footerH / 2);
+
+    if (overlayCfg && overlayCfg.targets.length > 0) {
+      const srcLabel = prepared[overlayCfg.source].summary.label;
+      const tgtLabels = overlayCfg.targets.map((i) => prepared[i].summary.label).join(', ');
+      const legendTxt = `Outline: ${srcLabel} over ${tgtLabels}`;
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#dce4f2';
+      ctx.fillText(legendTxt, totalW - pad, footerY + footerH / 2);
+      const lw = ctx.measureText(legendTxt).width;
+      ctx.fillStyle = overlayCfg.color;
+      ctx.fillRect(totalW - pad - lw - 18, footerY + footerH / 2 - 4, 12, 8);
+      ctx.textAlign = 'left';
+    }
+
+    const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+    const dataUrl = format === 'jpeg' ? canvas.toDataURL(mime, quality) : canvas.toDataURL(mime);
+    return {
+      dataUrl,
+      width: totalW,
+      height: totalH,
+      views: views.map((v) => v.name),
+      models: prepared.map((p) => p.summary),
+      sharedScale: {
+        ortho,
+        pixelsPerUnit,
+        orthoHeight: Math.round(refCam.orthoHalfH * 2 * 10000) / 10000,
+        unit: unit || 'units',
+      },
+      ...(wantHeightLines ? { heightLines: heightTicks } : {}),
+      ...(overlayCfg ? {
+        outlineOverlay: {
+          source: prepared[overlayCfg.source].summary.label,
+          targets: overlayCfg.targets.map((i) => prepared[i].summary.label),
+          color: overlayCfg.color,
+          width: overlayCfg.width,
+        },
+      } : {}),
+    };
+  } finally {
+    for (const obj of loadedObjects) dispose(obj);
     releaseThumbStage();
   }
 }
