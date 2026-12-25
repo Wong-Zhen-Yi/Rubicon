@@ -246,6 +246,12 @@ export function pickLoop(section, origin, around = null) {
   return best;
 }
 
+// Three slightly tilted axes, both ways, so that rays do not run exactly along the faces of box-shaped parts.
+const ENCLOSED_DIRS = [[0.98, 0.15, 0.13], [0.14, 0.98, 0.16], [0.13, 0.17, 0.977]].flatMap(([x, y, z]) => {
+  const l = Math.hypot(x, y, z);
+  return [[x / l, y / l, z / l], [-x / l, -y / l, -z / l]];
+});
+
 /**
  * Bounding-volume tree over a triangle soup for nearest-surface queries; a query costs about the same whether the
  * point is touching the surface or far from it.
@@ -367,6 +373,7 @@ export function buildTriBvh(tris, leafSize = 6) {
   };
 
   const todo = new Int32Array(128);
+  let rayFacing = 0;
   const closest = (px, py, pz, limit = Infinity) => {
     if (!count) return null;
     let best = limit === Infinity ? Infinity : limit * limit;
@@ -428,6 +435,7 @@ export function buildTriBvh(tris, leafSize = 6) {
     const ix = 1 / dx, iy = 1 / dy, iz = 1 / dz;
     let best = tMax;
     let found = false;
+    rayFacing = 0;
     let top = 0;
     todo[top++] = 0;
     while (top) {
@@ -461,13 +469,30 @@ export function buildTriBvh(tris, leafSize = 6) {
         const v = f * (dx * qx + dy * qy + dz * qz);
         if (v < 0 || u + v > 1) continue;
         const t = f * (e2x * qx + e2y * qy + e2z * qz);
-        if (t >= 0 && t < best) { best = t; found = true; }
+        // det > 0 means the ray meets the front of the face, det < 0 its back.
+        if (t >= 0 && t < best) { best = t; found = true; rayFacing = det > 0 ? 1 : -1; }
       }
     }
     return found ? best : -1;
   };
 
-  return { closest, side, raycast, count, nodes };
+  /**
+   * True when a point really lies within the surface: in at least 4 of 6 directions the first face met is seen from
+   * its back. Tells a point inside a body from one that is only behind the edge of an open sheet (hem, cape, hair).
+   */
+  const enclosed = (px, py, pz, flip = 1) => {
+    let yes = 0;
+    for (let k = 0; k < 6; k++) {
+      const r = ENCLOSED_DIRS[k];
+      raycast(px, py, pz, r[0], r[1], r[2]);
+      if (rayFacing * flip < 0) yes++;
+      if (yes >= 4) return true;
+      if (yes + (5 - k) < 4) return false;
+    }
+    return false;
+  };
+
+  return { closest, side, raycast, enclosed, count, nodes };
 }
 
 /**
@@ -521,8 +546,8 @@ export function sampleSurface(tris, spacing, maxSamples = 120_000) {
 /**
  * Smallest gap or deepest overlap between soup A (the part, e.g. an armour plate) and soup B (the body).
  * A's surface is sampled every `spacing` and each sample is measured to B's exact triangles; B's corners near A are
- * then measured to A's exact triangles. A sample counts as inside B when it lies behind B's nearest faces, which
- * needs B's faces to point outward there (true for ordinary character and solid meshes).
+ * then measured to A's exact triangles. A sample counts as inside B when it lies behind B's nearest faces and most
+ * directions from it meet B from within, so the loose edge of a single-sided sheet does not read as overlap.
  */
 /** Six times the signed volume of a soup: negative when its faces point inward (inside-out winding). */
 export function signedVolume6(tris) {
@@ -557,7 +582,7 @@ export function meshClearance(a, b, { spacing = 0, maxSamples = 120_000, maxOver
     const px = points[i], py = points[i + 1], pz = points[i + 2];
     const hit = gridB.closest(px, py, pz, Math.max(minGap, depthLimit));
     if (!hit) continue;
-    if (gridB.side(px, py, pz, hit) * flipB < 0) {
+    if (gridB.side(px, py, pz, hit) * flipB < 0 && gridB.enclosed(px, py, pz, flipB)) {
       if (hit.d > depthLimit) { tooDeep++; continue; }
       inside++;
       if (hit.d > depth) { depth = hit.d; deepA = [px, py, pz]; deepB = hit.q.slice(); }
@@ -580,7 +605,7 @@ export function meshClearance(a, b, { spacing = 0, maxSamples = 120_000, maxOver
     bChecked++;
     const hit = gridA.closest(px, py, pz, reach);
     if (!hit) continue;
-    if (gridA.side(px, py, pz, hit) * flipA < 0) {
+    if (gridA.side(px, py, pz, hit) * flipA < 0 && gridA.enclosed(px, py, pz, flipA)) {
       bInside++;
       if (hit.d > bDepth) bDepth = hit.d;
     } else if (hit.d < minGap) {

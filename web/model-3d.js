@@ -2875,7 +2875,7 @@ export async function measureModel(model, opts = {}) {
           ...(r.ignoredDeepSamples ? { ignoredDeepSamples: r.ignoredDeepSamples, depthLimit: round(r.depthLimit) } : {}),
           accuracy: `Sampled: ${r.samples} points on A every ${round(r.spacing)} measured to B's exact faces, then B's corners near A measured to A's exact faces. `
             + `The true smallest gap is at most ${round(r.tolerance)} smaller than "minGap" and never larger; the true deepest overlap is at most ${round(r.tolerance)} deeper than "overlapDepth". `
-            + 'Inside/outside is judged from which way B\'s nearest faces point, so B needs outward-facing faces (normal for character meshes); thin single-sided parts like hair cards or capes can read as overlap.'
+            + 'A point counts as inside when it lies behind B\'s nearest faces and most directions from it meet B from within; where the body is an open single-sided sheet (cape, coat hem, hair cards) "inside" is not well defined, so check a picture there.'
             + (r.insideOut.a || r.insideOut.b ? ` ${r.insideOut.a && r.insideOut.b ? 'Both meshes are' : r.insideOut.b ? 'B is' : 'A is'} saved inside-out (faces pointing inward); this was allowed for.` : '')
             + (r.ignoredDeepSamples ? ` ${r.ignoredDeepSamples} samples looked deeper than ${round(r.depthLimit)} inside and were ignored as not believable; raise "max_overlap" if the part really is that deep.` : ''),
         };

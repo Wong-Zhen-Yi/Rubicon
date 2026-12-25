@@ -98,9 +98,10 @@ Notes:
 - A level cut usually meets several outlines (torso, both arms, a weapon). The result is the longest unless
   `around` names a bone or point; `otherOutlines` lists the rest. If the outline is not closed, `closed` is false and
   the girth includes a straight closing piece of length `gap`.
-- `clearance` measures part `a` (say an attached plate) against `b` (default: the whole base model). Inside or
-  outside is judged from the way `b`'s nearest faces point. That is right for ordinary character meshes and solids,
-  including ones saved inside-out, but thin single-sided pieces such as hair cards or capes can read as overlap.
+- `clearance` measures part `a` (say an attached plate) against `b` (default: the whole base model). A point counts as
+  inside when it lies behind `b`'s nearest faces and most directions from it meet `b` from within. Meshes saved
+  inside-out are allowed for. Where the body is an open single-sided sheet (a cape, hair cards) "inside" has no clear
+  meaning, so look at a picture as well.
 - `gapPoints` and `overlapPoints` give the place, in the same coordinates `target` takes in `render_3d_model`.
 
 ```json
@@ -145,8 +146,7 @@ are split on both sides, so a watertight plate stays watertight.
 Limits: it is one sheet seen from one direction, so it suits plates that wrap up to about 60 degrees; make a full
 sleeve or a shin guard from two or three plates. UVs, textures and vertex colours are not carried over. The result
 has more triangles than the flat plate (roughly 6,000-17,000; raise `max_edge` for fewer). It fits one pose: check the others with
-`compare_3d_models` and `measure_3d_model`. On loose single-sided cloth, `measure_3d_model` clearance can report an
-overlap where this tool's own check, which does not depend on face direction, finds none.
+`compare_3d_models` and `measure_3d_model`.
 
 ## From the command line
 

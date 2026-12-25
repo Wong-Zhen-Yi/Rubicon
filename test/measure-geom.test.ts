@@ -193,3 +193,17 @@ test('fitPlate bends a flat plate round a cylinder: even gap, same thickness and
 
   assert.throws(() => fitPlate(plate, body, { outward: [0, 1, 0] }), /lies over the body/);
 });
+
+test('a loose single-sided sheet near a plate is a gap, not an overlap', () => {
+  const body = box([-0.5, 0, -0.5], [0.5, 2, 0.5]);
+  // A hem: a sheet hanging 3 cm in front of the body, facing out, that ends at y = 1.0. The plate sits just past its
+  // edge and a little behind it, so the nearest face is the sheet and the plate is on that sheet's back side.
+  const sheet = [-0.5, 1, 0.53, 0.5, 1, 0.53, 0.5, 1.8, 0.53, -0.5, 1, 0.53, 0.5, 1.8, 0.53, -0.5, 1.8, 0.53];
+  const r = meshClearance(new Float32Array(box([-0.1, 0.8, 0.515], [0.1, 0.99, 0.525])), new Float32Array([...body, ...sheet]));
+  assert.equal(r.overlapping, false);
+  assert.ok(r.minGap > 0.009 && r.minGap < 0.016, `gap ${r.minGap}`);
+  // Under the sheet and pushed 1 cm into the body, it is an overlap.
+  const sunk = meshClearance(new Float32Array(box([-0.1, 0.8, 0.49], [0.1, 0.99, 0.525])), new Float32Array([...body, ...sheet]));
+  assert.equal(sunk.overlapping, true);
+  assert.ok(Math.abs(sunk.overlapDepth - 0.01) < 1e-4, `depth ${sunk.overlapDepth}`);
+});
