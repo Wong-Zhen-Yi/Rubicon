@@ -1312,11 +1312,6 @@ export function studio3dSpec(): string {
     '  Query/Shade: bbox(p) volume(p) clearance(a,b) section(p,z) print(...) | mat("n", color=(r,g,b), round=m, wear=, dirt=)',
     '  Tip: use mat(..., round=m) or render(round=m) for instant zero-geometry-cost rounded edges during previews.',
     '',
-    'Looking at and measuring models (any .glb/.obj/.stl/.blend, rigged or not; details in docs/agent-3d-tools.md):',
-    '  inspect_3d_model -> mesh, bone and animation names | render_3d_model -> pictures in a pose (ortho, focus, "bone:Name", hide, highlight, map_view="ao"|"base_color"|..., backfaces)',
-    '  compare_3d_models -> 2-8 models side by side at one scale, ground line, height_lines, outline_overlay',
-    '  attachments:[{path,name,bone,position,rotation,scale}] on any of them -> put a part on a bone so it follows the pose',
-    '  measure_3d_model -> distance (bones/points), size (mesh box), girth (level cut or square to a limb), clearance (gap/overlap of a part vs the body)',
-    '  fit_3d_plate -> bend a flat closed plate so it follows a body at a set distance (same thickness, watertight), saved as a new .glb',
+    'Posed models: render/compare/measure_3d_model, fit_3d_plate (docs/agent-3d-tools.md)',
   ].join('\n');
 }
