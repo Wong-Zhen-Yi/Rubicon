@@ -713,6 +713,150 @@ function applyHighlightFilter(model, highlight, dimFactor = 0.28, highlightColor
   return restore;
 }
 
+/** Texture maps `render_3d_model` can show on their own, without light. */
+const MAP_VIEWS = {
+  base_color: { slot: 'map', what: 'base colour (texture x colour factor x vertex colours)' },
+  ao: { slot: 'aoMap', channel: 'r', what: 'baked occlusion/shadow, white = none' },
+  roughness: { slot: 'roughnessMap', channel: 'g', factor: 'roughness', what: 'roughness, white = rough' },
+  metallic: { slot: 'metalnessMap', channel: 'b', factor: 'metalness', what: 'metalness, white = metal' },
+  normal: { slot: 'normalMap', what: 'normal map as stored, flat = light blue' },
+  emissive: { slot: 'emissiveMap', what: 'emissive colour' },
+  vertex_color: { slot: null, what: 'vertex colours alone' },
+};
+/** Meshes that lack the chosen map are drawn in this dark blue, which no such map contains by itself. */
+const NO_MAP_COLOR = 0x14244a;
+
+/**
+ * Swaps every mesh material for an unlit one that shows a single texture map with the values stored in the file
+ * (no lights, tone mapping or shadows). Returns { restore, info }.
+ */
+function applyMapView(model, view) {
+  const cfg = MAP_VIEWS[view];
+  if (!cfg) throw new Error(`Unknown map_view "${view}". Use one of: ${Object.keys(MAP_VIEWS).join(', ')}.`);
+  const saved = new Map();
+  const created = [];
+  const withMap = new Set();
+  const withoutMap = new Set();
+  model.traverse((o) => {
+    if (!o.isMesh || !o.material || !isEffectivelyVisible(o, model)) return;
+    const label = ancestorNames(o, model)[0] || '(unnamed)';
+    const hasVertexColors = Boolean(o.geometry?.attributes?.color);
+    const one = (mat) => {
+      if (!mat) return mat;
+      const tex = cfg.slot ? mat[cfg.slot] ?? null : null;
+      const m = new T.MeshBasicMaterial({ side: mat.side ?? 0 });
+      m.toneMapped = false;
+      m.alphaTest = mat.alphaTest ?? 0;
+      let found = Boolean(tex);
+      let raw = false;
+      if (view === 'base_color') {
+        m.map = tex;
+        if (mat.color) m.color.copy(mat.color);
+        m.vertexColors = Boolean(mat.vertexColors && hasVertexColors);
+        m.transparent = Boolean(mat.transparent);
+        m.opacity = mat.opacity ?? 1;
+        found = found || m.vertexColors;
+      } else if (view === 'vertex_color') {
+        found = hasVertexColors;
+        m.vertexColors = found;
+      } else if (view === 'emissive') {
+        const lit = mat.emissive && (mat.emissive.r || mat.emissive.g || mat.emissive.b);
+        found = Boolean(tex && lit);
+        if (found) m.map = tex;
+        if (lit) m.color.copy(mat.emissive);
+        found = found || Boolean(lit);
+      } else if (tex) {
+        m.map = tex;
+        raw = true;
+      } else if (cfg.factor && Number.isFinite(mat[cfg.factor])) {
+        m.color.setRGB(mat[cfg.factor], mat[cfg.factor], mat[cfg.factor]);
+        raw = true;
+      }
+      if (!found && !(view === 'base_color') && !(cfg.factor && raw)) {
+        m.color.setHex(NO_MAP_COLOR);
+      } else if (raw) {
+        // Data maps hold plain numbers, so show them unconverted: a stored 128 comes out as a grey of 128.
+        const factor = cfg.factor && Number.isFinite(mat[cfg.factor]) ? mat[cfg.factor] : 1;
+        const pick = tex
+          ? cfg.channel
+            ? `diffuseColor.rgb = vec3(texture2D(map, vMapUv).${cfg.channel} * ${factor.toFixed(4)});`
+            : 'diffuseColor.rgb = texture2D(map, vMapUv).rgb;'
+          : '';
+        m.onBeforeCompile = (shader) => {
+          shader.fragmentShader = shader.fragmentShader
+            .replace('#include <map_fragment>', pick)
+            .replace('#include <colorspace_fragment>', '');
+        };
+        m.customProgramCacheKey = () => `mapview:${pick}`;
+      }
+      (found ? withMap : withoutMap).add(label);
+      created.push(m);
+      return m;
+    };
+    saved.set(o, o.material);
+    o.material = Array.isArray(o.material) ? o.material.map(one) : one(o.material);
+  });
+  return {
+    restore: () => {
+      for (const [o, mat] of saved) o.material = mat;
+      for (const m of created) m.dispose();
+    },
+    info: { map: view, shows: cfg.what, meshesWithMap: [...withMap], meshesWithoutMap: [...withoutMap] },
+  };
+}
+
+/** Paints every triangle seen from behind in one flat loud colour, on top of whatever else is drawn. */
+function applyBackfaceColor(model, color) {
+  const c = new T.Color(color);
+  const hex = c.getHex(T.SRGBColorSpace);
+  const rgb = [(hex >> 16) & 255, (hex >> 8) & 255, hex & 255];
+  const glsl = `if (!gl_FrontFacing) gl_FragColor = vec4(${rgb.map((v) => (v / 255).toFixed(4)).join(', ')}, 1.0);`;
+  const saved = new Map();
+  const created = [];
+  model.traverse((o) => {
+    if (!o.isMesh || !o.material || !isEffectivelyVisible(o, model)) return;
+    const one = (mat) => {
+      if (!mat || typeof mat.clone !== 'function') return mat;
+      const m = mat.clone();
+      const before = mat.onBeforeCompile;
+      const key = mat.customProgramCacheKey();
+      m.side = T.DoubleSide;
+      m.onBeforeCompile = (shader, r) => {
+        before.call(mat, shader, r);
+        shader.fragmentShader = shader.fragmentShader.replace(/\}\s*$/, `${glsl}\n}`);
+      };
+      m.customProgramCacheKey = () => `${key}|backface:${glsl}`;
+      created.push(m);
+      return m;
+    };
+    saved.set(o, o.material);
+    o.material = Array.isArray(o.material) ? o.material.map(one) : one(o.material);
+  });
+  return {
+    rgb,
+    restore: () => {
+      for (const [o, mat] of saved) o.material = mat;
+      for (const m of created) m.dispose();
+    },
+  };
+}
+
+/** Share (percent) of an image's pixels that have the flat colour `rgb`. */
+async function pixelShare(dataUrl, rgb) {
+  const img = await loadImage(dataUrl);
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0);
+  const px = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  let n = 0;
+  for (let i = 0; i < px.length; i += 4) {
+    if (Math.abs(px[i] - rgb[0]) < 20 && Math.abs(px[i + 1] - rgb[1]) < 20 && Math.abs(px[i + 2] - rgb[2]) < 20) n++;
+  }
+  return Math.round((n / (px.length / 4)) * 100000) / 1000;
+}
+
 /**
  * Collects world-space posed vertices driven by bones matching `bonePatterns` (weight >= 0.25) plus any
  * renderables parented under those bones, falling back to bone joint positions when unweighted.
@@ -1656,6 +1800,9 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       highlight = null,
       highlightDim = 0.28,
       highlightColor = null,
+      mapView = null,
+      backfaces = null,
+      report = null,
       sampledPoints = null,
     } = {}) {
       const size = renderer.getSize(new T.Vector2());
@@ -1676,8 +1823,20 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       };
       const restoreVis = applyMeshVisibilityFilter(model, only, hide);
       let restoreHighlight = () => {};
+      let restoreMap = () => {};
+      let restoreBack = () => {};
       try {
-        restoreHighlight = applyHighlightFilter(model, highlight, highlightDim, highlightColor);
+        if (mapView) {
+          const mv = applyMapView(model, mapView);
+          restoreMap = mv.restore;
+          if (report) report.mapView = mv.info;
+        }
+        restoreHighlight = applyHighlightFilter(model, highlight, highlightDim, mapView ? null : highlightColor);
+        if (backfaces) {
+          const bf = applyBackfaceColor(model, typeof backfaces === 'string' ? backfaces : '#ff00ff');
+          restoreBack = bf.restore;
+          if (report) report.backfaceRgb = bf.rgb;
+        }
         if (exposure !== null && exposure !== undefined) {
           const ex = Number(exposure);
           if (!Number.isFinite(ex) || ex <= 0) throw new Error(`Invalid exposure "${exposure}". Expected a positive number.`);
@@ -1857,7 +2016,9 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
           ? renderer.domElement.toDataURL(mime, quality)
           : renderer.domElement.toDataURL(mime);
       } finally {
+        restoreBack();
         restoreHighlight();
+        restoreMap();
         restoreVis();
         renderer.toneMappingExposure = saved.exposure;
         renderer.setPixelRatio(ratio);
@@ -2372,6 +2533,8 @@ export async function renderModelShots(model, opts = {}) {
     }
     const meta = stage.metadata();
     const shots = [];
+    const report = {};
+    const backfacePercent = {};
     for (const view of views) {
       const dataUrl = await stage.captureShot({
         width,
@@ -2398,9 +2561,13 @@ export async function renderModelShots(model, opts = {}) {
         highlight: opts.highlight ?? null,
         highlightDim: opts.highlightDim ?? 0.28,
         highlightColor: opts.highlightColor ?? null,
+        mapView: opts.mapView ?? null,
+        backfaces: opts.backfaces ?? null,
+        report,
       });
       if (!dataUrl) throw new Error('Model has no visible geometry to render.');
       shots.push({ view: view.name, dataUrl, width, height });
+      if (report.backfaceRgb) backfacePercent[view.name] = await pixelShare(dataUrl, report.backfaceRgb);
     }
     const sheet = opts.contactSheet && shots.length > 1
       ? await buildContactSheet(shots, {
@@ -2412,7 +2579,13 @@ export async function renderModelShots(model, opts = {}) {
         labels: opts.labels !== false,
       })
       : null;
-    return { shots, sheet, meta };
+    return {
+      shots,
+      sheet,
+      meta,
+      ...(report.mapView ? { mapView: report.mapView } : {}),
+      ...(report.backfaceRgb ? { backfacePercent } : {}),
+    };
   } finally {
     releaseThumbStage();
   }

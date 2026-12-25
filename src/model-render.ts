@@ -39,6 +39,9 @@ export const VIEW_PRESETS = ['iso', 'front', 'back', 'left', 'right', 'top', 'bo
 export type ViewPreset = (typeof VIEW_PRESETS)[number];
 export type ViewSpec = ViewPreset | string | { name?: string; azimuth: number; elevation: number };
 
+export const MAP_VIEWS = ['base_color', 'ao', 'roughness', 'metallic', 'normal', 'emissive', 'vertex_color'] as const;
+export type MapView = (typeof MAP_VIEWS)[number];
+
 export interface ModelAttachment {
   /** Path to an extra 3D model file (.glb, .gltf, .obj, .stl, .blend, ...) to add to the scene. */
   file: string;
@@ -115,6 +118,10 @@ export interface RenderModelOptions {
   highlightDim?: number;
   /** Optional accent color hex (e.g. "#ffaa22") applied to highlighted meshes for extra contrast. */
   highlightColor?: string;
+  /** Show one texture map alone, unlit, with the values stored in the file. */
+  mapView?: MapView;
+  /** Paint triangles seen from behind in a loud colour: true (magenta) or a hex colour. */
+  backfaces?: boolean | string;
   /** Use an orthographic camera instead of perspective (default false). */
   ortho?: boolean;
   /** Fractional framing margin on each side around the posed silhouette (0.0..0.4, default 0.05 -> ~90% fill). */
@@ -277,6 +284,10 @@ export interface RenderModelResult {
   images: RenderedImage[];
   sheet?: RenderedImage;
   meta: ModelGeometryMeta | null;
+  /** With `mapView`: what was shown, and which meshes have that map or lack it. */
+  mapView?: { map: MapView; shows: string; meshesWithMap: string[]; meshesWithoutMap: string[] };
+  /** With `backfaces`: percent of each picture's pixels that show a triangle from behind. */
+  backfacePercent?: Record<string, number>;
 }
 
 export interface RenderTurntableOptions {
@@ -1024,6 +1035,8 @@ export class ModelRenderSession {
           highlight: opts.highlight ?? null,
           highlightDim: opts.highlightDim ?? 0.28,
           highlightColor: opts.highlightColor ?? null,
+          mapView: opts.mapView ?? null,
+          backfaces: opts.backfaces || null,
           ortho: !!opts.ortho,
           margin: opts.margin ?? 0.05,
           exposure: opts.exposure ?? null,
@@ -1106,7 +1119,10 @@ export class ModelRenderSession {
           }
         }
 
-        return { file: slot.file, format: slot.format, images, ...(sheet ? { sheet } : {}), meta: res.meta ?? null };
+        return { file: slot.file, format: slot.format, images, ...(sheet ? { sheet } : {}), meta: res.meta ?? null,
+          ...(res.mapView ? { mapView: res.mapView } : {}),
+          ...(res.backfacePercent ? { backfacePercent: res.backfacePercent } : {}),
+        };
       } finally {
         await attMount.cleanup();
         await cleanup();
@@ -1515,6 +1531,8 @@ Options:
       --hide <names>        Hide meshes/objects matching these names or substrings
       --highlight <names>   Highlight matching meshes/objects while the rest goes dark & plain
       --highlight-color <c> Optional accent hex color on highlighted meshes (e.g. #ffaa22)
+      --map <name>          Show one texture map alone, unlit: ${MAP_VIEWS.join(', ')}
+      --backfaces           Paint triangles seen from behind magenta
       --ortho               Use an orthographic camera (level cardinal views, zero perspective distortion)
       --margin <frac>       Fractional margin on each side of the posed silhouette (default: 0.05)
       --exposure <factor>   Tone-mapping exposure multiplier (0.1-4.0, default: 1.0)
@@ -1575,6 +1593,8 @@ async function runCli(argv: string[]) {
   let highlight: string[] | undefined;
   let highlightColor: string | undefined;
   let ortho = false;
+  let mapView: MapView | undefined;
+  let backfaces = false;
   let margin: number | undefined;
   let exposure: number | undefined;
   let frame: number | undefined;
@@ -1633,6 +1653,13 @@ async function runCli(argv: string[]) {
     if (a === '--hide') { hide = [...(hide ?? []), ...parseCsvList(nextVal(i++, a))]; continue; }
     if (a === '--highlight') { highlight = [...(highlight ?? []), ...parseCsvList(nextVal(i++, a))]; continue; }
     if (a === '--highlight-color') { highlightColor = nextVal(i++, a); continue; }
+    if (a === '--map') {
+      const v = nextVal(i++, a) as MapView;
+      if (!MAP_VIEWS.includes(v)) throw new Error(`Invalid map "${v}". Use one of: ${MAP_VIEWS.join(', ')}.`);
+      mapView = v;
+      continue;
+    }
+    if (a === '--backfaces') { backfaces = true; continue; }
     if (a === '--ortho') { ortho = true; continue; }
     if (a === '--margin') { margin = Number(nextVal(i++, a)); continue; }
     if (a === '--exposure') { exposure = Number(nextVal(i++, a)); continue; }
@@ -1709,7 +1736,7 @@ async function runCli(argv: string[]) {
   const out = await renderModelFile({
     file, outputPath, outputDir, views, contactSheet, layout, columns, labels, width, height, format,
     wireframe, rig, grid, background, animation, animationTime, focus, yRange, target, zoom, only, hide,
-    highlight, highlightColor, ortho, margin, exposure, frame, viewLayer,
+    highlight, highlightColor, mapView, backfaces, ortho, margin, exposure, frame, viewLayer,
   });
   if (json) {
     console.log(JSON.stringify(out));

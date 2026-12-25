@@ -34,6 +34,11 @@ the ground: its lowest point is y = 0 and it is centred on X and Z.
 - `hide` and `only` remove meshes. Names match as substrings, without regard to case.
 - `highlight` keeps the named meshes in full colour while everything else turns dark, plain clay. Use it whenever a
   picture is about one part, so the reader can tell which. `highlight_color` tints the part as well.
+- `map_view` shows one texture map alone, without light, with the values stored in the file: `base_color`, `ao`
+  (baked shadow/occlusion), `roughness`, `metallic`, `normal`, `emissive` or `vertex_color`. Use it when a dark patch
+  might be baked in rather than lit. Meshes without that map are dark blue, and the result lists them.
+- `backfaces: true` paints every triangle seen from behind magenta and returns `backfacePercent` per view. More than
+  0 means flipped faces, a hole, or an inside showing through a thinned part. It works alone or with `map_view`.
 - `attachments` adds other model files to the scene (see below).
 - `views` takes several angles at once; `contact_sheet: true` puts them in one labelled picture.
 

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import zlib from 'node:zlib';
 import { createMcpHandler, MCP_TOOLS } from '../src/mcp.ts';
 import { blenderToGlbScript } from '../src/model-meta.ts';
 import { ModelRenderSession } from '../src/model-render.ts';
@@ -1043,6 +1044,99 @@ test('fit_3d_plate bends a flat plate over a body, writes a watertight GLB that 
     });
     assert.equal((far?.result as any)?.isError, true);
     assert.match((far?.result as any).content[0].text, /not near the body|lies over the body/);
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+/** A one-colour 4 x 4 PNG as a data URI. */
+function pngDataUri(r: number, g: number, b: number): string {
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+    const out = Buffer.alloc(8 + data.length + 4);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(zlib.crc32(body), 8 + data.length);
+    return out;
+  };
+  const ihdr = Buffer.from([0, 0, 0, 4, 0, 0, 0, 4, 8, 2, 0, 0, 0]);
+  const raw = Buffer.concat(Array.from({ length: 4 }, () => Buffer.from([0, ...Array.from({ length: 4 }, () => [r, g, b]).flat()])));
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+  return `data:image/png;base64,${png.toString('base64')}`;
+}
+
+test('map_view shows one stored texture map unlit, and backfaces paints triangles seen from behind', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-map-test-'));
+  // Two unit squares side by side: "Good" faces the front camera, "Flipped" (no textures) faces away from it.
+  const pos = new Float32Array([-1, 0, 0, 0, 0, 0, 0, 1, 0, -1, 1, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]);
+  const uv = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1]);
+  const idx = new Uint16Array([0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2]);
+  const bin = Buffer.concat([Buffer.from(pos.buffer), Buffer.from(uv.buffer), Buffer.from(idx.buffer)]);
+  const model = path.join(tmp, 'squares.gltf');
+  fs.writeFileSync(model, JSON.stringify({
+    asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0, 1] }],
+    nodes: [{ name: 'Good', mesh: 0 }, { name: 'Flipped', mesh: 1 }],
+    images: [{ uri: pngDataUri(200, 100, 50) }, { uri: pngDataUri(64, 128, 0) }],
+    textures: [{ source: 0 }, { source: 1 }],
+    materials: [
+      { pbrMetallicRoughness: { baseColorTexture: { index: 0 }, metallicRoughnessTexture: { index: 1 } }, occlusionTexture: { index: 1 } },
+      { pbrMetallicRoughness: { roughnessFactor: 0.6 } },
+    ],
+    meshes: [
+      { name: 'Good', primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 2 }, indices: 4, material: 0 }] },
+      { name: 'Flipped', primitives: [{ attributes: { POSITION: 1, TEXCOORD_0: 3 }, indices: 5, material: 1 }] },
+    ],
+    buffers: [{ byteLength: bin.length, uri: `data:application/octet-stream;base64,${bin.toString('base64')}` }],
+    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 96 }, { buffer: 0, byteOffset: 96, byteLength: 64 }, { buffer: 0, byteOffset: 160, byteLength: 24 }],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 4, type: 'VEC3', min: [-1, 0, 0], max: [0, 1, 0] },
+      { bufferView: 0, byteOffset: 48, componentType: 5126, count: 4, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
+      { bufferView: 1, componentType: 5126, count: 4, type: 'VEC2' },
+      { bufferView: 1, byteOffset: 32, componentType: 5126, count: 4, type: 'VEC2' },
+      { bufferView: 2, componentType: 5123, count: 6, type: 'SCALAR' },
+      { bufferView: 2, byteOffset: 12, componentType: 5123, count: 6, type: 'SCALAR' },
+    ],
+  }));
+  const session = new ModelRenderSession({ idleMs: 0 });
+  try {
+    const handle = createMcpHandler(session);
+    const shoot = async (name: string, args: object) => {
+      const output = path.join(tmp, `${name}.png`);
+      const res = await handle({ jsonrpc: '2.0', id: 90, method: 'tools/call', params: { name: 'render_3d_model', arguments: { path: model, views: ['front'], ortho: true, width: 200, height: 128, output_path: output, return_images: false, ...args } } });
+      const result = res?.result as any;
+      assert.notEqual(result?.isError, true, result?.content?.[0]?.text);
+      const rgb = spawnSync('ffmpeg', ['-v', 'error', '-i', output, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { maxBuffer: 1 << 24 }).stdout;
+      const at = (x: number) => [...rgb.subarray((64 * 200 + x) * 3, (64 * 200 + x) * 3 + 3)];
+      return { info: JSON.parse(result.content[0].text), left: at(60), right: at(140) };
+    };
+    const near = (got: number[], want: number[], what: string) => {
+      assert.ok(got.every((v, i) => Math.abs(v - want[i]) <= 2), `${what}: got ${got}, expected ${want}`);
+    };
+
+    // The very numbers stored in the textures come back, untouched by light or colour conversion.
+    const color = await shoot('base', { map_view: 'base_color' });
+    near(color.left, [200, 100, 50], 'base colour');
+    const ao = await shoot('ao', { map_view: 'ao', backfaces: true });
+    near(ao.left, [64, 64, 64], 'occlusion (red channel)');
+    near(ao.right, [255, 0, 255], 'flipped square');
+    assert.deepEqual(ao.info.mapView.meshesWithMap, ['Good']);
+    assert.deepEqual(ao.info.mapView.meshesWithoutMap, ['Flipped']);
+    const rough = await shoot('rough', { map_view: 'roughness', backfaces: '#00ff00' });
+    near(rough.left, [128, 128, 128], 'roughness (green channel)');
+    near(rough.right, [0, 255, 0], 'flipped square in the chosen colour');
+
+    // On a normal lit picture only the flipped half changes, and the share of the picture is reported.
+    const lit = await shoot('lit', {});
+    const back = await shoot('back', { backfaces: true });
+    assert.deepEqual(back.left, lit.left);
+    near(back.right, [255, 0, 255], 'flipped square on a lit picture');
+    assert.ok(back.info.backfacePercent.front > 20 && back.info.backfacePercent.front < 50, `share ${back.info.backfacePercent.front}`);
+    // Nothing sticks: the next plain picture is the same as the first.
+    assert.deepEqual((await shoot('lit2', {})).right, lit.right);
+
+    const bad = await handle({ jsonrpc: '2.0', id: 91, method: 'tools/call', params: { name: 'render_3d_model', arguments: { path: model, map_view: 'shadow' } } });
+    assert.match((bad?.result as any).content[0].text, /base_color, ao/);
   } finally {
     await session.close();
     fs.rmSync(tmp, { recursive: true, force: true });

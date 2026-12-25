@@ -10,10 +10,12 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
+  MAP_VIEWS,
   MEASUREMENT_HELP,
   ModelRenderSession,
   VIEW_PRESETS,
   type CompareModelEntry,
+  type MapView,
   type ModelAttachment,
   type ModelMeasurement,
   type OutlineOverlaySpec,
@@ -234,7 +236,7 @@ export const MCP_TOOLS = [
     name: 'render_3d_model',
     annotations: ANNOT_LOCAL_WRITE,
     description:
-      'Take studio-lit PNG/JPEG pictures of a local 3D model (.glb, .gltf, .obj, .stl, .ply, .fbx, .dae, .3mf, .amf, .3ds, .usdz, .wrl, .vox, .lwo, .blend) using Rubicon\'s Three.js renderer. Automatically fits the camera tightly to the posed silhouette in each view (filling ~90% of the frame with configurable margin). Supports orthographic camera (ortho=true), named angles or custom azimuth/elevation, close-ups on named meshes or bones (focus, "bone:<name>", y_range, target, zoom), hiding/filtering meshes (only, hide), dark-plain clay highlighting (highlight, highlight_color), animation pose & timestamp, Blender .blend frame/view_layer, contact sheets, wireframe, X-ray rig, grid, transparent backgrounds, and optional HTML gallery (html=true).',
+      'Take studio-lit PNG/JPEG pictures of a local 3D model (.glb, .gltf, .obj, .stl, .ply, .fbx, .dae, .3mf, .amf, .3ds, .usdz, .wrl, .vox, .lwo, .blend) using Rubicon\'s Three.js renderer. Automatically fits the camera tightly to the posed silhouette in each view (filling ~90% of the frame with configurable margin). Supports orthographic camera (ortho=true), named angles or custom azimuth/elevation, close-ups on named meshes or bones (focus, "bone:<name>", y_range, target, zoom), hiding/filtering meshes (only, hide), dark-plain clay highlighting (highlight, highlight_color), one texture map shown alone without light (map_view: baked shadow/occlusion, base colour, roughness, normal, ...), back-facing triangles in a loud colour (backfaces), animation pose & timestamp, Blender .blend frame/view_layer, contact sheets, wireframe, X-ray rig, grid, transparent backgrounds, and optional HTML gallery (html=true).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -281,6 +283,8 @@ export const MCP_TOOLS = [
         highlight: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Highlight matching meshes in their full material while all other meshes turn dark, plain matte clay so the target part stands out unmistakably.' },
         highlight_dim: { type: 'number', minimum: 0.05, maximum: 1.0, default: 0.28, description: 'Darkness factor for the plain matte rest when highlight is set (default 0.28).' },
         highlight_color: { type: 'string', description: 'Optional hex accent tint/emissive on highlighted meshes (e.g. "#ffaa22") for extra visibility on dark armor.' },
+        map_view: { type: 'string', enum: [...MAP_VIEWS], description: 'Show only this texture map, without light, shadows or tone mapping, with the values stored in the file. Use it to find baked-in shadow ("ao", and "base_color" for shadow painted into the colour), a wrong roughness or a broken normal map. Meshes without the map are dark blue and are listed in the result (roughness/metallic then show their plain factor).' },
+        backfaces: { oneOf: [{ type: 'boolean' }, { type: 'string' }], default: false, description: 'Paint every triangle seen from behind in magenta (or the given hex colour) and return the percent of each picture that shows one. Finds flipped faces, holes and thinned parts whose inside shows through. Works alone or with map_view.' },
         exposure: { type: 'number', minimum: 0.1, maximum: 4.0, description: 'Tone-mapping exposure multiplier (default: 1.0; lower to inspect dark matte materials).' },
         frame: { type: 'number', description: 'Blender .blend timeline frame to evaluate and freeze before exporting.' },
         view_layer: { type: 'string', description: 'Blender .blend view layer name to activate and export visible objects from.' },
@@ -1051,6 +1055,12 @@ function asNumberTriple(value: unknown, field: string): [number, number, number]
   return [value[0], value[1], value[2]];
 }
 
+function asMapView(value: unknown): MapView | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (!MAP_VIEWS.includes(value as MapView)) throw new Error(`Invalid "map_view": use one of ${MAP_VIEWS.join(', ')}.`);
+  return value as MapView;
+}
+
 function asAttachments(value: unknown, field = 'attachments'): ModelAttachment[] | undefined {
   if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value)) throw new Error(`Invalid "${field}": expected an array of attachment objects.`);
@@ -1231,6 +1241,8 @@ async function callTool(
         highlight: asNameFilter(args.highlight),
         highlightDim: typeof args.highlight_dim === 'number' ? args.highlight_dim : undefined,
         highlightColor: typeof args.highlight_color === 'string' && args.highlight_color.trim() ? args.highlight_color.trim() : undefined,
+        mapView: asMapView(args.map_view),
+        backfaces: typeof args.backfaces === 'string' && args.backfaces.trim() ? args.backfaces.trim() : args.backfaces === true,
         ortho: Boolean(args.ortho),
         margin: typeof args.margin === 'number' ? args.margin : undefined,
         exposure: typeof args.exposure === 'number' ? args.exposure : undefined,
@@ -1262,6 +1274,8 @@ async function callTool(
         images: out.images.map((img) => summarizeImage(img)),
         ...(primaryPath ? { markdown: mdImage(path.basename(out.file), primaryPath) } : {}),
         ...(htmlPath ? { htmlPath } : {}),
+        ...(out.mapView ? { mapView: out.mapView } : {}),
+        ...(out.backfacePercent ? { backfacePercent: out.backfacePercent } : {}),
         meta: out.meta,
       };
       const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
