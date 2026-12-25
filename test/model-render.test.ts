@@ -542,3 +542,107 @@ test('Blender .blend frame selection, view_layer filtering, and session GLB conv
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('render_3d_model ignores unreferenced stray vertices in bounds and supports exposure and highlight', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-refbounds-'));
+  // Build a minimal 2-mesh GLB where MeshA is a 1x1x1 cube with an extra UNREFERENCED vertex at (100, 100, 100),
+  // and MeshB is a small 1x1x1 cube next to it at x=+2.
+  const posA = new Float32Array([
+    0, 0, 0,  1, 0, 0,  1, 1, 0,  0, 1, 0,
+    0, 0, 1,  1, 0, 1,  1, 1, 1,  0, 1, 1,
+    100, 100, 100, // unreferenced stray vertex
+  ]);
+  const idxA = new Uint16Array([
+    0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7,
+    0, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6,
+    0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5,
+  ]);
+  const posB = new Float32Array([
+    2, 0, 0,  3, 0, 0,  3, 1, 0,  2, 1, 0,
+    2, 0, 1,  3, 0, 1,  3, 1, 1,  2, 1, 1,
+  ]);
+  const idxB = new Uint16Array(idxA);
+  const pad4 = (buf: Buffer) => {
+    const rem = buf.length % 4;
+    return rem ? Buffer.concat([buf, Buffer.alloc(4 - rem)]) : buf;
+  };
+  const bPosA = pad4(Buffer.from(posA.buffer));
+  const bIdxA = pad4(Buffer.from(idxA.buffer));
+  const bPosB = pad4(Buffer.from(posB.buffer));
+  const bIdxB = pad4(Buffer.from(idxB.buffer));
+  const bin = Buffer.concat([bPosA, bIdxA, bPosB, bIdxB]);
+  const offPosA = 0;
+  const offIdxA = offPosA + bPosA.length;
+  const offPosB = offIdxA + bIdxA.length;
+  const offIdxB = offPosB + bPosB.length;
+  const gltf = {
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0, 1] }],
+    nodes: [{ name: 'MeshA', mesh: 0 }, { name: 'MeshB', mesh: 1 }],
+    materials: [
+      { name: 'MatA', pbrMetallicRoughness: { baseColorFactor: [0.8, 0.2, 0.2, 1], metallicFactor: 0, roughnessFactor: 0.6 } },
+      { name: 'MatB', pbrMetallicRoughness: { baseColorFactor: [0.2, 0.8, 0.2, 1], metallicFactor: 0, roughnessFactor: 0.6 } },
+    ],
+    meshes: [
+      { name: 'MeshA', primitives: [{ attributes: { POSITION: 0 }, indices: 1, material: 0 }] },
+      { name: 'MeshB', primitives: [{ attributes: { POSITION: 2 }, indices: 3, material: 1 }] },
+    ],
+    buffers: [{ byteLength: bin.length }],
+    bufferViews: [
+      { buffer: 0, byteOffset: offPosA, byteLength: posA.byteLength, target: 34962 },
+      { buffer: 0, byteOffset: offIdxA, byteLength: idxA.byteLength, target: 34963 },
+      { buffer: 0, byteOffset: offPosB, byteLength: posB.byteLength, target: 34962 },
+      { buffer: 0, byteOffset: offIdxB, byteLength: idxB.byteLength, target: 34963 },
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 9, type: 'VEC3', min: [0, 0, 0], max: [100, 100, 100] },
+      { bufferView: 1, componentType: 5123, count: idxA.length, type: 'SCALAR' },
+      { bufferView: 2, componentType: 5126, count: 8, type: 'VEC3', min: [2, 0, 0], max: [3, 1, 1] },
+      { bufferView: 3, componentType: 5123, count: idxB.length, type: 'SCALAR' },
+    ],
+  };
+  const jsonBuf = (() => {
+    const raw = Buffer.from(JSON.stringify(gltf), 'utf8');
+    const rem = raw.length % 4;
+    return rem ? Buffer.concat([raw, Buffer.alloc(4 - rem, 0x20)]) : raw;
+  })();
+  const totalLen = 12 + 8 + jsonBuf.length + 8 + bin.length;
+  const header = Buffer.alloc(12);
+  header.writeUInt32LE(0x46546c67, 0);
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(totalLen, 8);
+  const c0 = Buffer.alloc(8);
+  c0.writeUInt32LE(jsonBuf.length, 0);
+  c0.writeUInt32LE(0x4e4f534a, 4);
+  const c1 = Buffer.alloc(8);
+  c1.writeUInt32LE(bin.length, 0);
+  c1.writeUInt32LE(0x004e4942, 4);
+  const glbPath = path.join(tmp, 'stray-verts.glb');
+  fs.writeFileSync(glbPath, Buffer.concat([header, c0, jsonBuf, c1, bin]));
+
+  const session = new ModelRenderSession({ idleMs: 0 });
+  try {
+    const info = await session.inspect(glbPath);
+    assert.ok(info.meta);
+    // Without referenced-vertex bounds, width/height/depth would be ~100 instead of 3 x 1 x 1.
+    assert.ok(info.meta.bounds.width < 4, `expected tight width ~3, got ${info.meta.bounds.width}`);
+    assert.ok(info.meta.bounds.height < 2, `expected tight height ~1, got ${info.meta.bounds.height}`);
+    assert.ok(info.meta.bounds.depth < 2, `expected tight depth ~1, got ${info.meta.bounds.depth}`);
+
+    // Exposure & highlight render cleanly and differ from default render.
+    const baseShot = await session.render({ file: glbPath, views: ['front'], width: 128, height: 128 });
+    const dimShot = await session.render({ file: glbPath, views: ['front'], width: 128, height: 128, exposure: 0.4, highlight: 'MeshA', highlightDim: 0.2 });
+    assert.equal(dimShot.images.length, 1);
+    assert.notDeepEqual(fs.readFileSync(baseShot.images[0].path), fs.readFileSync(dimShot.images[0].path));
+
+    // Unknown highlight pattern rejects with available mesh names.
+    await assert.rejects(
+      () => session.render({ file: glbPath, views: ['front'], width: 128, height: 128, highlight: 'NoSuchMesh' }),
+      /NoSuchMesh.*MeshA/,
+    );
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

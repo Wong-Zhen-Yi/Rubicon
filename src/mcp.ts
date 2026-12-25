@@ -37,6 +37,7 @@ import {
   exportSceneToBlend,
   findBlenderBinary,
   findBobBinary,
+  preprocessBobPipe,
 } from './studio3d/engine.ts';
 import {
   applyStudio3DOp,
@@ -199,6 +200,9 @@ export const MCP_TOOLS = [
         zoom: { type: 'number', exclusiveMinimum: 0, maximum: 50, description: 'Camera zoom multiplier.' },
         only: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Only render meshes/objects matching these names or substrings.' },
         hide: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Hide meshes/objects matching these names or substrings.' },
+        highlight: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Highlight meshes/objects matching these names or substrings while dimming all others for inspection.' },
+        highlight_dim: { type: 'number', minimum: 0.05, maximum: 1.0, default: 0.28, description: 'Brightness multiplier for non-highlighted meshes when highlight is set.' },
+        exposure: { type: 'number', minimum: 0.1, maximum: 4.0, description: 'Tone-mapping exposure multiplier (default: 1.0; lower to inspect dark matte materials).' },
         frame: { type: 'number', description: 'Blender .blend timeline frame to evaluate and freeze before exporting.' },
         view_layer: { type: 'string', description: 'Blender .blend view layer name to activate and export visible objects from.' },
         output_path: { type: 'string', description: 'Optional output file path (used for single-view image or contact sheet).' },
@@ -320,8 +324,10 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        pipe: { type: 'string', description: 'Inline Bob-Pipe script source.' },
-        path: { type: 'string', description: 'Alternative: path to an existing .pipe script file.' },
+        pipe: { type: 'string', description: 'Inline Bob-Pipe script source. Supports include("rel.pipe") directives.' },
+        path: { type: 'string', description: 'Alternative: path to an existing .pipe script file (sets cwd for relative includes/textures).' },
+        prepend: { type: 'array', items: { type: 'string' }, description: 'Optional header .pipe file paths prepended before the script (e.g. shared helpers/defs).' },
+        vars: { type: 'object', description: 'Optional scalar variable bindings/overrides (e.g. {"radius": 180, "segs": 64}) injected into the script.' },
         solid: { type: 'boolean', description: 'Require one watertight closed shell per named part.', default: true },
         out_glb: { type: 'string', description: 'Optional output .glb path.' },
         out_stl: { type: 'string', description: 'Optional output .stl path.' },
@@ -343,9 +349,9 @@ export const MCP_TOOLS = [
   },
   {
     name: 'studio3d_render',
-    annotations: ANNOT_LOCAL_WRITE,
+    annotations: ANNOT_HYBRID_WRITE,
     description:
-      'Render a Rubicon 3D Studio scene (.r3d.json) or .pipe script using either Bob\'s photoreal path tracer (engine: "bob") or Rubicon\'s fast Three.js multi-view studio contact sheet (engine: "three"). Returns saved file paths, Markdown tag, and inline image previews.',
+      'Render a Rubicon 3D Studio scene (.r3d.json) or .pipe script using either Bob\'s photoreal path tracer (engine: "bob") or Rubicon\'s fast Three.js multi-view studio contact sheet (engine: "three"). Supports execution="auto" offloading for heavy Bob renders when offload_device or RUBICON_OFFLOAD_DEVICE is set. Returns saved file paths, Markdown tag, and inline image previews.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -357,6 +363,8 @@ export const MCP_TOOLS = [
         spp: { type: 'integer', minimum: 1, maximum: 512, default: 24, description: 'Samples per pixel for Bob path tracer.' },
         views: { type: 'array', items: { type: 'string' }, description: 'Camera views when engine is "three" (e.g. ["iso","front","right","top"]).' },
         contact_sheet: { type: 'boolean', description: 'Composite views into one contact sheet when engine is "three".', default: true },
+        execution: { type: 'string', enum: ['auto', 'local', 'offload'], default: 'auto', description: 'For engine="bob": "auto" runs quick previews locally and offloads heavy renders when offload_device or RUBICON_OFFLOAD_DEVICE is set.' },
+        offload_device: { type: 'string', description: 'Optional Computer Link / Tailscale device name (defaults to RUBICON_OFFLOAD_DEVICE env var).' },
         return_images: { type: 'boolean', default: true },
       },
       required: ['path'],
@@ -820,6 +828,9 @@ async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: 
         zoom: typeof args.zoom === 'number' ? args.zoom : undefined,
         only: asNameFilter(args.only),
         hide: asNameFilter(args.hide),
+        highlight: asNameFilter(args.highlight),
+        highlightDim: typeof args.highlight_dim === 'number' ? args.highlight_dim : undefined,
+        exposure: typeof args.exposure === 'number' ? args.exposure : undefined,
         frame: typeof args.frame === 'number' ? args.frame : undefined,
         viewLayer: typeof args.view_layer === 'string' && args.view_layer.trim() ? args.view_layer.trim() : undefined,
         outputPath: typeof args.output_path === 'string' ? args.output_path : undefined,
@@ -876,6 +887,9 @@ async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: 
         animation: (typeof args.animation === 'string' || typeof args.animation === 'number') ? args.animation : undefined,
         only: asNameFilter(args.only),
         hide: asNameFilter(args.hide),
+        highlight: asNameFilter(args.highlight),
+        highlightDim: typeof args.highlight_dim === 'number' ? args.highlight_dim : undefined,
+        exposure: typeof args.exposure === 'number' ? args.exposure : undefined,
         frame: typeof args.frame === 'number' ? args.frame : undefined,
         viewLayer: typeof args.view_layer === 'string' && args.view_layer.trim() ? args.view_layer.trim() : undefined,
       });
@@ -937,7 +951,7 @@ async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: 
       const file = path.resolve(asString(args.path, 'path'));
       if (file.endsWith('.pipe')) {
         const pipe = fs.readFileSync(file, 'utf8');
-        const res = await evalBobPipe({ pipe, solid: Boolean(args.solid) });
+        const res = await evalBobPipe({ pipe, cwd: path.dirname(file), solid: Boolean(args.solid) });
         return { isError: !res.ok, content: [{ type: 'text', text: toJson(compactEval(res)) }] };
       }
       const scene = JSON.parse(fs.readFileSync(file, 'utf8')) as Studio3DScene;
@@ -992,12 +1006,21 @@ async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: 
     }
 
     if (name === 'studio3d_pipe') {
-      const pipe = typeof args.pipe === 'string' && args.pipe.trim()
+      const sourcePath = typeof args.path === 'string' && args.path.trim() ? path.resolve(args.path) : undefined;
+      const rawPipe = typeof args.pipe === 'string' && args.pipe.trim()
         ? args.pipe
-        : typeof args.path === 'string' && args.path.trim()
-          ? fs.readFileSync(path.resolve(args.path), 'utf8')
+        : sourcePath
+          ? fs.readFileSync(sourcePath, 'utf8')
           : '';
-      if (!pipe) throw new Error('Provide either "pipe" (script text) or "path" (path to .pipe file).');
+      if (!rawPipe) throw new Error('Provide either "pipe" (script text) or "path" (path to .pipe file).');
+      const cwd = sourcePath ? path.dirname(sourcePath) : undefined;
+      const prepend = Array.isArray(args.prepend)
+        ? args.prepend.filter((p: unknown): p is string => typeof p === 'string' && Boolean(p.trim()))
+        : undefined;
+      const vars = args.vars && typeof args.vars === 'object' && !Array.isArray(args.vars)
+        ? (args.vars as Record<string, number | string | boolean>)
+        : undefined;
+      const pipe = preprocessBobPipe(rawPipe, { cwd, prepend, vars });
       const renderPath = typeof args.render_path === 'string' && args.render_path.trim()
         ? path.resolve(args.render_path)
         : args.preview
@@ -1095,6 +1118,7 @@ async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: 
 
       const res = await evalBobPipe({
         pipe,
+        cwd,
         solid: args.solid !== false,
         outGlb,
         outStl,
@@ -1138,28 +1162,91 @@ async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: 
     if (name === 'studio3d_render') {
       const file = path.resolve(asString(args.path, 'path'));
       const engine = args.engine === 'three' ? 'three' : 'bob';
-      const width = typeof args.width === 'number' ? args.width : 1024;
-      const height = typeof args.height === 'number' ? args.height : 768;
+      const width = Math.max(128, Math.min(4096, Math.round(typeof args.width === 'number' && Number.isFinite(args.width) ? args.width : 1024)));
+      const height = Math.max(128, Math.min(4096, Math.round(typeof args.height === 'number' && Number.isFinite(args.height) ? args.height : 768)));
+      const spp = Math.max(1, Math.min(512, Math.round(typeof args.spp === 'number' && Number.isFinite(args.spp) ? args.spp : 24)));
       const returnImages = args.return_images !== false;
 
       if (engine === 'bob') {
         const pipe = file.endsWith('.pipe')
-          ? fs.readFileSync(file, 'utf8')
+          ? preprocessBobPipe(fs.readFileSync(file, 'utf8'), { cwd: path.dirname(file) })
           : compileSceneToPipe(JSON.parse(fs.readFileSync(file, 'utf8')) as Studio3DScene).pipe;
         const outPath = typeof args.output_path === 'string' && args.output_path.trim()
           ? path.resolve(args.output_path)
           : path.join(os.tmpdir(), `rubicon-studio3d-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
+        const offloadDevice = (typeof args.offload_device === 'string' && args.offload_device.trim() ? args.offload_device.trim() : '')
+          || process.env.RUBICON_OFFLOAD_DEVICE?.trim()
+          || undefined;
+        const preference: ExecutionTarget = args.execution === 'local' || args.execution === 'offload' ? args.execution : 'auto';
+        const routing = classifyWorkload({
+          kind: 'studio3d_render',
+          width,
+          height,
+          spp,
+          frames: 1,
+          hasOffloadPeer: Boolean(offloadDevice),
+          preference,
+        });
+
+        if (routing.target === 'offload' && offloadDevice) {
+          const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-render-offload-'));
+          const pullDir = path.join(tmpDir, 'out');
+          try {
+            const pipeFile = path.join(tmpDir, 'scene.pipe');
+            fs.writeFileSync(pipeFile, pipe, 'utf8');
+            const remoteName = path.extname(outPath).toLowerCase() === '.gif' ? 'render.gif' : 'render.png';
+            const off = await offloadViaComputerLink({
+              device: offloadDevice,
+              via: 'auto',
+              localInputFiles: [pipeFile],
+              remoteCommand: `bob codex --render ${shellQuote(remoteName)} --size ${width}x${height} --spp ${spp} scene.pipe`,
+              expectedOutputNames: [remoteName],
+              localOutputDir: pullDir,
+            });
+            const fetched = path.join(pullDir, remoteName);
+            const written: string[] = [];
+            if (fs.existsSync(fetched)) {
+              fs.mkdirSync(path.dirname(outPath), { recursive: true });
+              fs.copyFileSync(fetched, outPath);
+              written.push(outPath);
+            }
+            const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
+              {
+                type: 'text',
+                text: toJson({
+                  ok: written.length > 0,
+                  engine: 'bob',
+                  routing,
+                  device: offloadDevice,
+                  written,
+                  ...(written.length ? { renderPath: outPath, markdown: mdImage(path.basename(file), outPath) } : {}),
+                  stdout: off.stdout.trim(),
+                }),
+              },
+            ];
+            if (written.length && returnImages) {
+              const img = await inlineImageFromFile(outPath);
+              if (img) content.push(img);
+            }
+            return { isError: written.length === 0, content };
+          } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+          }
+        }
+
         const res = await evalBobPipe({
           pipe,
+          cwd: path.dirname(file),
           renderPath: outPath,
           size: [width, height],
-          spp: typeof args.spp === 'number' ? args.spp : 24,
+          spp,
         });
         const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
           {
             type: 'text',
             text: toJson({
               ...compactEval(res),
+              routing,
               ...(res.ok && fs.existsSync(outPath) ? { renderPath: outPath, markdown: mdImage(path.basename(file), outPath) } : {}),
             }),
           },
@@ -1175,7 +1262,7 @@ async function callTool(session: ModelRenderSession, runtime: McpRuntime, name: 
       try {
         const glb = path.join(tmpDir, 'scene.glb');
         const built = file.endsWith('.pipe')
-          ? await evalBobPipe({ pipe: fs.readFileSync(file, 'utf8'), outGlb: glb })
+          ? await evalBobPipe({ pipe: fs.readFileSync(file, 'utf8'), cwd: path.dirname(file), outGlb: glb })
           : await buildStudio3DScene(JSON.parse(fs.readFileSync(file, 'utf8')) as Studio3DScene, { outGlb: glb });
         if (!built.ok) return { isError: true, content: [{ type: 'text', text: toJson(compactEval(built)) }] };
         const views: ViewSpec[] = Array.isArray(args.views) && args.views.length ? args.views : ['iso', 'front', 'right', 'top'];

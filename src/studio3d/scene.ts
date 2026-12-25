@@ -1303,7 +1303,13 @@ export function studio3dSpec(): string {
     '  add_light | update_light | delete_light | set_camera | set_world | set_render | set_animation | set_pipe | set_meta | load_preset | clear_scene',
     `Starter Presets: ${STUDIO3D_PRESETS.join(', ')}`,
     '',
-    'Fast Path (Bob-Pipe one-shot):',
-    '  Use studio3d_pipe to evaluate a concise .pipe script with --solid watertight checks, GLB/STL/OBJ export, and path-traced rendering in milliseconds.',
+    'Fast Path (Bob-Pipe via studio3d_pipe):',
+    '  units("mm") | _tmp = ... | def f(a=1)=expr | name = expr | op(...) | include("header.pipe") | vars:{k:v} | prepend:[...]',
+    '  Prims: box(sx,sy,sz) cyl(r,h,segs=,axis=) cone(r0,r1,h) sphere(r,segs=,rings=) icosphere(r,subdiv) torus(R,r) pipe(ro,ri,h)',
+    '         revolve([(r,z),...]) extrude2d([(x,y),...],z0,z1,holes=) polygon(n,r,h) tube(pts,r) arc_tube(...) plane(sx,sy) terrain(...)',
+    '  Ops: a+b a-b a*b | move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(axis,min|center|max,v) on(base)',
+    '       mirror(axis) array(n,step) radial(n,r=,axis=) bevel(sel,w,segs=) shell(t) solidify(t) subsurf(n) smooth(angle=35) flat()',
+    '  Query/Shade: bbox(p) volume(p) clearance(a,b) section(p,z) print(...) | mat("n", color=(r,g,b), round=m, wear=, dirt=)',
+    '  Tip: use mat(..., round=m) or render(round=m) for instant zero-geometry-cost rounded edges during previews.',
   ].join('\n');
 }

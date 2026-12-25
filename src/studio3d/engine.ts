@@ -61,7 +61,107 @@ export interface EvalPipeOptions {
   frames?: number;
   fps?: number;
   cwd?: string;
+  /** Optional header `.pipe` file paths to prepend before the script. */
+  prepend?: string[];
+  /** Optional scalar variable overrides injected into the `.pipe` script. */
+  vars?: Record<string, number | string | boolean>;
   timeoutMs?: number;
+}
+
+const INCLUDE_LINE_RE = /^\s*include\(\s*["']([^"']+)["']\s*\)\s*(?:#.*)?$/;
+const VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function formatPipeLiteral(val: number | string | boolean): string {
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) throw new Error(`Invalid non-finite numeric var value: ${val}`);
+    return String(val);
+  }
+  if (typeof val === 'boolean') return val ? 'true' : 'false';
+  return JSON.stringify(String(val));
+}
+
+function expandIncludes(source: string, baseDir: string, stack: Set<string>): string {
+  const out: string[] = [];
+  for (const line of source.split(/\r?\n/)) {
+    const m = INCLUDE_LINE_RE.exec(line);
+    if (!m) {
+      out.push(line);
+      continue;
+    }
+    const target = path.resolve(baseDir, m[1]);
+    if (stack.has(target)) {
+      throw new Error(`Circular include detected in Bob-Pipe script: ${target}`);
+    }
+    if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+      throw new Error(`Included Bob-Pipe file not found: ${m[1]} (resolved to ${target})`);
+    }
+    const nextStack = new Set(stack);
+    nextStack.add(target);
+    const body = fs.readFileSync(target, 'utf8');
+    out.push(expandIncludes(body, path.dirname(target), nextStack));
+  }
+  return out.join('\n');
+}
+
+/**
+ * Preprocess a Bob-Pipe script:
+ *  - Prepends any `prepend` header files (resolved relative to `cwd`)
+ *  - Expands `include("rel/path.pipe")` directives recursively with cycle detection
+ *  - Applies `vars` scalar overrides (replacing matching top-level assignments in-place, or injecting after `units(...)`)
+ */
+export function preprocessBobPipe(
+  pipe: string,
+  opts: { cwd?: string; prepend?: string[]; vars?: Record<string, number | string | boolean> } = {},
+): string {
+  const baseDir = opts.cwd ? path.resolve(opts.cwd) : process.cwd();
+  const chunks: string[] = [];
+  if (opts.prepend?.length) {
+    for (const rawPath of opts.prepend) {
+      const resolved = path.resolve(baseDir, rawPath);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+        throw new Error(`Prepended Bob-Pipe file not found: ${rawPath} (resolved to ${resolved})`);
+      }
+      const stack = new Set<string>([resolved]);
+      chunks.push(expandIncludes(fs.readFileSync(resolved, 'utf8'), path.dirname(resolved), stack));
+    }
+  }
+  chunks.push(expandIncludes(pipe, baseDir, new Set<string>()));
+  let combined = chunks.join('\n');
+
+  if (opts.vars && Object.keys(opts.vars).length > 0) {
+    const lines = combined.split(/\r?\n/);
+    const unreplaced: string[] = [];
+    for (const [k, v] of Object.entries(opts.vars)) {
+      if (!VAR_NAME_RE.test(k)) {
+        throw new Error(`Invalid Bob-Pipe variable name "${k}". Expected identifier matching ${VAR_NAME_RE}.`);
+      }
+      const lit = formatPipeLiteral(v);
+      const assignRe = new RegExp(`^(\\s*)${k}(\\s*=\\s*)([^#]*)(#.*)?$`);
+      let replaced = false;
+      for (let i = 0; i < lines.length; i++) {
+        if (assignRe.test(lines[i])) {
+          lines[i] = lines[i].replace(assignRe, (_all, ind, eq, _rhs, comment) => `${ind}${k}${eq}${lit}${comment ? ` ${comment}` : ''}`);
+          replaced = true;
+        }
+      }
+      if (!replaced) unreplaced.push(`${k} = ${lit}`);
+    }
+    if (unreplaced.length) {
+      // Insert after leading comments / blank lines / units(...) directive so units apply cleanly.
+      let insertAt = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const trimmed = lines[i].trim();
+        if (!trimmed || trimmed.startsWith('#') || /^units\s*\(/.test(trimmed)) {
+          insertAt = i + 1;
+        } else {
+          break;
+        }
+      }
+      lines.splice(insertAt, 0, ...unreplaced);
+    }
+    combined = lines.join('\n');
+  }
+  return combined;
 }
 
 function findOnPath(name: string): string | null {
@@ -198,9 +298,26 @@ export async function evalBobPipe(opts: EvalPipeOptions): Promise<Eval3DResult> 
   if (opts.fps !== undefined) args.push('--fps', String(Math.round(opts.fps)));
   args.push('-');
 
+  let processedPipe: string;
+  try {
+    processedPipe = preprocessBobPipe(opts.pipe, { cwd: opts.cwd, prepend: opts.prepend, vars: opts.vars });
+  } catch (err) {
+    return {
+      ok: false,
+      engine: 'bob',
+      elapsedMs: 0,
+      pipe: opts.pipe,
+      parts: {},
+      lights: 0,
+      log: [],
+      written: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
   const t0 = performance.now();
   const res = await spawnCapture(bob, args, {
-    stdin: opts.pipe,
+    stdin: processedPipe,
     cwd: opts.cwd,
     timeoutMs: opts.timeoutMs ?? 120_000,
   });
@@ -222,7 +339,7 @@ export async function evalBobPipe(opts: EvalPipeOptions): Promise<Eval3DResult> 
       ok: false,
       engine: 'bob',
       elapsedMs,
-      pipe: opts.pipe,
+      pipe: processedPipe,
       parts: {},
       lights: 0,
       log: [],
@@ -235,7 +352,7 @@ export async function evalBobPipe(opts: EvalPipeOptions): Promise<Eval3DResult> 
     ok: Boolean(parsed.ok) && res.code === 0,
     engine: 'bob',
     elapsedMs: typeof parsed.elapsed_ms === 'number' ? Number(parsed.elapsed_ms.toFixed(2)) : elapsedMs,
-    pipe: opts.pipe,
+    pipe: processedPipe,
     parts: (parsed.parts && typeof parsed.parts === 'object') ? parsed.parts : {},
     lights: typeof parsed.lights === 'number' ? parsed.lights : 0,
     log: Array.isArray(parsed.log) ? parsed.log : [],

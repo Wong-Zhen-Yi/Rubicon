@@ -265,6 +265,38 @@ function formatAvailableNames(model) {
   return all.length > 30 ? `${shown}, ... (+${all.length - 30} more)` : shown;
 }
 
+/**
+ * Computes a geometry's tight bounding box over only vertices actually referenced by `geometry.index`
+ * (preventing stray unreferenced vertices in cropped/exported GLBs from inflating auto-framing bounds).
+ */
+function referencedGeometryBounds(geometry) {
+  const pos = geometry?.attributes?.position;
+  if (!pos) return null;
+  const idx = geometry.index;
+  if (!idx || !idx.count) {
+    if (!geometry.boundingBox) geometry.computeBoundingBox();
+    return geometry.boundingBox;
+  }
+  const key = `${pos.count}:${idx.count}`;
+  if (geometry.userData?._refBoundsKey === key && geometry.userData._refBounds) {
+    return geometry.userData._refBounds;
+  }
+  const box = new T.Box3();
+  const v = new T.Vector3();
+  const arr = idx.array;
+  for (let i = 0; i < idx.count; i++) {
+    const vi = arr[i];
+    if (vi < pos.count) {
+      v.fromBufferAttribute(pos, vi);
+      box.expandByPoint(v);
+    }
+  }
+  geometry.userData ??= {};
+  geometry.userData._refBoundsKey = key;
+  geometry.userData._refBounds = box;
+  return box;
+}
+
 /** Bounding box of visible renderables (optionally filtered) in their current pose. */
 function visibleRenderableBounds(model, filterFn = null) {
   updatePoseMatrices(model);
@@ -277,8 +309,8 @@ function visibleRenderableBounds(model, filterFn = null) {
     if ((o.isSkinnedMesh || (o.isMesh && o.morphTargetInfluences?.length)) && o.boundingBox) {
       itemBox.copy(o.boundingBox).applyMatrix4(o.matrixWorld);
     } else if (o.geometry) {
-      if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
-      if (o.geometry.boundingBox) itemBox.copy(o.geometry.boundingBox).applyMatrix4(o.matrixWorld);
+      const gb = referencedGeometryBounds(o.geometry);
+      if (gb && !gb.isEmpty()) itemBox.copy(gb).applyMatrix4(o.matrixWorld);
     }
     if (!itemBox.isEmpty()) box.union(itemBox);
   });
@@ -324,6 +356,50 @@ function verticalSliceBounds(model, yMin, yMax, filterFn = null) {
     }
   });
   return sliceBox;
+}
+
+/**
+ * Temporarily dims all visible renderables NOT matching `highlight` patterns so target meshes stand out clearly
+ * during visual inspection. Restores original materials and disposes cloned materials on cleanup.
+ */
+function applyHighlightFilter(model, highlight, dimFactor = 0.28) {
+  const patterns = normalizeNamePatterns(highlight);
+  if (!patterns.length) return () => {};
+  const scale = Math.max(0.05, Math.min(1.0, Number(dimFactor) || 0.28));
+  const saved = new Map();
+  const clones = [];
+  let matched = 0;
+  model.traverse((o) => {
+    if (!isRenderable(o) || !isEffectivelyVisible(o, model)) return;
+    const names = ancestorNames(o, model);
+    if (matchesPatterns(names, patterns)) {
+      matched++;
+      return;
+    }
+    if (!o.material) return;
+    saved.set(o, o.material);
+    const dimOne = (mat) => {
+      if (!mat || typeof mat.clone !== 'function') return mat;
+      const c = mat.clone();
+      clones.push(c);
+      if (c.color) c.color.multiplyScalar(scale);
+      if (c.emissive) c.emissive.multiplyScalar(scale * 0.5);
+      if ('metalness' in c && typeof c.metalness === 'number') c.metalness = Math.min(c.metalness, 0.2);
+      if ('roughness' in c && typeof c.roughness === 'number') c.roughness = Math.max(c.roughness, 0.75);
+      c.needsUpdate = true;
+      return c;
+    };
+    o.material = Array.isArray(o.material) ? o.material.map(dimOne) : dimOne(o.material);
+  });
+  const restore = () => {
+    for (const [o, mat] of saved) o.material = mat;
+    for (const c of clones) c.dispose?.();
+  };
+  if (matched === 0) {
+    restore();
+    throw new Error(`No visible meshes matched "highlight" filter ${JSON.stringify(highlight)}. Available: ${formatAvailableNames(model)}`);
+  }
+  return restore;
 }
 
 /** Applies `only` and `hide` visibility filters to renderables in `model`, returning a restore callback. */
@@ -1076,6 +1152,9 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       yRange = null,
       target = null,
       zoom = null,
+      exposure = null,
+      highlight = null,
+      highlightDim = 0.28,
     } = {}) {
       const size = renderer.getSize(new T.Vector2());
       const ratio = renderer.getPixelRatio();
@@ -1089,11 +1168,19 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         wire,
         rig: rigOverlay?.group.visible,
         bg: scene.background,
+        exposure: renderer.toneMappingExposure,
         clip,
         mixerTime: mixer?.time ?? 0,
       };
       const restoreVis = applyMeshVisibilityFilter(model, only, hide);
+      let restoreHighlight = () => {};
       try {
+        restoreHighlight = applyHighlightFilter(model, highlight, highlightDim);
+        if (exposure !== null && exposure !== undefined) {
+          const ex = Number(exposure);
+          if (!Number.isFinite(ex) || ex <= 0) throw new Error(`Invalid exposure "${exposure}". Expected a positive number.`);
+          renderer.toneMappingExposure = Math.max(0.1, Math.min(4.0, ex));
+        }
         renderer.setPixelRatio(1);
         renderer.setSize(width, height, false);
         const aspect = width / height;
@@ -1225,7 +1312,9 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
           ? renderer.domElement.toDataURL(mime, quality)
           : renderer.domElement.toDataURL(mime);
       } finally {
+        restoreHighlight();
         restoreVis();
+        renderer.toneMappingExposure = saved.exposure;
         renderer.setPixelRatio(ratio);
         renderer.setSize(size.x || width, size.y || height, false);
         scene.background = saved.bg;
@@ -1514,6 +1603,9 @@ export async function renderModelShots(model, opts = {}) {
         yRange: opts.yRange ?? null,
         target: opts.target ?? null,
         zoom: opts.zoom ?? null,
+        exposure: opts.exposure ?? null,
+        highlight: opts.highlight ?? null,
+        highlightDim: opts.highlightDim ?? 0.28,
       });
       if (!dataUrl) throw new Error('Model has no visible geometry to render.');
       shots.push({ view: view.name, dataUrl, width, height });
