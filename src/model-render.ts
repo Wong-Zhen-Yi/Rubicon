@@ -320,6 +320,56 @@ export interface InspectModelOptions {
   attachments?: ModelAttachment[];
 }
 
+/** One measurement for `measure`: see MEASUREMENT_HELP for the fields of each type. */
+export interface ModelMeasurement {
+  type: 'distance' | 'size' | 'girth' | 'clearance';
+  /** Optional name echoed back on the result. */
+  label?: string;
+  [key: string]: unknown;
+}
+
+export interface MeasureModelOptions {
+  /** Absolute or relative path to the 3D model file. */
+  file: string;
+  /** Measurements to take, in order. */
+  measurements: ModelMeasurement[];
+  /** Optional animation clip name, 0-based index, or "none"/"bind". */
+  animation?: string | number;
+  /** Optional animation timestamp in seconds. */
+  animationTime?: number;
+  /** Meshes to leave out before measuring (names or substrings). */
+  hide?: string | string[];
+  /** Extra models placed in the scene or on a bone; their `name` can be used as a mesh name. */
+  attachments?: ModelAttachment[];
+  /** Blender .blend timeline frame. */
+  frame?: number;
+  /** Blender .blend view layer name. */
+  viewLayer?: string;
+}
+
+export interface MeasureModelResult {
+  file: string;
+  format: string;
+  animation: string | null;
+  animationTime: number | null;
+  /** What the coordinates and lengths mean. */
+  space: string;
+  bounds: { width: number; height: number; depth: number };
+  baseHeight: number;
+  meshNames: string[];
+  attachments: { name: string; bone: string | null }[];
+  /** One entry per requested measurement, each with `ok`, its numbers, and an `accuracy` sentence. */
+  results: Record<string, unknown>[];
+}
+
+/** Field reference for `measure`, shared by the MCP tool description and the CLI help. */
+export const MEASUREMENT_HELP = [
+  'distance: { type:"distance", from, to } - from/to are "bone:Name", "mesh:Name" (centre of its box) or [x,y,z]. Exact.',
+  'size: { type:"size", mesh } - posed bounding box (width X, height Y, depth Z) of the named mesh or attachment. Exact.',
+  'girth: { type:"girth", mesh?, height | height_frac, around? } - length round the body on a level cut at that height above the ground; or { type:"girth", mesh?, bone, to_bone, t? } - cut square to the line between two bones (arm, thigh), t = 0..1 along it. Returns girth (follows the surface) and tape (pulled tight). Exact for the mesh outline.',
+  'clearance: { type:"clearance", a, b?, spacing?, max_overlap? } - smallest gap or deepest overlap between mesh/attachment a and b (default b: the base model). Sampled; the result states the tolerance.',
+].join('\n');
+
 export interface RenderTurntableResult {
   file: string;
   format: string;
@@ -1091,6 +1141,36 @@ export class ModelRenderSession {
     });
   }
 
+  /** Measures distances, sizes, girths, and gaps on a posed model (with optional attachments). Needs no WebGL. */
+  measure(opts: MeasureModelOptions): Promise<MeasureModelResult> {
+    return this.runSerialized(async () => {
+      if (this.idleTimer) clearTimeout(this.idleTimer);
+      if (!Array.isArray(opts.measurements) || !opts.measurements.length) {
+        throw new Error('measure requires at least one measurement.');
+      }
+      const { slot, summary, cleanup } = await this.mountFile(opts.file, { frame: opts.frame, viewLayer: opts.viewLayer });
+      const attMount = await this.mountAttachments(opts.attachments);
+      try {
+        const measureOpts = {
+          animation: opts.animation ?? null,
+          animationTime: opts.animationTime ?? null,
+          hide: opts.hide ?? null,
+          attachments: attMount.payloads,
+          measurements: opts.measurements,
+        };
+        await this.ensureBrowser();
+        const out = await this.evalJs(`window.__measureModel(${JSON.stringify(summary)}, ${JSON.stringify(measureOpts)})`);
+        if (!out?.ok) throw new Error(out?.error || '3D model measurement failed.');
+        const { ok: _ok, ...rest } = out;
+        return { file: slot.file, format: slot.format, ...rest } as MeasureModelResult;
+      } finally {
+        await attMount.cleanup();
+        await cleanup();
+        this.bumpIdle();
+      }
+    });
+  }
+
   compare(opts: CompareModelsOptions): Promise<CompareModelsResult> {
     return this.runSerialized(async () => {
       if (this.idleTimer) clearTimeout(this.idleTimer);
@@ -1280,6 +1360,16 @@ export async function compareModelFiles(opts: CompareModelsOptions): Promise<Com
   }
 }
 
+/** One-shot helper: measures a posed local 3D model file. */
+export async function measureModelFile(opts: MeasureModelOptions): Promise<MeasureModelResult> {
+  const session = new ModelRenderSession({ idleMs: 0 });
+  try {
+    return await session.measure(opts);
+  } finally {
+    await session.close();
+  }
+}
+
 const CLI_HELP = `Usage: node src/model-render.ts <model-file> [options]
 
 Render studio-lit PNG/JPEG snapshots, multi-angle contact sheets, or 360° turntable GIFs
@@ -1321,6 +1411,9 @@ Options:
       --turntable           Render an animated 360° turntable GIF instead of still shots
       --frames <n>          Turntable frame count (8-72, default: 30)
       --inspect             Print geometry/bounds/mesh/rig/animation metadata without rendering images
+      --measure <json>      Measure instead of rendering: a JSON list of measurements (repeatable), printed as JSON.
+                            Works with --animation, --animation-time and --hide. Types:
+${MEASUREMENT_HELP.split('\n').map((l) => `                              ${l}`).join('\n')}
       --json                Print machine-readable JSON output
   -h, --help                Show this help message and exit
 `;
@@ -1378,6 +1471,7 @@ async function runCli(argv: string[]) {
   let frames: number | undefined;
   let inspect = false;
   let json = false;
+  let measurements: ModelMeasurement[] | undefined;
 
   const nextVal = (i: number, flag: string) => {
     const v = argv[i + 1];
@@ -1440,12 +1534,24 @@ async function runCli(argv: string[]) {
     if (a === '--turntable') { turntable = true; continue; }
     if (a === '--frames') { frames = Number(nextVal(i++, a)); continue; }
     if (a === '--inspect') { inspect = true; continue; }
+    if (a === '--measure') {
+      let parsed: unknown;
+      try { parsed = JSON.parse(nextVal(i++, a)); } catch { throw new Error('--measure needs valid JSON, e.g. \'[{"type":"size","mesh":"body"}]\'.'); }
+      measurements = [...(measurements ?? []), ...(Array.isArray(parsed) ? parsed : [parsed]) as ModelMeasurement[]];
+      continue;
+    }
     if (a === '--json') { json = true; continue; }
     if (a.startsWith('-')) throw new Error(`Unknown option: ${a}`);
     if (!file) file = a;
     else throw new Error(`Unexpected argument: ${a}`);
   }
   if (!file) throw new Error('Specify a 3D model file path.');
+
+  if (measurements) {
+    const out = await measureModelFile({ file, measurements, animation, animationTime, hide, frame, viewLayer });
+    console.log(JSON.stringify(out, null, json ? undefined : 2));
+    return;
+  }
 
   if (inspect) {
     const out = await inspectModelFile(file, { frame, viewLayer });

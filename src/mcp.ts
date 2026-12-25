@@ -10,10 +10,12 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
+  MEASUREMENT_HELP,
   ModelRenderSession,
   VIEW_PRESETS,
   type CompareModelEntry,
   type ModelAttachment,
+  type ModelMeasurement,
   type OutlineOverlaySpec,
   type ViewSpec,
 } from './model-render.ts';
@@ -434,6 +436,52 @@ export const MCP_TOOLS = [
         view_layer: { type: 'string', description: 'Optional Blender .blend view layer name to inspect.' },
       },
       required: ['path'],
+    },
+  },
+  {
+    name: 'measure_3d_model',
+    annotations: ANNOT_READ_ONLY,
+    description:
+      'Measure a local 3D model in a chosen pose, with optional GLBs attached to it, and return numbers (model units, metres for glTF; +Y up, the posed model\'s lowest point at y = 0). One call takes a list of measurements: distance between two bones or points, size of a named mesh, girth of a body or limb, and the smallest gap or deepest overlap between two meshes (e.g. an armour plate attached to a bone against the body). Every result carries an "accuracy" sentence saying how exact it is. Takes about 0.1-2 s; no picture is drawn, so pair it with render_3d_model (highlight / focus) to show the place measured.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Path to the local 3D model file (the base model, e.g. the character).' },
+        measurements: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 40,
+          description: `Measurements to take. Types:\n${MEASUREMENT_HELP}`,
+          items: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', enum: ['distance', 'size', 'girth', 'clearance'] },
+              label: { type: 'string', description: 'Optional name echoed back on the result.' },
+              from: { description: 'distance: start, as "bone:Name", "mesh:Name" or [x, y, z].' },
+              to: { description: 'distance: end, as "bone:Name", "mesh:Name" or [x, y, z].' },
+              mesh: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'size / girth: mesh, group or attachment name (substring match). girth defaults to every mesh of the base model.' },
+              height: { type: 'number', description: 'girth: height of a level cut above the ground, in model units.' },
+              height_frac: { type: 'number', minimum: 0, maximum: 1, description: 'girth: height of a level cut as a fraction of the posed model height (0.5 = halfway up).' },
+              around: { description: 'girth on a level cut: pick the outline round this "bone:Name" or [x, y, z] (e.g. an arm instead of the torso). Default: the longest outline.' },
+              bone: { type: 'string', description: 'girth: with to_bone, cut square to the line from this bone to to_bone (for limbs in any pose).' },
+              to_bone: { type: 'string', description: 'girth: the bone at the far end of the limb segment.' },
+              t: { type: 'number', minimum: 0, maximum: 1, default: 0.5, description: 'girth with bone/to_bone: where along the segment to cut (0 = bone, 1 = to_bone).' },
+              a: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'clearance: the part to check (mesh or attachment name).' },
+              b: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'clearance: what to check it against (default: the whole base model without attachments).' },
+              spacing: { type: 'number', exclusiveMinimum: 0, description: 'clearance: sample spacing on a in model units (default: 1/150 of a\'s size). Smaller = tighter tolerance, slower.' },
+              max_overlap: { type: 'number', exclusiveMinimum: 0, description: 'clearance: deepest overlap to believe (default: half the smaller mesh\'s size).' },
+            },
+            required: ['type'],
+          },
+        },
+        animation: { oneOf: [{ type: 'string' }, { type: 'integer', minimum: 0 }], description: 'Optional animation clip name, index, or "none"/"bind" for the bind pose (default: first clip at time 0).' },
+        animation_time: { type: 'number', description: 'Optional animation timestamp in seconds.' },
+        hide: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Leave out meshes matching these names before measuring (e.g. a weapon).' },
+        attachments: ATTACHMENT_SCHEMA,
+        frame: { type: 'number', description: 'Optional Blender .blend timeline frame.' },
+        view_layer: { type: 'string', description: 'Optional Blender .blend view layer name.' },
+      },
+      required: ['path', 'measurements'],
     },
   },
 
@@ -1312,6 +1360,24 @@ async function callTool(
         animation: (typeof args.animation === 'string' || typeof args.animation === 'number') ? args.animation : undefined,
         animationTime: typeof args.animation_time === 'number' ? args.animation_time : undefined,
         attachments: asAttachments(args.attachments),
+      });
+      return { content: [{ type: 'text', text: toJson(out) }] };
+    }
+
+    if (name === 'measure_3d_model') {
+      const file = asString(args.path, 'path');
+      if (!Array.isArray(args.measurements) || !args.measurements.length) {
+        throw new Error('measurements must be a non-empty array, e.g. [{"type":"size","mesh":"body"}].');
+      }
+      const out = await session.measure({
+        file,
+        measurements: args.measurements as ModelMeasurement[],
+        animation: (typeof args.animation === 'string' || typeof args.animation === 'number') ? args.animation : undefined,
+        animationTime: typeof args.animation_time === 'number' ? args.animation_time : undefined,
+        hide: (typeof args.hide === 'string' || Array.isArray(args.hide)) ? args.hide as string | string[] : undefined,
+        attachments: asAttachments(args.attachments),
+        frame: typeof args.frame === 'number' ? args.frame : undefined,
+        viewLayer: typeof args.view_layer === 'string' && args.view_layer.trim() ? args.view_layer.trim() : undefined,
       });
       return { content: [{ type: 'text', text: toJson(out) }] };
     }

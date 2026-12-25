@@ -1,6 +1,7 @@
 // Drawing 3D models with three.js, which is kept in web/vendor/three.js (see scripts/three/README.md) so nothing is
 // loaded from the internet. This module is imported only when a model is opened or a thumbnail is drawn.
 import * as T from './vendor/three.js';
+import { crossSection, meshClearance, pickLoop } from './measure-geom.js';
 
 /** The background behind models, the colour of the app's tiles; thumbnails are drawn on it too. */
 const BACKDROP = 0x1d2027;
@@ -2448,6 +2449,290 @@ export async function inspectModel(model, opts = {}) {
     return stage.metadata();
   } finally {
     releaseThumbStage();
+  }
+}
+
+/** World-space triangle soup (9 numbers per triangle) of the posed meshes accepted by `filterFn`. */
+function collectPosedTriangles(model, filterFn) {
+  updatePoseMatrices(model);
+  const parts = [];
+  let total = 0;
+  const v = new T.Vector3();
+  model.traverse((o) => {
+    if (!o.isMesh || !o.geometry || !isEffectivelyVisible(o, model)) return;
+    if (filterFn && !filterFn(o)) return;
+    const pos = o.geometry.attributes?.position;
+    if (!pos) return;
+    const posed = new Float32Array(pos.count * 3);
+    const deform = (o.isSkinnedMesh && o.skeleton) || (o.morphTargetInfluences?.length > 0);
+    for (let i = 0; i < pos.count; i++) {
+      if (deform && o.getVertexPosition) o.getVertexPosition(i, v);
+      else v.fromBufferAttribute(pos, i);
+      v.applyMatrix4(o.matrixWorld);
+      posed[i * 3] = v.x;
+      posed[i * 3 + 1] = v.y;
+      posed[i * 3 + 2] = v.z;
+    }
+    const idx = o.geometry.index;
+    const n = idx ? idx.count - (idx.count % 3) : pos.count - (pos.count % 3);
+    const out = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      const vi = idx ? idx.array[i] : i;
+      out[i * 3] = posed[vi * 3];
+      out[i * 3 + 1] = posed[vi * 3 + 1];
+      out[i * 3 + 2] = posed[vi * 3 + 2];
+    }
+    parts.push(out);
+    total += out.length;
+  });
+  const tris = new Float32Array(total);
+  let off = 0;
+  for (const part of parts) {
+    tris.set(part, off);
+    off += part.length;
+  }
+  return tris;
+}
+
+/**
+ * Measures a posed model: distance between bones or points, size of a named mesh, girth of a mesh on a cutting
+ * plane, and the smallest gap or deepest overlap between two meshes. Everything is in the model's own units
+ * (metres for glTF) in grounded space: +Y up, the posed base model's lowest point at y = 0, centred on X and Z.
+ * Needs no WebGL. Each result says how exact its numbers are.
+ */
+export async function measureModel(model, opts = {}) {
+  const { object, animations } = await loadModel(model, { full: true });
+  try {
+    let activeAnimation = null;
+    let activeTime = 0;
+    const animSpec = opts.animation;
+    const hasSpec = animSpec !== undefined && animSpec !== null && animSpec !== '';
+    const wantBind = typeof animSpec === 'string' && /^(none|bind)$/i.test(animSpec.trim());
+    if (!wantBind && animations.length > 0) {
+      const idx = hasSpec ? resolveClipIndexInList(animations, animSpec) : 0;
+      if (idx < 0) {
+        const avail = animations.map((c, i) => c.name || `Animation ${i + 1}`).slice(0, 20).join(', ');
+        throw new Error(`Animation "${animSpec}" not found. Available: ${avail}`);
+      }
+      const clipObj = animations[idx];
+      activeAnimation = clipObj.name || `Animation ${idx + 1}`;
+      activeTime = Number.isFinite(opts.animationTime) ? Math.max(0, Number(opts.animationTime)) : 0;
+      const mixer = new T.AnimationMixer(object);
+      mixer.clipAction(clipObj).reset().play();
+      if (activeTime > 0 && (clipObj.duration || 0) > 0) mixer.setTime(activeTime);
+      else mixer.update(0);
+    } else if (!wantBind && hasSpec) {
+      throw new Error(`Animation "${animSpec}" requested, but this model has no animation clips.`);
+    }
+    updatePoseMatrices(object);
+    applyMeshVisibilityFilter(object, null, opts.hide ?? null);
+    const rig = collectRig(object);
+    const baseBox = objectBounds(object, rig.bones);
+    if (baseBox.isEmpty()) throw new Error('Model has no visible geometry to measure.');
+    const c0 = baseBox.getCenter(new T.Vector3());
+    object.position.sub(new T.Vector3(c0.x, baseBox.min.y, c0.z));
+    updatePoseMatrices(object);
+    const modelHeight = baseBox.max.y - baseBox.min.y;
+    const attached = Array.isArray(opts.attachments) && opts.attachments.length
+      ? await attachModelsToScene(object, opts.attachments)
+      : [];
+    const attachmentNames = new Set(attached.map((a) => a.name));
+    const inAttachment = (o) => {
+      for (let cur = o; cur && cur !== object; cur = cur.parent) if (attachmentNames.has(cur.name)) return true;
+      return false;
+    };
+
+    const round = (n) => Math.round(n * 100000) / 100000;
+    const vec = (p) => [round(p[0] ?? p.x), round(p[1] ?? p.y), round(p[2] ?? p.z)];
+    /** Mesh filter for a name or list of names; with no name, every mesh of the base model (attachments left out). */
+    const meshFilter = (spec, what) => {
+      const patterns = normalizeNamePatterns(spec);
+      if (!patterns.length) return (o) => !inAttachment(o);
+      let any = false;
+      object.traverse((o) => {
+        if (o.isMesh && matchesPatterns(ancestorNames(o, object), patterns)) any = true;
+      });
+      if (!any) throw new Error(`No mesh matched ${what} ${JSON.stringify(spec)}. Available: ${formatAvailableNames(object)}`);
+      return (o) => matchesPatterns(ancestorNames(o, object), patterns);
+    };
+    const meshBox = (spec, what) => {
+      const tris = collectPosedTriangles(object, meshFilter(spec, what));
+      const box = new T.Box3();
+      const p = new T.Vector3();
+      for (let i = 0; i < tris.length; i += 3) box.expandByPoint(p.set(tris[i], tris[i + 1], tris[i + 2]));
+      if (box.isEmpty()) throw new Error(`Mesh ${JSON.stringify(spec)} has no triangles.`);
+      return { box, triangles: tris.length / 9 };
+    };
+    /** A point given as [x, y, z], "bone:Name", "mesh:Name" (centre of its posed box) or a bare bone or mesh name. */
+    const point = (spec, what) => {
+      if (Array.isArray(spec) && spec.length === 3 && spec.every((n) => Number.isFinite(Number(n)))) {
+        return { p: new T.Vector3(Number(spec[0]), Number(spec[1]), Number(spec[2])), kind: 'point', name: null };
+      }
+      if (typeof spec !== 'string' || !spec.trim()) throw new Error(`"${what}" must be [x, y, z], "bone:Name" or "mesh:Name".`);
+      const raw = spec.trim();
+      const m = /^(bone|mesh|node)\s*:\s*(.+)$/i.exec(raw);
+      const kind = m ? m[1].toLowerCase() : null;
+      const name = m ? m[2].trim() : raw;
+      if (kind !== 'mesh') {
+        const bone = findBoneOrNode(object, name);
+        if (bone && (kind || bone.isBone)) {
+          return { p: bone.getWorldPosition(new T.Vector3()), kind: bone.isBone ? 'bone' : 'node', name: bone.name };
+        }
+        if (kind) {
+          const avail = rig.bones.map((b) => b.name).filter(Boolean).slice(0, 40).join(', ');
+          throw new Error(`Bone "${name}" not found for "${what}". Available bones: ${avail || '(none)'}`);
+        }
+      }
+      const { box } = meshBox(name, `"${what}"`);
+      return { p: box.getCenter(new T.Vector3()), kind: 'mesh', name };
+    };
+
+    const measureOne = (m) => {
+      const type = String(m?.type || '').toLowerCase();
+      if (type === 'distance') {
+        const a = point(m.from, 'from');
+        const b = point(m.to, 'to');
+        const d = b.p.clone().sub(a.p);
+        return {
+          distance: round(d.length()),
+          delta: vec(d),
+          from: { kind: a.kind, name: a.name, position: vec(a.p) },
+          to: { kind: b.kind, name: b.name, position: vec(b.p) },
+          accuracy: a.kind === 'mesh' || b.kind === 'mesh'
+            ? 'Exact straight line between the given points; a "mesh:" end is the centre of that mesh\'s posed bounding box, not a surface point.'
+            : 'Exact straight line between the posed bone origins or given points (float precision).',
+        };
+      }
+      if (type === 'size') {
+        const { box, triangles } = meshBox(m.mesh, '"mesh"');
+        const size = box.getSize(new T.Vector3());
+        return {
+          width: round(size.x), height: round(size.y), depth: round(size.z),
+          min: vec(box.min), max: vec(box.max), center: vec(box.getCenter(new T.Vector3())),
+          triangles,
+          accuracy: 'Exact axis-aligned box of every posed vertex of the mesh (width = X, height = Y, depth = Z). A tilted part reads larger than its own length; measure along bones for that.',
+        };
+      }
+      if (type === 'girth') {
+        const tris = collectPosedTriangles(object, meshFilter(m.mesh, '"mesh"'));
+        let origin;
+        let normal = [0, 1, 0];
+        let around = null;
+        let plane;
+        if (m.bone !== undefined && m.bone !== null) {
+          const a = point(`bone:${m.bone}`, 'bone');
+          const toSpec = m.to_bone ?? m.toBone;
+          if (toSpec === undefined || toSpec === null) throw new Error('girth with "bone" also needs "to_bone" (the cut is square to the line between them).');
+          const b = point(`bone:${toSpec}`, 'to_bone');
+          const t = Number.isFinite(m.t) ? Number(m.t) : 0.5;
+          const dir = b.p.clone().sub(a.p);
+          if (dir.length() < 1e-9) throw new Error('girth "bone" and "to_bone" are at the same place.');
+          const o = a.p.clone().addScaledVector(dir, t);
+          origin = [o.x, o.y, o.z];
+          normal = [dir.x, dir.y, dir.z];
+          around = origin;
+          plane = `square to ${a.name} -> ${b.name} at t=${t}`;
+        } else {
+          const frac = m.height_frac ?? m.heightFrac;
+          const h = Number.isFinite(m.height) ? Number(m.height) : Number.isFinite(frac) ? Number(frac) * modelHeight : NaN;
+          if (!Number.isFinite(h)) throw new Error('girth needs "height" (model units above the ground), "height_frac" (0..1) or "bone" + "to_bone".');
+          origin = [0, h, 0];
+          if (m.around !== undefined && m.around !== null) {
+            const ap = point(m.around, 'around').p;
+            around = [ap.x, h, ap.z];
+          }
+          plane = `level at height ${round(h)}`;
+        }
+        const section = crossSection(tris, origin, normal);
+        const loop = pickLoop(section, origin, around);
+        if (!loop) throw new Error(`The cut (${plane}) does not touch the mesh.`);
+        const brief = (l) => ({
+          girth: round(l.contour + l.gap), tape: round(l.tape), closed: l.closed,
+          center: vec(l.center), extent: [round(l.extent[0]), round(l.extent[1])],
+        });
+        return {
+          girth: round(loop.contour + loop.gap),
+          tape: round(loop.tape),
+          closed: loop.closed,
+          ...(loop.closed ? {} : { gap: round(loop.gap), openEnds: loop.openEnds }),
+          center: vec(loop.center),
+          extent: [round(loop.extent[0]), round(loop.extent[1])],
+          segments: loop.segments,
+          plane,
+          outlines: section.loops.length,
+          ...(section.loops.length > 1 ? { otherOutlines: section.loops.filter((l) => l !== loop).slice(0, 6).map(brief) } : {}),
+          accuracy: (loop.closed
+            ? `Exact length of the mesh's own outline on that cut (${loop.segments} straight pieces); a smooth body is longer by well under 1%. `
+            : `The outline is open (${loop.openEnds} loose ends), so the girth includes a straight closing piece of ${round(loop.gap)} and is approximate. `)
+            + '"girth" follows every dent; "tape" is a tape pulled tight round it (convex hull), which is what a rigid plate has to clear.'
+            + (section.loops.length > 1 ? ` The cut meets ${section.loops.length} separate outlines; this is the ${around ? 'one round the given point' : 'longest'}. Pass "around" to choose another.` : ''),
+        };
+      }
+      if (type === 'clearance' || type === 'gap') {
+        const aSpec = m.a ?? m.mesh;
+        const bSpec = m.b ?? m.against ?? null;
+        if (!normalizeNamePatterns(aSpec).length) throw new Error('clearance needs "a": the mesh or attachment name to check.');
+        const aFilter = meshFilter(aSpec, '"a"');
+        const bPatterns = normalizeNamePatterns(bSpec);
+        const bNamed = bPatterns.length ? meshFilter(bSpec, '"b"') : null;
+        // With no "b", A is checked against the base model, never against itself.
+        const bFilter = (o) => !aFilter(o) && (bNamed ? bNamed(o) : !inAttachment(o));
+        const a = collectPosedTriangles(object, aFilter);
+        const b = collectPosedTriangles(object, bFilter);
+        if (!a.length) throw new Error(`"a" ${JSON.stringify(aSpec)} has no triangles.`);
+        if (!b.length) throw new Error('"b" has no triangles left after leaving out "a".');
+        const r = meshClearance(a, b, {
+          spacing: Number.isFinite(m.spacing) ? Number(m.spacing) : 0,
+          maxOverlap: Number.isFinite(m.max_overlap ?? m.maxOverlap) ? Number(m.max_overlap ?? m.maxOverlap) : 0,
+        });
+        const pts = (pp) => (pp ? { a: vec(pp.a), b: vec(pp.b) } : null);
+        return {
+          overlapping: r.overlapping,
+          minGap: r.minGap === null ? null : round(r.minGap),
+          gapPoints: pts(r.gapPoints),
+          overlapDepth: round(r.overlapDepth),
+          overlapPoints: pts(r.overlapPoints),
+          insidePercent: Math.round(r.insideFraction * 1000) / 10,
+          bCornersInsideA: r.bCornersInsideA,
+          tolerance: round(r.tolerance),
+          samples: r.samples,
+          spacing: round(r.spacing),
+          triangles: { a: a.length / 9, b: b.length / 9 },
+          ...(r.ignoredDeepSamples ? { ignoredDeepSamples: r.ignoredDeepSamples, depthLimit: round(r.depthLimit) } : {}),
+          accuracy: `Sampled: ${r.samples} points on A every ${round(r.spacing)} measured to B's exact faces, then B's corners near A measured to A's exact faces. `
+            + `The true smallest gap is at most ${round(r.tolerance)} smaller than "minGap" and never larger; the true deepest overlap is at most ${round(r.tolerance)} deeper than "overlapDepth". `
+            + 'Inside/outside is judged from which way B\'s nearest faces point, so B needs outward-facing faces (normal for character meshes); thin single-sided parts like hair cards or capes can read as overlap.'
+            + (r.insideOut.a || r.insideOut.b ? ` ${r.insideOut.a && r.insideOut.b ? 'Both meshes are' : r.insideOut.b ? 'B is' : 'A is'} saved inside-out (faces pointing inward); this was allowed for.` : '')
+            + (r.ignoredDeepSamples ? ` ${r.ignoredDeepSamples} samples looked deeper than ${round(r.depthLimit)} inside and were ignored as not believable; raise "max_overlap" if the part really is that deep.` : ''),
+        };
+      }
+      throw new Error(`Unknown measurement type "${m?.type}". Use distance, size, girth or clearance.`);
+    };
+
+    const list = Array.isArray(opts.measurements) ? opts.measurements : [];
+    const results = list.map((m, i) => {
+      const head = { ...(m?.label ? { label: String(m.label) } : {}), type: String(m?.type || ''), index: i };
+      const t0 = performance.now();
+      try {
+        return { ...head, ok: true, ...measureOne(m), ms: Math.round(performance.now() - t0) };
+      } catch (err) {
+        return { ...head, ok: false, error: String(err?.message ?? err) };
+      }
+    });
+    const size = objectBounds(object, rig.bones).getSize(new T.Vector3());
+    const { meshNames } = collectSceneNames(object);
+    return {
+      animation: activeAnimation,
+      animationTime: activeAnimation ? activeTime : null,
+      space: 'Model units (metres for glTF). +Y is up, the posed base model\'s lowest point is y = 0 and it is centred on X and Z.',
+      bounds: { width: round(size.x), height: round(size.y), depth: round(size.z) },
+      baseHeight: round(modelHeight),
+      meshNames,
+      attachments: attached,
+      results,
+    };
+  } finally {
+    dispose(object);
   }
 }
 

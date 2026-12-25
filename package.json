@@ -11,7 +11,7 @@
     "start": "node src/main.ts",
     "dev": "node --watch src/main.ts --no-update --live-web",
     "test": "node --test \"test/*.test.ts\"",
-    "test:unit": "node --test test/config.test.ts test/encoders.test.ts test/http.test.ts test/network.test.ts test/parse.test.ts test/photo-meta.test.ts test/models-meta.test.ts test/translate.test.ts test/events.test.ts test/pairing.test.ts test/runtime.test.ts",
+    "test:unit": "node --test test/measure-geom.test.ts test/config.test.ts test/encoders.test.ts test/http.test.ts test/network.test.ts test/parse.test.ts test/photo-meta.test.ts test/models-meta.test.ts test/translate.test.ts test/events.test.ts test/pairing.test.ts test/runtime.test.ts",
     "check": "node scripts/check-repo.ts",
     "fixture": "node scripts/fixture-server.ts",
     "describe-api": "node scripts/describe-api.ts",

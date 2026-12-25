@@ -1,5 +1,5 @@
 // Entry point for server-side headless cover pre-warming and agent 3D snapshots (loaded by web/model-prewarm.html).
-import { compareModels, drawTurntable, inspectModel, makeImagePreview, probeWebgl, renderModelShots } from './model-3d.js';
+import { compareModels, drawTurntable, inspectModel, makeImagePreview, measureModel, probeWebgl, renderModelShots } from './model-3d.js';
 
 window.__probeWebgl = () => probeWebgl();
 
@@ -44,6 +44,15 @@ window.__inspectModel = async (model, opts = {}) => {
     return { ok: true, meta };
   } catch (err) {
     return { ok: false, error: String(err?.message ?? err ?? 'Inspect failed.') };
+  }
+};
+
+window.__measureModel = async (model, opts = {}) => {
+  try {
+    const result = await measureModel(model, opts);
+    return { ok: true, ...result };
+  } catch (err) {
+    return { ok: false, error: String(err?.message ?? err ?? 'Measure failed.') };
   }
 };
 

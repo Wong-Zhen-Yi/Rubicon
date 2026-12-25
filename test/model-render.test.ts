@@ -882,3 +882,99 @@ test('attachments place extra models in scene space or on a named bone following
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('measure_3d_model returns distance, size, girth and clearance with accuracy notes, in any pose and with attachments', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-measure-test-'));
+  const riggedGlb = path.join(tmp, 'rigged.glb');
+  const bodyObj = path.join(tmp, 'body.obj');
+  const plateObj = path.join(tmp, 'plate.obj');
+  fs.writeFileSync(riggedGlb, glbMultiPose());
+  // A 0.6 x 1.8 x 0.4 "Torso" with a separate 0.2 x 0.6 x 0.2 "Arm" beside it.
+  fs.writeFileSync(bodyObj, [
+    objBox('Torso', -0.3, 0, -0.2, 0.3, 1.8, 0.2, 0),
+    objBox('Arm', 0.5, 0.9, -0.1, 0.7, 1.5, 0.1, 8),
+  ].join('\n') + '\n');
+  fs.writeFileSync(plateObj, objBox('Plate', -0.2, -0.15, -0.01, 0.2, 0.15, 0.01, 0) + '\n');
+
+  const session = new ModelRenderSession({ idleMs: 0 });
+  try {
+    const handle = createMcpHandler(session);
+    assert.ok(MCP_TOOLS.some((t) => t.name === 'measure_3d_model'));
+    const call = async (args: object) => {
+      const res = await handle({ jsonrpc: '2.0', id: 70, method: 'tools/call', params: { name: 'measure_3d_model', arguments: args } });
+      const result = res?.result as any;
+      assert.notEqual(result?.isError, true, result?.content?.[0]?.text);
+      return JSON.parse(result.content[0].text);
+    };
+
+    // The body is centred on X/Z over both parts (x from -0.3 to 0.7 -> shifted by -0.2).
+    const out = await call({
+      path: bodyObj,
+      attachments: [{ path: plateObj, name: 'ChestPlate', position: [-0.2, 1.2, 0.225] }],
+      measurements: [
+        { type: 'size', mesh: 'Torso', label: 'torso' },
+        { type: 'girth', mesh: 'Torso', height: 1.0 },
+        { type: 'girth', height_frac: 0.6, around: [0.4, 0, 0] },
+        { type: 'distance', from: 'mesh:Torso', to: 'mesh:Arm' },
+        { type: 'distance', from: [0, 0, 0], to: [3, 4, 0] },
+        { type: 'clearance', a: 'ChestPlate' },
+        { type: 'clearance', a: 'ChestPlate', b: 'Arm' },
+        { type: 'size', mesh: 'NoSuchMesh' },
+      ],
+    });
+    assert.equal(out.results.length, 8);
+    const [size, girth, armGirth, dist, dist2, gap, armGap, bad] = out.results;
+    assert.equal(size.label, 'torso');
+    assert.deepEqual([size.width, size.height, size.depth], [0.6, 1.8, 0.4]);
+    assert.ok(Math.abs(girth.girth - 2.0) < 1e-4 && girth.closed === true, `torso girth ${girth.girth}`);
+    assert.ok(Math.abs(armGirth.girth - 0.8) < 1e-4, `arm girth ${armGirth.girth}`);
+    assert.equal(armGirth.outlines, 2);
+    assert.ok(Math.abs(dist.distance - Math.hypot(0.6, 0.3)) < 1e-4, `distance ${dist.distance}`);
+    assert.equal(dist2.distance, 5);
+    // Plate back face at z = 0.215, torso front at z = 0.2.
+    assert.equal(gap.overlapping, false);
+    assert.ok(Math.abs(gap.minGap - 0.015) < 1e-4, `gap ${gap.minGap}`);
+    assert.ok(gap.tolerance > 0);
+    assert.ok(armGap.minGap > 0.25 && armGap.minGap < 0.35, `arm gap ${armGap.minGap}`);
+    assert.equal(bad.ok, false);
+    assert.match(bad.error, /NoSuchMesh.*Torso/);
+    for (const r of [size, girth, armGirth, dist, gap]) assert.ok(typeof r.accuracy === 'string' && r.accuracy.length > 20);
+
+    // Pushed 2.5 cm in, the plate overlaps by 1 cm.
+    const sunk = await call({
+      path: bodyObj,
+      attachments: [{ path: plateObj, name: 'ChestPlate', position: [-0.2, 1.2, 0.2] }],
+      measurements: [{ type: 'clearance', a: 'ChestPlate', b: 'Torso' }],
+    });
+    assert.equal(sunk.results[0].overlapping, true);
+    assert.ok(Math.abs(sunk.results[0].overlapDepth - 0.01) < 1e-4, `depth ${sunk.results[0].overlapDepth}`);
+
+    // Bones follow the pose: Root -> Upper is 1 long either way, and a plate on the bent bone moves with it.
+    const upright = await call({
+      path: riggedGlb,
+      animation: 'UprightPose',
+      attachments: [{ path: plateObj, name: 'ArmorPlate', bone: 'Upper', position: [0, 0.5, 0.2] }],
+      measurements: [
+        { type: 'distance', from: 'bone:Root', to: 'bone:Upper' },
+        { type: 'size', mesh: 'ArmorPlate' },
+      ],
+    });
+    const bent = await call({
+      path: riggedGlb,
+      animation: 'BentPose',
+      attachments: [{ path: plateObj, name: 'ArmorPlate', bone: 'Upper', position: [0, 0.5, 0.2] }],
+      measurements: [{ type: 'size', mesh: 'ArmorPlate' }, { type: 'girth', bone: 'Root', to_bone: 'NoBone' }],
+    });
+    assert.equal(upright.animation, 'UprightPose');
+    assert.ok(Math.abs(upright.results[0].distance - 1) < 1e-4);
+    assert.ok(Math.abs(upright.results[1].center[1] - 1.5) < 1e-3, `upright plate y ${upright.results[1].center[1]}`);
+    assert.ok(Math.abs(bent.results[0].center[1] - 1.5) > 0.2, `bent plate y ${bent.results[0].center[1]}`);
+    assert.match(bent.results[1].error, /NoBone.*Root/);
+
+    const noList = await handle({ jsonrpc: '2.0', id: 71, method: 'tools/call', params: { name: 'measure_3d_model', arguments: { path: bodyObj, measurements: [] } } });
+    assert.equal((noList?.result as any)?.isError, true);
+  } finally {
+    await session.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
