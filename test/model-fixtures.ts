@@ -162,7 +162,7 @@ export function glbRigged(color: [number, number, number] = [0.85, 0.05, 0.05]):
   }, Buffer.concat(chunks));
 }
 
-function glb(json: object, bin: Buffer): Buffer {
+export function glb(json: object, bin: Buffer): Buffer {
   let text = Buffer.from(JSON.stringify(json));
   text = Buffer.concat([text, Buffer.alloc((4 - (text.length % 4)) % 4, 0x20)]);
   const body = Buffer.concat([bin, Buffer.alloc((4 - (bin.length % 4)) % 4)]);

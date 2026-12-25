@@ -211,11 +211,22 @@ class Glb {
     return this.json.scenes[this.json.scene ?? 0];
   }
 
+  /** The file's data with everything added so far at its end. */
+  private data(): Buffer {
+    if (this.added.length) {
+      this.bin = Buffer.concat([this.bin, Buffer.alloc((4 - (this.bin.length % 4)) % 4), ...this.added]);
+      this.added = [];
+      this.addedLength = 0;
+    }
+    return this.bin;
+  }
+
   /** Reads an accessor as plain numbers. */
   read(index: number): Float64Array {
     const acc = this.json.accessors[index];
     const width = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 }[acc?.type as string];
     if (!acc || !width) throw new Error('This .glb is damaged: a list of numbers is missing.');
+    const bin = this.data();
     if (acc.sparse) throw new Error('This .glb stores its points in the "sparse" form, which this tool can\'t read. Save it again without it.');
     const out = new Float64Array(acc.count * width);
     if (acc.bufferView === undefined) {
@@ -228,15 +239,15 @@ class Glb {
     if (!size) throw new Error('This .glb is damaged: unknown number format.');
     const stride = view.byteStride || size * width;
     const start = (view.byteOffset ?? 0) + (acc.byteOffset ?? 0);
-    if (acc.count && start + stride * (acc.count - 1) + size * width > this.bin.length) throw new Error('This .glb is damaged: its data is shorter than it says.');
+    if (acc.count && start + stride * (acc.count - 1) + size * width > bin.length) throw new Error('This .glb is damaged: its data is shorter than it says.');
     const get = (at: number): number => {
       switch (acc.componentType) {
-        case 5120: return acc.normalized ? Math.max(this.bin.readInt8(at) / 127, -1) : this.bin.readInt8(at);
-        case 5121: return acc.normalized ? this.bin.readUInt8(at) / 255 : this.bin.readUInt8(at);
-        case 5122: return acc.normalized ? Math.max(this.bin.readInt16LE(at) / 32767, -1) : this.bin.readInt16LE(at);
-        case 5123: return acc.normalized ? this.bin.readUInt16LE(at) / 65535 : this.bin.readUInt16LE(at);
-        case 5125: return this.bin.readUInt32LE(at);
-        default: return this.bin.readFloatLE(at);
+        case 5120: return acc.normalized ? Math.max(bin.readInt8(at) / 127, -1) : bin.readInt8(at);
+        case 5121: return acc.normalized ? bin.readUInt8(at) / 255 : bin.readUInt8(at);
+        case 5122: return acc.normalized ? Math.max(bin.readInt16LE(at) / 32767, -1) : bin.readInt16LE(at);
+        case 5123: return acc.normalized ? bin.readUInt16LE(at) / 65535 : bin.readUInt16LE(at);
+        case 5125: return bin.readUInt32LE(at);
+        default: return bin.readFloatLE(at);
       }
     };
     for (let i = 0; i < acc.count; i++) {
@@ -270,8 +281,7 @@ class Glb {
 
   /** The finished file, without the numbers nothing refers to any more. */
   bytes(): Buffer {
-    let bin = Buffer.concat([this.bin, Buffer.alloc((4 - (this.bin.length % 4)) % 4), ...this.added]);
-    bin = this.compact(bin);
+    const bin = this.compact(this.data());
     if (bin.length) this.json.buffers = [{ ...(this.json.buffers?.[0] ?? {}), byteLength: bin.length }];
     for (const key of ['nodes', 'meshes', 'accessors', 'bufferViews', 'skins', 'animations']) {
       if (Array.isArray(this.json[key]) && !this.json[key].length) delete this.json[key];

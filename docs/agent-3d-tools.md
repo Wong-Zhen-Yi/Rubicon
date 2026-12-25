@@ -16,6 +16,7 @@ All of these work on plain files on disk. None of them reads Rubicon's media lib
 | Show two or more models (or poses, or versions) side by side | `compare_3d_models` | 1-5 s |
 | Numbers: distance, size, girth, gap or overlap | `measure_3d_model` | 0.1-4 s |
 | Bend a flat plate so it follows the body | `fit_3d_plate` | 2-8 s with preview |
+| Give a model joints and moving clips, or edit its clips | `rig_3d_model` | 0.1 s |
 
 Times are for a warm server on a desktop GPU. The first call starts a headless browser (about 1 s more), and a large
 model (the 86 MB, 670,000-triangle test character) takes about 2 s to load on each call.
@@ -117,6 +118,56 @@ Notes:
   ]
 } }
 ```
+
+## Joints and clips: `rig_3d_model`
+
+Writes a skeleton and keyframed clips into a `.glb`, or edits the clips a `.glb` already has. `npm run rig` does the
+same from the command line. The result is an ordinary skinned `.glb` that other programs read too. With only `path`
+the tool lists the joints, parts and clips a file has and writes nothing.
+
+```json
+{ "name": "rig_3d_model", "arguments": {
+  "path": "lamp.glb", "output_path": "lamp-moving.glb", "up": "z",
+  "joints": [
+    { "name": "shoulder", "position": [0, 0, 0.05] },
+    { "name": "elbow", "parent": "shoulder", "position": [0, 0, 0.5] }
+  ],
+  "bind": [
+    { "parts": "upper", "bone": "elbow" },
+    { "parts": "sleeve", "bones": ["shoulder", "elbow"], "blend": 0.14 },
+    { "parts": "*", "bone": "shoulder" }
+  ],
+  "clips": [
+    { "name": "wave", "ease": "smooth", "tracks": { "elbow": { "rotation": [[0, 0,0,0], [1, 0,85,0], [2, 0,0,0]] } } }
+  ]
+} }
+```
+
+- **Axes.** `up: "z"` takes every position, rotation and move in the coordinates of the Bob script. The default `"y"`
+  takes them as stored in the `.glb`. Neither is shifted to the ground, unlike the numbers of `measure_3d_model`. A
+  joint outside the model gets a warning, which usually means the axes are wrong. `"part:Name"` puts a joint in the
+  middle of a part.
+- **Rigid parts** follow one joint (`bone`). **Flexible parts** bend between several (`bones`). For a chain of joints
+  the change happens across each joint, over a zone `blend` wide. For joints that are not a chain, such as two hips,
+  it goes by how near each bone is (`by: "distance"`). A flexible part needs rings along its length; the tool warns
+  when no point lies in the soft zone.
+- Every part must be bound. End with `{ "parts": "*", "bone": "…" }` for the rest. The first entry that fits a part
+  counts, and an exact name beats a pattern.
+- **Clips** count from the rest pose: degrees round x, then y, then z, moves in model units, sizes as a factor. 0 to
+  360 is one full turn. `ease` is `"linear"`, `"smooth"` (slows into and out of each key) or `"step"`.
+- **Editing.** A clip with a name the file has is replaced. `mode: "merge"` changes only the tracks given.
+  `read_clips` returns a clip as keyframes ready to edit, `remove_clips` takes one out, and `replace_rig` drops the
+  whole skeleton and builds the new one.
+- Compressed files (Draco, meshopt) can hold rigid parts only.
+
+Look at the result with `render_3d_model` or `compare_3d_models` (`animation`, `animation_time`), as a loop with
+`render_3d_turntable`, and check with `measure_3d_model` that parts don't run into each other.
+
+**Patterns on moving parts.** Bob lays patterns, photos and wear along the scene's axes, so they slide over a part
+that turns. Give the material `space=part` (`space: "part"` in a `.r3d.json`) and they stay on the part, also through
+Bob's `bend(...)`. In a `.glb` such a part keeps its pattern in Rubicon's previews while joints move it. Photos
+(`texture=`) and landscape, window and water patterns appear in Bob's own renders only, and other programs show the
+pattern's mean colour. A Bob from before `space=part` is reported instead of drawing it wrong.
 
 ## Fitting a plate to a body: `fit_3d_plate`
 

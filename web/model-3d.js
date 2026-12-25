@@ -149,6 +149,34 @@ export async function loadModel(model, { onProgress, full = false, quick = false
   return { object: root, animations, light };
 }
 
+/** Moves a playing clip to `time`. Its very end shows the last pose; three.js would wrap it round to the first. */
+function seekClip(mixer, time, duration) {
+  mixer.setTime(duration > 0 && Math.abs(time - duration) < 1e-4 ? duration * (1 - 1e-6) : time);
+}
+
+/**
+ * Puts every skeleton in the pose its meshes were bound in. When the joints already stand there they are left alone:
+ * three.js works the pose out from each mesh's bind matrices, which is only right for meshes placed at the origin.
+ */
+function bindPose(object) {
+  object.updateMatrixWorld(true);
+  const placed = new T.Matrix4();
+  const first = new T.Matrix4();
+  object.traverse((o) => {
+    if (!o.isSkinnedMesh || !o.skeleton) return;
+    const { bones, boneInverses } = o.skeleton;
+    const still = bones.every((b, i) => {
+      if (!b || !boneInverses[i]) return true;
+      placed.multiplyMatrices(b.matrixWorld, boneInverses[i]);
+      if (i === 0) first.copy(placed);
+      const size = Math.max(...first.elements.map(Math.abs));
+      return placed.elements.every((v, k) => Math.abs(v - first.elements[k]) <= 1e-3 * size);
+    });
+    if (!still) o.skeleton.pose();
+  });
+  updatePoseMatrices(object);
+}
+
 /** Collects all armature bones and skinned meshes in a loaded model. */
 function collectRig(object) {
   const boneSet = new Set();
@@ -1375,7 +1403,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     clip = index;
     clipDuration = clips[index].duration || 0;
     mixer.clipAction(clips[index]).reset().play();
-    if (time > 0 && clipDuration > 0) mixer.setTime(time);
+    if (time > 0 && clipDuration > 0) seekClip(mixer, time, clipDuration);
     else mixer.update(0);
     updatePoseMatrices(model);
   };
@@ -1863,16 +1891,13 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
             const wantBind = typeof animation === 'string' && /^(none|bind)$/i.test(animation.trim());
             if (wantBind) {
               mixer.stopAllAction();
-              model.traverse((o) => {
-                if (o.isSkinnedMesh && o.skeleton) o.skeleton.pose();
-              });
-              updatePoseMatrices(model);
+              bindPose(model);
             } else {
               const targetIdx = resolveClipIndex(animation);
               if (targetIdx >= 0) activateClip(targetIdx, animationTime ?? 0);
             }
           } else if (animationTime != null && Number.isFinite(animationTime)) {
-            mixer.setTime(animationTime);
+            seekClip(mixer, animationTime, clipDuration);
             updatePoseMatrices(model);
           } else {
             mixer.update(0);
@@ -2605,7 +2630,7 @@ export async function inspectModel(model, opts = {}) {
     if (opts.animation !== undefined && opts.animation !== null && animations.length) {
       const wantBind = typeof opts.animation === 'string' && /^(none|bind)$/i.test(opts.animation.trim());
       if (wantBind) {
-        object.traverse((o) => { if (o.isSkinnedMesh && o.skeleton) o.skeleton.pose(); });
+        bindPose(object);
         updatePoseMatrices(object);
       } else {
         const idx = resolveClipIndexInList(animations, opts.animation);
@@ -2617,7 +2642,7 @@ export async function inspectModel(model, opts = {}) {
         stage.setPlaying(false);
         const mixer = new T.AnimationMixer(object);
         mixer.clipAction(animations[idx]).reset().play();
-        if (Number.isFinite(opts.animationTime) && opts.animationTime > 0) mixer.setTime(opts.animationTime);
+        if (Number.isFinite(opts.animationTime) && opts.animationTime > 0) seekClip(mixer, opts.animationTime, animations[idx].duration);
         else mixer.update(0);
         updatePoseMatrices(object);
       }
@@ -2695,7 +2720,7 @@ export async function measureModel(model, opts = {}) {
       activeTime = Number.isFinite(opts.animationTime) ? Math.max(0, Number(opts.animationTime)) : 0;
       const mixer = new T.AnimationMixer(object);
       mixer.clipAction(clipObj).reset().play();
-      if (activeTime > 0 && (clipObj.duration || 0) > 0) mixer.setTime(activeTime);
+      if (activeTime > 0 && (clipObj.duration || 0) > 0) seekClip(mixer, activeTime, clipObj.duration);
       else mixer.update(0);
     } else if (!wantBind && hasSpec) {
       throw new Error(`Animation "${animSpec}" requested, but this model has no animation clips.`);
@@ -2941,7 +2966,7 @@ export async function fitPlateModel(model, opts = {}) {
       const mixer = new T.AnimationMixer(object);
       mixer.clipAction(animations[idx]).reset().play();
       const t = Number.isFinite(opts.animationTime) ? Math.max(0, Number(opts.animationTime)) : 0;
-      if (t > 0 && (animations[idx].duration || 0) > 0) mixer.setTime(t);
+      if (t > 0 && (animations[idx].duration || 0) > 0) seekClip(mixer, t, animations[idx].duration);
       else mixer.update(0);
     }
     updatePoseMatrices(object);
@@ -3343,7 +3368,7 @@ export async function compareModels(entries, opts = {}) {
       const t = Number.isFinite(entry.animationTime) ? Math.max(0, Number(entry.animationTime)) : 0;
       activeTime = t;
       mixer.clipAction(clipObj).reset().play();
-      if (t > 0 && dur > 0) mixer.setTime(t);
+      if (t > 0 && dur > 0) seekClip(mixer, t, dur);
       else mixer.update(0);
     } else if (!wantBind && animSpec !== undefined && animSpec !== null && animSpec !== '') {
       dispose(object);

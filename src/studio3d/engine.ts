@@ -203,6 +203,23 @@ export function findBobBinary(): string | null {
   return null;
 }
 
+const bobKnowsPartSpace = new Map<string, Promise<boolean>>();
+
+/**
+ * Why this Bob can't draw the script as written, or null. A Bob from before `mat(space=part)` ignores the word and
+ * lets the pattern slide, which looks like a fault in the model, so it is refused here instead.
+ */
+async function bobTooOldFor(bob: string, pipe: string): Promise<string | null> {
+  if (!/^[^#\n]*\bspace\s*=\s*["']?part\b/m.test(pipe)) return null;
+  const key = `${bob}:${fs.statSync(bob).mtimeMs}`;
+  if (!bobKnowsPartSpace.has(key)) {
+    bobKnowsPartSpace.set(key, spawnCapture(bob, ['spec'], { timeoutMs: 10_000 }).then((r) => /\bspace=/.test(r.stdout), () => false));
+  }
+  return (await bobKnowsPartSpace.get(key)!)
+    ? null
+    : 'This script fixes patterns to their part (space=part), which the installed Bob is too old for. Update Bob, or leave out space=part.';
+}
+
 export function findBlenderBinary(configured = ''): string | null {
   if (configured) {
     try {
@@ -335,6 +352,9 @@ export async function evalBobPipe(opts: EvalPipeOptions): Promise<Eval3DResult> 
       error: err instanceof Error ? err.message : String(err),
     };
   }
+
+  const tooOld = await bobTooOldFor(bob, processedPipe);
+  if (tooOld) return { ok: false, engine: 'bob', elapsedMs: 0, pipe: processedPipe, parts: {}, lights: 0, log: [], written: [], error: tooOld };
 
   const t0 = performance.now();
   const res = await spawnCapture(bob, args, {
