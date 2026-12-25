@@ -380,3 +380,26 @@ test('a moving part carries its pattern, and inspect, compare, measure and turnt
   assert.deepEqual(listed.readClips[0].tracks.hub.move, [[0, 0, 0, 0], [1, 0.7, 0.3, 0]]);
   assert.deepEqual(listed.parts, [{ name: 'plate', bones: ['hub'], vertices: 6 }]);
 });
+
+test('names with dots, turned models and the bind pose are read as the file has them', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-rig-'));
+  const session = new ModelRenderSession({ idleMs: 0 });
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(dir, { recursive: true, force: true }));
+  cleanup.defer(() => session.close());
+  const c = Math.cos(Math.PI / 8);
+  const s = Math.sin(Math.PI / 8);
+  // A square bar turned an eighth round: its corners reach out by the square root of 2.
+  const file = path.join(dir, 'turned.glb');
+  fs.writeFileSync(file, model([{ name: 'Plate.001', points: bar(0.1, 0, 1, 1), node: { rotation: [0, s, 0, c], translation: [3, 0, 0] } }, { name: 'Plate.L', points: bar(0.05, 0, 1, 1), node: { translation: [3, 0, 0] } }]));
+  const meta = (await session.inspect(file)).meta as any;
+  assert.deepEqual(meta.meshNames, ['Plate.001', 'Plate.L']);
+  const got = await session.measure({ file, measurements: [{ type: 'size', mesh: 'Plate.001' }, { type: 'size', mesh: 'Plate001' }, { type: 'size', mesh: 'Plate.L' }] });
+  assert.ok(Math.abs(got.bounds.width - 0.2 * Math.SQRT2) < 1e-4, `${got.bounds.width}`);
+  assert.deepEqual((got.results as any[]).map((r) => r.width), [0.28284, 0.28284, 0.1]);
+
+  // Parts stored away from the origin stay together in the bind pose.
+  const rigged = path.join(dir, 'arm.glb');
+  fs.writeFileSync(rigged, rigGlb(ARM(), RIG).glb);
+  for (const animation of ['bind', 'bend']) assert.equal(((await session.inspect(rigged, { animation })).meta as any).bounds.height, 2);
+});

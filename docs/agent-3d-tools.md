@@ -121,7 +121,12 @@ Notes:
 
 ## Joints and clips: `rig_3d_model`
 
-Writes a skeleton and keyframed clips into a `.glb`, or edits the clips a `.glb` already has. `npm run rig` does the
+**Use Blender for rigging and animating.** It is the recommended tool for skeletons, weights, movement and textures on
+moving parts. Rubicon is for viewing, comparing and measuring what comes out of it, in any clip and at any moment, and
+for a quick simple rig on a part built here. Export from Blender as glTF 2.0 (`.glb`) with animations on. Names, bones,
+blended weights, all clips, image textures and Draco compression are read; each clip is chosen by its Blender name.
+
+`rig_3d_model` writes a skeleton and keyframed clips into a `.glb`, or edits the clips a `.glb` already has. `npm run rig` does the
 same from the command line. The result is an ordinary skinned `.glb` that other programs read too. With only `path`
 the tool lists the joints, parts and clips a file has and writes nothing.
 

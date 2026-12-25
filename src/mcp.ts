@@ -494,7 +494,7 @@ export const MCP_TOOLS = [
     name: 'rig_3d_model',
     annotations: ANNOT_LOCAL_WRITE,
     description:
-      'Give a .glb a skeleton and moving clips, or add, replace, merge into, read and remove clips of one that has them. '
+      'For quick, simple rigs; use Blender for real rigging, weights and animation, and Rubicon to view and measure its export. Give a .glb a skeleton and moving clips, or add, replace, merge into, read and remove clips of one that has them. '
       + 'Joints have a name, a parent and a rest position; a rigid part follows one joint ("bone"), a flexible part (sleeve, hose, neck) bends between several ("bones", with a soft zone "blend" wide). '
       + 'Clips are keyframes in degrees and model units away from the rest pose; 0 to 360 is one full turn. The result is an ordinary skinned .glb: draw a moment with render_3d_model (animation, animation_time) or a loop with render_3d_turntable, and check clearances with measure_3d_model. '
       + 'With only "path" it lists the joints, parts and clips the file has. Takes well under a second; nothing is written unless something changes. Build flexible parts with rings along their length, or they crease.',
