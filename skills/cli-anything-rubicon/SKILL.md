@@ -75,7 +75,8 @@ Agents can photograph any local 3D model (`.glb`, `.gltf`, `.obj`, `.stl`, `.ply
 ```sh
 # Node CLI (zero Python deps)
 npm run render -- /path/to/model.glb --views iso,front,right,top --sheet -o /tmp/sheet.png
-npm run render -- /path/to/model.glb --turntable -o /tmp/spin.gif
+npm run render -- /path/to/model.glb --turntable -o /tmp/spin.gif   # add --animation-time 0.5 to freeze a clip
+npm run render -- /path/to/model.glb --drawing /path/to/concept.png -o /tmp/compare.png   # outline against a picture
 
 # Python CLI (no --port or --fixture-dir needed)
 cli-anything-rubicon --json model render /path/to/model.glb --views iso,front,right,top --sheet -o /tmp/sheet.png
@@ -128,7 +129,7 @@ Agents should always prefer **local Rubicon** for small jobs (zero network trans
 
 - **Run locally on Rubicon (`execution="auto"` default):**
   - 3D solid modeling, booleans, watertight checks, GLB/STL/OBJ exports (`studio3d_pipe`, `studio3d_edit`) — ~3–20 ms via Bob
-  - Quick 3D previews (`<= 1024x768`, `spp <= 32`, `1` frame) and Three.js multi-view inspection, side-by-side comparison and measuring (`studio3d_render`, `render_3d_model`, `inspect_3d_model`, `compare_3d_models`, `measure_3d_model`; see `docs/agent-3d-tools.md`)
+  - Quick 3D previews (`<= 1024x768`, `spp <= 32`, `1` frame) and Three.js multi-view inspection, side-by-side comparison and measuring (`studio3d_render`, `render_3d_model`, `inspect_3d_model`, `compare_3d_models`, `compare_3d_to_drawing`, `measure_3d_model`; see `docs/agent-3d-tools.md`)
   - Single photo inspect/edit/compare (`photo_inspect`, `photo_edit`, `photo_compare`) and small batches (`<= 5` files)
 - **Offload via Computer Link / Tailscale (when a peer is linked):**
   - High-resolution (`> 1024x768`), high-SPP (`> 32`), or multi-frame animated 3D renders

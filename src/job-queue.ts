@@ -269,7 +269,7 @@ export function estimateWorkloadProfile(
     return { lane: 'local_heavy', estimatedMemMb: 1280, timeoutMs: 5 * 60_000 };
   }
 
-  if (kind === 'render_3d_model' || kind === 'compare_3d_models') {
+  if (kind === 'render_3d_model' || kind === 'compare_3d_models' || kind === 'compare_3d_to_drawing') {
     const p = typeof args.path === 'string' ? args.path.toLowerCase() : '';
     const isBlend = p.endsWith('.blend')
       || (Array.isArray(args.models) && args.models.some((m: any) => typeof m?.path === 'string' && m.path.toLowerCase().endsWith('.blend')));

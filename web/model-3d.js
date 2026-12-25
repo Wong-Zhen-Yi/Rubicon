@@ -4,6 +4,7 @@ import * as T from './vendor/three.js';
 import { buildTriBvh, crossSection, meshClearance, pickLoop } from './measure-geom.js';
 import { checkFit, cropSoup, fitPlate, liftMesh } from './fit-geom.js';
 import { applyBobPatterns } from './bob-patterns.js';
+import { nearestNames } from './nearest-names.js';
 
 /** The background behind models, the colour of the app's tiles; thumbnails are drawn on it too. */
 const BACKDROP = 0x1d2027;
@@ -326,12 +327,13 @@ function collectSceneNames(model) {
   return { meshNames: [...meshNameSet], groupNames: [...groupNameSet] };
 }
 
-function formatAvailableNames(model) {
+function formatAvailableNames(model, wanted = null) {
   const { meshNames, groupNames } = collectSceneNames(model);
-  const all = [...meshNames, ...groupNames];
-  if (!all.length) return '(no named meshes)';
-  const shown = all.slice(0, 30).join(', ');
-  return all.length > 30 ? `${shown}, ... (+${all.length - 30} more)` : shown;
+  return nearestNames([...meshNames, ...groupNames], wanted) || '(no named meshes)';
+}
+
+function formatBoneNames(model, wanted = null) {
+  return nearestNames(collectRig(model).bones.map((b) => b.name), wanted) || '(none)';
 }
 
 /**
@@ -796,7 +798,7 @@ function applyHighlightFilter(model, highlight, dimFactor = 0.28, highlightColor
   };
   if (matched === 0) {
     restore();
-    throw new Error(`No visible meshes matched "highlight" filter ${JSON.stringify(highlight)}. Available: ${formatAvailableNames(model)}`);
+    throw new Error(`No visible meshes matched "highlight" filter ${JSON.stringify(highlight)}. Available: ${formatAvailableNames(model, highlight)}`);
   }
   return restore;
 }
@@ -1092,7 +1094,7 @@ function applyMeshVisibilityFilter(model, only, hide) {
   };
   if (onlyPatterns.length && matchedOnly === 0) {
     restore();
-    throw new Error(`No meshes matched "only" filter ${JSON.stringify(only)}. Available: ${formatAvailableNames(model)}`);
+    throw new Error(`No meshes matched "only" filter ${JSON.stringify(only)}. Available: ${formatAvailableNames(model, only)}`);
   }
   if (visibleCount === 0) {
     restore();
@@ -1381,7 +1383,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
     frame = 0;
     const moving = controls ? controls.update() : false;
     const dt = clock.getDelta();
-    if (mixer && playing) {
+    // A capture sets the pose of each frame itself and waits between frames, so the clip must not run on meanwhile.
+    if (mixer && playing && !capturing) {
       mixer.update(dt);
       if (showRig && rigOverlay) rigOverlay.update();
     }
@@ -1751,7 +1754,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
      * encode a looping GIF poster. Frame 0 matches the starting view; the floor grid, wireframe and rig overlay are
      * hidden for a clean, shimmer-free poster, and the stage is restored afterwards.
      */
-    async turntable({ side = 320, frames = 30, yieldMs = 0, shouldStop = null, animation = null, only = null, hide = null } = {}) {
+    async turntable({ side = 320, frames = 30, yieldMs = 0, shouldStop = null, animation = null, animationTime = null, only = null, hide = null } = {}) {
       const size = renderer.getSize(new T.Vector2());
       const ratio = renderer.getPixelRatio();
       const saved = {
@@ -1768,9 +1771,19 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         renderer.setSize(side, side, false);
         camera.aspect = 1;
         if (grid) grid.visible = false;
-        if (mixer && animation !== null && animation !== undefined) {
-          const targetIdx = resolveClipIndex(animation);
-          if (targetIdx >= 0) activateClip(targetIdx, 0);
+        const bind = typeof animation === 'string' && /^(none|bind)$/i.test(animation.trim());
+        const timed = animationTime !== null && Number.isFinite(animationTime);
+        if (timed && !bind && !mixer) throw new Error('"animation_time" was given, but this model has no animation clips.');
+        // One moment of a clip, or the bind pose, held still while the model turns.
+        const frozen = bind || timed;
+        if (mixer && bind) {
+          mixer.stopAllAction();
+          bindPose(model);
+        } else if (mixer && (timed || (animation !== null && animation !== undefined))) {
+          const wanted = animation ?? clip;
+          const targetIdx = resolveClipIndex(wanted);
+          if (targetIdx < 0) throw new Error(`Animation "${wanted}" not found. Available: ${this.clipNames.slice(0, 20).join(', ')}`);
+          activateClip(targetIdx, timed ? Math.max(0, animationTime) : 0);
         } else if (mixer) {
           mixer.update(0);
           updatePoseMatrices(model);
@@ -1782,7 +1795,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
         if (saved.wire) applyWireframe(false);
         // For animated clips, union bounds across a few key timestamps so moving poses never swing out of frame.
         let orbitBox = null;
-        if (mixer && clipDuration > 0) {
+        if (mixer && clipDuration > 0 && !frozen) {
           orbitBox = new T.Box3();
           for (const frac of [0, 0.25, 0.5, 0.75]) {
             mixer.setTime(frac * clipDuration);
@@ -1812,7 +1825,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
             camera.position.copy(orbit.center).addScaledVector(orbitDir, orbit.distance);
             camera.lookAt(orbit.center);
           }
-          if (mixer && clipDuration > 0) {
+          if (mixer && clipDuration > 0 && !frozen) {
             mixer.setTime((i / count) * clipDuration);
             if (!hasMeshes && rigOverlay) rigOverlay.update();
           }
@@ -1988,8 +2001,7 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
           if (boneExplicit.length && !meshCandidates.length) {
             const bp = sampleBoneFocusPoints(model, boneExplicit, fullSpan);
             if (!bp || bp.box.isEmpty()) {
-              const bNames = collectRig(model).bones.map((b) => b.name).filter(Boolean).slice(0, 30).join(', ');
-              throw new Error(`No bone matched "focus" ${JSON.stringify(focus)}. Available bones: ${bNames || '(none)'}`);
+              throw new Error(`No bone matched "focus" ${JSON.stringify(focus)}. Available bones: ${formatBoneNames(model, boneExplicit)}`);
             }
             focusPoints = bp;
             framingBox = bp.box;
@@ -1999,9 +2011,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
             if (fBox.isEmpty()) {
               const bp = sampleBoneFocusPoints(model, rawFocusPatterns.map((p) => p.replace(/^bone:/, '')), fullSpan);
               if (!bp || bp.box.isEmpty()) {
-                const bNames = collectRig(model).bones.map((b) => b.name).filter(Boolean).slice(0, 20).join(', ');
                 throw new Error(
-                  `No visible mesh or bone matched "focus" ${JSON.stringify(focus)}. Available meshes: ${formatAvailableNames(model)}${bNames ? `; bones: ${bNames}` : ''}`,
+                  `No visible mesh or bone matched "focus" ${JSON.stringify(focus)}. Available meshes: ${formatAvailableNames(model, rawFocusPatterns)}; bones: ${formatBoneNames(model, rawFocusPatterns)}`,
                 );
               }
               focusFilter = null;
@@ -2331,7 +2342,7 @@ function releaseThumbStage() {
  * the server to turn into a looping GIF poster. Yields periodically so scrolling stays smooth, and returns null if
  * `shouldStop` becomes true before it finishes.
  */
-export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 12, shouldStop = null, compact = false, full = false, animation = null, only = null, hide = null } = {}) {
+export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 12, shouldStop = null, compact = false, full = false, animation = null, animationTime = null, only = null, hide = null } = {}) {
   const { object, animations } = await loadModel(model, { full, quick: !full, compact });
   if (shouldStop?.()) {
     dispose(object);
@@ -2341,7 +2352,7 @@ export async function drawTurntable(model, { side = 320, frames = 30, yieldMs = 
   try {
     stage.resize(side, side);
     stage.show(object, animations);
-    return await stage.turntable({ side, frames, yieldMs, shouldStop, animation, only, hide });
+    return await stage.turntable({ side, frames, yieldMs, shouldStop, animation, animationTime, only, hide });
   } finally {
     releaseThumbStage();
   }
@@ -2559,8 +2570,7 @@ async function attachModelsToScene(baseObject, attachments) {
       const target = findBoneOrNode(baseObject, att.bone);
       if (!target) {
         dispose(holder);
-        const avail = collectRig(baseObject).bones.map((b) => b.name).filter(Boolean).slice(0, 30).join(', ');
-        throw new Error(`Attachment "${label}" bone "${att.bone}" not found. Available bones: ${avail || '(none)'}`);
+        throw new Error(`Attachment "${label}" bone "${att.bone}" not found. Available bones: ${formatBoneNames(baseObject, att.bone)}`);
       }
       resolvedBone = target.name || att.bone;
       const ws = new T.Vector3();
@@ -2815,7 +2825,7 @@ export async function measureModel(model, opts = {}) {
       object.traverse((o) => {
         if (o.isMesh && matchesPatterns(ancestorNames(o, object), patterns)) any = true;
       });
-      if (!any) throw new Error(`No mesh matched ${what} ${JSON.stringify(spec)}. Available: ${formatAvailableNames(object)}`);
+      if (!any) throw new Error(`No mesh matched ${what} ${JSON.stringify(spec)}. Available: ${formatAvailableNames(object, spec)}`);
       return (o) => matchesPatterns(ancestorNames(o, object), patterns);
     };
     const meshBox = (spec, what) => {
@@ -2842,8 +2852,7 @@ export async function measureModel(model, opts = {}) {
           return { p: bone.getWorldPosition(new T.Vector3()), kind: bone.isBone ? 'bone' : 'node', name: bone.name };
         }
         if (kind) {
-          const avail = rig.bones.map((b) => b.name).filter(Boolean).slice(0, 40).join(', ');
-          throw new Error(`Bone "${name}" not found for "${what}". Available bones: ${avail || '(none)'}`);
+          throw new Error(`Bone "${name}" not found for "${what}". Available bones: ${formatBoneNames(object, name)}`);
         }
       }
       const { box } = meshBox(name, `"${what}"`);
@@ -2983,14 +2992,16 @@ export async function measureModel(model, opts = {}) {
       }
     });
     const size = objectBounds(object, rig.bones).getSize(new T.Vector3());
-    const { meshNames } = collectSceneNames(object);
+    let meshes = 0;
+    object.traverse((o) => { if (o.isMesh) meshes++; });
     return {
       animation: activeAnimation,
       animationTime: activeAnimation ? activeTime : null,
       space: 'Model units (metres for glTF). +Y is up, the posed base model\'s lowest point is y = 0 and it is centred on X and Z.',
       bounds: { width: round(size.x), height: round(size.y), depth: round(size.z) },
       baseHeight: round(modelHeight),
-      meshNames,
+      meshes,
+      ...(opts.names ? collectSceneNames(object) : {}),
       attachments: attached,
       results,
     };
@@ -3051,7 +3062,7 @@ export async function fitPlateModel(model, opts = {}) {
     const plate = collectPosedTriangles(object, inPlate);
     const wholeBody = collectPosedTriangles(object, bodyFilter);
     if (!plate.length) throw new Error('The plate file has no triangles.');
-    if (!wholeBody.length) throw new Error(`No body mesh matched ${JSON.stringify(opts.body)}. Available: ${formatAvailableNames(object)}`);
+    if (!wholeBody.length) throw new Error(`No body mesh matched ${JSON.stringify(opts.body)}. Available: ${formatAvailableNames(object, opts.body)}`);
 
     // The plate's own axes in the scene, and its size along each.
     holder.updateWorldMatrix(true, false);
@@ -3354,6 +3365,135 @@ function resolveCompareIndex(entries, ref, fallbackIdx) {
 }
 
 /**
+ * Loads one model for a comparison: scaled, posed (`animation`, `animationTime`), filtered (`only`, `hide`), standing
+ * on the ground at y = 0 centred on X and Z, with its `attachments` in place. The caller disposes `object`.
+ */
+async function loadPosedModel(entry) {
+  const { object, animations } = await loadModel(entry.model, { full: true });
+  try {
+    const scale = Number.isFinite(entry.scale) && entry.scale > 0 ? Number(entry.scale) : 1;
+    if (scale !== 1) object.scale.multiplyScalar(scale);
+
+    let activeAnimation = null;
+    let activeTime = 0;
+    const animSpec = entry.animation;
+    const wantBind = typeof animSpec === 'string' && /^(none|bind)$/i.test(animSpec.trim());
+    if (!wantBind && animations.length > 0) {
+      const mixer = new T.AnimationMixer(object);
+      let idx = 0;
+      if (animSpec !== undefined && animSpec !== null && animSpec !== '') {
+        idx = resolveClipIndexInList(animations, animSpec);
+        if (idx < 0) {
+          const avail = animations.map((c, i) => c.name || `Animation ${i + 1}`).slice(0, 20).join(', ');
+          throw new Error(`Animation "${animSpec}" not found in "${entry.label}". Available: ${avail}`);
+        }
+      }
+      const clipObj = animations[idx];
+      activeAnimation = clipObj.name || `Animation ${idx + 1}`;
+      const dur = clipObj.duration || 0;
+      const t = Number.isFinite(entry.animationTime) ? Math.max(0, Number(entry.animationTime)) : 0;
+      activeTime = t;
+      mixer.clipAction(clipObj).reset().play();
+      if (t > 0 && dur > 0) seekClip(mixer, t, dur);
+      else mixer.update(0);
+    } else if (!wantBind && animSpec !== undefined && animSpec !== null && animSpec !== '') {
+      throw new Error(`Animation "${animSpec}" requested for "${entry.label}", but this model has no animation clips.`);
+    }
+
+    updatePoseMatrices(object);
+    applyMeshVisibilityFilter(object, entry.only ?? null, entry.hide ?? null);
+    const rig = collectRig(object);
+    const box = objectBounds(object, rig.bones);
+    if (box.isEmpty()) throw new Error(`Model "${entry.label}" has no visible geometry to render.`);
+    const center = box.getCenter(new T.Vector3());
+    // Ground feet at Y = 0 and center horizontally on X/Z.
+    object.position.sub(new T.Vector3(center.x, box.min.y, center.z));
+    updatePoseMatrices(object);
+    if (Array.isArray(entry.attachments) && entry.attachments.length) {
+      await attachModelsToScene(object, entry.attachments);
+    }
+    return { object, rig, scale, activeAnimation, activeTime };
+  } catch (err) {
+    dispose(object);
+    throw err;
+  }
+}
+
+/**
+ * The posed model as one solid shape seen from `view`, `rows` pixels tall from its lowest to its highest point.
+ * Every surface counts from both sides and glass counts as solid; cut-out textures (hair cards) keep their holes.
+ * Returns the picture's pixels, the length of one pixel in model units, and where the model's middle (x = z = 0) is.
+ */
+export async function modelSilhouette(entry, { view = 'front', rows = 1000 } = {}) {
+  const spec = resolveViewSpec(view, true);
+  const { object, rig, scale, activeAnimation, activeTime } = await loadPosedModel(entry);
+  const stage = acquireThumbStage(rows);
+  try {
+    const basis = viewBasis(spec.azimuth, spec.elevation);
+    const box = objectBounds(object, rig.bones);
+    const pts = sampleModelWorldPoints(object, { maxPoints: 5_000_000 });
+    const seen = pts.count > 0 ? projectPointsToView(pts.coords, pts.count, basis) : projectPointsToView(boxToCoords(box), 8, basis);
+    if (Math.abs(spec.elevation) < 1e-6) {
+      seen.minV = box.min.y;
+      seen.maxV = box.max.y;
+    }
+    const tall = seen.maxV - seen.minV;
+    if (!(tall > 1e-9)) throw new Error('The model is flat seen from this view, so it has no height to compare.');
+    const unit = tall / rows;
+    // Two empty columns on each side, with the model's left edge exactly on a pixel's edge.
+    const width = Math.ceil((seen.maxU - seen.minU) / unit - 1e-3) + 4;
+    const midU = seen.minU + (width / 2 - 2) * unit;
+    const most = Math.min(8192, stage.renderer.capabilities.maxTextureSize);
+    if (width > most) throw new Error(`Seen from this view the model is ${Math.round(width / rows)} times as wide as it is tall, too wide to compare by height. Hide what sticks out, or use a smaller "height".`);
+    const materials = new Set();
+    object.traverse((o) => { if (o.isMesh) for (const m of [o.material].flat()) if (m) materials.add(m); });
+    for (const m of materials) {
+      m.side = T.DoubleSide;
+      if (m.transparent && !m.map && !m.alphaMap && m.opacity > 0.02) {
+        m.transparent = false;
+        m.opacity = 1;
+      }
+      if ('transmission' in m) m.transmission = 0;
+      m.needsUpdate = true;
+    }
+    stage.setPreparedModel(object, rig);
+    let url;
+    const deep = seen.maxW - seen.minW;
+    try {
+      url = stage.renderWithCamera({
+        width, height: rows, basis, orthoHalfH: tall / 2,
+        center: new T.Vector3()
+          .addScaledVector(basis.right, midU)
+          .addScaledVector(basis.up, (seen.minV + seen.maxV) / 2)
+          .addScaledVector(basis.dir, (seen.minW + seen.maxW) / 2),
+        distance: deep + tall, near: tall / 100, far: 2 * deep + 2 * tall,
+        background: 'transparent',
+      });
+    } finally {
+      stage.detachPreparedModel();
+    }
+    const size = box.getSize(new T.Vector3());
+    const round4 = (n) => Math.round(n * 10000) / 10000;
+    return {
+      url, width, height: rows, unit,
+      middle: width / 2 - midU / unit,
+      /** Height of the lowest row; 0 is the ground on level views. */
+      bottom: seen.minV,
+      view: spec,
+      summary: {
+        scale,
+        bounds: { width: round4(size.x), height: round4(size.y), depth: round4(size.z) },
+        animation: activeAnimation,
+        animationTime: activeAnimation ? round4(activeTime) : null,
+      },
+    };
+  } finally {
+    releaseThumbStage();
+    dispose(object);
+  }
+}
+
+/**
  * Compares 2+ 3D models side-by-side from the same views using one shared orthographic camera scale,
  * feet aligned on a single ground line, per-model poses/filters/labels, optional silhouette outline overlay,
  * and optional metric height lines.
@@ -3405,54 +3545,7 @@ export async function compareModels(entries, opts = {}) {
   const streaming = entries.length > 2 && totalBytes > 120 * 1024 * 1024;
 
   const prepareEntry = async (entry) => {
-    const { object, animations } = await loadModel(entry.model, { full: true });
-    const scale = Number.isFinite(entry.scale) && entry.scale > 0 ? Number(entry.scale) : 1;
-    if (scale !== 1) object.scale.multiplyScalar(scale);
-
-    let activeAnimation = null;
-    let activeTime = 0;
-    const animSpec = entry.animation;
-    const wantBind = typeof animSpec === 'string' && /^(none|bind)$/i.test(animSpec.trim());
-    if (!wantBind && animations.length > 0) {
-      const mixer = new T.AnimationMixer(object);
-      let idx = 0;
-      if (animSpec !== undefined && animSpec !== null && animSpec !== '') {
-        idx = resolveClipIndexInList(animations, animSpec);
-        if (idx < 0) {
-          dispose(object);
-          const avail = animations.map((c, i) => c.name || `Animation ${i + 1}`).slice(0, 20).join(', ');
-          throw new Error(`Animation "${animSpec}" not found in "${entry.label}". Available: ${avail}`);
-        }
-      }
-      const clipObj = animations[idx];
-      activeAnimation = clipObj.name || `Animation ${idx + 1}`;
-      const dur = clipObj.duration || 0;
-      const t = Number.isFinite(entry.animationTime) ? Math.max(0, Number(entry.animationTime)) : 0;
-      activeTime = t;
-      mixer.clipAction(clipObj).reset().play();
-      if (t > 0 && dur > 0) seekClip(mixer, t, dur);
-      else mixer.update(0);
-    } else if (!wantBind && animSpec !== undefined && animSpec !== null && animSpec !== '') {
-      dispose(object);
-      throw new Error(`Animation "${animSpec}" requested for "${entry.label}", but this model has no animation clips.`);
-    }
-
-    updatePoseMatrices(object);
-    applyMeshVisibilityFilter(object, entry.only ?? null, entry.hide ?? null);
-    const rig = collectRig(object);
-    const box = objectBounds(object, rig.bones);
-    if (box.isEmpty()) {
-      dispose(object);
-      throw new Error(`Model "${entry.label}" has no visible geometry to render.`);
-    }
-    const center = box.getCenter(new T.Vector3());
-    // Ground feet at Y = 0 and center horizontally on X/Z.
-    object.position.sub(new T.Vector3(center.x, box.min.y, center.z));
-    updatePoseMatrices(object);
-    if (Array.isArray(entry.attachments) && entry.attachments.length) {
-      await attachModelsToScene(object, entry.attachments);
-    }
-
+    const { object, rig, scale, activeAnimation, activeTime } = await loadPosedModel(entry);
     const groundedBox = objectBounds(object, rig.bones);
     const gSize = groundedBox.getSize(new T.Vector3());
     const pts = sampleModelWorldPoints(object, { maxPoints: 100_000 });

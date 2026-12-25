@@ -17,6 +17,7 @@ import {
   type CompareModelEntry,
   type MapView,
   type ModelAttachment,
+  type ModelGeometryMeta,
   type ModelMeasurement,
   type OutlineOverlaySpec,
   type ViewSpec,
@@ -37,6 +38,7 @@ import {
   type JobRecord,
   type JobStatus,
 } from './job-queue.ts';
+import { drawingOptions, drawingTool } from './drawing-compare.ts';
 import { writeModelGalleryHtml, writePhotoCompareHtml } from './mcp-html.ts';
 import {
   batchEditPhotos,
@@ -179,6 +181,7 @@ export const QUEUEABLE_MCP_TOOLS = [
   'studio3d_render',
   'render_3d_model',
   'compare_3d_models',
+  'compare_3d_to_drawing',
   'render_3d_turntable',
   'photo_edit',
   'photo_batch',
@@ -296,6 +299,7 @@ export const MCP_TOOLS = [
         return_images: { type: 'boolean', description: 'Include inline MCP image content blocks (default: true).', default: true },
         inline_max_size: { type: 'integer', minimum: 64, maximum: 4096, description: 'Maximum longest pixel dimension for inline MCP image previews.' },
         inline_format: { type: 'string', enum: ['auto', 'png', 'jpeg'], default: 'auto', description: 'Inline MCP preview encoding.' },
+        names: { type: 'boolean', default: false, description: 'Return the full mesh, group and bone name lists even when they are longer than 30.' },
         html: { type: 'boolean', description: 'Generate a self-contained HTML gallery file ready for T3 Code html_preview.', default: false },
         html_path: { type: 'string', description: 'Optional output path for the generated HTML gallery.' },
       },
@@ -406,10 +410,11 @@ export const MCP_TOOLS = [
       required: ['models'],
     },
   },
+  { ...drawingTool(VIEW_PRESETS, ATTACHMENT_SCHEMA), annotations: ANNOT_LOCAL_WRITE },
   {
     name: 'render_3d_turntable',
     annotations: ANNOT_LOCAL_WRITE,
-    description: 'Render a looping 360-degree animated turntable GIF of a local 3D model file and return the saved file path and Markdown tag.',
+    description: 'Render a looping 360-degree animated turntable GIF of a local 3D model file and return the saved file path and Markdown tag. A clip plays while the model turns; animation_time holds one moment of it still instead.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -417,7 +422,8 @@ export const MCP_TOOLS = [
         output_path: { type: 'string', description: 'Optional output .gif path.' },
         size: { type: 'integer', minimum: 128, maximum: 1024, default: 480 },
         frames: { type: 'integer', minimum: 8, maximum: 72, default: 30 },
-        animation: { oneOf: [{ type: 'string' }, { type: 'integer', minimum: 0 }] },
+        animation: { oneOf: [{ type: 'string' }, { type: 'integer', minimum: 0 }], description: 'Clip name, 0-based index, or "none"/"bind" for the bind pose (default: the first clip).' },
+        animation_time: { type: 'number', minimum: 0, description: 'Hold this moment of the clip, in seconds, instead of playing it.' },
         only: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
         hide: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
         frame: { type: 'number' },
@@ -486,6 +492,7 @@ export const MCP_TOOLS = [
         attachments: ATTACHMENT_SCHEMA,
         frame: { type: 'number', description: 'Optional Blender .blend timeline frame.' },
         view_layer: { type: 'string', description: 'Optional Blender .blend view layer name.' },
+        names: { type: 'boolean', default: false, description: 'Also list every mesh and group name (long for big models). By default only their number is returned.' },
       },
       required: ['path', 'measurements'],
     },
@@ -1166,6 +1173,16 @@ function asAttachments(value: unknown, field = 'attachments'): ModelAttachment[]
   });
 }
 
+/** A picture's answer without name lists longer than 30; the counts stay, and inspect_3d_model gives the lists. */
+function shortMeta(meta: ModelGeometryMeta | null) {
+  if (!meta) return meta;
+  const long = (['meshNames', 'groupNames', 'boneNames'] as const).filter((k) => (meta[k]?.length ?? 0) > 30);
+  if (!long.length) return meta;
+  const short: Record<string, unknown> = { ...meta };
+  for (const k of long) delete short[k];
+  return { ...short, namesLeftOut: Object.fromEntries(long.map((k) => [k, meta[k]!.length])), hint: 'names: true or inspect_3d_model lists them.' };
+}
+
 function summarizeImage(img: {
   view?: string;
   path: string;
@@ -1357,7 +1374,7 @@ async function callTool(
         ...(htmlPath ? { htmlPath } : {}),
         ...(out.mapView ? { mapView: out.mapView } : {}),
         ...(out.backfacePercent ? { backfacePercent: out.backfacePercent } : {}),
-        meta: out.meta,
+        meta: args.names === true ? out.meta : shortMeta(out.meta),
       };
       const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
         { type: 'text', text: toJson(summary) },
@@ -1459,6 +1476,20 @@ async function callTool(
       return { content };
     }
 
+    if (name === 'compare_3d_to_drawing') {
+      const { image, ...out } = await session.compareDrawing({
+        ...drawingOptions(args, asAttachments(args.attachments)),
+        includeData: args.return_images !== false,
+      });
+      const shown = image.inline ?? (image.base64 ? { base64: image.base64, mimeType: image.mimeType } : null);
+      return {
+        content: [
+          { type: 'text' as const, text: toJson({ image: summarizeImage(image), ...out, markdown: mdImage(`${path.basename(out.model.file)} and the drawing`, image.path) }) },
+          ...(shown ? [{ type: 'image' as const, data: shown.base64, mimeType: shown.mimeType }] : []),
+        ],
+      };
+    }
+
     if (name === 'render_3d_turntable') {
       const file = asString(args.path, 'path');
       const out = await session.turntable({
@@ -1467,6 +1498,7 @@ async function callTool(
         size: typeof args.size === 'number' ? args.size : undefined,
         frames: typeof args.frames === 'number' ? args.frames : undefined,
         animation: (typeof args.animation === 'string' || typeof args.animation === 'number') ? args.animation : undefined,
+        animationTime: typeof args.animation_time === 'number' ? args.animation_time : undefined,
         only: asNameFilter(args.only),
         hide: asNameFilter(args.hide),
         highlight: asNameFilter(args.highlight),
@@ -1504,11 +1536,13 @@ async function callTool(
         animation: (typeof args.animation === 'string' || typeof args.animation === 'number') ? args.animation : undefined,
         animationTime: typeof args.animation_time === 'number' ? args.animation_time : undefined,
         hide: (typeof args.hide === 'string' || Array.isArray(args.hide)) ? args.hide as string | string[] : undefined,
+        names: args.names === true,
         attachments: asAttachments(args.attachments),
         frame: typeof args.frame === 'number' ? args.frame : undefined,
         viewLayer: typeof args.view_layer === 'string' && args.view_layer.trim() ? args.view_layer.trim() : undefined,
       });
-      return { content: [{ type: 'text', text: toJson(out) }] };
+      const hint = args.names === true ? {} : { hint: 'names: true lists the mesh names, inspect_3d_model also the bones and clips.' };
+      return { content: [{ type: 'text', text: toJson({ ...out, ...hint }) }] };
     }
 
     if (name === 'rig_3d_model') {

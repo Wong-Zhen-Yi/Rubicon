@@ -9,6 +9,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkDrawingSettings, checkPicture, DRAWING_CLI_HELP, drawingOptions, type CompareDrawingOptions, type CompareDrawingResult } from './drawing-compare.ts';
 import { writeGlb } from './glb-write.ts';
 import { resolveBinary, run } from './ffmpeg.ts';
 import { markExternalToolActive } from './idle.ts';
@@ -295,8 +296,10 @@ export interface RenderTurntableOptions {
   outputPath?: string;
   size?: number;
   frames?: number;
-  /** Optional animation/pose clip index or name to play during the turntable. */
+  /** Optional animation/pose clip index or name to play during the turntable ("none"/"bind" for the bind pose). */
   animation?: string | number;
+  /** Hold this moment of the clip, in seconds, instead of playing it while the model turns. */
+  animationTime?: number;
   /** Only show meshes/objects matching these names or substrings. */
   only?: string | string[];
   /** Hide meshes/objects matching these names or substrings. */
@@ -353,6 +356,8 @@ export interface MeasureModelOptions {
   hide?: string | string[];
   /** Extra models placed in the scene or on a bone; their `name` can be used as a mesh name. */
   attachments?: ModelAttachment[];
+  /** Also return every mesh and group name. */
+  names?: boolean;
   /** Blender .blend timeline frame. */
   frame?: number;
   /** Blender .blend view layer name. */
@@ -368,7 +373,11 @@ export interface MeasureModelResult {
   space: string;
   bounds: { width: number; height: number; depth: number };
   baseHeight: number;
-  meshNames: string[];
+  /** Number of meshes, attachments included. */
+  meshes: number;
+  /** With `names`: every mesh name, and the names of the groups they sit in. */
+  meshNames?: string[];
+  groupNames?: string[];
   attachments: { name: string; bone: string | null }[];
   /** One entry per requested measurement, each with `ok`, its numbers, and an `accuracy` sentence. */
   results: Record<string, unknown>[];
@@ -1142,6 +1151,7 @@ export class ModelRenderSession {
           size,
           frames,
           animation: opts.animation ?? null,
+          animationTime: opts.animationTime ?? null,
           only: opts.only ?? null,
           hide: opts.hide ?? null,
         };
@@ -1222,6 +1232,7 @@ export class ModelRenderSession {
           hide: opts.hide ?? null,
           attachments: attMount.payloads,
           measurements: opts.measurements,
+          names: !!opts.names,
         };
         await this.ensureBrowser();
         const out = await this.evalJs(`window.__measureModel(${JSON.stringify(summary)}, ${JSON.stringify(measureOpts)})`);
@@ -1419,6 +1430,61 @@ export class ModelRenderSession {
     });
   }
 
+  /** Compares the posed model's outline with a figure taken out of a picture, both at the same height. */
+  compareDrawing(opts: CompareDrawingOptions): Promise<CompareDrawingResult> {
+    return this.runSerialized(async () => {
+      if (this.idleTimer) clearTimeout(this.idleTimer);
+      const picture = await checkPicture(opts.drawing);
+      const { slot, summary, cleanup } = await this.mountFile(opts.file, { frame: opts.frame, viewLayer: opts.viewLayer });
+      const pictureId = this.nextSlot++;
+      let attCleanup = async () => {};
+      try {
+        const attMount = await this.mountAttachments(opts.attachments);
+        attCleanup = attMount.cleanup;
+        const name = path.basename(picture.file);
+        this.mounted.set(pictureId, { id: pictureId, file: picture.file, dir: path.dirname(picture.file), format: 'picture', size: 0, name });
+        const entry = {
+          model: summary,
+          label: path.basename(slot.file, path.extname(slot.file)),
+          animation: opts.animation ?? null,
+          animationTime: opts.animationTime ?? null,
+          only: opts.only ?? null,
+          hide: opts.hide ?? null,
+          scale: opts.scale ?? 1,
+          attachments: attMount.payloads,
+        };
+        const { file: _f, drawing: _d, attachments: _a, outputPath: _o, includeData: _i, inlineMaxSize: _m, ...rest } = opts;
+        const res = await this.withWebglFallback(async () => {
+          const out = await this.evalJs(`window.__compareDrawing(${JSON.stringify(entry)}, ${JSON.stringify(`/api/models/${pictureId}/files/${encodeURIComponent(name)}`)}, ${JSON.stringify(rest)})`);
+          if (!out?.ok) throw new Error(out?.error || 'Comparison with the drawing failed.');
+          return out;
+        });
+        const { ok: _ok, dataUrl, width, sheetHeight, view, model, drawing, ...values } = res;
+        const jpeg = opts.format === 'jpeg';
+        const buf = decodeDataUrl(dataUrl);
+        const outPath = opts.outputPath
+          ? path.resolve(opts.outputPath)
+          : path.join(await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-compare-')), `drawing-${sanitizeStem(slot.file)}.${jpeg ? 'jpg' : 'png'}`);
+        await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
+        await fs.promises.writeFile(outPath, buf);
+        const image: RenderedImage = {
+          view: 'compare', path: outPath, width, height: sheetHeight, mimeType: jpeg ? 'image/jpeg' : 'image/png', bytes: buf.length,
+          ...(opts.includeData ? { base64: buf.toString('base64') } : {}),
+        };
+        if (opts.includeData) {
+          const inline = await this.maybeBuildInlinePreview(dataUrl, image, { maxSize: opts.inlineMaxSize ?? 1280, format: 'auto', byteBudget: SINGLE_INLINE_MAX_BYTES });
+          if (inline) image.inline = inline;
+        }
+        return { image, view, ...values, model: { file: slot.file, format: slot.format, ...model }, drawing: { file: picture.file, ...drawing } } as CompareDrawingResult;
+      } finally {
+        this.mounted.delete(pictureId);
+        await attCleanup();
+        await cleanup();
+        this.bumpIdle();
+      }
+    });
+  }
+
   private async closeBrowser() {
     try { this.ws?.close(); } catch {}
     this.ws = null;
@@ -1505,6 +1571,16 @@ export async function measureModelFile(opts: MeasureModelOptions): Promise<Measu
   }
 }
 
+/** One-shot helper: compares a posed local 3D model with a figure in a picture. */
+export async function compareDrawingFile(opts: CompareDrawingOptions): Promise<CompareDrawingResult> {
+  const session = new ModelRenderSession({ idleMs: 0 });
+  try {
+    return await session.compareDrawing(opts);
+  } finally {
+    await session.close();
+  }
+}
+
 const CLI_HELP = `Usage: node src/model-render.ts <model-file> [options]
 
 Render studio-lit PNG/JPEG snapshots, multi-angle contact sheets, or 360° turntable GIFs
@@ -1545,12 +1621,15 @@ Options:
       --bg <color>          Background hex color (e.g. #ffffff) or "transparent" (PNG)
       --animation <name|i>  Select an animation or pose clip by name or 0-based index
       --animation-time <s>  Seek animation clip to timestamp in seconds
-      --turntable           Render an animated 360° turntable GIF instead of still shots
+      --turntable           Render an animated 360° turntable GIF instead of still shots. With --animation-time it
+                            holds that moment of the clip still instead of playing it
       --frames <n>          Turntable frame count (8-72, default: 30)
       --inspect             Print geometry/bounds/mesh/rig/animation metadata without rendering images
       --measure <json>      Measure instead of rendering: a JSON list of measurements (repeatable), printed as JSON.
                             Works with --animation, --animation-time and --hide. Types:
 ${MEASUREMENT_HELP.split('\n').map((l) => `                              ${l}`).join('\n')}
+      --names               With --measure: also list every mesh name
+${DRAWING_CLI_HELP}
       --json                Print machine-readable JSON output
   -h, --help                Show this help message and exit
 `;
@@ -1611,6 +1690,9 @@ async function runCli(argv: string[]) {
   let inspect = false;
   let json = false;
   let measurements: ModelMeasurement[] | undefined;
+  let names = false;
+  let drawing: string | undefined;
+  let drawingSettings: Record<string, unknown> = {};
 
   const nextVal = (i: number, flag: string) => {
     const v = argv[i + 1];
@@ -1686,6 +1768,16 @@ async function runCli(argv: string[]) {
       measurements = [...(measurements ?? []), ...(Array.isArray(parsed) ? parsed : [parsed]) as ModelMeasurement[]];
       continue;
     }
+    if (a === '--names') { names = true; continue; }
+    if (a === '--drawing') { drawing = nextVal(i++, a); continue; }
+    if (a === '--options') {
+      let parsed: unknown;
+      try { parsed = JSON.parse(nextVal(i++, a)); } catch { parsed = null; }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('--options needs a JSON object, e.g. \'{"mirror":true}\'.');
+      drawingSettings = parsed as Record<string, unknown>;
+      checkDrawingSettings(drawingSettings);
+      continue;
+    }
     if (a === '--json') { json = true; continue; }
     if (a.startsWith('-')) throw new Error(`Unknown option: ${a}`);
     if (!file) file = a;
@@ -1693,8 +1785,27 @@ async function runCli(argv: string[]) {
   }
   if (!file) throw new Error('Specify a 3D model file path.');
 
+  if (drawing) {
+    if (views && views.length > 1) throw new Error('--drawing compares one view; give a single name in --views.');
+    const view = views?.[0] ?? (azimuth !== undefined || elevation !== undefined ? { azimuth: azimuth ?? 0, elevation: elevation ?? 0 } : undefined);
+    const out = await compareDrawingFile(drawingOptions({
+      view, animation, animation_time: animationTime, only, hide, height, frame, view_layer: viewLayer, format, output_path: outputPath,
+      ...drawingSettings, path: file, drawing,
+    }));
+    if (json) console.log(JSON.stringify(out));
+    else {
+      console.log(`Picture: ${out.image.path} (${out.image.width}x${out.image.height})`);
+      console.log(`Overlap: ${(out.overlap * 100).toFixed(1)}% (drawing moved ${out.shift.percent}% of the height sideways)`);
+      out.differences.forEach((d, i) => console.log(
+        `  ${i + 1}. ${d.side}, ${(d.at.fraction * 100).toFixed(0)}% up (${d.at.metres} m): the ${d.wider} is wider by ${Math.abs(d.percent)}% of the height (${Math.abs(d.metres)} m)`,
+      ));
+      for (const w of out.warnings ?? []) console.log(`Warning: ${w}`);
+    }
+    return;
+  }
+
   if (measurements) {
-    const out = await measureModelFile({ file, measurements, animation, animationTime, hide, frame, viewLayer });
+    const out = await measureModelFile({ file, measurements, animation, animationTime, hide, frame, viewLayer, names });
     console.log(JSON.stringify(out, null, json ? undefined : 2));
     return;
   }
@@ -1724,7 +1835,7 @@ async function runCli(argv: string[]) {
   }
 
   if (turntable) {
-    const out = await renderModelTurntable({ file, outputPath, size: width, frames, animation, only, hide, frame, viewLayer });
+    const out = await renderModelTurntable({ file, outputPath, size: width, frames, animation, animationTime, only, hide, frame, viewLayer });
     if (json) console.log(JSON.stringify(out));
     else console.log(`Saved turntable GIF (${out.size}px, ${out.frames} frames, ${out.bytes} bytes): ${out.output}`);
     return;
