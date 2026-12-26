@@ -10,24 +10,26 @@ export class ApiError extends Error {
 }
 
 /**
- * Listings already loaded, as JSON text, so asking again costs one small answer while nothing has changed. The server
- * is always asked, and it never tags what an unlocked folder shows, so none of that is kept here (src/lock.ts).
+ * Listings already loaded, as the bytes that came, so asking again costs one small answer while nothing has changed.
+ * The server is always asked, and it never tags what an unlocked folder shows, so none of that is kept (src/lock.ts).
  */
-let held = new Map(); // path → { tag, text }, longest unused first
-/** 20,000 movies are 7.6 million characters. Text beyond Latin-1 takes two bytes for each. */
-const HELD_MAX_CHARS = 8_000_000;
+let held = new Map(); // path → { tag, json }, longest unused first
+/** For all of them together. A library of 20,000 movies is 7.6 MB. */
+const HELD_MAX_BYTES = 8_000_000;
 
-function hold(store, path, tag, text) {
+function hold(store, path, tag, json) {
   store.delete(path);
-  store.set(path, { tag, text });
-  let chars = 0;
-  for (const x of store.values()) chars += x.text.length;
+  store.set(path, { tag, json });
+  let bytes = 0;
+  for (const x of store.values()) bytes += x.json.byteLength;
   for (const [old, x] of store) {
-    if (chars <= HELD_MAX_CHARS) break;
+    if (bytes <= HELD_MAX_BYTES) break;
     store.delete(old);
-    chars -= x.text.length;
+    bytes -= x.json.byteLength;
   }
 }
+
+const parseJson = (bytes) => JSON.parse(new TextDecoder().decode(bytes));
 
 /** Drops them all, and what is still on its way: for when folders lock or unlock, or this device is unpaired. */
 export function forgetListings() {
@@ -50,17 +52,17 @@ export async function api(path, { method = 'GET', body, keepalive, signal } = {}
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   if (had && res.status === 304) {
-    hold(store, path, res.headers.get('ETag') ?? had.tag, had.text);
-    return JSON.parse(had.text);
+    hold(store, path, res.headers.get('ETag') ?? had.tag, had.json);
+    return parseJson(had.json);
   }
   if (had) store.delete(path);
   let data = null;
   try {
     const tag = method === 'GET' && res.ok ? res.headers.get('ETag') : null;
     if (tag) {
-      const text = await res.text();
-      data = JSON.parse(text);
-      hold(store, path, tag, text);
+      const json = await res.arrayBuffer();
+      data = parseJson(json);
+      hold(store, path, tag, json);
     } else data = await res.json();
   } catch {}
   if (!res.ok) {

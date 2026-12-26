@@ -192,7 +192,7 @@ test('the page keeps listings within a limit, shows them only when the server sa
   await api('/api/libraries');
   assert.equal(asked, undefined);
 
-  // Together they stay under 8 million characters; the one unused longest goes first.
+  // Together they stay under 8 MB; the one unused longest goes first.
   for (const id of [1, 2, 3]) {
     answer = full('x'.repeat(3_000_000), `"${id}.x"`);
     await api(`/api/libraries/${id}`);
@@ -208,7 +208,7 @@ test('the page keeps listings within a limit, shows them only when the server sa
     if (asked) kept.push(id);
   }
   assert.deepEqual(kept, [1, 3]);
-  answer = full('x'.repeat(8_000_001), '"big.x"');
+  answer = full('é'.repeat(4_000_001), '"big.x"');
   await api('/api/libraries/4');
   await api('/api/libraries/4');
   assert.equal(asked, undefined, 'one too large is not kept');
