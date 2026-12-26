@@ -247,6 +247,7 @@ async function librariesTab() {
   const translateStatus = h('div');
   let timer;
   let translateTimer;
+  let scanClosed = false;
 
   const draw = async () => {
     const libs = await api('/api/libraries');
@@ -328,18 +329,24 @@ async function librariesTab() {
     }
   };
   let translating = false;
+  let translateChecked = false;
+  let translateSeq = 0;
   const pollTranslate = async (asked = false) => {
     clearTimeout(translateTimer);
+    if (scanClosed || document.hidden) return;
+    const seq = ++translateSeq;
     let t;
     try {
       t = await api('/api/translate');
     } catch {
       return;
     }
+    if (scanClosed || seq !== translateSeq) return;
+    translateChecked = true;
     fill(translateStatus, translationStatus(t, asked || translating));
     if (t.running) {
       translating = true;
-      translateTimer = setTimeout(() => pollTranslate(), 1500);
+      if (!document.hidden) translateTimer = setTimeout(() => pollTranslate(), 1500);
     } else if (translating) {
       translating = false;
       refreshLibraries().catch(() => {});
@@ -373,34 +380,54 @@ async function librariesTab() {
   };
 
   let wasRunning = false;
-  let scanClosed = false;
+  let scanSeq = 0;
   const poll = async () => {
     clearTimeout(timer);
+    if (scanClosed || document.hidden) return;
+    const seq = ++scanSeq;
     let s;
     try {
       s = await api('/api/scan');
     } catch {
       return;
     }
-    if (scanClosed) return;
+    if (scanClosed || seq !== scanSeq) return;
     fill(status, scanStatus(s));
     if (s.running) {
       wasRunning = true;
-      timer = setTimeout(poll, 1500);
     } else if (wasRunning) {
       wasRunning = false;
       draw();
-      timer = setTimeout(poll, 10000);
+    }
+    if (!document.hidden) timer = setTimeout(poll, s.running ? 1500 : 10000);
+  };
+
+  const onVisibility = () => {
+    if (scanClosed) return;
+    if (document.hidden) {
+      clearTimeout(timer);
+      clearTimeout(translateTimer);
     } else {
-      timer = setTimeout(poll, 10000);
+      poll();
+      if (translating || !translateChecked) pollTranslate();
     }
   };
+  document.addEventListener('visibilitychange', onVisibility);
 
   const unsubLock = onLockChange(() => draw());
   await draw();
   poll();
   pollTranslate();
-  return { el: panel, cleanup: () => { scanClosed = true; clearTimeout(timer); clearTimeout(translateTimer); unsubLock(); } };
+  return {
+    el: panel,
+    cleanup: () => {
+      scanClosed = true;
+      clearTimeout(timer);
+      clearTimeout(translateTimer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      unsubLock();
+    },
+  };
 }
 
 const LIBRARY_TYPE_LABELS = {
@@ -831,13 +858,20 @@ function softwareUpdates(initial, installedCommit) {
     refresh.hidden = !updated;
   }
 
+  let changing = false;
+  const shouldPoll = () => !closed && status.available && (status.automatic || working.has(status.phase));
+
   function schedule() {
-    if (!closed && status.available && (status.automatic || working.has(status.phase))) {
+    clearTimeout(timer);
+    if (shouldPoll() && !document.hidden) {
       timer = setTimeout(poll, 2000);
     }
   }
 
   async function poll() {
+    clearTimeout(timer);
+    if (closed || document.hidden) return;
+    request?.abort();
     request = new AbortController();
     const signal = request.signal;
     try {
@@ -853,11 +887,19 @@ function softwareUpdates(initial, installedCommit) {
     }
   }
 
+  const onVisibility = () => {
+    if (closed) return;
+    if (document.hidden) clearTimeout(timer);
+    else if (shouldPoll() && !changing) poll();
+  };
+  document.addEventListener('visibilitychange', onVisibility);
+
   async function change(method, url, body) {
     clearTimeout(timer);
     request?.abort();
     request = new AbortController();
     const signal = request.signal;
+    changing = true;
     auto.input.disabled = check.disabled = true;
     error.hidden = true;
     try {
@@ -870,6 +912,7 @@ function softwareUpdates(initial, installedCommit) {
       }
     } finally {
       if (!signal.aborted) {
+        changing = false;
         draw();
         schedule();
       }
@@ -893,6 +936,7 @@ function softwareUpdates(initial, installedCommit) {
     cleanup() {
       closed = true;
       clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
       request?.abort();
     },
   };
@@ -954,6 +998,7 @@ function captionSetup(initial, config, fields, reload) {
     message: null,
   };
   let timer;
+  let pollSeq = 0;
   const request = new AbortController();
   const { signal } = request;
   const detail = h('span', { role: 'status' });
@@ -962,6 +1007,8 @@ function captionSetup(initial, config, fields, reload) {
   const progress = h('progress', { hidden: true, 'aria-label': 'Installing captions' });
 
   function draw(next) {
+    clearTimeout(timer);
+    pollSeq++;
     const wasInstalling = status.phase === 'installing';
     status = next;
     const installing = status.phase === 'installing';
@@ -983,20 +1030,31 @@ function captionSetup(initial, config, fields, reload) {
       : status.phase === 'ready'
         ? 'Installed and currently off.'
         : 'Installs whisper.cpp and its multilingual model on the server, then starts making captions.');
-    if (installing) timer = setTimeout(poll, 1000);
-    else if (wasInstalling) reload();
+    if (installing) {
+      if (!document.hidden && !signal.aborted) timer = setTimeout(poll, 1000);
+    } else if (wasInstalling) reload();
   }
 
   async function poll() {
+    clearTimeout(timer);
+    if (signal.aborted || document.hidden) return;
+    const seq = ++pollSeq;
     try {
       const next = await api('/api/captions/setup', { signal });
-      if (!signal.aborted) draw(next);
+      if (!signal.aborted && seq === pollSeq) draw(next);
     } catch {
-      if (signal.aborted) return;
+      if (signal.aborted || seq !== pollSeq) return;
       detail.textContent = 'Waiting for Rubicon to reconnect…';
-      timer = setTimeout(poll, 2000);
+      if (!document.hidden) timer = setTimeout(poll, 2000);
     }
   }
+
+  const onVisibility = () => {
+    if (signal.aborted) return;
+    if (document.hidden) clearTimeout(timer);
+    else if (status.phase === 'installing') poll();
+  };
+  document.addEventListener('visibilitychange', onVisibility, { signal });
 
   async function toggle() {
     toggleBtn.disabled = true;
