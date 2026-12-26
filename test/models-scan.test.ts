@@ -264,3 +264,103 @@ test('3D model folder and library covers pick the largest drawable model over ne
   catalog.setAlbumHidden(alphaAlbum, false);
   assert.equal((catalog.album(alphaAlbum)!).coverModelId, mainGlb, 'resetting override restores automatic main model');
 });
+
+test('folder lists and covers match a plain ranking of the visible models, with ties, failures, chosen covers and locked files', (t) => {
+  const { db, catalog } = setup(t);
+  const [lib, other] = ['One', 'Two'].map((name) => catalog.createLibrary(name, 'models', [`/${name}`]).id);
+  let seed = 7;
+  const pick = <T>(list: readonly T[]) => list[(seed = (seed * 1103515245 + 12345) % 2 ** 31) % 9973 % list.length];
+  const MB = 1024 * 1024;
+  const locked = new Set<string>();
+  const hidden = (file: string) => [...locked].some((p) => file === p || file.startsWith(`${p}/`));
+  catalog.rowFilter = { active: () => locked.size > 0, hidden };
+
+  const albumIds: number[] = [];
+  for (let i = 0; i < 24; i++) {
+    const [id, root] = i % 6 === 5 ? [other, '/Two'] : [lib, '/One'];
+    // Folders inside folders, and three that stay empty.
+    const folder = i % 4 === 3 ? `${root}/f${i - 1}/f${i}` : `${root}/f${i}`;
+    const albumId = catalog.ensureAlbum(id, root, folder);
+    albumIds.push(albumId);
+    for (let n = i % 8 === 7 ? 0 : 1 + i % 7; n > 0; n--) {
+      const format = pick(['glb', 'stl', 'blend']);
+      const size = pick([50_000, 50 * MB, 50 * MB + 1, 300 * MB, 300 * MB + 1]);
+      // Names that differ only in case tie on sort_name.
+      catalog.upsertModel({ libraryId: id, albumId, path: `${folder}/${n % 2 ? 'm' : 'M'}${n >> 1}.${format}`, size, mtime: pick([1000, 2000]), format });
+    }
+  }
+  const drawable = (m: any) => m.size <= (m.format === 'glb' ? 300 : 50) * MB;
+  const best = (models: any[], rank: (m: any) => number) => models.sort((a, b) => rank(a) - rank(b) || b.size - a.size
+    || b.changed_at - a.changed_at || (a.sort_name < b.sort_name ? 1 : a.sort_name > b.sort_name ? -1 : b.id - a.id))[0];
+
+  for (let round = 0; round < 40; round++) {
+    locked.clear();
+    db.exec('DELETE FROM model_thumb_failures; DELETE FROM album_cover_overrides; DELETE FROM hidden_albums; DELETE FROM album_pins; DELETE FROM album_tags');
+    const models = db.prepare('SELECT * FROM models').all() as any[];
+    const failed = new Set<number>(), chosen = new Map<number, number>(), muted = new Set<number>();
+    for (const m of models) {
+      if (pick([0, 1, 2]) < round % 4) {
+        // A failure counts only for the file it was seen with.
+        const current = pick([true, true, false]);
+        catalog.recordModelThumbFailure(m.id, current ? m.mtime : m.mtime - 1);
+        if (current) failed.add(m.id);
+      }
+      if (pick([0, 0, 0, 1]) && catalog.setAlbumCover(m.album_id, m.id)) chosen.set(m.album_id, m.id);
+      if (round % 2 && pick([0, 0, 0, 0, 0, 1])) locked.add(m.path);
+    }
+    for (const id of albumIds) {
+      if (round % 8 === 6 || pick([0, 0, 1])) { catalog.setAlbumHidden(id, true); muted.add(id); }
+      if (pick([0, 1])) catalog.setAlbumPinned(id, true);
+      if (pick([0, 1])) catalog.setAlbumTags(id, [pick(['b', 'c']), 'a']);
+    }
+    if (round % 2) locked.add(`/One/f${pick([0, 2, 4, 6, 10])}`);
+
+    for (const id of [lib, other]) {
+      const seen = models.filter((m) => m.library_id === id && !hidden(m.path));
+      const { albums, allModels } = catalog.browseLibrary(1, id) as any;
+      const listed = albumIds.filter((a) => seen.some((m) => m.album_id === a));
+      assert.deepEqual(albums.map((a: any) => a.id).sort((a: number, b: number) => a - b), listed);
+      for (const album of albums) {
+        const own = seen.filter((m) => m.album_id === album.id);
+        assert.deepEqual(album, catalog.album(album.id), 'the same as the folder on its own');
+        assert.deepEqual([album.count, album.size], [own.length, own.reduce((sum, m) => sum + m.size, 0)]);
+        assert.equal(album.coverModelId, best(own, (m) => chosen.get(album.id) === m.id ? -1 : failed.has(m.id) ? 2 : drawable(m) ? 0 : 1).id);
+      }
+      const top = best([...seen], (m) => muted.has(m.album_id) ? 3 : failed.has(m.id) ? 2 : drawable(m) ? 0 : 1);
+      assert.deepEqual(allModels, {
+        count: seen.length, size: seen.reduce((sum, m) => sum + m.size, 0), cover: top ? `/api/models/${top.id}/thumb?v=${top.mtime}` : null,
+      });
+    }
+  }
+});
+
+test('All Models by name and the model folder list read indexes instead of sorting every model, also in an older database', (t) => {
+  const { db } = setup(t);
+  db.exec(`DROP INDEX models_library_name; DROP INDEX models_album_cover;
+    CREATE INDEX models_album_size ON models(album_id, size DESC, changed_at DESC, sort_name DESC, id DESC)`);
+  const catalog = new Catalog(db);
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'models_album_size'").get(), undefined, 'models_album_cover took its place');
+  const lib = catalog.createLibrary('Models', 'models', ['/m']).id;
+  const albumId = catalog.ensureAlbum(lib, '/m', '/m/a');
+  catalog.upsertModel({ libraryId: lib, albumId, path: '/m/a/x.glb', size: 1, mtime: 1, format: 'glb' });
+  const { id } = catalog.modelPage({ libraryId: lib }, 0, 1).models[0];
+
+  const plans = (run: () => void) => {
+    const prepare = db.prepare.bind(db);
+    const seen: string[] = [];
+    db.prepare = (sql: string) => { seen.push(sql); return prepare(sql); };
+    run();
+    delete (db as any).prepare;
+    return seen.filter((sql) => /\bmodels\b/.test(sql))
+      .map((sql) => (prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail).join('\n')).join('\n');
+  };
+  for (const order of ['asc', 'desc']) {
+    const plan = plans(() => { catalog.modelPage({ libraryId: lib }, 0, 9, { sort: 'name', order }); catalog.modelDetail(id, 'all', { sort: 'name', order }); });
+    assert.match(plan, /models_library_name/);
+    assert.doesNotMatch(plan, /TEMP B-TREE/);
+  }
+  const plan = plans(() => catalog.browseLibrary(1, lib));
+  assert.match(plan, /COVERING INDEX models_album_cover/);
+  assert.match(plan, /m USING INDEX models_library_size/);
+  assert.doesNotMatch(plan, /TEMP B-TREE FOR (GROUP BY|ORDER BY)/);
+});
