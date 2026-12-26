@@ -6,6 +6,7 @@ import { checkFit, cropSoup, fitPlate, liftMesh } from './fit-geom.js';
 import { aroundLine, fitShell, shellRings, shellSamples } from './wrap-geom.js';
 import { applyBobPatterns } from './bob-patterns.js';
 import { nearestNames } from './nearest-names.js';
+import { forgetPoses, updateSkinBounds, vertexReader } from './posed-skin.js';
 
 /** The background behind models, the colour of the app's tiles; thumbnails are drawn on it too. */
 const BACKDROP = 0x1d2027;
@@ -248,8 +249,7 @@ function updatePoseMatrices(object) {
       o.frustumCulled = false;
       if (o.skeleton) {
         o.skeleton.update();
-        o.computeBoundingBox?.();
-        o.computeBoundingSphere?.();
+        updateSkinBounds(o);
       }
     } else if (o.isMesh && o.morphTargetInfluences?.length) {
       o.frustumCulled = false;
@@ -434,11 +434,10 @@ function sampleModelWorldPoints(model, { filterFn = null, yClip = null, maxPoint
     const pos = o.geometry?.attributes?.position;
     if (!pos) return;
     const mask = referencedVertexMask(o.geometry);
-    const deform = (o.isSkinnedMesh && o.skeleton) || (o.isMesh && o.morphTargetInfluences?.length > 0);
+    const readVertex = vertexReader(o);
     for (let i = 0; i < pos.count; i += stride) {
       if (mask && !mask[i]) continue;
-      if (deform && o.getVertexPosition) o.getVertexPosition(i, v);
-      else v.fromBufferAttribute(pos, i);
+      readVertex(i, v);
       v.applyMatrix4(o.matrixWorld);
       if (yClip && (v.y < yClip[0] || v.y > yClip[1])) continue;
       pushPt(v.x, v.y, v.z);
@@ -673,10 +672,10 @@ function visibleRenderableBounds(model, filterFn = null) {
     if (!box.isEmpty() && box.containsBox(itemBox)) continue;
     const pos = o.geometry.attributes.position;
     const mask = referencedVertexMask(o.geometry);
+    const readVertex = deforms ? vertexReader(o) : (i, target) => target.fromBufferAttribute(pos, i);
     for (let i = 0; i < pos.count; i++) {
       if (mask && !mask[i]) continue;
-      if (deforms && o.getVertexPosition) o.getVertexPosition(i, v);
-      else v.fromBufferAttribute(pos, i);
+      readVertex(i, v);
       box.expandByPoint(v.applyMatrix4(o.matrixWorld));
     }
   }
@@ -713,10 +712,9 @@ function verticalSliceBounds(model, yMin, yMax, filterFn = null) {
     if (filterFn && !filterFn(o)) return;
     const pos = o.geometry?.attributes?.position;
     if (!pos) return;
-    const deform = (o.isSkinnedMesh && o.skeleton) || (o.isMesh && o.morphTargetInfluences?.length > 0);
+    const readVertex = vertexReader(o);
     for (let i = 0; i < pos.count; i += stride) {
-      if (deform && o.getVertexPosition) o.getVertexPosition(i, v);
-      else v.fromBufferAttribute(pos, i);
+      readVertex(i, v);
       v.applyMatrix4(o.matrixWorld);
       if (v.y >= yMin && v.y <= yMax) sliceBox.expandByPoint(v);
     }
@@ -1000,6 +998,7 @@ function sampleBoneFocusPoints(model, bonePatterns, fullSpan, maxPoints = 60_000
       const sw = o.geometry?.attributes?.skinWeight;
       if (!pos || !si || !sw) return;
       const mask = referencedVertexMask(o.geometry);
+      const readVertex = vertexReader(o);
       const stride = pos.count > maxPoints ? Math.ceil(pos.count / maxPoints) : 1;
       for (let i = 0; i < pos.count; i += stride) {
         if (mask && !mask[i]) continue;
@@ -1009,8 +1008,7 @@ function sampleBoneFocusPoints(model, bonePatterns, fullSpan, maxPoints = 60_000
         if (boneIdxSet.has(si.getZ(i))) wSum += sw.getZ(i);
         if (boneIdxSet.has(si.getW(i))) wSum += sw.getW(i);
         if (wSum < 0.25) continue;
-        if (o.getVertexPosition) o.getVertexPosition(i, v);
-        else v.fromBufferAttribute(pos, i);
+        readVertex(i, v);
         v.applyMatrix4(o.matrixWorld);
         pushPt(v.x, v.y, v.z);
       }
@@ -1292,6 +1290,7 @@ export function modelStats(object) {
 }
 
 function dispose(object) {
+  forgetPoses();
   object?.traverse((o) => {
     o.geometry?.dispose();
     for (const m of [o.material].flat()) {
@@ -1390,6 +1389,8 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
       if (showRig && rigOverlay) rigOverlay.update();
     }
     renderer.render(scene, camera);
+    // Looking at a model needs none of them, and a phone has better uses for the memory.
+    if (interactive && !capturing) forgetPoses();
     if (moving || (mixer && playing)) request();
   };
   const request = () => {
@@ -1419,10 +1420,9 @@ export function createStage(canvas, { interactive = true, keepPixels = false } =
           return;
         }
         total += pos.count;
-        const deform = (o.isSkinnedMesh && o.skeleton) || (o.isMesh && o.morphTargetInfluences?.length > 0);
+        const readVertex = vertexReader(o);
         for (let i = 0; i < pos.count; i++) {
-          if (deform && o.getVertexPosition) o.getVertexPosition(i, v);
-          else v.fromBufferAttribute(pos, i);
+          readVertex(i, v);
           v.applyMatrix4(o.matrixWorld);
           if (yClip && (v.y < yClip[0] || v.y > yClip[1])) continue;
           hit++;
@@ -2738,10 +2738,9 @@ function collectPosedTriangles(model, filterFn) {
     const pos = o.geometry.attributes?.position;
     if (!pos) return;
     const posed = new Float32Array(pos.count * 3);
-    const deform = (o.isSkinnedMesh && o.skeleton) || (o.morphTargetInfluences?.length > 0);
+    const readVertex = vertexReader(o);
     for (let i = 0; i < pos.count; i++) {
-      if (deform && o.getVertexPosition) o.getVertexPosition(i, v);
-      else v.fromBufferAttribute(pos, i);
+      readVertex(i, v);
       v.applyMatrix4(o.matrixWorld);
       posed[i * 3] = v.x;
       posed[i * 3 + 1] = v.y;
@@ -2759,6 +2758,7 @@ function collectPosedTriangles(model, filterFn) {
     parts.push(out);
     total += out.length;
   });
+  if (parts.length === 1) return parts[0];
   const tris = new Float32Array(total);
   let off = 0;
   for (const part of parts) {
@@ -2829,8 +2829,20 @@ export async function measureModel(model, opts = {}) {
       if (!any) throw new Error(`No mesh matched ${what} ${JSON.stringify(spec)}. Available: ${formatAvailableNames(object, spec)}`);
       return (o) => matchesPatterns(ancestorNames(o, object), patterns);
     };
+    // The pose stays the same from here on, so many cuts through one mesh share its triangles. Only the last mesh's are
+    // kept, as a big character's take tens of megabytes.
+    let held = null;
+    const meshTriangles = (spec, what) => {
+      const filter = meshFilter(spec, what);
+      const key = JSON.stringify(normalizeNamePatterns(spec));
+      if (held?.key !== key) {
+        held = null;
+        held = { key, tris: collectPosedTriangles(object, filter) };
+      }
+      return held.tris;
+    };
     const meshBox = (spec, what) => {
-      const tris = collectPosedTriangles(object, meshFilter(spec, what));
+      const tris = meshTriangles(spec, what);
       const box = new T.Box3();
       const p = new T.Vector3();
       for (let i = 0; i < tris.length; i += 3) box.expandByPoint(p.set(tris[i], tris[i + 1], tris[i + 2]));
@@ -2887,7 +2899,7 @@ export async function measureModel(model, opts = {}) {
         };
       }
       if (type === 'girth') {
-        const tris = collectPosedTriangles(object, meshFilter(m.mesh, '"mesh"'));
+        const tris = meshTriangles(m.mesh, '"mesh"');
         let origin;
         let normal = [0, 1, 0];
         let around = null;
@@ -2950,6 +2962,7 @@ export async function measureModel(model, opts = {}) {
         const bNamed = bPatterns.length ? meshFilter(bSpec, '"b"') : null;
         // With no "b", A is checked against the base model, never against itself.
         const bFilter = (o) => !aFilter(o) && (bNamed ? bNamed(o) : !inAttachment(o));
+        held = null;
         const a = collectPosedTriangles(object, aFilter);
         const b = collectPosedTriangles(object, bFilter);
         if (!a.length) throw new Error(`"a" ${JSON.stringify(aSpec)} has no triangles.`);
@@ -3252,15 +3265,14 @@ function collectBoneTriangles(model, filterFn, bones, boneSet, spans) {
     }
     const idx = o.geometry.index;
     const n = idx ? idx.count : pos.count;
-    const deform = (o.isSkinnedMesh && o.skeleton) || (o.morphTargetInfluences?.length > 0);
+    const readVertex = vertexReader(o);
     for (let t = 0; t + 2 < n; t += 3) {
       const c = [t, t + 1, t + 2].map((i) => (idx ? idx.getX(i) : i));
       const mine = c.some(owns);
       if (!mine && !c.some(partly)) continue;
       const p = [];
       for (const i of c) {
-        if (deform && o.getVertexPosition) o.getVertexPosition(i, v);
-        else v.fromBufferAttribute(pos, i);
+        readVertex(i, v);
         v.applyMatrix4(o.matrixWorld);
         p.push(v.x, v.y, v.z);
       }
