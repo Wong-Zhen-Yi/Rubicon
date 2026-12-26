@@ -6,13 +6,13 @@ import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkDrawingSettings, checkPicture, DRAWING_CLI_HELP, drawingOptions, type CompareDrawingOptions, type CompareDrawingResult } from './drawing-compare.ts';
 import { writeGlb } from './glb-write.ts';
 import { resolveBinary, run } from './ffmpeg.ts';
 import { markExternalToolActive } from './idle.ts';
+import { makeWorkDir } from './work-dir.ts';
 import { BLENDER_MODEL_FORMATS, blenderToGlbScript, BROWSER_MODEL_FORMATS, MODEL_RESOURCE_EXTENSIONS, modelFormat } from './model-meta.ts';
 import { sampleSystemMemory } from './job-queue.ts';
 import { evalBobPipe } from './studio3d/engine.ts';
@@ -851,7 +851,7 @@ export class ModelRenderSession {
       throw new Error('No Chromium/Chrome/Edge browser found for 3D rendering. Install Google Chrome or set RUBICON_CHROME.');
     }
 
-    const profile = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-chrome-'));
+    const profile = await makeWorkDir('work', 'chrome');
     this.profileDir = profile;
     const url = `${origin}/model-prewarm.html`;
     const webglArgs = mode === 'software' ? SOFTWARE_WEBGL : hardwareWebglArgs();
@@ -1030,7 +1030,7 @@ export class ModelRenderSession {
         this.blenderBin ??= findExecutable(blenderCandidates());
         const blender = await this.blenderBin;
         if (!blender) throw new Error('Blender is required to render .blend files. Install Blender or set RUBICON_BLENDER.');
-        this.tempDir ??= await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-work-'));
+        this.tempDir ??= await makeWorkDir('work', 'models');
         const outGlb = path.join(this.tempDir, `blend-${id}-${randomBytes(4).toString('hex')}.glb`);
         const script = blenderToGlbScript({ frame, viewLayer }) + LIST_USES;
         const conv = await run(
@@ -1070,7 +1070,7 @@ export class ModelRenderSession {
     }
     if (format === 'pipe') {
       // A Bob-Pipe script is built for this call only: it may include other files, so an earlier build can't be trusted.
-      this.tempDir ??= await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-work-'));
+      this.tempDir ??= await makeWorkDir('work', 'models');
       const outGlb = path.join(this.tempDir, `pipe-${id}-${randomBytes(4).toString('hex')}.glb`);
       const built = await evalBobPipe({ pipe: await fs.promises.readFile(abs, 'utf8'), cwd: slot.dir, outGlb });
       if (!built.ok || !fs.existsSync(outGlb)) {
@@ -1238,7 +1238,7 @@ export class ModelRenderSession {
           ? path.resolve(opts.outputDir)
           : opts.outputPath
             ? path.dirname(path.resolve(opts.outputPath))
-            : await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-shots-'));
+            : await makeWorkDir('result', 'shots');
         await fs.promises.mkdir(baseDir, { recursive: true });
 
         const wantInlineOpt = Boolean(opts.includeData && (opts.inlineFormat !== undefined || opts.inlineMaxSize !== undefined));
@@ -1335,12 +1335,12 @@ export class ModelRenderSession {
           return out;
         });
         const mjpeg = Buffer.from(res.base64, 'base64');
-        this.tempDir ??= await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-work-'));
+        this.tempDir ??= await makeWorkDir('work', 'models');
         const mjpegFile = path.join(this.tempDir, `turntable-${slot.id}.mjpeg`);
         await fs.promises.writeFile(mjpegFile, mjpeg);
         const outPath = opts.outputPath
           ? path.resolve(opts.outputPath)
-          : path.join(await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-shots-')), `${sanitizeStem(slot.file)}-turntable.gif`);
+          : path.join(await makeWorkDir('result', 'shots'), `${sanitizeStem(slot.file)}-turntable.gif`);
         await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
         const ffmpeg = resolveBinary(process.env.RUBICON_FFMPEG ?? '', 'ffmpeg');
         const filter = 'split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle';
@@ -1697,7 +1697,7 @@ export class ModelRenderSession {
         const buf = decodeDataUrl(res.dataUrl);
         const outPath = opts.outputPath
           ? path.resolve(opts.outputPath)
-          : path.join(await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-compare-')), `compare-${sanitizeStem(mounted[0].slot.file)}.${ext}`);
+          : path.join(await makeWorkDir('result', 'compare'), `compare-${sanitizeStem(mounted[0].slot.file)}.${ext}`);
         await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
         await fs.promises.writeFile(outPath, buf);
 
@@ -1778,7 +1778,7 @@ export class ModelRenderSession {
         const buf = decodeDataUrl(dataUrl);
         const outPath = opts.outputPath
           ? path.resolve(opts.outputPath)
-          : path.join(await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-compare-')), `drawing-${sanitizeStem(slot.file)}.${jpeg ? 'jpg' : 'png'}`);
+          : path.join(await makeWorkDir('result', 'compare'), `drawing-${sanitizeStem(slot.file)}.${jpeg ? 'jpg' : 'png'}`);
         await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
         await fs.promises.writeFile(outPath, buf);
         const image: RenderedImage = {
