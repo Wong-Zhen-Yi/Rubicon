@@ -6,16 +6,18 @@ import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkDrawingSettings, checkPicture, DRAWING_CLI_HELP, drawingOptions, type CompareDrawingOptions, type CompareDrawingResult } from './drawing-compare.ts';
 import { writeGlb } from './glb-write.ts';
 import { resolveBinary, run } from './ffmpeg.ts';
 import { markExternalToolActive } from './idle.ts';
+import { makeWorkDir } from './work-dir.ts';
 import { BLENDER_MODEL_FORMATS, blenderToGlbScript, BROWSER_MODEL_FORMATS, MODEL_RESOURCE_EXTENSIONS, modelFormat } from './model-meta.ts';
+import { sampleSystemMemory } from './job-queue.ts';
 import { evalBobPipe } from './studio3d/engine.ts';
 import { colorToRgb } from './studio3d/scene.ts';
+import { heavyTurn } from './heavy-turn.ts';
 import { checkScriptFree, readOutlines, wrapPlateScript, type WrapShell } from './wrap-plate.ts';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -30,9 +32,42 @@ function hardwareWebglArgs(): string[] {
 
 const RENDER_TIMEOUT_MS = 120_000;
 const IDLE_CLOSE_MS = 60_000;
+/** Agents often think for a minute or more between two calls, and a new browser costs seconds. */
+const KEEP_WARM_MS = 5 * 60_000;
+/** Free memory (MB) the computer must have for an idle browser (about 300 MB) to stay open past the first minute. */
+const KEEP_WARM_FREE_MB = 4096;
+/** Converted Blender files are small and slow to make, so they outlive the browser. */
+const BLEND_KEEP_MS = 30 * 60_000;
 const MAX_BLEND_CACHE_ENTRIES = 16;
 const SINGLE_INLINE_MAX_BYTES = 256 * 1024;
 const MULTI_INLINE_MAX_BYTES = 160 * 1024;
+
+interface ConvertedBlend {
+  glb: string;
+  at: number;
+  /** Textures and linked .blend files it was made from, each with its size and time then. */
+  uses: [file: string, stamp: string][];
+}
+
+/** Printed by Blender after a conversion: the other files the .blend reads. */
+const USES_MARK = 'RUBICON_USES ';
+const LIST_USES = `
+import json
+print("\\n${USES_MARK}" + json.dumps(sorted(set(bpy.utils.blend_paths(absolute=True, packed=False)))))`;
+
+async function fileStamp(file: string): Promise<string> {
+  const st = await fs.promises.stat(file).catch(() => null);
+  return st ? `${st.mtimeMs}|${st.size}` : '';
+}
+
+/** Whether the files a conversion was made from are all as they were. */
+async function stillCurrent(blend: ConvertedBlend): Promise<boolean> {
+  if (!fs.existsSync(blend.glb)) return false;
+  // A tiled or numbered texture is listed by a pattern, and changes to it can't be seen: trust that only briefly.
+  if (blend.uses.some(([, stamp]) => !stamp) && Date.now() - blend.at > IDLE_CLOSE_MS) return false;
+  const now = await Promise.all(blend.uses.map(([file]) => fileStamp(file)));
+  return now.every((stamp, i) => stamp === blend.uses[i][1]);
+}
 
 function isWebglFailure(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -639,20 +674,32 @@ export class ModelRenderSession {
   private profileDir: string | null = null;
   private tempDir: string | null = null;
   private mounted = new Map<number, MountedModel>();
-  private blendCache = new Map<string, string>();
+  private blendCache = new Map<string, ConvertedBlend>();
   private blendConversions = 0;
   private nextSlot = 1;
   private nextCdpId = 1;
   private inflight = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   private queue: Promise<void> = Promise.resolve();
   private idleTimer: NodeJS.Timeout | null = null;
+  private lastUsed = 0;
+  private keepWarmMs: number;
+  private roomToStay: () => boolean;
   private idleMs: number;
   private forceSoftwareWebgl: boolean;
   private webglMode: 'hardware' | 'software' | null = null;
   private webglRenderer = '';
 
-  constructor({ idleMs = IDLE_CLOSE_MS, softwareWebgl }: { idleMs?: number; softwareWebgl?: boolean } = {}) {
+  constructor({ idleMs = IDLE_CLOSE_MS, keepWarmMs = KEEP_WARM_MS, roomToStay, softwareWebgl }: {
+    /** How long the browser is left open after a call before anything is checked. 0: until close(). */
+    idleMs?: number;
+    /** How long it may stay open in all while the computer has memory to spare. */
+    keepWarmMs?: number;
+    roomToStay?: () => boolean;
+    softwareWebgl?: boolean;
+  } = {}) {
     this.idleMs = idleMs;
+    this.keepWarmMs = keepWarmMs;
+    this.roomToStay = roomToStay ?? (() => sampleSystemMemory().availableMb >= KEEP_WARM_FREE_MB);
     this.forceSoftwareWebgl = softwareWebgl ?? process.env.RUBICON_SOFTWARE_WEBGL === '1';
   }
 
@@ -667,10 +714,31 @@ export class ModelRenderSession {
   }
 
   private bumpIdle() {
+    this.lastUsed = Date.now();
+    this.armIdle();
+  }
+
+  private armIdle() {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     if (this.idleMs <= 0) return;
-    this.idleTimer = setTimeout(() => { void this.close(); }, this.idleMs);
+    this.idleTimer = setTimeout(() => this.whenIdle(), this.idleMs);
     this.idleTimer.unref();
+  }
+
+  /** Closes in steps: the browser first, as soon as memory is short, and the converted Blender files much later. */
+  private whenIdle() {
+    this.idleTimer = null;
+    const seen = this.lastUsed;
+    const idle = Date.now() - seen;
+    if (this.child && idle < this.keepWarmMs && this.roomToStay()) return this.armIdle();
+    // In the queue, so a call that starts now neither loses its browser nor waits on one that is closing.
+    this.queue = this.queue.then(async () => {
+      if (this.lastUsed !== seen || this.idleTimer) return;
+      if (idle >= BLEND_KEEP_MS || !this.blendCache.size) return this.close();
+      await this.closeBrowser();
+      this.closeServer();
+      this.armIdle();
+    }).catch(() => {});
   }
 
   private async ensureServer() {
@@ -784,7 +852,7 @@ export class ModelRenderSession {
       throw new Error('No Chromium/Chrome/Edge browser found for 3D rendering. Install Google Chrome or set RUBICON_CHROME.');
     }
 
-    const profile = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-chrome-'));
+    const profile = await makeWorkDir('work', 'chrome');
     this.profileDir = profile;
     const url = `${origin}/model-prewarm.html`;
     const webglArgs = mode === 'software' ? SOFTWARE_WEBGL : hardwareWebglArgs();
@@ -953,19 +1021,19 @@ export class ModelRenderSession {
       const viewLayer = typeof blendOpts.viewLayer === 'string' && blendOpts.viewLayer.trim() ? blendOpts.viewLayer.trim() : undefined;
       const cacheKey = `${abs}|${st.mtimeMs}|${st.size}|${frame ?? 'default'}|${viewLayer?.toLowerCase() ?? 'default'}`;
       const cached = this.blendCache.get(cacheKey);
-      if (cached && fs.existsSync(cached)) {
+      if (cached && await stillCurrent(cached)) {
         // Refresh LRU position.
         this.blendCache.delete(cacheKey);
         this.blendCache.set(cacheKey, cached);
-        slot.convertedGlb = cached;
+        slot.convertedGlb = cached.glb;
         slot.cachedBlend = true;
       } else {
         this.blenderBin ??= findExecutable(blenderCandidates());
         const blender = await this.blenderBin;
         if (!blender) throw new Error('Blender is required to render .blend files. Install Blender or set RUBICON_BLENDER.');
-        this.tempDir ??= await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-work-'));
+        this.tempDir ??= await makeWorkDir('work', 'models');
         const outGlb = path.join(this.tempDir, `blend-${id}-${randomBytes(4).toString('hex')}.glb`);
-        const script = blenderToGlbScript({ frame, viewLayer });
+        const script = blenderToGlbScript({ frame, viewLayer }) + LIST_USES;
         const conv = await run(
           blender,
           ['--background', '--factory-startup', '--disable-autoexec', '-noaudio', '--python-exit-code', '1', '--python-expr', script, '--', abs, outGlb],
@@ -979,11 +1047,20 @@ export class ModelRenderSession {
           throw new Error(errLine ? `Blender could not convert ${slot.name}: ${errLine}` : `Blender could not convert ${slot.name} to glTF.`);
         }
         this.blendConversions++;
-        this.blendCache.set(cacheKey, outGlb);
+        if (cached) await fs.promises.rm(cached.glb, { force: true }).catch(() => {});
+        const listed = conv.stdout.toString().split(/\r?\n/).findLast((l) => l.startsWith(USES_MARK));
+        const uses: string[] = listed ? JSON.parse(listed.slice(USES_MARK.length)) : [];
+        this.blendCache.delete(cacheKey);
+        this.blendCache.set(cacheKey, {
+          glb: outGlb,
+          at: Date.now(),
+          // Without the list, treat it like a file that can't be checked.
+          uses: listed ? await Promise.all(uses.map(async (f): Promise<[string, string]> => [f, await fileStamp(f)])) : [['', '']],
+        });
         while (this.blendCache.size > MAX_BLEND_CACHE_ENTRIES) {
           const oldest = this.blendCache.entries().next().value;
           if (!oldest) break;
-          const [oldKey, oldPath] = oldest;
+          const [oldKey, { glb: oldPath }] = oldest;
           this.blendCache.delete(oldKey);
           const stillMounted = [...this.mounted.values()].some((m) => m.convertedGlb === oldPath);
           if (!stillMounted) await fs.promises.rm(oldPath, { force: true }).catch(() => {});
@@ -994,7 +1071,7 @@ export class ModelRenderSession {
     }
     if (format === 'pipe') {
       // A Bob-Pipe script is built for this call only: it may include other files, so an earlier build can't be trusted.
-      this.tempDir ??= await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-work-'));
+      this.tempDir ??= await makeWorkDir('work', 'models');
       const outGlb = path.join(this.tempDir, `pipe-${id}-${randomBytes(4).toString('hex')}.glb`);
       const built = await evalBobPipe({ pipe: await fs.promises.readFile(abs, 'utf8'), cwd: slot.dir, outGlb });
       if (!built.ok || !fs.existsSync(outGlb)) {
@@ -1162,7 +1239,7 @@ export class ModelRenderSession {
           ? path.resolve(opts.outputDir)
           : opts.outputPath
             ? path.dirname(path.resolve(opts.outputPath))
-            : await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-shots-'));
+            : await makeWorkDir('result', 'shots');
         await fs.promises.mkdir(baseDir, { recursive: true });
 
         const wantInlineOpt = Boolean(opts.includeData && (opts.inlineFormat !== undefined || opts.inlineMaxSize !== undefined));
@@ -1259,12 +1336,12 @@ export class ModelRenderSession {
           return out;
         });
         const mjpeg = Buffer.from(res.base64, 'base64');
-        this.tempDir ??= await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-work-'));
+        this.tempDir ??= await makeWorkDir('work', 'models');
         const mjpegFile = path.join(this.tempDir, `turntable-${slot.id}.mjpeg`);
         await fs.promises.writeFile(mjpegFile, mjpeg);
         const outPath = opts.outputPath
           ? path.resolve(opts.outputPath)
-          : path.join(await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-shots-')), `${sanitizeStem(slot.file)}-turntable.gif`);
+          : path.join(await makeWorkDir('result', 'shots'), `${sanitizeStem(slot.file)}-turntable.gif`);
         await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
         const ffmpeg = resolveBinary(process.env.RUBICON_FFMPEG ?? '', 'ffmpeg');
         const filter = 'split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle';
@@ -1621,7 +1698,7 @@ export class ModelRenderSession {
         const buf = decodeDataUrl(res.dataUrl);
         const outPath = opts.outputPath
           ? path.resolve(opts.outputPath)
-          : path.join(await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-compare-')), `compare-${sanitizeStem(mounted[0].slot.file)}.${ext}`);
+          : path.join(await makeWorkDir('result', 'compare'), `compare-${sanitizeStem(mounted[0].slot.file)}.${ext}`);
         await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
         await fs.promises.writeFile(outPath, buf);
 
@@ -1702,7 +1779,7 @@ export class ModelRenderSession {
         const buf = decodeDataUrl(dataUrl);
         const outPath = opts.outputPath
           ? path.resolve(opts.outputPath)
-          : path.join(await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-compare-')), `drawing-${sanitizeStem(slot.file)}.${jpeg ? 'jpg' : 'png'}`);
+          : path.join(await makeWorkDir('result', 'compare'), `drawing-${sanitizeStem(slot.file)}.${jpeg ? 'jpg' : 'png'}`);
         await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
         await fs.promises.writeFile(outPath, buf);
         const image: RenderedImage = {
@@ -1740,17 +1817,19 @@ export class ModelRenderSession {
     }
   }
 
+  private closeServer() {
+    this.server?.close();
+    this.server = null;
+    this.origin = null;
+  }
+
   async close() {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
     await this.closeBrowser();
-    if (this.server) {
-      this.server.close();
-      this.server = null;
-      this.origin = null;
-    }
+    this.closeServer();
     this.blendCache.clear();
     if (this.tempDir) {
       await fs.promises.rm(this.tempDir, { recursive: true, force: true }).catch(() => {});
@@ -2022,6 +2101,12 @@ async function runCli(argv: string[]) {
     else throw new Error(`Unexpected argument: ${a}`);
   }
   if (!file) throw new Error('Specify a 3D model file path.');
+
+  if (!inspect && !measurements) {
+    // The turn ends with this process.
+    await heavyTurn(drawing ? 'compare_3d_to_drawing' : turntable ? 'render_3d_turntable' : 'render_3d_model', { path: file },
+      { onWait: (reason) => console.error(reason) });
+  }
 
   if (drawing) {
     if (views && views.length > 1) throw new Error('--drawing compares one view; give a single name in --views.');

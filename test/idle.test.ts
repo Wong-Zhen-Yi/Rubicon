@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { Catalog } from '../src/catalog.ts';
 import { ConfigStore } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
@@ -303,6 +303,114 @@ test('Scanner defers automatic scans until idle, yields immediately on Rubicon a
   idleEnabled = false;
   scanner.onIdlePolicyChange();
   await waitFor(() => !scanner.status.running && catalog.listLibraryFiles(lib.id).size === 8);
+});
+
+/** A scanner with one automatic scan waiting, on a simulated clock, and a person whose last input was at `lastInput`. */
+function waitingScanner(t: TestContext, pollMs?: number) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-idle-wait-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const mediaDir = path.join(tmp, 'Movies');
+  fs.mkdirSync(mediaDir);
+  const db = openDb(path.join(tmp, 'library.db'));
+  cleanup.defer(() => db.close());
+  const catalog = new Catalog(db);
+  const lib = catalog.createLibrary('Movies', 'movies', [mediaDir]);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000_000 });
+  const start = Date.now();
+  const pc = {
+    seconds: () => (Date.now() - start) / 1000,
+    lastInput: start, threshold: 300, hasInput: true, playback: false, checks: [] as number[], startedAt: null as number | null,
+  };
+  let ticks = 0;
+  const monitor = new PcIdleMonitor({
+    thresholdSeconds: () => pc.threshold,
+    isPlaybackBusy: () => pc.playback,
+    toolActivityFile: null,
+    readInputIdle: async () => {
+      pc.checks.push(pc.seconds());
+      return pc.hasInput ? (Date.now() - pc.lastInput) / 1000 : null;
+    },
+    readCpus: () => fakeCpus(0, ticks += 100),
+    sampleWindowMs: 0,
+  });
+  const scanner = new Scanner(catalog, { probe: async () => ({ format: {}, streams: [] }) }, () => false, {
+    idle: { enabled: () => true, check: () => monitor.check(), pollMs },
+  });
+  cleanup.defer(() => {
+    t.mock.timers.reset();
+    return scanner.stop();
+  });
+  scanner.onIdle = () => { pc.startedAt ??= pc.seconds(); };
+  scanner.enqueueAll({ automatic: true });
+  /** Let `seconds` pass; `each` runs every second. */
+  const pass = async (seconds: number, each?: () => void) => {
+    for (let i = 0; i < seconds; i++) {
+      each?.();
+      t.mock.timers.tick(1000);
+      // A scan reads the real disk, so give it real time to finish.
+      const end = performance.now() + 5000;
+      do await new Promise((r) => setImmediate(r));
+      while (scanner.status.running && performance.now() < end);
+    }
+  };
+  /** How far apart the checks after `from` were. */
+  const gaps = (from: number) => pc.checks.slice(from + 1).map((at, i) => Math.round(at - pc.checks[from + i]));
+  return { pc, scanner, lib, pass, gaps };
+}
+
+test('a waiting scan checks less often while someone uses the computer, and still starts on time', async (t) => {
+  const { pc, scanner, pass, gaps } = waitingScanner(t);
+  await pass(600, () => { pc.lastInput = Date.now(); });
+  t.diagnostic(`${pc.checks.length} checks in 10 minutes of use`);
+  assert.ok(pc.checks.length <= 14, `${pc.checks.length} checks in 10 minutes`);
+  assert.ok(gaps(0).every((gap) => gap === 45), `checks were ${gaps(0)} s apart`);
+
+  // The person leaves. The scan starts when the threshold is reached, no later than with a fixed 15 s poll.
+  const reached = (pc.lastInput + pc.threshold * 1000 - 1_000_000_000) / 1000;
+  await pass(330);
+  assert.equal(scanner.status.waitingForIdle, false);
+  assert.ok(pc.startedAt !== null && pc.startedAt >= reached && pc.startedAt <= reached + 16,
+    `started at ${pc.startedAt}, idle from ${reached}`);
+});
+
+test('only recent keyboard or mouse input stretches the wait, never another reason or a configured poll', async (t) => {
+  await t.test('playback', async (t) => {
+    const { pc, pass, gaps } = waitingScanner(t);
+    pc.playback = true;
+    await pass(120);
+    assert.ok(gaps(0).length >= 7 && gaps(0).every((gap) => gap === 15), `${gaps(0)}`);
+  });
+  await t.test('no input source', async (t) => {
+    const { pc, pass, gaps } = waitingScanner(t);
+    pc.hasInput = false;
+    await pass(120);
+    assert.ok(gaps(0).length >= 7 && gaps(0).every((gap) => gap === 15), `${gaps(0)}`);
+  });
+  await t.test('configured poll', async (t) => {
+    const { pass, gaps } = waitingScanner(t, 5_000);
+    await pass(60);
+    assert.ok(gaps(0).length >= 11 && gaps(0).every((gap) => gap === 5), `${gaps(0)}`);
+  });
+});
+
+test('a changed setting or a manual scan does not sit out the longer wait', async (t) => {
+  await t.test('setting', async (t) => {
+    const { pc, scanner, pass } = waitingScanner(t);
+    await pass(100);
+    assert.equal(pc.startedAt, null);
+    pc.threshold = 60;
+    scanner.onIdlePolicyChange();
+    await pass(2);
+    assert.ok(pc.startedAt !== null);
+  });
+  await t.test('manual scan', async (t) => {
+    const { pc, scanner, lib, pass } = waitingScanner(t);
+    await pass(5);
+    scanner.enqueue([lib.id]);
+    await pass(2);
+    assert.ok(pc.startedAt !== null);
+  });
 });
 
 test('ConfigStore defaults and clamps scanOnlyWhenIdle and scanIdleMinutes', (t) => {

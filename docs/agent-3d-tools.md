@@ -1,6 +1,6 @@
 # 3D tools for agents
 
-Rubicon's MCP server (`node src/mcp.ts`) lets a coding agent build parts, put them on a rigged character, look at
+Rubicon's MCP server (`node src/mcp-start.js`) lets a coding agent build parts, put them on a rigged character, look at
 them in any pose, compare versions and measure fit, without starting Blender. This page lists what to call for which
 job. Every option is also in the tool descriptions (`tools/list`), and `studio3d_spec` prints the modelling language.
 

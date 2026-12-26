@@ -544,6 +544,44 @@ test('Blender .blend frame selection, view_layer filtering, and session GLB conv
   }
 });
 
+test('an idle session keeps its browser while memory allows, and Blender conversions after that', { skip: !hasBlender && 'needs Blender' }, async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-warm-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const blend = path.join(tmp, 'test-crate.blend');
+  const texture = path.join(tmp, 'test-paint.png');
+  const made = spawnSync('blender', ['--background', '--factory-startup', '-noaudio', '--python-exit-code', '1', '--python-expr', [
+    'import bpy, sys',
+    'out, tex = sys.argv[sys.argv.index("--") + 1:]',
+    'img = bpy.data.images.new("Paint", 4, 4); img.filepath_raw = tex; img.file_format = "PNG"; img.save()',
+    'used = bpy.data.images.load(tex); used.use_fake_user = True',
+    'bpy.ops.wm.save_as_mainfile(filepath=out)',
+  ].join('\n'), '--', blend, texture], { timeout: 60000 });
+  assert.equal(made.status, 0, made.stderr.toString());
+
+  let room = true;
+  const session = new ModelRenderSession({ idleMs: 100, keepWarmMs: 60_000, roomToStay: () => room });
+  t.after(() => session.close());
+  const later = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const browserClosed = async () => {
+    for (let i = 0; i < 200 && session.webglBackend.mode; i++) await later(50);
+    return !session.webglBackend.mode;
+  };
+  await session.inspect(blend);
+  await later(500);
+  assert.ok(session.webglBackend.mode, 'the browser stays open while there is memory');
+
+  room = false;
+  assert.ok(await browserClosed(), 'the browser closes when memory is short');
+  const again = await session.inspect(blend);
+  assert.ok(again.meta);
+  assert.equal(session.blendConversionCount, 1, 'the conversion outlives the browser');
+
+  // The .blend itself is unchanged, but a picture it uses is not.
+  fs.appendFileSync(texture, 'changed');
+  await session.inspect(blend);
+  assert.equal(session.blendConversionCount, 2, 'a changed texture is noticed');
+});
+
 test('render_3d_model ignores unreferenced stray vertices in bounds and supports exposure and highlight', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-refbounds-'));
   // Build a minimal 2-mesh GLB where MeshA is a 1x1x1 cube with an extra UNREFERENCED vertex at (100, 100, 100),

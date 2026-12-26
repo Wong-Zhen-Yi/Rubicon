@@ -525,6 +525,41 @@ test('locked folders are hidden from every route until a device enters the PIN',
   });
 });
 
+test('a locked photo is never an album\'s cover or in its count, and a fully locked album is not listed', async (t) => {
+  const db = openDb(':memory:');
+  t.after(() => db.close());
+  const catalog = new Catalog(db);
+  const { locks } = lockBench();
+  catalog.rowFilter = locks.filter;
+  const lib = catalog.createLibrary('Photos', 'photos', ['/media']).id;
+  const add = (folder: string, files: [file: string, takenAt: number][]) => {
+    const albumId = catalog.ensureAlbum(lib, '/media', folder);
+    for (const [file, takenAt] of files) {
+      catalog.upsertPhoto({
+        libraryId: lib, albumId, path: `${folder}/${file}`, size: 1, mtime: takenAt * 1000, format: 'jpg',
+        width: 4, height: 3, orientation: 1, takenAt, camera: null, preview: null,
+      });
+    }
+  };
+  add('/media/Trip', [['Secret/oldest.jpg', 50], ['a.jpg', 100], ['b.jpg', 200], ['Secret/newest.jpg', 300]]);
+  add('/media/Hidden', [['c.jpg', 400]]);
+  await locks.add('/media/Trip/Secret', '135790');
+  await locks.add('/media/Hidden', '135790');
+
+  const id = (file: string) => (db.prepare('SELECT id FROM photos WHERE path = ?').get(file) as { id: number }).id;
+  const res = { once() {}, writeHead() {} } as unknown as http.ServerResponse;
+  const albums = (token?: string) => locks.run(res, token, 'local', true, () => (catalog.browseLibrary(1, lib) as any).albums
+    .map((a: any) => [a.name, a.count, a.cover, a.firstShotAt, a.lastShotAt]));
+  const thumb = (file: string, takenAt: number) => `/api/photos/${id(file)}/thumb?v=${takenAt * 1000}`;
+
+  assert.deepEqual(albums(), [['Trip', 2, thumb('/media/Trip/b.jpg', 200), 100, 200]]);
+  const { token } = await locks.unlock('135790', 'local', undefined);
+  assert.deepEqual(albums(token), [
+    ['Hidden', 1, thumb('/media/Hidden/c.jpg', 400), 400, 400],
+    ['Trip', 4, thumb('/media/Trip/Secret/newest.jpg', 300), 50, 300],
+  ]);
+});
+
 test('anyone who can run the repo’s code can reset the locks, while the server runs', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-reset-'));
   const cleanup = cleanupStack(t);

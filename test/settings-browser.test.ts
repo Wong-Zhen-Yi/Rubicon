@@ -178,3 +178,122 @@ test('Settings on a phone: every section fits a 320px screen', { skip: !chrome &
     return problems;
   `), []);
 });
+
+test('Settings pauses background polling while the tab is hidden and resumes on visible', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const { root, base } = await scratch(t);
+  const page = await openChrome(base, '1280,820', path.join(root, 'profile'));
+  t.after(() => page.close());
+
+  const result = await page.run(`${HELPERS}
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    let hidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => hidden ? 'hidden' : 'visible' });
+    const setHidden = (v) => {
+      hidden = v;
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+
+    const counts = { scan: 0, translate: 0, updates: 0, captions: 0, libraries: 0, settings: 0 };
+    let scanState = { running: true, libraryName: 'Movies', found: 10, processed: 3, added: 0, removed: 0, finishedAt: null, errors: [], roots: [] };
+    let translateState = { running: true, done: 1, total: 5, translated: 1, pending: 4, finishedAt: null, error: null };
+    let updatesState = { available: true, automatic: true, commit: '1111111', target: null, phase: 'ready', checkedAt: null };
+    let captionsState = { phase: 'installing', enabled: false, message: 'Downloading...' };
+
+    const origFetch = window.fetch.bind(window);
+    const jsonResp = (data) => new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    window.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url;
+      const pathname = new URL(url, location.origin).pathname;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && pathname === '/api/scan') { counts.scan++; return jsonResp(scanState); }
+      if (method === 'GET' && pathname === '/api/translate') { counts.translate++; return jsonResp(translateState); }
+      if (method === 'GET' && pathname === '/api/updates') { counts.updates++; return jsonResp(updatesState); }
+      if (method === 'GET' && pathname === '/api/captions/setup') { counts.captions++; return jsonResp(captionsState); }
+      if (method === 'GET' && pathname === '/api/libraries') { counts.libraries++; }
+      if (method === 'GET' && pathname === '/api/settings') { counts.settings++; }
+      return origFetch(input, init);
+    };
+
+    // 1. Libraries panel: /api/scan (1.5s) and /api/translate (1.5s)
+    await open('libraries');
+    await wait(() => counts.scan >= 1 && counts.translate >= 1, 'initial library polls');
+    setHidden(true);
+    const libHiddenStart = { scan: counts.scan, translate: counts.translate };
+    await sleep(2200);
+    const libWhileHidden = { scan: counts.scan - libHiddenStart.scan, translate: counts.translate - libHiddenStart.translate };
+
+    // Finish both while hidden, then return to visible and verify immediate catch-up + transitions.
+    scanState = { running: false, libraryName: null, found: 10, processed: 10, added: 1, removed: 0, finishedAt: Math.floor(Date.now() / 1000), errors: [], roots: [] };
+    translateState = { running: false, done: 5, total: 5, translated: 5, pending: 0, finishedAt: Math.floor(Date.now() / 1000), error: null };
+    const libsBeforeResume = counts.libraries;
+    setHidden(false);
+    await wait(() => counts.scan > libHiddenStart.scan && counts.translate > libHiddenStart.translate, 'immediate library resume', 1000);
+    await wait(() => counts.libraries > libsBeforeResume, 'wasRunning triggers draw()', 1000);
+
+    // Leave libraries tab and ensure cleanup removed listeners/timers.
+    await open('devices');
+    const libAfterCleanupStart = { scan: counts.scan, translate: counts.translate };
+    setHidden(true);
+    setHidden(false);
+    await sleep(300);
+    const libAfterCleanup = { scan: counts.scan - libAfterCleanupStart.scan, translate: counts.translate - libAfterCleanupStart.translate };
+
+    // 2. Updates panel: /api/updates (2s)
+    await open('server');
+    await wait(() => counts.updates >= 1, 'initial updates fetch');
+    setHidden(true);
+    const updHiddenStart = counts.updates;
+    await sleep(2600);
+    const updWhileHidden = counts.updates - updHiddenStart;
+    setHidden(false);
+    await wait(() => counts.updates > updHiddenStart, 'immediate updates resume', 1000);
+
+    await open('devices');
+    const updAfterCleanupStart = counts.updates;
+    setHidden(true);
+    setHidden(false);
+    await sleep(300);
+    const updAfterCleanup = counts.updates - updAfterCleanupStart;
+
+    // 3. Captions setup panel: /api/captions/setup (1s)
+    await open('captions');
+    await wait(() => counts.captions >= 1, 'initial captions fetch');
+    setHidden(true);
+    const capHiddenStart = counts.captions;
+    await sleep(1600);
+    const capWhileHidden = counts.captions - capHiddenStart;
+
+    // Finish installation while hidden, verify resume triggers reload() (/api/settings).
+    captionsState = { phase: 'ready', enabled: true, message: null };
+    const settingsBeforeResume = counts.settings;
+    setHidden(false);
+    await wait(() => counts.captions > capHiddenStart, 'immediate captions resume', 1000);
+    await wait(() => counts.settings > settingsBeforeResume, 'wasInstalling triggers reload()', 1000);
+
+    await open('devices');
+    const capAfterCleanupStart = counts.captions;
+    setHidden(true);
+    setHidden(false);
+    await sleep(300);
+    const capAfterCleanup = counts.captions - capAfterCleanupStart;
+
+    return {
+      libWhileHidden,
+      libAfterCleanup,
+      updWhileHidden,
+      updAfterCleanup,
+      capWhileHidden,
+      capAfterCleanup,
+    };
+  `);
+
+  assert.deepEqual(result, {
+    libWhileHidden: { scan: 0, translate: 0 },
+    libAfterCleanup: { scan: 0, translate: 0 },
+    updWhileHidden: 0,
+    updAfterCleanup: 0,
+    capWhileHidden: 0,
+    capAfterCleanup: 0,
+  });
+});

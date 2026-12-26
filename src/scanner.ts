@@ -36,9 +36,9 @@ export type ScannerLocks = Pick<Locks, 'isLocked' | 'unscoped'>;
 export interface IdleScanOptions {
   /** Whether automatic scans should wait until the PC is idle. */
   enabled: () => boolean;
-  /** Returns true when the PC is currently idle. */
-  check: () => Promise<boolean>;
-  /** Milliseconds between PC idle polls while automatic scans are waiting. Defaults to 15_000. */
+  /** Whether the PC is currently idle, and if not, optionally how long to wait before the next poll. */
+  check: () => Promise<boolean | { idle: boolean; retryMs?: number }>;
+  /** Milliseconds between PC idle polls while automatic scans are waiting. Defaults to `retryMs`, or else 15_000. */
   pollMs?: number;
   /** Milliseconds between mid-scan busy checks during an automatic scan. Defaults to 10_000. */
   yieldCheckMs?: number;
@@ -176,6 +176,11 @@ export class Scanner {
     return Boolean(this.photoOptions.idle?.enabled());
   }
 
+  private async checkIdle(ifFailed: boolean): Promise<{ idle: boolean; retryMs?: number }> {
+    const answer = await this.photoOptions.idle!.check().catch(() => ifFailed);
+    return typeof answer === 'boolean' ? { idle: answer } : answer;
+  }
+
   private wakeIdleGate() {
     this.resumeIdle?.();
     this.idleGate = this.resumeIdle = undefined;
@@ -209,10 +214,12 @@ export class Scanner {
       return;
     }
     this.checkingIdle = true;
+    let retryMs: number | undefined;
     try {
-      const canRun = !idleOpts.enabled() || await idleOpts.check().catch(() => false);
+      const pc = idleOpts.enabled() ? await this.checkIdle(false) : { idle: true, retryMs: undefined };
+      retryMs = pc.retryMs;
       if (this.stopped) return;
-      if (!canRun) {
+      if (!pc.idle) {
         this.status.waitingForIdle = Boolean(this.idleQueue.length || this.idleGate);
         return;
       }
@@ -226,7 +233,7 @@ export class Scanner {
     } finally {
       this.checkingIdle = false;
       if (!this.stopped && !this.idleTimer && (this.idleGate || (!this.status.running && this.idleQueue.length))) {
-        this.scheduleIdleCheck();
+        this.scheduleIdleCheck(idleOpts.pollMs ?? retryMs);
       }
     }
   }
@@ -377,7 +384,7 @@ export class Scanner {
     if (!preempted && Date.now() - this.lastIdleCheck < yieldEvery) return;
     this.preemptedByActivity = false;
     this.lastIdleCheck = Date.now();
-    const stillIdle = preempted ? false : await idleOpts.check().catch(() => true);
+    const stillIdle = preempted ? false : (await this.checkIdle(true)).idle;
     if (stillIdle || this.stopped || !this.currentAutomatic || !this.idleOnly()) return;
     flush?.();
     this.status.waitingForIdle = true;
@@ -409,7 +416,7 @@ export class Scanner {
           const stale = this.preemptedByActivity || Date.now() - this.lastIdleCheck >= yieldEvery;
           if (stale) {
             this.preemptedByActivity = false;
-            const pcIdle = await idleOpts.check().catch(() => false);
+            const pcIdle = (await this.checkIdle(false)).idle;
             if (!pcIdle && !this.stopped && !this.queue.length && this.idleOnly()) {
               // PC became busy before starting the next queued automatic library: stop draining and wait for idle.
               break;

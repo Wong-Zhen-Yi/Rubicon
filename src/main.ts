@@ -44,7 +44,7 @@ Environment variables:
   RUBICON_FFMPEG / RUBICON_FFPROBE Explicit ffmpeg/ffprobe binary paths
   RUBICON_BLENDER                  Explicit Blender binary path
   RUBICON_AUTO_UPDATE              Set to 0 to disable automatic updates
-  RUBICON_UPDATE_INTERVAL_SECONDS  Update check interval in seconds (1-86400)
+  RUBICON_UPDATE_INTERVAL_SECONDS  Update check interval in seconds (1-86400, default: 600)
   RUBICON_TRUST_TAILNET            Set to 1 to trust Tailscale peers without pairing
 `;
 
