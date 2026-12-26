@@ -380,13 +380,13 @@ export function ensureCatalogTables(db: DatabaseSync) {
       album_id INTEGER PRIMARY KEY REFERENCES albums(id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS items_library_sort ON items(library_id, series_id, sort_title, id);
-    CREATE INDEX IF NOT EXISTS items_series_added ON items(library_id, added_at DESC, series_id);
     -- These hold all that show counts and search look at, so items themselves aren't read. Each starts with the
     -- columns of the older index dropped after it, and does its work too.
     CREATE INDEX IF NOT EXISTS items_series_stats ON items(series_id, season, episode, added_at);
     DROP INDEX IF EXISTS items_series;
     CREATE INDEX IF NOT EXISTS items_search ON items(kind, sort_title, id, title, series_id, season, episode, library_id);
     DROP INDEX IF EXISTS items_kind_sort;
+    CREATE INDEX IF NOT EXISTS items_series_added ON items(library_id, added_at DESC, series_id);
     CREATE INDEX IF NOT EXISTS models_album_size ON models(album_id, size DESC, changed_at DESC, sort_name DESC, id DESC);
     CREATE INDEX IF NOT EXISTS models_library_size ON models(library_id, size DESC, sort_name DESC, id DESC);`);
   const progressCols = db.prepare('PRAGMA table_info(progress)').all() as { name: string }[];
