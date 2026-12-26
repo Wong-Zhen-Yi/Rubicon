@@ -14,6 +14,7 @@ import { writeGlb } from './glb-write.ts';
 import { resolveBinary, run } from './ffmpeg.ts';
 import { markExternalToolActive } from './idle.ts';
 import { BLENDER_MODEL_FORMATS, blenderToGlbScript, BROWSER_MODEL_FORMATS, MODEL_RESOURCE_EXTENSIONS, modelFormat } from './model-meta.ts';
+import { sampleSystemMemory } from './job-queue.ts';
 import { evalBobPipe } from './studio3d/engine.ts';
 import { colorToRgb } from './studio3d/scene.ts';
 import { checkScriptFree, readOutlines, wrapPlateScript, type WrapShell } from './wrap-plate.ts';
@@ -30,9 +31,42 @@ function hardwareWebglArgs(): string[] {
 
 const RENDER_TIMEOUT_MS = 120_000;
 const IDLE_CLOSE_MS = 60_000;
+/** Agents often think for a minute or more between two calls, and a new browser costs seconds. */
+const KEEP_WARM_MS = 5 * 60_000;
+/** Free memory (MB) the computer must have for an idle browser (about 300 MB) to stay open past the first minute. */
+const KEEP_WARM_FREE_MB = 4096;
+/** Converted Blender files are small and slow to make, so they outlive the browser. */
+const BLEND_KEEP_MS = 30 * 60_000;
 const MAX_BLEND_CACHE_ENTRIES = 16;
 const SINGLE_INLINE_MAX_BYTES = 256 * 1024;
 const MULTI_INLINE_MAX_BYTES = 160 * 1024;
+
+interface ConvertedBlend {
+  glb: string;
+  at: number;
+  /** Textures and linked .blend files it was made from, each with its size and time then. */
+  uses: [file: string, stamp: string][];
+}
+
+/** Printed by Blender after a conversion: the other files the .blend reads. */
+const USES_MARK = 'RUBICON_USES ';
+const LIST_USES = `
+import json
+print("\\n${USES_MARK}" + json.dumps(sorted(set(bpy.utils.blend_paths(absolute=True, packed=False)))))`;
+
+async function fileStamp(file: string): Promise<string> {
+  const st = await fs.promises.stat(file).catch(() => null);
+  return st ? `${st.mtimeMs}|${st.size}` : '';
+}
+
+/** Whether the files a conversion was made from are all as they were. */
+async function stillCurrent(blend: ConvertedBlend): Promise<boolean> {
+  if (!fs.existsSync(blend.glb)) return false;
+  // A tiled or numbered texture is listed by a pattern, and changes to it can't be seen: trust that only briefly.
+  if (blend.uses.some(([, stamp]) => !stamp) && Date.now() - blend.at > IDLE_CLOSE_MS) return false;
+  const now = await Promise.all(blend.uses.map(([file]) => fileStamp(file)));
+  return now.every((stamp, i) => stamp === blend.uses[i][1]);
+}
 
 function isWebglFailure(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -639,20 +673,32 @@ export class ModelRenderSession {
   private profileDir: string | null = null;
   private tempDir: string | null = null;
   private mounted = new Map<number, MountedModel>();
-  private blendCache = new Map<string, string>();
+  private blendCache = new Map<string, ConvertedBlend>();
   private blendConversions = 0;
   private nextSlot = 1;
   private nextCdpId = 1;
   private inflight = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   private queue: Promise<void> = Promise.resolve();
   private idleTimer: NodeJS.Timeout | null = null;
+  private lastUsed = 0;
+  private keepWarmMs: number;
+  private roomToStay: () => boolean;
   private idleMs: number;
   private forceSoftwareWebgl: boolean;
   private webglMode: 'hardware' | 'software' | null = null;
   private webglRenderer = '';
 
-  constructor({ idleMs = IDLE_CLOSE_MS, softwareWebgl }: { idleMs?: number; softwareWebgl?: boolean } = {}) {
+  constructor({ idleMs = IDLE_CLOSE_MS, keepWarmMs = KEEP_WARM_MS, roomToStay, softwareWebgl }: {
+    /** How long the browser is left open after a call before anything is checked. 0: until close(). */
+    idleMs?: number;
+    /** How long it may stay open in all while the computer has memory to spare. */
+    keepWarmMs?: number;
+    roomToStay?: () => boolean;
+    softwareWebgl?: boolean;
+  } = {}) {
     this.idleMs = idleMs;
+    this.keepWarmMs = keepWarmMs;
+    this.roomToStay = roomToStay ?? (() => sampleSystemMemory().availableMb >= KEEP_WARM_FREE_MB);
     this.forceSoftwareWebgl = softwareWebgl ?? process.env.RUBICON_SOFTWARE_WEBGL === '1';
   }
 
@@ -667,10 +713,31 @@ export class ModelRenderSession {
   }
 
   private bumpIdle() {
+    this.lastUsed = Date.now();
+    this.armIdle();
+  }
+
+  private armIdle() {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     if (this.idleMs <= 0) return;
-    this.idleTimer = setTimeout(() => { void this.close(); }, this.idleMs);
+    this.idleTimer = setTimeout(() => this.whenIdle(), this.idleMs);
     this.idleTimer.unref();
+  }
+
+  /** Closes in steps: the browser first, as soon as memory is short, and the converted Blender files much later. */
+  private whenIdle() {
+    this.idleTimer = null;
+    const seen = this.lastUsed;
+    const idle = Date.now() - seen;
+    if (this.child && idle < this.keepWarmMs && this.roomToStay()) return this.armIdle();
+    // In the queue, so a call that starts now neither loses its browser nor waits on one that is closing.
+    this.queue = this.queue.then(async () => {
+      if (this.lastUsed !== seen || this.idleTimer) return;
+      if (idle >= BLEND_KEEP_MS || !this.blendCache.size) return this.close();
+      await this.closeBrowser();
+      this.closeServer();
+      this.armIdle();
+    }).catch(() => {});
   }
 
   private async ensureServer() {
@@ -953,11 +1020,11 @@ export class ModelRenderSession {
       const viewLayer = typeof blendOpts.viewLayer === 'string' && blendOpts.viewLayer.trim() ? blendOpts.viewLayer.trim() : undefined;
       const cacheKey = `${abs}|${st.mtimeMs}|${st.size}|${frame ?? 'default'}|${viewLayer?.toLowerCase() ?? 'default'}`;
       const cached = this.blendCache.get(cacheKey);
-      if (cached && fs.existsSync(cached)) {
+      if (cached && await stillCurrent(cached)) {
         // Refresh LRU position.
         this.blendCache.delete(cacheKey);
         this.blendCache.set(cacheKey, cached);
-        slot.convertedGlb = cached;
+        slot.convertedGlb = cached.glb;
         slot.cachedBlend = true;
       } else {
         this.blenderBin ??= findExecutable(blenderCandidates());
@@ -965,7 +1032,7 @@ export class ModelRenderSession {
         if (!blender) throw new Error('Blender is required to render .blend files. Install Blender or set RUBICON_BLENDER.');
         this.tempDir ??= await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-render-work-'));
         const outGlb = path.join(this.tempDir, `blend-${id}-${randomBytes(4).toString('hex')}.glb`);
-        const script = blenderToGlbScript({ frame, viewLayer });
+        const script = blenderToGlbScript({ frame, viewLayer }) + LIST_USES;
         const conv = await run(
           blender,
           ['--background', '--factory-startup', '--disable-autoexec', '-noaudio', '--python-exit-code', '1', '--python-expr', script, '--', abs, outGlb],
@@ -979,11 +1046,20 @@ export class ModelRenderSession {
           throw new Error(errLine ? `Blender could not convert ${slot.name}: ${errLine}` : `Blender could not convert ${slot.name} to glTF.`);
         }
         this.blendConversions++;
-        this.blendCache.set(cacheKey, outGlb);
+        if (cached) await fs.promises.rm(cached.glb, { force: true }).catch(() => {});
+        const listed = conv.stdout.toString().split(/\r?\n/).findLast((l) => l.startsWith(USES_MARK));
+        const uses: string[] = listed ? JSON.parse(listed.slice(USES_MARK.length)) : [];
+        this.blendCache.delete(cacheKey);
+        this.blendCache.set(cacheKey, {
+          glb: outGlb,
+          at: Date.now(),
+          // Without the list, treat it like a file that can't be checked.
+          uses: listed ? await Promise.all(uses.map(async (f): Promise<[string, string]> => [f, await fileStamp(f)])) : [['', '']],
+        });
         while (this.blendCache.size > MAX_BLEND_CACHE_ENTRIES) {
           const oldest = this.blendCache.entries().next().value;
           if (!oldest) break;
-          const [oldKey, oldPath] = oldest;
+          const [oldKey, { glb: oldPath }] = oldest;
           this.blendCache.delete(oldKey);
           const stillMounted = [...this.mounted.values()].some((m) => m.convertedGlb === oldPath);
           if (!stillMounted) await fs.promises.rm(oldPath, { force: true }).catch(() => {});
@@ -1740,17 +1816,19 @@ export class ModelRenderSession {
     }
   }
 
+  private closeServer() {
+    this.server?.close();
+    this.server = null;
+    this.origin = null;
+  }
+
   async close() {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
     await this.closeBrowser();
-    if (this.server) {
-      this.server.close();
-      this.server = null;
-      this.origin = null;
-    }
+    this.closeServer();
     this.blendCache.clear();
     if (this.tempDir) {
       await fs.promises.rm(this.tempDir, { recursive: true, force: true }).catch(() => {});
