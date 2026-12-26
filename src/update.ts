@@ -7,7 +7,7 @@ const exec = promisify(execFile);
 const OFFICIAL_ORIGIN = /^(?:https:\/\/(?:www\.)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)Wong-Zhen-Yi\/Rubicon(?:\.git)?\/?$/i;
 const UPSTREAM = 'refs/remotes/origin/Main';
 const GIT_TIMEOUT_MS = 8_000;
-const UPDATE_INTERVAL_MS = 60_000;
+const UPDATE_INTERVAL_MS = 10 * 60_000;
 const IDLE_CHECK_MS = 5_000;
 
 function checkoutGit(root: string) {

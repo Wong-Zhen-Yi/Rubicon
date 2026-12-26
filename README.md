@@ -139,7 +139,7 @@ On Windows, choose a drive letter, enter a path such as `D:\Media`, or use a UNC
 
 ## Automatic updates
 
-Rubicon starts with the installed version. It checks GitHub in the background after startup and every minute while running. When a new commit reaches the official `Main` branch, Rubicon waits for playback sessions, library scans, and current requests to finish. It then fast-forwards the checkout and restarts the server at the same address. Reload an open browser tab or Electron window to pick up the new web interface.
+Rubicon starts with the installed version. It checks GitHub in the background after startup and every 10 minutes while running. When a new commit reaches the official `Main` branch, Rubicon waits for playback sessions, library scans, and current requests to finish. It then fast-forwards the checkout and restarts the server at the same address. Reload an open browser tab or Electron window to pick up the new web interface.
 
 Open **Settings → Server & updates → Software updates** on desktop or a paired device to see the running version and the last check. **Install updates automatically** saves the server's preference. **Check and install updates** runs a check on demand and installs any eligible update when the server is idle, even if automatic checks are off.
 
@@ -254,7 +254,7 @@ Environment variables override the file (and CLI flags `--port`, `--host`, `--da
 | `RUBICON_FFMPEG`, `RUBICON_FFPROBE`, `RUBICON_BLENDER` | Override external binary paths |
 | `RUBICON_NO_GPU=1` | Draw the desktop window without the graphics card. This also happens by itself for a week after that part of the window fails twice within two minutes |
 | `RUBICON_AUTO_UPDATE` | Set to `0` to disable automatic GitHub updates |
-| `RUBICON_UPDATE_INTERVAL_SECONDS` | Update check interval in seconds (`1`–`86400`) |
+| `RUBICON_UPDATE_INTERVAL_SECONDS` | Update check interval in seconds (`1`–`86400`, default `600`) |
 | `RUBICON_TRUST_TAILNET` | Set to `1` to trust direct Tailscale peers without pairing |
 | `RUBICON_NO_PAUSE` | Set to `1` so `start.cmd` on Windows never pauses on error |
 
