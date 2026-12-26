@@ -969,7 +969,7 @@ export class Catalog implements CatalogStore {
   }
 
   private getLibraryRow(id: number): LibraryRow | null {
-    return (this.db.prepare('SELECT * FROM libraries WHERE id = ?').get(id) as LibraryRow | undefined) ?? null;
+    return (this.stmt('SELECT * FROM libraries WHERE id = ?').get(id) as LibraryRow | undefined) ?? null;
   }
 
   createLibrary(name: string, type: LibraryType, paths: string[], wholeComputer = false): LibraryInfo {
