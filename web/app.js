@@ -818,7 +818,10 @@ async function redeemPairing(code) {
 /** Settles once the rail's library list has loaded. Pages that name a library wait for it. */
 let librariesReady = Promise.resolve();
 
-async function start(me) {
+/** The answer to a /api/home request that boot() sent early. Set only while start() draws the first page. */
+let earlyHome = null;
+
+async function start(me, home = null) {
   state.me = me;
   fill(app);
   live.start();
@@ -826,25 +829,33 @@ async function start(me) {
   // Load the library list and the first page at the same time rather than one after the other.
   librariesReady = refreshLibraries();
   refreshLock().then(renderRail, () => {});
-  render();
+  earlyHome = home;
+  render(); // Home takes `earlyHome` before this returns; any other page leaves it unused.
+  earlyHome = null;
   await librariesReady;
 }
 
 async function boot() {
-  const pairing = pairingCodeIn(currentRoute().path);
+  const { path } = currentRoute();
+  const pairing = pairingCodeIn(path);
   if (pairing) return redeemPairing(pairing);
+  const savedSplash = store.get('splash', null);
+  const shouldSplash = savedSplash !== null
+    ? Boolean(savedSplash)
+    : !(touchDevice.matches && store.get('mobileSplashSeen', false));
+  // Ask for Home together with /api/me. Any failure gives null, and Home then asks again as usual. This doesn't use
+  // api(), which would tell a browser that was never paired that it isn't paired any more.
+  const home = path === '/' && !shouldSplash
+    ? fetch('/api/home', { headers: { 'X-Requested-With': 'rubicon' } }).then((res) => (res.ok ? res.json() : null)).catch(() => null)
+    : null;
   try {
     const me = await api('/api/me').catch((err) => {
       if (err.status === 401) return null;
       throw err;
     });
     if (!me) return showPairScreen();
-    const savedSplash = store.get('splash', null);
-    const shouldSplash = savedSplash !== null
-      ? Boolean(savedSplash)
-      : !(touchDevice.matches && store.get('mobileSplashSeen', false));
     if (shouldSplash) return showSplash(me);
-    await start(me);
+    await start(me, home);
   } catch (err) {
     const detail = err instanceof TypeError || /failed to fetch/i.test(err.message || '')
       ? 'Check that Rubicon is running on this computer, then try again.'
@@ -922,7 +933,7 @@ async function watchlistView() {
 
 async function homeView() {
   const el = h('div');
-  const data = await api('/api/home');
+  const data = await earlyHome ?? await api('/api/home');
   // Another device may have hidden or shown a library since the side bar was drawn: make it match these shelves.
   const listed = librariesReady.then(() => {
     const ids = (list) => list.map((l) => l.id).sort().join();
