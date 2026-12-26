@@ -117,12 +117,12 @@ const GZIP = Buffer.from([0x1f, 0x8b]);
  * Whether the first bytes look like a model of the format its extension names. Keeps out files that share an
  * extension, such as the compilers' .obj object files, which a whole-computer search finds by the thousand.
  */
-export async function looksLikeModel(file: string): Promise<boolean> {
+export async function looksLikeModel(file: string): Promise<boolean | null> {
   let head: Buffer;
   try {
     head = await readHead(file, 1024);
   } catch {
-    return false;
+    return null;
   }
   if (head.length < 4) return false;
   const text = () => !head.includes(0);

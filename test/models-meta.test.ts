@@ -31,7 +31,7 @@ test('model files are told from other files that share their extension', async (
   assert.equal(await looksLikeModel(write('b.ply', 'nope')), false);
   assert.equal(await looksLikeModel(write('a.gltf', '  {"asset":{"version":"2.0"}}')), true);
   assert.equal(await looksLikeModel(write('tiny.glb', 'gl')), false);
-  assert.equal(await looksLikeModel(path.join(dir, 'missing.glb')), false);
+  assert.equal(await looksLikeModel(path.join(dir, 'missing.glb')), null, 'could not be read');
 });
 
 test('the preview inside a Blender file is read with every file header, the right way up', async (t) => {

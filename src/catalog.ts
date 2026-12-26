@@ -262,7 +262,7 @@ export type LibraryFileEntry = Pick<ItemRow, 'id' | 'size' | 'mtime'>
 export interface CatalogStore {
   getLibrary(id: number): LibraryInfo | null;
   listLibraryIds(): number[];
-  listLibraryFiles(libraryId: number): Map<string, LibraryFileEntry>;
+  filesAfter(table: 'items' | 'photos' | 'models', libraryId: number, after: string): (LibraryFileEntry & { path: string })[];
   ensureSeries(libraryId: number, title: string, sortKey: string, year: number | null, folder: string | null, poster: string | null): number;
   upsertScannedItem(input: ScannedItemInput, existingId?: number): void;
   refreshItemSidecars(id: number, input: SidecarRefreshInput): void;
@@ -273,11 +273,9 @@ export interface CatalogStore {
   rootMounts?(libraryId: number): Map<string, string>;
   rememberRootMount?(libraryId: number, root: string, mount: string): void;
   relocateScannedItem?(id: number, file: string): void;
-  listPhotoFiles?(libraryId: number): Map<string, Pick<PhotoRow, 'id' | 'size' | 'mtime'>>;
   ensureAlbum?(libraryId: number, root: string, folder: string): number;
   upsertPhoto?(input: ScannedPhotoInput, existingId?: number): void;
   finalizePhotoScan?(libraryId: number, removeIds: number[]): void;
-  listModelFiles?(libraryId: number): Map<string, Pick<ModelRow, 'id' | 'size' | 'mtime'>>;
   upsertModel?(input: ScannedModelInput, existingId?: number): void;
   finalizeModelScan?(libraryId: number, removeIds: number[]): void;
 }
@@ -1651,7 +1649,7 @@ export class Catalog implements CatalogStore {
     this.transaction(() => {
       const del = this.db.prepare(`DELETE FROM ${table} WHERE id = ?`);
       for (const id of removeIds) del.run(id);
-      this.db.prepare(`DELETE FROM albums WHERE library_id = ? AND id NOT IN (SELECT DISTINCT album_id FROM ${table} WHERE library_id = ?)`)
+      this.db.prepare(`DELETE FROM albums WHERE library_id = ? AND NOT EXISTS (SELECT 1 FROM ${table} WHERE album_id = albums.id AND +library_id = ?)`)
         .run(libraryId, libraryId);
       this.db.prepare('UPDATE libraries SET last_scan_at = ? WHERE id = ?').run(now(), libraryId);
     });
@@ -1849,6 +1847,16 @@ export class Catalog implements CatalogStore {
   }
 
   // ---- Scanner Persistence ----------------------------------------------------------------
+  /**
+   * The library's next files by path, a few at a time so a scan can let requests in between. A path is unique in its
+   * library, so each row comes once, whatever is added or removed meanwhile. Empty after the last one.
+   */
+  filesAfter(table: 'items' | 'photos' | 'models', libraryId: number, after: string) {
+    const more = table === 'items' ? ', external_subs, poster_path, title, year, season, episode, series_id' : '';
+    return this.stmt(`SELECT id, path, size, mtime${more} FROM ${table} WHERE library_id = ? AND path > ? ORDER BY path LIMIT 500`)
+      .all(libraryId, after) as unknown as (LibraryFileEntry & { path: string })[];
+  }
+
   listLibraryFiles(libraryId: number): Map<string, LibraryFileEntry> {
     const existing = new Map<string, LibraryFileEntry>();
     const rows = this.db.prepare(

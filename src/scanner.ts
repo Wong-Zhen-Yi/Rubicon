@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import {
   primaryVideoStream,
   type CatalogStore,
@@ -52,6 +53,8 @@ export interface PhotoScanOptions {
   computerFolders?: () => (dir: string, name: string) => boolean;
   /** Milliseconds of work before a rest, and the rest, for photo and model scans. */
   pace?: { workMs: number; restMs: number };
+  /** Milliseconds a scan's loops may hold up other requests. Tests pass 0 to let them in at every step. */
+  turnMs?: number;
   /** Optional PC idle monitor: when enabled, automatic scans only run while the PC is idle. */
   idle?: IdleScanOptions;
 }
@@ -69,6 +72,22 @@ class Pacer {
   async step() {
     if (performance.now() - this.start < this.workMs) return;
     await new Promise((r) => setTimeout(r, this.restMs));
+    this.start = performance.now();
+  }
+}
+
+/** Lets waiting requests run between steps of a long loop. Unlike Pacer it doesn't rest: the loop goes on right after them. */
+class Turns {
+  private start = performance.now();
+  private workMs: number;
+  constructor(workMs: number) {
+    this.workMs = workMs;
+  }
+
+  get due() { return performance.now() - this.start >= this.workMs; }
+
+  async next() {
+    await nextTurn();
     this.start = performance.now();
   }
 }
@@ -458,17 +477,21 @@ export class Scanner {
     // Photos and models: folders are albums, and the scan is paced and one file at a time.
     const gallery = photos || models;
     const whole = gallery && lib.wholeComputer;
-    if (photos && !this.catalog.listPhotoFiles) return;
-    if (models && !this.catalog.listModelFiles) return;
+    if (gallery && !this.catalog.ensureAlbum) return;
     let roots = lib.paths;
     if (whole) {
       if (!this.photoOptions.computerRoots) return;
       roots = await this.photoOptions.computerRoots().catch(() => []);
     }
     const allowEmptyPrune = this.confirmEmpty.delete(lib.id);
-    const existing: Map<string, LibraryFileEntry> = photos
-      ? this.catalog.listPhotoFiles!(lib.id)
-      : models ? this.catalog.listModelFiles!(lib.id) : this.catalog.listLibraryFiles(lib.id);
+    const turns = new Turns(this.photoOptions.turnMs ?? 10);
+    const existing = new Map<string, LibraryFileEntry>();
+    for (let after: string | undefined = ''; after !== undefined;) {
+      const page = this.catalog.filesAfter(photos ? 'photos' : models ? 'models' : 'items', lib.id, after);
+      for (const { path: file, ...row } of page) existing.set(file, row);
+      after = page.at(-1)?.path;
+      if (turns.due) await turns.next();
+    }
     const pacer = new Pacer(this.photoOptions.pace ?? { workMs: 15, restMs: 30 });
     const enter = whole ? this.photoOptions.computerFolders?.() ?? (() => true) : undefined;
     const albums = new Map<string, number>();
@@ -493,8 +516,11 @@ export class Scanner {
     }>();
     const existingByRoot = new Map<string, number>();
     for (const root of roots) existingByRoot.set(root, 0);
+    const inRoot = roots.map((root) => insideOf(root));
+    const ownerOf = (file: string) => roots.find((_, i) => inRoot[i](file));
     for (const file of existing.keys()) {
-      const owner = roots.find((r) => isInside(r, file));
+      if (turns.due) await turns.next();
+      const owner = ownerOf(file);
       if (owner) existingByRoot.set(owner, (existingByRoot.get(owner) ?? 0) + 1);
     }
 
@@ -581,12 +607,18 @@ export class Scanner {
     };
 
     // Probe a few files at once; ffprobe is mostly I/O bound.
-    const work = found.slice();
+    let next = 0;
+    let abandoned = false;
     const worker = async () => {
-      for (let f = work.shift(); f; f = work.shift()) {
+      while (next < found.length) {
+        const f = found[next++];
+        if (turns.due) await turns.next();
         await this.yieldIfBusy(flushWrites);
-        if (!this.checkFolders(lib)) return;
-        if (this.stopped) return;
+        if (!this.checkFolders(lib)) {
+          // `f` was taken but not seen. Even if the folders are changed back, this scan can't tell what is missing.
+          abandoned = true;
+          return;
+        }
         seen.add(f.file);
         const prev = existing.get(f.file);
         const info = rootMeta.get(f.root);
@@ -679,13 +711,30 @@ export class Scanner {
     // Photos and models are read one at a time to keep the scan light; ffprobe on videos is mostly I/O bound.
     await Promise.all(Array.from({ length: gallery ? 1 : 4 }, worker));
     flushWrites();
-    if (this.stopped) return;
+    if (this.stopped || abandoned) return;
 
-    // A drive can disappear while ffprobe is working. Check again before deleting any rows.
+    const missing: { file: string; id: number; owner?: string }[] = [];
+    const unreadable = unreadableDirs.map((dir) => insideOf(dir));
+    for (const [file, { id }] of existing) {
+      if (turns.due) await turns.next();
+      if (!roots.length || seen.has(file)) continue;
+      const owner = ownerOf(file);
+      // A whole-computer library keeps files on a drive that is unplugged now, until it comes back.
+      if (whole && !owner) continue;
+      if (unreadable.some((inside) => inside(file))) {
+        if (owner) rootMeta.get(owner)!.retained++;
+        continue;
+      }
+      missing.push({ file, id, owner });
+    }
+
+    // A drive can disappear while ffprobe is working. Check again before deleting any rows: from the last check here
+    // to the delete nothing awaits, so no request or drive change comes in between.
+    const wentAway: ((file: string) => boolean)[] = [];
     for (const [root, stat] of rootStats) {
       const current = await fs.promises.stat(root).catch(() => null);
       if (current && sameFolder(stat, current)) continue;
-      unreadableDirs.push(root);
+      wentAway.push(insideOf(root));
       const info = rootMeta.get(root)!;
       info.state = 'offline';
       info.reason = 'The drive or folder went away during the scan.';
@@ -694,17 +743,10 @@ export class Scanner {
     if (!this.checkFolders(lib)) return;
 
     const removeIds: number[] = [];
-    for (const [file, row] of existing) {
-      if (!roots.length || seen.has(file)) continue;
-      const owner = roots.find((r) => isInside(r, file));
-      // A whole-computer library keeps files on a drive that is unplugged now, until it comes back.
-      if (whole && !owner) continue;
-      if (unreadableDirs.some((dir) => isInside(dir, file))) {
-        if (owner) rootMeta.get(owner)!.retained++;
-        continue;
-      }
-      removeIds.push(row.id);
-      if (owner) rootMeta.get(owner)!.removed++;
+    for (const { file, id, owner } of missing) {
+      const kept = wentAway.some((inside) => inside(file));
+      if (!kept) removeIds.push(id);
+      if (owner) rootMeta.get(owner)![kept ? 'retained' : 'removed']++;
     }
     if (photos) this.catalog.finalizePhotoScan!(lib.id, removeIds);
     else if (models) this.catalog.finalizeModelScan!(lib.id, removeIds);
@@ -743,7 +785,7 @@ export class Scanner {
   }
 
   private organizeLooseEpisodes(
-    lib: LibraryInfo, found: FoundFile[], existing: ReturnType<CatalogStore['listLibraryFiles']>, roots: Map<string, fs.Stats>,
+    lib: LibraryInfo, found: FoundFile[], existing: Map<string, LibraryFileEntry>, roots: Map<string, fs.Stats>,
   ) {
     const relocate = this.catalog.relocateScannedItem?.bind(this.catalog);
     if (!relocate) return;
@@ -905,7 +947,9 @@ export class Scanner {
     existingId: number | undefined,
     albums: Map<string, number>,
   ): Promise<(() => void) | null> {
-    if (!(await looksLikeModel(f.file))) return null;
+    const model = await looksLikeModel(f.file);
+    if (model === null && existingId) throw new Error('An indexed model could not be read.'); // Kept: its drive may be gone.
+    if (!model) return null;
     const folder = path.dirname(f.file);
     return () => {
       let albumId = albums.get(folder);
@@ -982,7 +1026,7 @@ async function walk(
   if (dir !== root && seriesPoster === undefined) seriesPoster = findImage(dir, ['poster', 'folder', 'cover', 'show'], images);
   const subtitlesByVideo = new Map<string, ExternalSubtitle[]>();
   const subDirs: string[] = [];
-  const videoEntries: { name: string; full: string }[] = [];
+  const videoEntries: { entry: fs.Dirent; name: string; full: string }[] = [];
   for (const e of entries) {
     if (e.name.startsWith('.')) continue;
     const full = path.join(dir, e.name);
@@ -992,10 +1036,10 @@ async function walk(
     } else if (e.isFile() || e.isSymbolicLink()) {
       if (!VIDEO_EXTENSIONS.has(path.extname(e.name).toLowerCase())) continue;
       if (/(^|[-._\s])sample$/i.test(stripExt(e.name))) continue;
-      videoEntries.push({ name: e.name, full });
+      videoEntries.push({ entry: e, name: e.name, full });
     }
   }
-  await Promise.all(videoEntries.map(({ name, full }) => io.run(async () => {
+  await Promise.all(videoEntries.map(({ entry, name, full }) => io.run(async () => {
     try {
       const st = await fs.promises.stat(full);
       if (!st.isFile()) return;
@@ -1010,14 +1054,21 @@ async function walk(
       });
     } catch (err) {
       errors.push('A video file could not be read during the scan.');
-      // A temporary stat failure should not delete the item and its playback progress.
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') seen.add(full);
+      if (keepUnread(entry, err)) seen.add(full);
     }
   })));
   if (subtitlesByVideo.size) assignSubtitles(dir, names, subtitlesByVideo);
   await Promise.all(subDirs.map((full) => walk(root, full, out, errors, unreadableDirs, seen, seriesPoster, io, control)));
   return entries.length;
+}
+
+/**
+ * Whether a file that its folder listed but that couldn't be read stays in the library until the next scan, with its
+ * playback progress. It may be a drive that dropped out for a moment. Only a link to nothing counts as gone.
+ */
+function keepUnread(entry: fs.Dirent, err: unknown) {
+  const { code } = err as NodeJS.ErrnoException;
+  return !entry.isSymbolicLink() || (code !== 'ENOENT' && code !== 'ENOTDIR');
 }
 
 /**
@@ -1078,8 +1129,7 @@ async function walkGallery(
           out.push({ root, file: full, size: st.size, mtime: Math.floor(st.mtimeMs), subtitles: [], images: noImages, seriesPoster: null });
         } catch (err) {
           errors.push('A file could not be read during the scan.');
-          const code = (err as NodeJS.ErrnoException).code;
-          if (code !== 'ENOENT' && code !== 'ENOTDIR') seen.add(full);
+          if (keepUnread(e, err)) seen.add(full);
         }
       }
     }
@@ -1182,9 +1232,26 @@ function listImages(names: string[]) {
   return images;
 }
 
-export function isInside(root: string, file: string) {
-  const rel = path.relative(path.resolve(root), path.resolve(file));
-  return rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+export function isInside(root: string, file: string, p: path.PlatformPath = path) {
+  const rel = p.relative(p.resolve(root), p.resolve(file));
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + p.sep) && !p.isAbsolute(rel);
+}
+
+/** An empty, `.` or `..` part, or a separator at the end. */
+const UNCLEAN = /[\\/]\.{0,2}(?:[\\/]|$)/;
+/** `C:\...` or `\\server\share\...`, with only backslashes and no other colon. */
+const PLAIN_WINDOWS = /^(?:[a-z]:|\\\\[^\\/:?.][^\\/:]*\\[^\\/:]+)\\[^/:]*$/i;
+
+/** `isInside` for many files. A path that is plainly clean, as stored ones are, is compared as text, not resolved each time. */
+export function insideOf(root: string, p: path.PlatformPath = path): (file: string) => boolean {
+  const windows = p.sep === '\\';
+  const fold = (s: string) => (windows ? s.toLowerCase() : s);
+  const base = fold(p.resolve(root));
+  const prefix = base.endsWith(p.sep) ? base : base + p.sep;
+  const plain = (file: string) => (windows ? PLAIN_WINDOWS.test(file) && !UNCLEAN.test(file.slice(2)) : file.startsWith('/') && !UNCLEAN.test(file));
+  // Other Windows roots, such as one without a drive, are left to isInside. The `_` stands for a file name.
+  const rootIsPlain = plain(prefix + '_');
+  return (file) => (rootIsPlain && plain(file) ? fold(file).startsWith(prefix) : isInside(root, file, p));
 }
 
 async function readRoot(root: string, expectedMount?: string) {
