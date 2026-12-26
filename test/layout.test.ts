@@ -26,7 +26,7 @@ async function runInShellFixture(script: string, width: number, height: number) 
       res.end();
     } else if (req.url === '/styles.css') {
       res.writeHead(200, { 'Content-Type': 'text/css' }).end(await readFile(new URL('../web/styles.css', import.meta.url)));
-    } else if (req.url === '/pair.js' || req.url === '/lib.js') {
+    } else if (req.url === '/pair.js' || req.url === '/lib.js' || req.url === '/languages.js') {
       res.writeHead(200, { 'Content-Type': 'text/javascript' }).end(await readFile(new URL('../web' + req.url, import.meta.url)));
     } else if (req.url === '/api/pair') {
       const url = 'http://192.0.2.1/#/pair/ABCDEFGH';

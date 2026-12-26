@@ -69,6 +69,8 @@ Use the **•••** menu on a card to play a title, change its watched status 
 
 Hover over the timeline or drag it for a scene preview. Rubicon generates up to 120 preview frames per video version on demand. Double-tap the left or right side of a video to skip ten seconds. The player's gear menu includes speed, chapters, statistics, control locking, Direct Play WebGL2 enhancement, and text subtitle styling. Subtitle timing resets for each video.
 
+Forced subtitles, which translate the lines spoken in another language, come on by themselves when they match the audio you are listening to. So do subtitles the file marks as default, when they are in another language than the audio and you haven't chosen subtitles or **Off** in this browser before. Turn forced subtitles off in the player's subtitle menu and they stay off. Forced subtitles stored as pictures (PGS/VobSub) are drawn into the video, which converts it.
+
 Open **Activity** to see playback sessions, scans, automatic captions, translation and preview work. On the server computer, pause background work between jobs or resume it. Pausing lasts until you resume or restart the server.
 
 ### GPU upscaling and video enhancement
