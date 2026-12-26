@@ -245,11 +245,100 @@ test('GET /api/events carries build jobs to this computer only, each server its 
   const Cookie = (await post('/api/pair/redeem', { code })).headers.get('set-cookie')!.split(';')[0];
   const paired = await pageEvents(a.app.port, { Cookie });
   await paired.until(() => paired.blocks.length, 'ready');
-  await wait(2000); // Jobs are sent at least every 1.5 seconds to those who get them.
+  await wait(2000); // Those who get jobs get them at once.
   assert.equal(paired.blocks.length, 1);
   assert.doesNotMatch(paired.blocks[0], /jobs/);
   assert.equal((await fetch(`http://127.0.0.1:${a.app.port}/api/jobs/events`, { headers: { Cookie } })).status, 403);
   await paired.close();
+});
+
+test('jobs are sent when they change, and otherwise only now and then', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-live-jobs-idle-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const app = await startServer({ dataDir: tmp, host: '127.0.0.1', port: 0, quiet: true });
+  cleanup.defer(() => app.close());
+  const reporter = new LiveJobReporter({ dir: liveJobsDirFor(tmp), source: 'mcp' });
+  cleanup.defer(() => reporter.close());
+  const job = reporter.startJob({ kind: 'test', label: 'Build slowly', lane: 'local_light', estimatedMemMb: 1 });
+  const data = (block: string) => JSON.parse(block.slice(block.indexOf('data: ') + 6));
+
+  const first = await pageEvents(app.port);
+  cleanup.defer(() => first.close());
+  await first.until(() => first.jobs().length, 'the first jobs');
+  const opened = performance.now();
+  await wait(5000); // Three checks.
+  assert.equal(first.jobs().length, 1, 'a running job that reports nothing new is not sent again');
+
+  const second = await pageEvents(app.port);
+  cleanup.defer(() => second.close());
+  await second.until(() => second.jobs().length, 'the first jobs of a page that opens later');
+  assert.equal(data(second.jobs()[0]).jobs[0].label, 'Build slowly');
+  assert.ok(data(second.jobs()[0]).memory.totalMb > 0);
+  assert.equal(first.jobs().length, 1);
+
+  const changed = performance.now();
+  reporter.updateJob(job.id, { progress: 'Half way' });
+  for (const s of [first, second]) await s.until(() => s.jobs().length > 1, 'the progress');
+  assert.ok(performance.now() - changed < 3000, 'at once, or at the next check');
+  for (const s of [first, second]) assert.equal(data(s.jobs()[1]).jobs[0].progress, 'Half way');
+
+  const refreshes = first.jobs().length;
+  while (first.jobs().length === refreshes && performance.now() - opened < 30_000) await wait(100);
+  assert.ok(performance.now() - changed > 10_000, 'nothing is sent in between');
+  assert.equal(data(first.jobs().at(-1)!).jobs[0].progress, 'Half way');
+  assert.ok(first.jobs().length > refreshes, 'the memory reading is brought up to date');
+});
+
+test('a new memory reading redraws nothing on Live Builds, and changed jobs keep keyboard focus', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-live-focus-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const app = await startServer({ dataDir: path.join(tmp, 'data'), port: 0, host: '127.0.0.1', quiet: true });
+  cleanup.defer(() => app.close());
+  const page = await openChrome(`http://127.0.0.1:${app.port}/#/studio/live`, '1200,900', path.join(tmp, 'chrome'));
+  cleanup.defer(() => page.close());
+  const seen = await page.run(`${PRELUDE}
+    await wait(() => document.querySelector('.lj-mem-head')?.textContent.includes('RAM'), 'the memory reading');
+    const { pageStream, getLiveJobsState } = await import('/live-jobs.js');
+    const start = getLiveJobsState().snapshot;
+    const send = (patch) => pageStream.received({ ...start, ...patch });
+    const memory = (gb) => ({ ...start.memory, totalMb: 64 * 1024, availableMb: gb * 1024, usedPct: 50 });
+    const job = (id) => ({ id, label: 'Build ' + id, kind: 'test', source: 'server', lane: 'local_light', status: 'running', cancellable: true,
+      estimatedMemMb: 1, createdAt: '2026-01-01T00:00:0' + id + '.000Z', startedAt: '2026-01-01T00:00:00.000Z' });
+    const jobs = (...ids) => ({ jobs: ids.map(job), active: { ...start.active, total: ids.length } });
+    const cancel = (id) => [...document.querySelectorAll('[data-job-id="' + id + '"] button')].find((b) => b.textContent === 'Cancel');
+    const pill = () => [...document.querySelectorAll('.lj-board .st3-pill')].find((b) => b.textContent.startsWith('All'));
+
+    const kept = [];
+    for (const el of [pill(), document.querySelector('.st3-toolbar input'), document.querySelector('.lj-stage-body a')]) {
+      el.focus();
+      send({ memory: memory(11) });
+      kept.push(document.activeElement === el);
+    }
+    const page = document.querySelector('.lj-page');
+    let added = 0;
+    const count = (list) => { for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1) added++; };
+    const watcher = new MutationObserver(count);
+    watcher.observe(page, { childList: true, subtree: true });
+    send({ memory: memory(12) });
+    count(watcher.takeRecords());
+    watcher.disconnect();
+    const text = [...page.querySelectorAll('.lj-mem-head, .st3-toolbar .lj-meta-pill')].map((el) => el.textContent);
+
+    pill().focus();
+    send(jobs(1));
+    const onPill = document.activeElement === pill();
+    cancel(1).focus();
+    send(jobs(2, 1));
+    const onCancel = document.activeElement === cancel(1);
+    send(jobs(2));
+    return { kept, added, text, onPill, onCancel, onOther: document.activeElement === cancel(2) };`);
+  assert.deepEqual(seen.kept, [true, true, true]);
+  assert.equal(seen.added, 0);
+  assert.equal(seen.text.length, 2);
+  assert.ok(seen.text.every((line: string) => line.includes('12.0')), seen.text.join());
+  assert.deepEqual([seen.onPill, seen.onCancel, seen.onOther], [true, true, false], 'never on another job’s Cancel');
 });
 
 test('a page holds one stream, and none on the Compute page of a paired device', { skip: !chrome && 'needs Chrome' }, async (t) => {

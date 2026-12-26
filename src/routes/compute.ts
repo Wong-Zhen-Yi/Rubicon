@@ -70,6 +70,11 @@ function offloadToLiveJob(job: OffloadJob): LiveJobRecord {
   };
 }
 
+/** How often open streams look for changed jobs. Most changes also announce themselves, and are sent sooner. */
+const JOBS_CHECK_MS = 1500;
+/** With nothing changed, the jobs are still sent every tenth check (15 s), so the memory reading stays fresh. */
+const JOBS_REFRESH_MS = 9.5 * JOBS_CHECK_MS;
+
 export function registerComputeRoutes(r: Router, d: Deps, liveHooks?: ComputeLiveHooks) {
   let mgrInstance: ComputeLinkManager | null = null;
   const compute = () => {
@@ -94,7 +99,7 @@ export function registerComputeRoutes(r: Router, d: Deps, liveHooks?: ComputeLiv
   const wrappedOffloadIds = new Set<string>();
 
   /** Open local SSE streams that get live build & queue updates: /api/jobs/events, and /api/events from this computer. */
-  const sseClients = new Set<Ctx>();
+  const sseClients = new Map<Ctx, { state: string; at: number }>(); // What each was last sent, and when.
   let liveDirWatcher: fs.FSWatcher | null = null;
   let ssePollTimer: NodeJS.Timeout | null = null;
   let broadcastTimer: NodeJS.Timeout | null = null;
@@ -181,35 +186,47 @@ export function registerComputeRoutes(r: Router, d: Deps, liveHooks?: ComputeLiv
     };
   }
 
-  /** The `jobs` event. It has no id: on /api/events, ids say how much watch state a client has seen. */
-  function jobsFrame() {
-    return `event: jobs\ndata: ${JSON.stringify(buildUnifiedStatus({ limit: 80 }))}\n\n`;
+  /**
+   * The jobs now. `state` tells whether anything changed: it leaves out the memory reading, which always does.
+   * `frame` is the `jobs` event. It has no id: on /api/events, ids say how much watch state a client has seen.
+   */
+  function jobsNow() {
+    const snap = buildUnifiedStatus({ limit: 80 });
+    let frame = '';
+    return {
+      state: JSON.stringify({ ...snap, memory: undefined }),
+      at: performance.now(),
+      frame: () => (frame ||= `event: jobs\ndata: ${JSON.stringify(snap)}\n\n`),
+    };
   }
 
   /** Sends build jobs on an open stream, now and as they change, until it closes. Callers check it is a local one. */
   function addJobsClient(ctx: Ctx) {
-    sseClients.add(ctx);
+    const { state, at, frame } = jobsNow();
+    sseClients.set(ctx, { state, at });
     startWatchers();
     ctx.res.on('close', () => {
       sseClients.delete(ctx);
       if (!sseClients.size) stopWatchers();
     });
-    ctx.res.write(jobsFrame());
+    ctx.res.write(frame());
   }
 
   function pushSnapshotNow() {
     if (!sseClients.size) return;
-    const payload = jobsFrame();
-    for (const ctx of sseClients) {
+    const { state, at, frame } = jobsNow();
+    for (const [ctx, sent] of sseClients) {
       if (ctx.res.destroyed) {
         sseClients.delete(ctx);
         continue;
       }
+      if (sent.state === state && at - sent.at < JOBS_REFRESH_MS) continue;
       if (ctx.res.writableLength > (1 << 20)) {
         ctx.res.destroy();
         sseClients.delete(ctx);
       } else {
-        ctx.res.write(payload);
+        ctx.res.write(frame());
+        sseClients.set(ctx, { state, at });
       }
     }
     if (!sseClients.size) stopWatchers();
@@ -242,7 +259,7 @@ export function registerComputeRoutes(r: Router, d: Deps, liveHooks?: ComputeLiv
       ssePollTimer = setInterval(() => {
         if (!sseClients.size) return stopWatchers();
         pushSnapshotNow();
-      }, 1500);
+      }, JOBS_CHECK_MS);
       ssePollTimer.unref();
     }
   }

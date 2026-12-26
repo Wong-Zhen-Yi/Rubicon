@@ -3,7 +3,7 @@
 import { api, bytes, fill, h, icon, toast } from './lib.js';
 import { state } from './nav.js';
 
-const listeners = new Set();
+const listeners = new Map(); // function → the state it was last given
 /** This module's own stream, for when the page's stream (live.js) can't bring the jobs. */
 let source = null;
 /** Whether the page's stream brings the jobs. Null until it has opened: it may be about to. */
@@ -14,11 +14,31 @@ let snapshot = null;
 let lastError = null;
 let reconnectTimer = 0;
 
+/** Everything but the memory reading, which is different every time. */
+const stateKey = () => JSON.stringify({ ...snapshot, memory: undefined, connected, error: lastError });
+
+/** `memoryOnly` tells a listener that nothing but the memory reading changed since it was last called. */
 function emit() {
-  const payload = { snapshot, connected, error: lastError };
-  for (const fn of listeners) {
-    try { fn(payload); } catch {}
+  const key = stateKey();
+  for (const [fn, seen] of listeners) {
+    listeners.set(fn, key);
+    try { fn({ ...getLiveJobsState(), memoryOnly: seen === key }); } catch {}
   }
+}
+
+/** Like fill(), but keyboard focus stays on the same control of the same job. */
+function refill(el, ...children) {
+  const at = document.activeElement;
+  if (!el.contains(at)) return fill(el, ...children);
+  const jobOf = (node) => node.closest('[data-job-id]')?.dataset.jobId;
+  const nameOf = (node) => node.tagName + (node.title || node.textContent.replace(/ \(\d+\)$/, '')); // "All (3)"
+  const job = jobOf(at);
+  const name = at.dataset.jobId ? null : nameOf(at);
+  fill(el, ...children);
+  const card = [...el.querySelectorAll('[data-job-id]')].find((c) => c.dataset.jobId === job);
+  const same = name && [...el.querySelectorAll('a, button, input')].find((c) => jobOf(c) === job && nameOf(c) === name);
+  (same || card)?.focus({ preventScroll: true });
+  return el;
 }
 
 function receive(data) {
@@ -117,8 +137,11 @@ export function stopLiveJobs() {
 }
 
 export async function refreshLiveJobs() {
+  const before = snapshot;
   try {
-    snapshot = await api('/api/jobs?limit=80');
+    const answer = await api('/api/jobs?limit=80');
+    // Jobs that came on the stream meanwhile may be newer, and the stream won't repeat them.
+    if (snapshot === before || !connected) snapshot = answer;
     lastError = null;
     emit();
     return snapshot;
@@ -134,7 +157,7 @@ export function getLiveJobsState() {
 }
 
 export function subscribeLiveJobs(fn) {
-  listeners.add(fn);
+  listeners.set(fn, stateKey());
   fn(getLiveJobsState());
   return () => { listeners.delete(fn); };
 }
@@ -491,7 +514,8 @@ export function openLiveArtifactModal(job, initialArtifact) {
     }
   }
 
-  const unsub = subscribeLiveJobs(({ snapshot: snap }) => {
+  const unsub = subscribeLiveJobs(({ snapshot: snap, memoryOnly }) => {
+    if (memoryOnly) return;
     const updated = snap?.jobs?.find((j) => j.id === currentJob.id);
     if (!updated) return;
     currentJob = updated;
@@ -526,6 +550,19 @@ export function createLiveJobsBoard(opts = {}) {
   let latest = getLiveJobsState();
   let tickTimer = 0;
   let selectedJobId = opts.selectedJobId ?? null;
+  const memFree = h('span');
+  const memUsed = h('span.muted.small');
+  const memFill = h('div.lj-mem-fill');
+
+  function drawMemory() {
+    const { memory: mem, active: act, underMemoryPressure: low } = latest.snapshot ?? {};
+    if (!mem || !act) return;
+    const usedPct = Math.max(0, Math.min(100, Math.round(mem.usedPct || 0)));
+    memFree.textContent = `RAM: ${(mem.availableMb / 1024).toFixed(1)} GB free / ${(mem.totalMb / 1024).toFixed(1)} GB`;
+    memUsed.textContent = `${usedPct}% used · ${act.committedLocalMb} MB reserved${low ? ' · Low RAM' : ''}`;
+    memFill.classList.toggle('warn', Boolean(low));
+    memFill.style.width = `${usedPct}%`;
+  }
 
   function syncTicker() {
     const hasRunning = Boolean(latest.snapshot?.jobs?.some((j) => j.status === 'running'));
@@ -694,7 +731,6 @@ export function createLiveJobsBoard(opts = {}) {
     const mem = snap?.memory;
     const lim = snap?.limits;
     const act = snap?.active;
-    const usedPct = mem ? Math.max(0, Math.min(100, Math.round(mem.usedPct || 0))) : 0;
 
     const header = h('div.lj-header',
       h('div.lj-header-left',
@@ -725,13 +761,8 @@ export function createLiveJobsBoard(opts = {}) {
     const resourceStrip = !compact && mem && lim && act
       ? h('div.lj-resources',
           h('div.lj-mem-box',
-            h('div.lj-mem-head',
-              h('span', `RAM: ${(mem.availableMb / 1024).toFixed(1)} GB free / ${(mem.totalMb / 1024).toFixed(1)} GB`),
-              h('span.muted.small', `${usedPct}% used · ${act.committedLocalMb} MB reserved${snap.underMemoryPressure ? ' · Low RAM' : ''}`),
-            ),
-            h('div.lj-mem-bar',
-              h('div.lj-mem-fill' + (snap.underMemoryPressure ? '.warn' : ''), { style: { width: `${usedPct}%` } }),
-            ),
+            h('div.lj-mem-head', memFree, memUsed),
+            h('div.lj-mem-bar', memFill),
           ),
           h('div.lj-lanes',
             h('span.lj-lane-pill', `Heavy ${act.localHeavy}/${lim.maxLocalHeavy}`),
@@ -752,13 +783,15 @@ export function createLiveJobsBoard(opts = {}) {
             : 'No live build jobs yet. Start a 3D build, render, parts batch, or MCP/CLI job and watch it stream here in real time.',
         );
 
-    fill(root, header, resourceStrip, listEl);
+    drawMemory();
+    refill(root, header, resourceStrip, listEl);
     syncTicker();
   }
 
   const unsub = subscribeLiveJobs((next) => {
     latest = next;
-    render();
+    if (next.memoryOnly) drawMemory();
+    else render();
   });
 
   return {
@@ -835,23 +868,27 @@ export async function liveBuildsView() {
     return pinned || jobs[0];
   }
 
-  function renderToolbar() {
-    const snap = latest.snapshot;
-    const { running, queued } = activeLiveCounts(snap);
-    const mem = snap?.memory;
-    const act = snap?.active;
-    const lim = snap?.limits;
+  const memPill = h('span.lj-meta-pill');
 
-    fill(topBar,
+  function drawMemory() {
+    const { memory: mem, active: act, limits: lim } = latest.snapshot ?? {};
+    memPill.hidden = !(mem && act && lim);
+    if (memPill.hidden) return;
+    memPill.textContent = `RAM ${(mem.availableMb / 1024).toFixed(1)}/${(mem.totalMb / 1024).toFixed(1)} GB free · Heavy ${act.localHeavy}/${lim.maxLocalHeavy} · Light ${act.localLight}/${lim.maxLocalLight}`;
+  }
+
+  function renderToolbar() {
+    const { running, queued } = activeLiveCounts(latest.snapshot);
+
+    drawMemory();
+    refill(topBar,
       h('div.st3-group',
         h('span.st3-title', icon('activity'), 'Live Builds'),
         running > 0
           ? h('span.st3-badge.live', h('span.lj-dot.pulse', { style: { marginRight: '5px', verticalAlign: 'middle' } }), `${running} building live`)
           : h('span.st3-badge' + (latest.connected ? '.ok' : ''), latest.connected ? 'Live Stream Ready' : 'Connecting…'),
         queued > 0 ? h('span.st3-badge.warn', `${queued} queued`) : null,
-        mem && act && lim
-          ? h('span.lj-meta-pill', `RAM ${(mem.availableMb / 1024).toFixed(1)}/${(mem.totalMb / 1024).toFixed(1)} GB free · Heavy ${act.localHeavy}/${lim.maxLocalHeavy} · Light ${act.localLight}/${lim.maxLocalLight}`)
-          : null,
+        memPill,
       ),
       h('div.st3-group',
         h('label.st3-check',
@@ -880,7 +917,7 @@ export async function liveBuildsView() {
       fill(stageHead, h('strong', 'Live Preview Stage'));
       stageTabs.hidden = true;
       stageControls.hidden = true;
-      fill(stageBody,
+      refill(stageBody,
         h('div.lj-stage-empty',
           icon('cube'),
           h('h3', 'No builds running right now'),
@@ -904,7 +941,7 @@ export async function liveBuildsView() {
     const isRunning = job.status === 'running';
     const statusCls = job.status === 'done' ? 'ok' : job.status === 'failed' ? 'err' : isRunning ? 'live' : 'warn';
 
-    fill(stageHead,
+    refill(stageHead,
       h('div.lj-modal-title',
         isRunning ? h('span.lj-dot.pulse', { 'aria-hidden': 'true' }) : null,
         h('strong', job.label || job.kind),
@@ -919,7 +956,7 @@ export async function liveBuildsView() {
 
     if (previewable.length > 1) {
       stageTabs.hidden = false;
-      fill(stageTabs, previewable.map((a) => h('button.st3-pill' + (art && a.id === art.id ? '.active' : ''), {
+      refill(stageTabs, previewable.map((a) => h('button.st3-pill' + (art && a.id === art.id ? '.active' : ''), {
         type: 'button',
         onclick: () => {
           autoFollow = false;
@@ -941,7 +978,7 @@ export async function liveBuildsView() {
       const pct = typeof job.progressTotal === 'number' && job.progressTotal > 0
         ? Math.max(0, Math.min(100, Math.round(((job.progressDone ?? 0) / job.progressTotal) * 100)))
         : null;
-      fill(stageBody,
+      refill(stageBody,
         h('div.lj-stage-empty',
           isRunning ? h('span.lj-dot.pulse', { style: { width: '14px', height: '14px' } }) : icon('cube'),
           h('h3', isRunning ? 'Building live…' : job.status === 'queued' ? 'Queued…' : 'No visual preview for this job'),
@@ -1008,7 +1045,8 @@ export async function liveBuildsView() {
 
   const unsub = subscribeLiveJobs((next) => {
     latest = next;
-    syncSelectionAndStage(false);
+    if (next.memoryOnly) drawMemory();
+    else syncSelectionAndStage(false);
   });
 
   return {
@@ -1109,7 +1147,7 @@ export function mountLiveJobsDock(host, getRoutePath) {
     }
   }
 
-  const unsub = subscribeLiveJobs(renderDock);
+  const unsub = subscribeLiveJobs(({ memoryOnly }) => { if (!memoryOnly) renderDock(); });
   return {
     syncRoute: renderDock,
     destroy() {
