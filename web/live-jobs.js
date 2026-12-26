@@ -230,13 +230,20 @@ class MiniModelPreview {
     this.resizeObs = new ResizeObserver(() => this.resize());
     if (this.canvas.parentElement) this.resizeObs.observe(this.canvas.parentElement);
 
-    const tick = () => {
+    // Moving the camera, and its glide afterwards, report a change; everything else asks for a frame itself.
+    controls.addEventListener('change', () => this.redraw());
+    this.redraw();
+  }
+
+  /** Draws one frame. A still model costs nothing until something changes. */
+  redraw() {
+    if (this.raf || this.disposed || !this.renderer || !this.controls) return;
+    this.raf = requestAnimationFrame(() => {
+      this.raf = 0;
       if (this.disposed) return;
-      this.raf = requestAnimationFrame(tick);
-      controls.update();
-      renderer.render(scene, camera);
-    };
-    tick();
+      this.controls.update();
+      this.renderer.render(this.scene, this.camera);
+    });
   }
 
   resize() {
@@ -246,6 +253,7 @@ class MiniModelPreview {
     this.renderer.setSize(w, hPx, false);
     this.camera.aspect = w / hPx;
     this.camera.updateProjectionMatrix();
+    this.redraw();
   }
 
   async load(url, { resetCamera = false } = {}) {
@@ -276,6 +284,7 @@ class MiniModelPreview {
       this.frame('iso');
       this.framed = true;
     }
+    this.redraw();
   }
 
   applyWireframe() {
@@ -292,6 +301,7 @@ class MiniModelPreview {
   setWireframe(on) {
     this.wireframe = on;
     this.applyWireframe();
+    this.redraw();
   }
 
   frame(view = 'iso') {
@@ -314,6 +324,7 @@ class MiniModelPreview {
     this.camera.position.copy(center).addScaledVector(dir, dist);
     this.controls.target.copy(center);
     this.controls.update();
+    this.redraw();
   }
 
   dispose() {

@@ -96,13 +96,20 @@ class StudioViewport {
     this.resizeObs = new ResizeObserver(() => this.resize());
     this.resizeObs.observe(this.canvas.parentElement);
 
-    const tick = () => {
+    // Moving the camera, and its glide afterwards, report a change; everything else asks for a frame itself.
+    controls.addEventListener('change', () => this.redraw());
+    this.redraw();
+  }
+
+  /** Draws one frame. A still model costs nothing until something changes. */
+  redraw() {
+    if (this.raf || this.disposed || !this.renderer || !this.controls) return;
+    this.raf = requestAnimationFrame(() => {
+      this.raf = 0;
       if (this.disposed) return;
-      this.raf = requestAnimationFrame(tick);
-      controls.update();
-      renderer.render(scene, camera);
-    };
-    tick();
+      this.controls.update();
+      this.renderer.render(this.scene, this.camera);
+    });
   }
 
   resize() {
@@ -112,6 +119,7 @@ class StudioViewport {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.redraw();
   }
 
   async loadGlb(url, { resetCamera = false } = {}) {
@@ -144,6 +152,7 @@ class StudioViewport {
       this.frameModel('iso');
       this.framed = true;
     }
+    this.redraw();
   }
 
   applyWireframe() {
@@ -160,11 +169,13 @@ class StudioViewport {
   setWireframe(on) {
     this.wireframe = on;
     this.applyWireframe();
+    this.redraw();
   }
 
   setGrid(on) {
     this.showGrid = on;
     if (this.grid) this.grid.visible = on;
+    this.redraw();
   }
 
   frameModel(view = 'iso') {
@@ -188,6 +199,7 @@ class StudioViewport {
     this.camera.position.copy(center).addScaledVector(dir, dist);
     this.controls.target.copy(center);
     this.controls.update();
+    this.redraw();
   }
 
   dispose() {
