@@ -1,6 +1,7 @@
 import { announce, api, ApiError, fill, clock, episodeCode, h, icon, languageName, store, toast } from './lib.js';
 import { chapterList, seekPreview, statsPanel, subtitleStyle } from './playback-tools.js';
 import { canGoBack, go } from './nav.js';
+import { autoSubtitle } from './subtitle-choice.js';
 import { attachHlsMse, supportsMseHls } from './hls.js';
 import { createVideoEnhancer, ENHANCE_LABELS, ENHANCE_MODES, supportsWebGL2 } from './enhance.js';
 
@@ -94,6 +95,8 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   let captionState = it.autoCaptions;
   const canAutoCaption = it.kind === 'movie';
   let lastSubKey = null;
+  /** Someone picked subtitles (or Off) for this video, so a change of audio leaves them alone. */
+  let subsChosen = false;
   let wantAutoCaption = false;
   let enablingAutoCaptions = false;
   let captionSetupTimer = 0;
@@ -168,7 +171,8 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   }
 
   function syncCcBtns() {
-    const active = Boolean(subKey);
+    // Forced subtitles are only a few lines, so with them showing the button still offers the full ones.
+    const active = Boolean(subKey) && !(isForced(subKey) && !isForced(pickCaptionTrack()?.key));
     const working = Boolean(enablingAutoCaptions || (wantAutoCaption && captionState === 'pending'));
     const label = active
       ? 'Turn off closed captions'
@@ -906,6 +910,16 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   });
 
   // ---------- Subtitles ----------
+  function isForced(key) {
+    return Boolean(subTracks.find((s) => s.key === key)?.forced);
+  }
+
+  /** The subtitles to show without being asked, for the audio that is playing. */
+  function subtitleForAudio() {
+    const audio = audioTracks.find((a) => a.index === opts.audio) ?? defaultAudio;
+    return autoSubtitle(subTracks, audio?.language, { language: store.get('subLang', undefined), forced: store.get('subForced', true) });
+  }
+
   function pickCaptionTrack() {
     if (lastSubKey) {
       const remembered = subTracks.find((s) => s.key === lastSubKey);
@@ -985,13 +999,16 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   }
 
   function toggleCaptions() {
-    if (subKey !== null) {
-      lastSubKey = subKey;
-      wantAutoCaption = false;
-      void selectSubtitle(null);
-      return;
-    }
     const track = pickCaptionTrack();
+    if (subKey !== null && (!isForced(subKey) || !track || track.forced)) {
+      wantAutoCaption = false;
+      if (isForced(subKey)) return void selectSubtitle(null);
+      // Full subtitles off: back to the forced ones, if the video has any.
+      lastSubKey = subKey;
+      subsChosen = true;
+      store.set('subLang', null);
+      return void selectSubtitle(subtitleForAudio()?.key ?? null, { remember: false });
+    }
     if (track) {
       void selectSubtitle(track.key);
       return;
@@ -1007,10 +1024,16 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     }
   }
 
-  async function selectSubtitle(key) {
+  /** `remember` is for a choice someone made. `reload` is false when the caller loads the video next anyway. */
+  async function selectSubtitle(key, { remember = true, reload = true } = {}) {
     const track = subTracks.find((s) => s.key === key) ?? null;
-    if (track) lastSubKey = track.key;
-    store.set('subLang', track ? track.language ?? 'und' : null);
+    if (track && !track.forced) lastSubKey = track.key;
+    if (remember) {
+      subsChosen = true;
+      // Forced subtitles are remembered apart: choosing them says nothing about wanting full ones in the next video.
+      if (track?.forced || (!track && isForced(subKey))) store.set('subForced', Boolean(track));
+      else store.set('subLang', track ? track.language ?? 'und' : null);
+    }
     const wasBurning = opts.burn;
     subKey = key;
     subCues = [];
@@ -1019,12 +1042,12 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     syncCcBtns();
     if (track?.kind === 'bitmap') {
       opts.burn = key;
-      load(position());
+      if (reload) load(position());
       return;
     }
     if (wasBurning) {
       opts.burn = null;
-      load(position());
+      if (reload) load(position());
     }
     if (!track) return;
     try {
@@ -1155,6 +1178,8 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
           if (selectedAudio === a.index) return;
           opts.audio = a.index;
           store.set('audioLang', a.language ?? null);
+          const subs = subtitleForAudio()?.key ?? null;
+          if (!subsChosen && subs !== subKey) void selectSubtitle(subs, { remember: false, reload: false });
           load(position());
         }));
     } else if (kind === 'subs') {
@@ -1602,11 +1627,11 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
   }
 
   // ---------- Start ----------
-  const preferredSub = store.get('subLang', null);
-  const autoSub = preferredSub ? subTracks.find((s) => s.kind === 'text' && (s.language ?? 'und') === preferredSub && !s.forced) : null;
+  // Before the video loads, because picture subtitles change how it is converted.
+  const startSub = subtitleForAudio();
+  if (startSub) void selectSubtitle(startSub.key, { remember: false, reload: false });
   syncUi(true);
   load(wanted);
-  if (autoSub) selectSubtitle(autoSub.key);
   kickIdle();
 
   let captionTimer;
@@ -1618,7 +1643,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
       captionState = fresh.autoCaptions;
       subTracks = fresh.media.subtitles;
       const autoReady = subTracks.find((s) => s.key === 'auto');
-      if (autoReady && wantAutoCaption && subKey === null) {
+      if (autoReady && wantAutoCaption && (subKey === null || isForced(subKey))) {
         wantAutoCaption = false;
         void selectSubtitle('auto');
       }

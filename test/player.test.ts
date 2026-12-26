@@ -1088,3 +1088,66 @@ test('one-click CC button activates automatic captions on desktop and mobile', {
     `, width);
   }
 });
+
+test('forced subtitles come on by themselves, follow the audio, and are remembered apart from full ones', { skip: !chrome }, async () => {
+  await runPlayer(`
+    const plays = [];
+    const loaded = [];
+    const track = (key, language, more = {}) => ({ key, kind: 'text', codec: 'subrip', language, title: null, forced: false, default: false, external: false, ...more });
+    const media = {
+      audio: [{ index: 1, language: 'eng', default: true }, { index: 2, language: 'fre' }],
+      subtitles: [track('s3', 'eng'), track('s4', 'eng', { forced: true }), track('s5', 'fre', { forced: true, kind: 'bitmap', codec: 'hdmv_pgs_subtitle' })],
+    };
+    respond(async (url, options) => {
+      if (url.endsWith('/play')) { plays.push(JSON.parse(options.body)); return json(playlist('subs-' + plays.length)); }
+      if (url.includes('/subtitles/')) { loaded.push(url.split('/').pop()); return new Response('WEBVTT\\n\\n00:00.000 --> 00:10.000\\nHello\\n'); }
+      return json({});
+    }, { media });
+    const saved = (key) => localStorage.getItem('rubicon.' + key);
+    const same = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(what + ': ' + JSON.stringify(got)); };
+    const pick = (view, menu, label) => {
+      view.el.querySelector('button[aria-label="Playback options"]').click();
+      [...view.el.querySelectorAll('[role="menuitem"]')].find((b) => b.textContent === menu).click();
+      const items = [...view.el.querySelectorAll('[role="menuitemradio"]')];
+      if (label !== undefined) items[label].click();
+      return items.findIndex((b) => b.getAttribute('aria-checked') === 'true');
+    };
+
+    let view = await mount();
+    await until(() => plays.length === 1 && loaded.length === 1);
+    same(loaded, ['s4.vtt'], 'the forced track for the audio');
+    same([saved('subLang'), saved('subForced')], [null, null], 'nothing was chosen, so nothing is remembered');
+    const cc = view.el.querySelector('.p-cc');
+    same(cc.getAttribute('aria-pressed'), 'false', 'the button offers full subtitles');
+    cc.click();
+    await until(() => loaded.length === 2);
+    same([loaded[1], cc.getAttribute('aria-pressed'), saved('subLang')], ['s3.vtt', 'true', '"eng"'], 'full subtitles');
+    cc.click();
+    await until(() => loaded.length === 3);
+    same([loaded[2], cc.getAttribute('aria-pressed'), saved('subLang')], ['s4.vtt', 'false', 'null'], 'back to the forced ones');
+    view.cleanup(); view.el.remove();
+
+    // Another audio track brings its own forced subtitles, in one new stream even when they are pictures.
+    view = await mount();
+    await until(() => plays.length === 2 && loaded.length === 4);
+    pick(view, 'Audio track', 1);
+    await until(() => plays.length === 3);
+    await new Promise((r) => setTimeout(r, 50));
+    same([plays.length, plays[2].audio, plays[2].burn], [3, 2, 's5'], 'one stream with the French forced track');
+    view.cleanup(); view.el.remove();
+
+    // Turned off, they stay off.
+    localStorage.setItem('rubicon.audioLang', '"eng"');
+    window.dispatchEvent(new Event('storage'));
+    view = await mount();
+    await until(() => loaded.length === 5);
+    pick(view, 'Subtitles', 0);
+    same(saved('subForced'), 'false', 'forced subtitles off');
+    view.cleanup(); view.el.remove();
+    view = await mount();
+    await until(() => plays.length === 5);
+    await new Promise((r) => setTimeout(r, 50));
+    same(loaded.length, 5, 'no subtitles in the next video');
+    view.cleanup();
+  `);
+});
