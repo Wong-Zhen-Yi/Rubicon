@@ -176,13 +176,13 @@ CREATE TABLE IF NOT EXISTS items (
   has_subs INTEGER NOT NULL DEFAULT 0,
   UNIQUE (library_id, path)
 );
-CREATE INDEX IF NOT EXISTS items_series ON items(series_id, season, episode);
 CREATE INDEX IF NOT EXISTS items_added ON items(added_at DESC);
 CREATE INDEX IF NOT EXISTS items_library ON items(library_id, sort_title);
 CREATE INDEX IF NOT EXISTS items_library_sort ON items(library_id, series_id, sort_title, id);
 CREATE INDEX IF NOT EXISTS items_lib_added ON items(library_id, added_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS items_series_added ON items(library_id, added_at DESC, series_id);
-CREATE INDEX IF NOT EXISTS items_kind_sort ON items(kind, sort_title, id);
+CREATE INDEX IF NOT EXISTS items_series_stats ON items(series_id, season, episode, added_at);
+CREATE INDEX IF NOT EXISTS items_search ON items(kind, sort_title, id, title, series_id, season, episode, library_id);
 CREATE TABLE IF NOT EXISTS progress (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
