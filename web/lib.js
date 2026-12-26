@@ -9,20 +9,62 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Listings already loaded, as JSON text, so asking again costs one small answer while nothing has changed. The server
+ * is always asked, and it never tags what an unlocked folder shows, so none of that is kept here (src/lock.ts).
+ */
+let held = new Map(); // path → { tag, text }, longest unused first
+/** 20,000 movies are 7.6 million characters. Text beyond Latin-1 takes two bytes for each. */
+const HELD_MAX_CHARS = 8_000_000;
+
+function hold(store, path, tag, text) {
+  store.delete(path);
+  store.set(path, { tag, text });
+  let chars = 0;
+  for (const x of store.values()) chars += x.text.length;
+  for (const [old, x] of store) {
+    if (chars <= HELD_MAX_CHARS) break;
+    store.delete(old);
+    chars -= x.text.length;
+  }
+}
+
+/** Drops them all, and what is still on its way: for when folders lock or unlock, or this device is unpaired. */
+export function forgetListings() {
+  held = new Map();
+}
+
 export async function api(path, { method = 'GET', body, keepalive, signal } = {}) {
+  const store = held;
+  const had = method === 'GET' ? store.get(path) : undefined;
   const res = await fetch(path, {
     method,
     keepalive,
     signal,
     credentials: 'same-origin',
-    headers: { 'X-Requested-With': 'rubicon', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+    headers: {
+      'X-Requested-With': 'rubicon',
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(had ? { 'If-None-Match': had.tag } : {}),
+    },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+  if (had && res.status === 304) {
+    hold(store, path, res.headers.get('ETag') ?? had.tag, had.text);
+    return JSON.parse(had.text);
+  }
+  if (had) store.delete(path);
   let data = null;
   try {
-    data = await res.json();
+    const tag = method === 'GET' && res.ok ? res.headers.get('ETag') : null;
+    if (tag) {
+      const text = await res.text();
+      data = JSON.parse(text);
+      hold(store, path, tag, text);
+    } else data = await res.json();
   } catch {}
   if (!res.ok) {
+    if (res.status === 401) forgetListings();
     if (res.status === 401 && path !== '/api/me' && !path.startsWith('/api/pair/redeem')) {
       window.dispatchEvent(new CustomEvent('rubicon:signed-out'));
     }

@@ -1,4 +1,4 @@
-import { ApiError, announce, api, emptyState, fill, clock, episodeCode, h, icon, languageName, libraryIcon, prefs, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
+import { ApiError, announce, api, emptyState, fill, forgetListings, clock, episodeCode, h, icon, languageName, libraryIcon, prefs, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
 import { hiddenNote, hideButton, setLibraryHidden } from './hide.js';
 import { canGoBack, go, refreshLibraries, registerNavigation, state } from './nav.js';
 import { art, frameCard, gridSection, movieCard, seriesCard, shelf, spotlight, watchHref } from './cards.js';
@@ -507,6 +507,7 @@ function skeleton() {
 
 window.addEventListener('hashchange', render);
 window.addEventListener('rubicon:signed-out', () => {
+  forgetListings();
   state.me = null;
   showPairScreen('This device isn’t paired any more. Pair it again to keep watching.');
 });
