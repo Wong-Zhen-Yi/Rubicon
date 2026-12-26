@@ -79,7 +79,7 @@ Route handlers register contracted endpoints by key (`route('GET /api/devices', 
 | `GET /api/items/:id/subtitles/:key`, `GET /api/items/:id/chapters`, `GET /api/items/:id/frames/:slot` | text subtitles (WebVTT, including `auto` Whisper captions), chapter markers, and timeline preview frames |
 | `POST /api/items/:id/progress` | saves position; 90% or more counts as watched |
 | `POST /api/items/:id/watched`, `POST /api/series/:id/watched` | marks watched or unwatched (optionally per season) |
-| `GET /api/events` | server-sent events stream of watch-state changes |
+| `GET /api/events` | server-sent events stream of watch-state changes, and of build jobs for pages on the server's own computer |
 
 ### Library, photos and 3D models
 
@@ -186,5 +186,5 @@ Answers that touched an unlocked folder are sent with `Cache-Control: no-store`.
 1. **Contracted JSON API with introspection:** All five JSON API domains now have runtime-validated contracts in `src/contracts/` and a machine-readable manifest via `npm run describe-api`. Binary media endpoints and a few auxiliary endpoints (`/api/activity`, `/api/prefs`, `/api/translate`) remain uncontracted.
 2. **Pairing is built for browsers:** Device tokens are issued as HttpOnly cookies (bearer tokens are accepted if provided, though no endpoint currently mints a bearer token). Deploy behind HTTPS or Tailscale so cookies do not travel over plain HTTP.
 3. **Single-rendition HLS sessions:** Each converted session targets one quality and one audio track; switching quality or audio starts a new session.
-4. **Live events cover watch state only:** Scans, captions, and translation progress are polled via `/api/scan`, `/api/activity`, and `/api/translate`.
+4. **Live events cover watch state and build jobs only:** Scans, captions, and translation progress are polled via `/api/scan`, `/api/activity`, and `/api/translate`.
 5. **View sorting/filtering defaults live in `web/`:** Movie/show library pages return full sorted lists for client-side filtering; photo and 3D model libraries are server-paginated.

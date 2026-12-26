@@ -3,7 +3,7 @@ import { hiddenNote, hideButton, setLibraryHidden } from './hide.js';
 import { canGoBack, go, refreshLibraries, registerNavigation, state } from './nav.js';
 import { art, frameCard, gridSection, movieCard, seriesCard, shelf, spotlight, watchHref } from './cards.js';
 import { applyChange, keepFocus, liveCard, onStateChange, redrawCards, watchLive } from './live.js';
-import { activeLiveCounts, getLiveJobsState, liveBuildsView, mountLiveJobsDock, startLiveJobs, stopLiveJobs, subscribeLiveJobs } from './live-jobs.js';
+import { activeLiveCounts, getLiveJobsState, liveBuildsView, mountLiveJobsDock, pageStream, startLiveJobs, stopLiveJobs, subscribeLiveJobs } from './live-jobs.js';
 import { homeShortcutHelp, loadPairingQr, openPairDialog } from './pair.js';
 import { playerView } from './player.js';
 import { settingsView } from './settings.js';
@@ -108,7 +108,7 @@ function redrawPage() {
 const live = watchLive((changes) => {
   redrawCards(changes);
   onWatch?.(changes);
-});
+}, pageStream);
 
 /** Forget the page in `.main`, before it is replaced. */
 function dropView() {
@@ -703,8 +703,8 @@ function markRail(path) {
 // ---------- Pairing this device ----------
 // There are no accounts. The computer running the server is trusted; other browsers pair with its link or code.
 function showPairScreen(notice = '') {
+  stopLiveJobs(); // First, or it would look for the jobs elsewhere when the page's stream stops.
   live.stop();
-  stopLiveJobs();
   liveDock?.destroy();
   liveDock = null;
   closeActivePlayer();

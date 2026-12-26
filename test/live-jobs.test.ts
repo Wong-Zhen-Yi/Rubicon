@@ -184,6 +184,107 @@ test('GET /api/jobs, SSE /api/jobs/events, and artifact serving enforce local-on
   assert.equal(sseEvents[sseEvents.length - 1].jobs.find((j: any) => j.id === job.id)?.status, 'done');
 });
 
+/** What a server sends on GET /api/events, event by event. `at` says when each block of text arrived. */
+async function pageEvents(port: number, headers: Record<string, string> = {}) {
+  const abort = new AbortController();
+  const res = await fetch(`http://127.0.0.1:${port}/api/events`, { headers, signal: abort.signal });
+  assert.equal(res.status, 200);
+  const blocks: string[] = [];
+  const read = (async () => {
+    let text = '';
+    for await (const chunk of res.body!.pipeThrough(new TextDecoderStream())) {
+      const parts = (text + chunk).split('\n\n');
+      text = parts.pop()!;
+      blocks.push(...parts);
+    }
+  })().catch(() => {});
+  const jobs = () => blocks.filter((b) => /^event: jobs$/m.test(b));
+  const until = async (fn: () => unknown, what: string) => {
+    for (let i = 0; i < 200 && !fn(); i++) await wait(25);
+    assert.ok(fn(), `${what}: ${blocks.join(' | ').slice(0, 400)}`);
+  };
+  return { blocks, jobs, until, close: async () => { abort.abort(); await read; } };
+}
+
+test('GET /api/events carries build jobs to this computer only, each server its own', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-live-jobs-merged-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const start = async (name: string) => {
+    const dataDir = path.join(tmp, name);
+    const app = await startServer({ dataDir, host: '127.0.0.1', port: 0, quiet: true, controlToken: 'tray' });
+    cleanup.defer(() => app.close());
+    const reporter = new LiveJobReporter({ dir: liveJobsDirFor(dataDir), source: 'mcp' });
+    cleanup.defer(() => reporter.close());
+    return { app, reporter, job: reporter.startJob({ kind: 'test', label: `Build ${name}`, lane: 'local_light', estimatedMemMb: 1 }) };
+  };
+  const [a, b] = [await start('first'), await start('second')];
+
+  const [onA, onB] = [await pageEvents(a.app.port), await pageEvents(b.app.port)];
+  for (const [s, own, other] of [[onA, 'first', 'second'], [onB, 'second', 'first']] as const) {
+    await s.until(() => s.jobs().length, 'the first jobs');
+    assert.match(s.blocks[0], /^retry: 5000\nid: \d+\nevent: ready\ndata: .*"jobs":true/);
+    assert.ok(s.jobs()[0].includes(`Build ${own}`) && !s.jobs()[0].includes(`Build ${other}`));
+  }
+  a.reporter.finishJob(a.job.id, 'done', { summary: 'All done' });
+  await onA.until(() => onA.jobs().at(-1)!.includes('All done'), 'the finished job');
+  assert.ok(onA.jobs().every((f) => !/^id:/m.test(f)), 'an id would hide missed watch state from a client that reconnects');
+  assert.ok(!onB.blocks.join().includes('Build first'));
+  await onA.close();
+  await onB.close();
+
+  const head = await fetch(`http://127.0.0.1:${a.app.port}/api/events`, { method: 'HEAD' });
+  assert.equal(head.status, 200);
+
+  // A browser on this computer that must pair like any other, and so is not trusted with the jobs.
+  const post = (p: string, body: object, headers: Record<string, string> = {}) => fetch(`http://127.0.0.1:${a.app.port}${p}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'rubicon-test', ...headers }, body: JSON.stringify(body),
+  });
+  const { code } = await (await post('/api/control/pair', {}, { Authorization: 'Bearer tray' })).json() as any;
+  a.app.store.update({ trustLocal: false });
+  const Cookie = (await post('/api/pair/redeem', { code })).headers.get('set-cookie')!.split(';')[0];
+  const paired = await pageEvents(a.app.port, { Cookie });
+  await paired.until(() => paired.blocks.length, 'ready');
+  await wait(2000); // Jobs are sent at least every 1.5 seconds to those who get them.
+  assert.equal(paired.blocks.length, 1);
+  assert.doesNotMatch(paired.blocks[0], /jobs/);
+  assert.equal((await fetch(`http://127.0.0.1:${a.app.port}/api/jobs/events`, { headers: { Cookie } })).status, 403);
+  await paired.close();
+});
+
+test('a page holds one stream, and none on the Compute page of a paired device', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-one-stream-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const dataDir = path.join(tmp, 'data');
+  const app = await startServer({ dataDir, port: 0, host: '127.0.0.1', quiet: true, controlToken: 'tray' });
+  cleanup.defer(() => app.close());
+  const reporter = new LiveJobReporter({ dir: liveJobsDirFor(dataDir), source: 'mcp' });
+  cleanup.defer(() => reporter.close());
+  reporter.startJob({ kind: 'test', label: 'Build one stream', lane: 'local_light', estimatedMemMb: 1 });
+  const base = `http://127.0.0.1:${app.port}`;
+  const asked: string[] = [];
+  app.server.on('request', (req) => { if (/^\/api\/(events|jobs)/.test(req.url!)) asked.push(req.url!); });
+
+  const page = await openChrome(`${base}/#/studio/live`, '1200,900', path.join(tmp, 'chrome'));
+  cleanup.defer(() => page.close());
+  await page.run(`${PRELUDE}
+    await wait(() => document.querySelector('.lj-job-card')?.textContent.includes('Build one stream'), 'the job');`);
+  assert.deepEqual(asked, ['/api/events']);
+
+  const { code } = await (await fetch(`${base}/api/control/pair`, {
+    method: 'POST', headers: { Authorization: 'Bearer tray', 'X-Requested-With': 'rubicon-test', 'Content-Type': 'application/json' }, body: '{}',
+  })).json() as any;
+  app.store.update({ trustLocal: false });
+  await page.run(`await fetch('/api/pair/redeem', { method: 'POST', headers: { 'X-Requested-With': 'rubicon', 'Content-Type': 'application/json' }, body: ${JSON.stringify(JSON.stringify({ code }))} });
+    location.hash = '#/studio/compute'; location.reload();`);
+  asked.length = 0;
+  await page.run(`${PRELUDE} await wait(() => document.querySelector('.stc-root .lj-board, .stc-live-span'), 'the Compute page'); await settle();`);
+  await wait(500);
+  assert.ok(asked.includes('/api/events'));
+  assert.ok(!asked.includes('/api/jobs/events'), asked.join(' '));
+});
+
 test('MCP studio3d_build_parts publishes live part progress and artifacts into liveJobsDir', { skip: !findBobBinary() && 'needs Bob binary' }, async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-mcp-live-parts-'));
   const cleanup = cleanupStack(t);
