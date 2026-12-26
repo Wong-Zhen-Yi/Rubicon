@@ -322,7 +322,7 @@ test('folder lists and covers match a plain ranking of the visible models, with 
       assert.deepEqual(albums.map((a: any) => a.id).sort((a: number, b: number) => a - b), listed);
       for (const album of albums) {
         const own = seen.filter((m) => m.album_id === album.id);
-        assert.deepEqual(album, catalog.album(album.id), 'the same as the folder on its own');
+        assert.deepEqual(catalog.album(album.id), album, 'the same as the folder on its own');
         assert.deepEqual([album.count, album.size], [own.length, own.reduce((sum, m) => sum + m.size, 0)]);
         assert.equal(album.coverModelId, best(own, (m) => chosen.get(album.id) === m.id ? -1 : failed.has(m.id) ? 2 : drawable(m) ? 0 : 1).id);
       }
