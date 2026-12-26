@@ -1,9 +1,13 @@
 // Live Build Jobs — real-time SSE subscriber, reusable Live Jobs board, and live 3D/image artifact previewer.
 // Zero-bundler ES module reusing Rubicon's bundled Three.js (web/vendor/three.js) lazily on demand.
 import { api, bytes, fill, h, icon, toast } from './lib.js';
+import { state } from './nav.js';
 
 const listeners = new Set();
+/** This module's own stream, for when the page's stream (live.js) can't bring the jobs. */
 let source = null;
+/** Whether the page's stream brings the jobs. Null until it has opened: it may be about to. */
+let onPageStream = null;
 let wanted = false;
 let connected = false;
 let snapshot = null;
@@ -17,18 +21,50 @@ function emit() {
   }
 }
 
+function receive(data) {
+  snapshot = data;
+  connected = true;
+  lastError = null;
+  emit();
+}
+
+/** With no stream to bring the first jobs, ask for them once. */
+function loadIfEmpty() {
+  if (wanted && !snapshot && !lastError && !document.hidden) void refreshLiveJobs();
+}
+
+/** What live.js reports about the page's stream. A browser allows six connections in all, so jobs come on that one. */
+export const pageStream = {
+  /** `jobs`: it brings them. A server from before that needs the separate stream. */
+  opened(jobs) {
+    onPageStream = jobs;
+    if (!jobs) return openStream();
+    closeStream();
+    connected = true;
+    lastError = null;
+    emit();
+  },
+  received: receive,
+  /** `refused`: the browser won't try again by itself. */
+  dropped(refused) {
+    if (source && !document.hidden) return; // The separate stream is doing the work, and reports for itself.
+    onPageStream = refused ? false : null;
+    connected = false;
+    emit();
+    if (refused) openStream();
+    else loadIfEmpty();
+  },
+};
+
 function openStream() {
-  if (!wanted || source || document.hidden || !window.EventSource) return;
+  if (!wanted || onPageStream !== false || source || document.hidden || !window.EventSource) return;
   clearTimeout(reconnectTimer);
   const es = new EventSource('/api/jobs/events');
   source = es;
   es.addEventListener('jobs', (ev) => {
     if (source !== es) return;
     try {
-      snapshot = JSON.parse(ev.data);
-      connected = true;
-      lastError = null;
-      emit();
+      receive(JSON.parse(ev.data));
     } catch {}
   });
   es.onopen = () => {
@@ -41,6 +77,7 @@ function openStream() {
     if (source !== es) return;
     connected = false;
     emit();
+    loadIfEmpty();
     if (es.readyState === EventSource.CLOSED) {
       source = null;
       if (wanted && !document.hidden) {
@@ -60,14 +97,15 @@ function closeStream() {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) closeStream();
-  else if (wanted) openStream();
+  else openStream();
 });
 
 export function startLiveJobs() {
-  if (wanted) return;
+  // Only this computer may follow the jobs. Other devices get the totals, once.
+  if (!state.me?.local) return void refreshLiveJobs();
   wanted = true;
   openStream();
-  void refreshLiveJobs();
+  if (!snapshot && (lastError || !window.EventSource)) void refreshLiveJobs();
 }
 
 export function stopLiveJobs() {
@@ -972,8 +1010,6 @@ export async function liveBuildsView() {
     latest = next;
     syncSelectionAndStage(false);
   });
-
-  if (!latest.snapshot) void refreshLiveJobs();
 
   return {
     el: root,

@@ -337,3 +337,162 @@ test('a page follows what another device watches, without reloading', { skip: (!
     });
   }
 });
+
+/** The web app's two modules for the stream, in a made-up browser: no page, no network. */
+let copies = 0;
+async function client({ local = true, supported = true, hidden = false } = {}) {
+  const page = Object.assign(new EventTarget(), { hidden });
+  const sources: FakeSource[] = [];
+  const fetched: string[] = [];
+  class FakeSource {
+    static CLOSED = 2;
+    readyState = 0;
+    onerror?: () => void;
+    onopen?: () => void;
+    on: Record<string, (e: { data: string; lastEventId: string }) => void> = {};
+    url: string;
+    constructor(url: string) {
+      this.url = url;
+      sources.push(this);
+    }
+    addEventListener(type: string, fn: FakeSource['on'][string]) { this.on[type] = fn; }
+    close() { this.readyState = 2; }
+    say(type: string, data: unknown, lastEventId = '7') {
+      this.readyState = 1;
+      this.on[type]?.({ data: JSON.stringify(data), lastEventId });
+    }
+    fail(refused: boolean) {
+      this.readyState = refused ? 2 : 0;
+      this.onerror?.();
+    }
+  }
+  const EventSource = supported ? FakeSource : undefined;
+  Object.assign(globalThis, {
+    document: page, window: Object.assign(new EventTarget(), { EventSource }), EventSource, HTMLElement: class {},
+    fetch: async (url: string) => {
+      fetched.push(url);
+      return Response.json({ jobs: [], from: 'fetch' });
+    },
+  });
+  const nav = '../web/nav.js', jobsFile = `../web/live-jobs.js?copy=${++copies}`, liveFile = '../web/live.js';
+  (await import(nav)).state.me = { local };
+  const jobs = await import(jobsFile);
+  const live = (await import(liveFile)).watchLive(() => {}, jobs.pageStream);
+  return {
+    jobs, live, sources, fetched,
+    /** The streams that are open or being opened. */
+    open: () => sources.filter((s) => s.readyState !== 2).map((s) => s.url.split('?')[0]),
+    show(on: boolean) {
+      page.hidden = !on;
+      page.dispatchEvent(new Event('visibilitychange'));
+    },
+  };
+}
+
+test('build jobs come on the page’s one stream', async (t) => {
+  const real = { fetch: globalThis.fetch };
+  t.after(() => {
+    globalThis.fetch = real.fetch;
+    for (const name of ['document', 'window', 'EventSource', 'HTMLElement']) delete (globalThis as any)[name];
+  });
+  const snap = { jobs: [{ id: 'a' }], active: { total: 1 }, queued: 0 };
+  const settle = () => new Promise((r) => setTimeout(r, 5));
+
+  await t.test('one stream and no request, even when the first jobs arrive before anything asks for them', async () => {
+    const c = await client();
+    c.live.start();
+    c.sources[0].say('ready', { at: 7, jobs: true });
+    c.sources[0].say('jobs', snap);
+    c.jobs.startLiveJobs();
+    await settle();
+    assert.deepEqual(c.jobs.getLiveJobsState(), { snapshot: snap, connected: true, error: null });
+    assert.deepEqual([c.open(), c.fetched], [['/api/events'], []]);
+  });
+
+  await t.test('a dropped stream does not count as connected, and the last jobs are kept', async () => {
+    const c = await client();
+    c.live.start();
+    c.jobs.startLiveJobs();
+    assert.equal(c.jobs.getLiveJobsState().connected, false);
+    c.sources[0].say('ready', { at: 7, jobs: true });
+    c.sources[0].say('jobs', snap);
+    c.sources[0].fail(false);
+    assert.deepEqual(c.jobs.getLiveJobsState(), { snapshot: snap, connected: false, error: null });
+    c.sources[0].say('ready', { at: 8, jobs: true });
+    assert.equal(c.jobs.getLiveJobsState().connected, true);
+    await settle();
+    assert.deepEqual([c.open(), c.fetched], [['/api/events'], []]);
+  });
+
+  await t.test('a hidden page has no stream, and opens only the one when it returns', async () => {
+    const c = await client();
+    c.live.start();
+    c.jobs.startLiveJobs();
+    c.sources[0].say('ready', { at: 7, jobs: true });
+    c.show(false);
+    assert.deepEqual([c.open(), c.jobs.getLiveJobsState().connected], [[], false]);
+    c.show(true);
+    assert.deepEqual(c.open(), ['/api/events']);
+    assert.match(c.sources.at(-1)!.url, /since=7$/);
+  });
+
+  await t.test('an older server gets the separate stream, until it is updated', async () => {
+    const c = await client();
+    c.live.start();
+    c.jobs.startLiveJobs();
+    c.sources[0].say('ready', { at: 7 });
+    assert.deepEqual(c.open(), ['/api/events', '/api/jobs/events']);
+    c.sources[1].say('jobs', snap);
+    assert.deepEqual(c.jobs.getLiveJobsState(), { snapshot: snap, connected: true, error: null });
+    c.show(false);
+    assert.deepEqual(c.open(), []);
+    c.show(true);
+    c.sources.at(-1)!.say('ready', { at: 8 });
+    assert.deepEqual(c.open(), ['/api/events', '/api/jobs/events']);
+    c.sources[2].say('ready', { at: 9, jobs: true });
+    assert.deepEqual(c.open(), ['/api/events']);
+    c.jobs.stopLiveJobs();
+    c.live.stop();
+    assert.deepEqual(c.open(), []);
+  });
+
+  await t.test('without a stream, the jobs are asked for', async () => {
+    const without = await client({ supported: false });
+    without.live.start();
+    without.jobs.startLiveJobs();
+    await settle();
+    assert.deepEqual(without.fetched, ['/api/jobs?limit=80']);
+
+    const refused = await client();
+    refused.live.start();
+    refused.jobs.startLiveJobs();
+    refused.sources[0].fail(true);
+    assert.deepEqual(refused.open(), ['/api/jobs/events']);
+    refused.sources[1].fail(true);
+    await settle();
+    assert.deepEqual(refused.fetched, ['/api/jobs?limit=80']);
+    assert.equal(refused.jobs.getLiveJobsState().snapshot.from, 'fetch');
+    refused.jobs.stopLiveJobs();
+
+    const interrupted = await client();
+    interrupted.live.start();
+    interrupted.jobs.startLiveJobs();
+    interrupted.sources[0].fail(false);
+    await settle();
+    assert.deepEqual([interrupted.open(), interrupted.fetched], [['/api/events'], ['/api/jobs?limit=80']]);
+  });
+
+  await t.test('a paired device never opens the jobs stream', async () => {
+    const c = await client({ local: false });
+    c.live.start();
+    c.sources[0].say('ready', { at: 7 });
+    c.jobs.startLiveJobs(); // The Compute page does this.
+    c.show(false);
+    c.show(true);
+    c.sources.at(-1)!.say('ready', { at: 8 });
+    c.sources.at(-1)!.fail(true);
+    await settle();
+    assert.ok(c.sources.every((s) => s.url.startsWith('/api/events')));
+    assert.deepEqual(c.fetched, ['/api/jobs?limit=80'], 'it still gets the totals');
+  });
+});

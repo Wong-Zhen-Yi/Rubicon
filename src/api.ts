@@ -1,5 +1,5 @@
 import { WatchEvents } from './events.ts';
-import type { Router } from './http.ts';
+import type { Ctx, Router } from './http.ts';
 import { LiveJobReporter } from './live-jobs.ts';
 import { isAgentRequest, lockOwner, unlockToken } from './lock.ts';
 import { registerCatalogRoutes } from './routes/catalog.ts';
@@ -45,9 +45,10 @@ export function registerRoutes(r: Router, d: Deps) {
     source: 'studio3d',
     onChange: () => { onStudioLiveChange?.(); },
   });
+  let addJobs: ((ctx: Ctx) => void) | null = null;
 
   registerPairingRoutes(r, d, revoke);
-  registerCatalogRoutes(r, d, events);
+  registerCatalogRoutes(r, d, events, (ctx) => addJobs?.(ctx));
   registerPlaybackRoutes(r, d);
   registerLockRoutes(r, d);
   registerSettingsRoutes(r, d);
@@ -57,5 +58,6 @@ export function registerRoutes(r: Router, d: Deps) {
   registerComputeRoutes(r, d, {
     studioLive,
     setStudioLiveListener: (fn) => { onStudioLiveChange = fn; },
+    setJobsStream: (fn) => { addJobs = fn; },
   });
 }

@@ -6,7 +6,7 @@ import { intParam, pageParams, route, scanStatusFor, validateLibrary, type Deps 
 /** The order 3D models were asked for: `sort` is name, changed or size; `order` is asc or desc. */
 const modelSort = (ctx: Ctx) => ({ sort: ctx.query.get('sort'), order: ctx.query.get('order') });
 
-export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents) {
+export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents, addJobs: (ctx: Ctx) => void) {
   const { catalog, scanner, media, locks } = d;
 
   // ---- Browsing ---------------------------------------------------------------------------
@@ -163,11 +163,15 @@ export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents) {
     return catalog.setSeriesWatched(ctx.user!.id, id, watched, season);
   });
 
-  /** Watch-state changes as they happen, as server-sent events (src/contracts/events.ts). */
+  /**
+   * Watch-state changes as they happen, as server-sent events (src/contracts/events.ts). Pages on this computer
+   * get its build jobs on the same stream: a browser allows six connections in all, and streams keep theirs.
+   */
   r.get('/api/events', (ctx) => {
     const last = ctx.req.headers['last-event-id'] ?? ctx.query.get('since');
     const since = typeof last === 'string' && /^\d{1,12}$/.test(last) ? Number(last) : null;
-    events.open(ctx, catalog.watchCursor(ctx.user!.id), since === null ? [] : catalog.watchStateSince(ctx.user!.id, since));
+    const missed = since === null ? [] : catalog.watchStateSince(ctx.user!.id, since);
+    events.open(ctx, catalog.watchCursor(ctx.user!.id), missed, ctx.local ? addJobs : undefined);
   });
 
   // ---- Library administration & scans -----------------------------------------------------

@@ -33,6 +33,8 @@ import { requireLocal, route, type Deps } from './helpers.ts';
 export interface ComputeLiveHooks {
   studioLive?: LiveJobReporter;
   setStudioLiveListener?: (fn: () => void) => void;
+  /** Takes the function that sends build jobs on another route's open event stream (GET /api/events). */
+  setJobsStream?: (fn: (ctx: Ctx) => void) => void;
 }
 
 function offloadToLiveJob(job: OffloadJob): LiveJobRecord {
@@ -91,11 +93,10 @@ export function registerComputeRoutes(r: Router, d: Deps, liveHooks?: ComputeLiv
   /** Offload job IDs already wrapped inside a JobQueue entry (so we don't duplicate them). */
   const wrappedOffloadIds = new Set<string>();
 
-  /** Connected local SSE streams subscribed to live build & queue updates. */
+  /** Open local SSE streams that get live build & queue updates: /api/jobs/events, and /api/events from this computer. */
   const sseClients = new Set<Ctx>();
   let liveDirWatcher: fs.FSWatcher | null = null;
   let ssePollTimer: NodeJS.Timeout | null = null;
-  let sseHeartbeat: NodeJS.Timeout | null = null;
   let broadcastTimer: NodeJS.Timeout | null = null;
 
   function buildUnifiedStatus(filter?: { status?: JobStatus; limit?: number }): JobQueueStatus & { jobs: LiveJobRecord[] } {
@@ -180,10 +181,25 @@ export function registerComputeRoutes(r: Router, d: Deps, liveHooks?: ComputeLiv
     };
   }
 
+  /** The `jobs` event. It has no id: on /api/events, ids say how much watch state a client has seen. */
+  function jobsFrame() {
+    return `event: jobs\ndata: ${JSON.stringify(buildUnifiedStatus({ limit: 80 }))}\n\n`;
+  }
+
+  /** Sends build jobs on an open stream, now and as they change, until it closes. Callers check it is a local one. */
+  function addJobsClient(ctx: Ctx) {
+    sseClients.add(ctx);
+    startWatchers();
+    ctx.res.on('close', () => {
+      sseClients.delete(ctx);
+      if (!sseClients.size) stopWatchers();
+    });
+    ctx.res.write(jobsFrame());
+  }
+
   function pushSnapshotNow() {
     if (!sseClients.size) return;
-    const snap = buildUnifiedStatus({ limit: 80 });
-    const payload = `event: jobs\ndata: ${JSON.stringify(snap)}\n\n`;
+    const payload = jobsFrame();
     for (const ctx of sseClients) {
       if (ctx.res.destroyed) {
         sseClients.delete(ctx);
@@ -229,24 +245,16 @@ export function registerComputeRoutes(r: Router, d: Deps, liveHooks?: ComputeLiv
       }, 1500);
       ssePollTimer.unref();
     }
-    if (!sseHeartbeat) {
-      sseHeartbeat = setInterval(() => {
-        for (const ctx of sseClients) {
-          if (!ctx.res.destroyed) ctx.res.write(': ping\n\n');
-        }
-      }, 25_000);
-      sseHeartbeat.unref();
-    }
   }
 
   function stopWatchers() {
     if (broadcastTimer) { clearTimeout(broadcastTimer); broadcastTimer = null; }
     if (liveDirWatcher) { try { liveDirWatcher.close(); } catch {} liveDirWatcher = null; }
     if (ssePollTimer) { clearInterval(ssePollTimer); ssePollTimer = null; }
-    if (sseHeartbeat) { clearInterval(sseHeartbeat); sseHeartbeat = null; }
   }
 
   liveHooks?.setStudioLiveListener?.(() => scheduleBroadcast());
+  liveHooks?.setJobsStream?.(addJobsClient);
 
   route(r, 'GET /api/compute/status', (ctx) => ({
     ...compute().getSettings(),
@@ -463,7 +471,10 @@ export function registerComputeRoutes(r: Router, d: Deps, liveHooks?: ComputeLiv
     return ctx.local ? st : { ...st, jobs: [] };
   });
 
-  /** Live SSE stream pushing active/queued/recent build jobs (server queue, 3D Studio, offload, MCP, CLI). */
+  /**
+   * Live SSE stream pushing active/queued/recent build jobs (server queue, 3D Studio, offload, MCP, CLI).
+   * Rubicon's own pages get the same events on /api/events; this is for other callers and pages loaded before that.
+   */
   r.add('GET', '/api/jobs/events', (ctx) => {
     requireLocal(ctx, 'Live build job updates are only available from this computer.');
     ctx.res.writeHead(200, {
@@ -477,20 +488,11 @@ export function registerComputeRoutes(r: Router, d: Deps, liveHooks?: ComputeLiv
       return null;
     }
     ctx.keepOpen();
-    sseClients.add(ctx);
-    startWatchers();
-    const initial = buildUnifiedStatus({ limit: 80 });
-    ctx.res.write(`retry: 3000\nevent: jobs\ndata: ${JSON.stringify(initial)}\n\n`);
-    const cleanup = () => {
-      sseClients.delete(ctx);
-      if (!sseClients.size) stopWatchers();
-    };
-    ctx.req.on('close', cleanup);
-    ctx.res.on('close', cleanup);
-    ctx.res.on('error', () => {
-      cleanup();
-      ctx.res.destroy();
-    });
+    const heartbeat = setInterval(() => ctx.res.write(': ping\n\n'), 25_000).unref();
+    ctx.res.on('close', () => clearInterval(heartbeat));
+    ctx.res.on('error', () => ctx.res.destroy());
+    ctx.res.write('retry: 3000\n');
+    addJobsClient(ctx);
     return null;
   });
 

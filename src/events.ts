@@ -23,8 +23,11 @@ export class WatchEvents {
     this.shown = shown;
   }
 
-  /** Answers a request with a stream that stays open. `missed` is what changed since the client was last connected. */
-  open(ctx: Ctx, at: number, missed: WatchState[]) {
+  /**
+   * Answers a request with a stream that stays open. `missed` is what changed since the client was last connected.
+   * `addJobs`, given only for a client that may see build jobs, starts sending them on the open stream.
+   */
+  open(ctx: Ctx, at: number, missed: WatchState[], addJobs?: (ctx: Ctx) => void) {
     ctx.res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-store, no-transform',
@@ -42,8 +45,9 @@ export class WatchEvents {
     });
     ctx.res.on('error', () => ctx.res.destroy());
     this.heartbeat ??= setInterval(() => this.beat(), this.heartbeatMs).unref();
-    ctx.res.write(`retry: 5000\n${message('ready', at, ready.check({ at }, 'ready'))}`);
+    ctx.res.write(`retry: 5000\n${message('ready', at, ready.check(addJobs ? { at, jobs: true } : { at }, 'ready'))}`);
     if (missed.length) ctx.res.write(message('watch', at, watch.check({ items: missed }, 'watch')));
+    addJobs?.(ctx);
   }
 
   publish(items: WatchState[], cursor?: number) {
