@@ -101,6 +101,8 @@ test('a headless server pairs a device without loading the library or starting a
   const { start } = await library(t);
   const app = await start({ lazy: true, prewarmModels: true, coversMayRun: async () => true });
   try {
+    // A browser that isn't paired asks for these two together when it opens (see boot in web/app.js).
+    for (const route of ['/api/me', '/api/home']) assert.equal((await request(app.port, 'GET', route, { phone: true })).status, 401);
     const code = await openPairing(app.port, 50);
     const paired = await request(app.port, 'POST', '/api/pair/redeem', { phone: true, body: { code } });
     assert.equal(paired.status, 200);
@@ -217,6 +219,105 @@ test('"Pair a device" stops the page behind it from being drawn', { skip: !chrom
     assert.deepEqual(seen, { behind: 'hidden', dialog: 'visible', drawn: 0, after: 'visible' });
   } finally {
     await page.close();
+    await app.close();
+  }
+});
+
+test('Home is asked for together with /api/me only when it is what will be shown, and used once', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const { root, start } = await library(t);
+  const app = await start({ pairingQuietMs: { open: 60_000, paired: 60_000 } });
+  // Stands between the page and the server: notes every API request, and answers /api/me only after a while.
+  let calls: string[] = [];
+  let meAnswered = false;
+  let homeBeforeMe = false;
+  let failHome = 0;
+  let asStranger = false;
+  const proxy = http.createServer((req, res) => {
+    const route = req.url!.split('?')[0];
+    if (route.startsWith('/api/')) calls.push(route);
+    if (route === '/api/home') {
+      if (!meAnswered) homeBeforeMe = true;
+      if (failHome > 0) {
+        failHome--;
+        res.writeHead(500, { 'Content-Type': 'application/json' }).end('{"error":"Made-up failure"}');
+        return;
+      }
+    }
+    const host = `${asStranger ? 'rubicon.test' : '127.0.0.1'}:${app.port}`;
+    const up = http.request({ hostname: '127.0.0.1', port: app.port, path: req.url, method: req.method, headers: { ...req.headers, host } }, (answer) => {
+      setTimeout(() => {
+        if (route === '/api/me') meAnswered = true;
+        res.writeHead(answer.statusCode!, answer.headers);
+        answer.pipe(res);
+      }, route === '/api/me' ? 400 : 0);
+    });
+    up.on('error', () => res.destroy());
+    res.on('close', () => up.destroy());
+    req.pipe(up);
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  const page = await openChrome(`http://127.0.0.1:${(proxy.address() as { port: number }).port}/`, '1280,800', path.join(root, 'chrome-home'));
+  const helpers = `
+    const wait = async (fn) => { for (let i = 0; i < 200; i++) { const v = fn(); if (v) return v; await new Promise((r) => setTimeout(r, 50)); } throw new Error('Timed out: ' + document.body.innerText.slice(0, 200)); };
+    const button = (text) => [...document.querySelectorAll('button')].find((b) => b.textContent.includes(text));
+    const home = () => document.querySelector('.main .card-title');
+  `;
+  const homes = () => calls.filter((c) => c === '/api/home').length;
+  /** Loads the page again at `hash`, and runs `script` once the new page is there. */
+  const reload = async (hash: string, script: string) => {
+    await page.run(`window.old = true; history.replaceState(null, '', '/${hash}');`);
+    calls = [];
+    meAnswered = homeBeforeMe = false;
+    await page.run('setTimeout(() => location.reload(), 0);');
+    for (let i = 0; i < 100 && !calls.includes('/api/me'); i++) await wait(50);
+    return page.run(`${helpers} await wait(() => !window.old); ${script}`);
+  };
+  try {
+    // Behind the splash nothing is loaded.
+    await page.run(`${helpers} await wait(() => button('Open library')); await new Promise((r) => setTimeout(r, 300));`);
+    assert.equal(homes(), 0);
+    await page.run(`${helpers} button('Open library').click(); await wait(home);`);
+    assert.equal(homes(), 1);
+
+    // Without the splash the two overlap, and the answer is used once: coming back to Home asks again.
+    await page.run(`localStorage.setItem('rubicon.splash', 'false');`);
+    await reload('', 'await wait(home);');
+    assert.equal(homeBeforeMe, true);
+    assert.equal(homes(), 1);
+    await page.run(`${helpers} location.hash = '#/watchlist'; await wait(() => document.querySelector('.main h1')?.textContent === 'Watchlist'); location.hash = '#/'; await wait(home);`);
+    assert.equal(homes(), 2);
+
+    // Another page doesn't ask for Home.
+    await reload('#/watchlist', `await wait(() => document.querySelector('.main h1')?.textContent === 'Watchlist');`);
+    assert.equal(homes(), 0);
+
+    // The viewer goes elsewhere before /api/me answers: the early answer is dropped, and Home asks again later.
+    await reload('', `location.hash = '#/watchlist'; await wait(() => document.querySelector('.main h1')?.textContent === 'Watchlist');`);
+    assert.equal(homes(), 1);
+    await page.run(`${helpers} location.hash = '#/'; await wait(home);`);
+    assert.equal(homes(), 2);
+
+    // A request that fails is made again, and what that says is shown.
+    failHome = 2;
+    assert.match(await reload('', `await wait(() => button('Try again')); return document.querySelector('.main').textContent;`), /Something went wrong.*Made-up failure/);
+    assert.equal(homes(), 2);
+    await page.run(`${helpers} button('Try again').click(); await wait(home);`);
+
+    // A browser that was never paired gets the pairing screen without a notice, and no error is left unhandled.
+    asStranger = true;
+    const seen = await reload('', `
+      const errors = [];
+      window.addEventListener('unhandledrejection', (e) => errors.push(String(e.reason)));
+      await wait(() => document.querySelector('.code-input'));
+      await new Promise((r) => setTimeout(r, 300));
+      return { errors, title: document.querySelector('h1').textContent, notice: document.querySelector('#pair-error').textContent };
+    `);
+    assert.deepEqual(seen, { errors: [], title: 'Pair this browser', notice: '' });
+    assert.equal(homes(), 1);
+  } finally {
+    await page.close();
+    proxy.close();
+    proxy.closeAllConnections();
     await app.close();
   }
 });
