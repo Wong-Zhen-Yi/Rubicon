@@ -2918,9 +2918,11 @@ async function runStdioServer() {
   await closeAll();
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+export function startMcpServer() {
   runStdioServer().catch((err) => {
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);
   });
 }
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) startMcpServer();

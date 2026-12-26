@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const MCP_ENTRY = path.join(APP_ROOT, 'src', 'mcp.ts');
+const MCP_ENTRY = path.join(APP_ROOT, 'src', 'mcp-start.js');
 
 const HELP = `Usage: npm run mcp:config [-- --t3] [-- --offload-device <name>]
 

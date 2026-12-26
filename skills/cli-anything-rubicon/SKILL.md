@@ -83,7 +83,7 @@ cli-anything-rubicon --json model render /path/to/model.glb --views iso,front,ri
 cli-anything-rubicon --json model inspect /path/to/model.glb
 
 # MCP stdio server (3D Studio, 3D model render/inspect, and local Photo Studio tools)
-node src/mcp.ts
+node src/mcp-start.js
 ```
 
 ## Rubicon Studios (3D Studio, Photo Studio, Video Studio — CLI, MCP & Web UI)
@@ -99,7 +99,7 @@ node src/mcp.ts
     plate = box(0.12, 0.08, 0.012) | bevel(vertical, 0.008, segs=4) | mat("brushed_steel")
     PIPE
     ```
-  - MCP tools (`node src/mcp.ts`): `studio3d_spec`, `studio3d_create`, `studio3d_inspect`, `studio3d_edit`, `studio3d_pipe`, `studio3d_render`, `studio3d_export`
+  - MCP tools (`node src/mcp-start.js`): `studio3d_spec`, `studio3d_create`, `studio3d_inspect`, `studio3d_edit`, `studio3d_pipe`, `studio3d_render`, `studio3d_export`
 - **Local Photo Studio (non-destructive local photo editing):**
   - Web UI: `#/studio/photo` (plus **Edit** button inside Rubicon's photo viewer)
   - Node CLI (never overwrites originals unless `--overwrite`):
@@ -108,7 +108,7 @@ node src/mcp.ts
     npm run photo -- edit /tmp/in.jpg --out /tmp/out.jpg --crop 0.1,0.1,0.8,0.8 --crop-norm --preset cinematic --contrast 15 --sharpen 25
     npm run photo -- compare /tmp/in.jpg /tmp/out.jpg --out /tmp/compare.jpg
     ```
-  - MCP tools (`node src/mcp.ts`): `photo_inspect`, `photo_edit`, `photo_compare`, `photo_batch`
+  - MCP tools (`node src/mcp-start.js`): `photo_inspect`, `photo_edit`, `photo_compare`, `photo_batch`
 - **Video Studio (embedded OpenCutStudio in `studio/video/`):**
   - Web UI: `#/studio/video` (plus **Edit video** button on video pages; launches lazily on demand and exposes its own authenticated `/mcp` endpoint)
 - **Compute & Tailscale Link (Computer Link `cl` job offloading + same-Tailscale peer linking):**
@@ -120,7 +120,7 @@ node src/mcp.ts
     npm run compute -- offload-3d <device> /tmp/scene.r3d.json --out /tmp/render.png --spp 32 --via auto
     npm run compute -- run <device> --cmd "uname -a" --via auto
     ```
-  - MCP tools (`node src/mcp.ts`): `compute_route`, `compute_discover`, `compute_offload_3d`, `compute_run`
+  - MCP tools (`node src/mcp-start.js`): `compute_route`, `compute_discover`, `compute_offload_3d`, `compute_run`
   - Offloaded jobs go through the Computer Link compute pool (`cl pool submit` / `cl pool wait`): `<device>` is a pool worker name from `cl pool status` (Windows or Unix), the job uses that computer's shared locks and memory guard, shows in `cl pool jobs`, and `--timeout SECONDS` ends it. An unreachable worker runs small 3D jobs locally and fails heavy ones with a clear error.
 
 ## Small Local Jobs vs. Heavy Offload Policy
