@@ -175,6 +175,56 @@ function diskState(dir: string) {
 
 const SECRETS = ['Zebra', 'Walrus', 'Narwhal', 'Okapi', 'Quokka'];
 
+test('an unlock ends with its lock, and never opens a later lock that gets the same number', async (t) => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-reuse-')), 'library.db');
+  const db = new DatabaseSync(file);
+  const other = new DatabaseSync(file); // Another program, as `npm run reset-locks` is.
+  t.after(() => {
+    db.close();
+    other.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  });
+  const locks = new Locks(db, { platform: 'linux', log: () => {} });
+  const sees = (token: string, film: string) => locks.visibleTo(token, 'device:a', film);
+
+  const first = await locks.add('/media/First', '111111');
+  const { token } = await locks.unlock('111111', 'device:a', undefined);
+  assert.equal(sees(token, '/media/First/film.mkv'), true);
+
+  // Removed and replaced before the server looked at the locks again.
+  assert.equal(resetLocks(other, undefined, 'linux'), 1);
+  const second = await locks.add('/media/Second', '222222');
+  assert.equal(second.id, first.id, 'SQLite gives the number out again');
+  assert.equal(sees(token, '/media/Second/film.mkv'), false);
+  assert.deepEqual(locks.unlockedFolders(token, 'device:a'), []);
+
+  // The same folder locked again, with a request in between that sees the locks gone.
+  await locks.unlock('222222', 'device:a', token);
+  resetLocks(other, '/media/Second', 'linux');
+  assert.equal(sees(token, '/media/Second/film.mkv'), true, 'not locked any more');
+  await locks.add('/media/Second', '333333');
+  assert.equal(sees(token, '/media/Second/film.mkv'), false);
+
+  // Replaced while the PIN of the old one was being checked.
+  const checking = locks.unlock('333333', 'device:a', token);
+  locks.removePath('/media/Second');
+  other.prepare("INSERT INTO locked_folders (path, path_key, pin_hash, added_at) VALUES ('/media/Third', '/media/Third', 'x', 1)").run();
+  assert.equal(sees(token, '/media/Third/film.mkv'), false);
+  await refused(checking, 403);
+  assert.equal(sees(token, '/media/Third/film.mkv'), false);
+});
+
+test('a removed lock leaves other unlocks alone, and so does a new PIN', async () => {
+  const { locks } = lockBench();
+  const [a, b] = [await locks.add('/media/A', '111111'), await locks.add('/media/B', '111111')];
+  const { token } = await locks.unlock('111111', 'local', undefined);
+  await locks.changePin(b.id, '222222');
+  await locks.add('/media/C', '333333');
+  assert.deepEqual(locks.unlockedFolders(token, 'local').map((f) => f.id), [a.id, b.id]);
+  locks.remove(a.id);
+  assert.deepEqual(locks.unlockedFolders(token, 'local').map((f) => f.id), [b.id]);
+});
+
 test('locked folders are hidden from every route until a device enters the PIN', { skip: !hasFfmpeg && 'ffmpeg not installed' }, async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-'));
   const cleanup = cleanupStack(t);

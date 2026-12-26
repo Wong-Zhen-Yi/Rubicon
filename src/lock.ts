@@ -210,6 +210,7 @@ export class Locks {
   }
 
   private load() {
+    const before = this.folders;
     const rows = this.db.prepare('SELECT id, path, path_key, pin_hash, added_at FROM locked_folders ORDER BY id').all() as
       { id: number; path: string; path_key: string; pin_hash: string; added_at: number }[];
     const libraryNames = new Map<number, string>();
@@ -237,6 +238,14 @@ export class Locks {
         id: r.id, path: r.path, key: r.path_key, hash: r.pin_hash, addedAt: r.added_at, name: folderName(r.path, this.platform),
       };
     });
+    // SQLite gives a removed lock's id to a new one, so an unlock mustn't outlive its lock, whoever removed it.
+    const kept = new Set(before.filter((f) => this.current(f)).map((f) => f.id));
+    for (const rec of this.unlocks.values()) for (const id of rec.folders) if (!kept.has(id)) rec.folders.delete(id);
+  }
+
+  /** Whether this is still one of the locks, and not another with its id: the salt makes every hash different. */
+  private current(folder: Folder) {
+    return this.folders.some((f) => f.id === folder.id && f.hash === folder.hash);
   }
 
   /**
@@ -426,7 +435,9 @@ export class Locks {
     const value = checkPin(pin);
     const folders = [...this.folders];
     const matches = await Promise.all(folders.map((f) => pinMatches(value, f.hash)));
-    const opened = folders.filter((_, i) => matches[i]).map((f) => f.id);
+    // Checking takes a moment, in which a lock can go and another get its id.
+    this.reloadIfChanged();
+    const opened = folders.filter((f, i) => matches[i] && this.current(f)).map((f) => f.id);
     if (!opened.length) {
       this.wrongGuess(owner);
       throw new HttpError(403, 'That PIN doesn’t open any folder.', 'WRONG_PIN');
@@ -594,13 +605,13 @@ export class Locks {
   async changePin(id: number, pin: unknown) {
     const hash = await hashPin(checkPin(pin));
     this.db.prepare('UPDATE locked_folders SET pin_hash = ? WHERE id = ?').run(hash, id);
+    for (const f of this.folders) if (f.id === id) f.hash = hash; // The same lock, so it stays open where it is.
     this.load();
   }
 
   remove(id: number) {
     this.db.prepare('DELETE FROM locked_folders WHERE id = ?').run(id);
     this.load();
-    for (const rec of this.unlocks.values()) rec.folders.delete(id);
   }
 
   /** For a forgotten PIN, on the computer running Rubicon: removes the lock on this exact folder. */
