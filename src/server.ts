@@ -190,17 +190,17 @@ async function loadLibrary(core: {
   const revisionKey = crypto.randomBytes(32);
   const changesStmt = db.prepare('SELECT total_changes() AS n');
   /**
-   * Stands for everything a listing is made from, so an equal one means the client's copy is still right. Any write to
-   * library.db changes it: SQLite counts this program's in total_changes() and other programs' in data_version. Null
+   * Stands for everything a listing is made from, so an equal one means the client's copy is still right. `local` is there because trust in
+   * this computer is a setting, not a row. Any write to library.db changes it: SQLite counts this program's in total_changes() and other programs' in data_version. Null
    * for answers the client must not keep: Shuffle, and everything a device sees while it has a folder unlocked.
    */
-  const listingRevision = (url: URL, userId: number): string | null => {
+  const listingRevision = (url: URL, userId: number, local: boolean): string | null => {
     if (!LISTING_ROUTE.test(url.pathname) || url.searchParams.get('sort') === 'random') return null;
     const version = locks.lockedVersion();
     if (version === null) return null;
     const { n } = changesStmt.get() as { n: number };
     return crypto.createHmac('sha256', revisionKey)
-      .update(JSON.stringify([version, n, catalog.englishTitles, userId, url.pathname + url.search]))
+      .update(JSON.stringify([version, n, catalog.englishTitles, userId, local, url.pathname + url.search]))
       .digest('base64url');
   };
   const start = () => {
@@ -432,7 +432,7 @@ export async function startServer(opts: StartOptions = {}) {
       }
       let revision: string | null = null;
       const handle = () => {
-        if (lib && user && method === 'GET') revision = lib.listingRevision(url, user.id);
+        if (lib && user && method === 'GET') revision = lib.listingRevision(url, user.id, local);
         const held = revision && heldCopy(req);
         return held && held.revision === revision ? sendNotModified(res, held.tag) : match.handler(ctx);
       };
