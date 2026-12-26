@@ -3,6 +3,8 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 
 /** Entries looked at before other requests get a turn. */
 const BATCH = 500;
+/** Names read from a folder at once. Small reads make listing a full cache slower. */
+const LISTED = 2000;
 
 /** A long list in pieces, letting other requests in between them. */
 export async function* batches<T>(list: T[]): AsyncGenerator<T[]> {
@@ -19,7 +21,7 @@ export async function* batches<T>(list: T[]): AsyncGenerator<T[]> {
 export async function* cacheFileBatches(dir: string): AsyncGenerator<string[]> {
   const names: string[] = [];
   try {
-    for await (const entry of await fs.promises.opendir(dir, { bufferSize: BATCH })) names.push(entry.name);
+    for await (const entry of await fs.promises.opendir(dir, { bufferSize: LISTED })) names.push(entry.name);
   } catch {
     return;
   }
