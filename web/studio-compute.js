@@ -1,8 +1,12 @@
 // Rubicon Compute & Link — Tailscale peer linking + Computer Link (`cl`) job offloading workspace.
 import { api, bytes, fill, h, icon, toast } from './lib.js';
+import { createLiveJobsBoard, startLiveJobs } from './live-jobs.js';
 
 export async function computeLinkView() {
+  startLiveJobs();
   const topBar = h('div.st3-toolbar');
+  const liveBoard = createLiveJobsBoard({ title: 'Live Build Jobs' });
+  const liveWrap = h('div.stc-live-span', liveBoard.el);
   const content = h('div.stc-grid');
   const root = h('section.studio-page.stc-root', topBar, content);
 
@@ -346,7 +350,7 @@ export async function computeLinkView() {
       ),
     );
 
-    fill(content, tailscaleCard, linkedCard);
+    fill(content, liveWrap, tailscaleCard, linkedCard);
   }
 
   await refresh();
@@ -354,6 +358,8 @@ export async function computeLinkView() {
   return {
     el: root,
     title: 'Compute & Link',
-    cleanup() {},
+    cleanup() {
+      liveBoard.destroy();
+    },
   };
 }

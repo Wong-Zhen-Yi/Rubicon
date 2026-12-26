@@ -1,5 +1,6 @@
 import { WatchEvents } from './events.ts';
 import type { Router } from './http.ts';
+import { LiveJobReporter } from './live-jobs.ts';
 import { isAgentRequest, lockOwner, unlockToken } from './lock.ts';
 import { registerCatalogRoutes } from './routes/catalog.ts';
 import { registerComputeRoutes } from './routes/compute.ts';
@@ -39,13 +40,22 @@ export function registerRoutes(r: Router, d: Deps) {
     return media.revokeOwner(token);
   }
 
+  let onStudioLiveChange: (() => void) | null = null;
+  const studioLive = new LiveJobReporter({
+    source: 'studio3d',
+    onChange: () => { onStudioLiveChange?.(); },
+  });
+
   registerPairingRoutes(r, d, revoke);
   registerCatalogRoutes(r, d, events);
   registerPlaybackRoutes(r, d);
   registerLockRoutes(r, d);
   registerSettingsRoutes(r, d);
-  registerStudio3DRoutes(r, d);
+  registerStudio3DRoutes(r, d, studioLive);
   registerPhotoStudioRoutes(r, d);
   registerVideoStudioRoutes(r, d);
-  registerComputeRoutes(r, d);
+  registerComputeRoutes(r, d, {
+    studioLive,
+    setStudioLiveListener: (fn) => { onStudioLiveChange = fn; },
+  });
 }
