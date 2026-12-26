@@ -40,6 +40,7 @@ PIN-locked folders and locked libraries are strictly off-limits to every AI agen
 | `src/api.ts`, `src/routes/` | `src/api.ts` facade over `src/routes/{helpers,pairing,catalog,playback,lock,settings}.ts` |
 | `src/contracts/` | Zero-dependency runtime schemas + TypeScript types (`pairing`, `playback`, `catalog`, `lock`, `settings`, `events`, `schema.ts`) with `desc` introspection |
 | `src/catalog.ts`, `src/db.ts`, `src/scanner.ts`, `src/parse.ts`, `src/lock.ts`, `src/storage.ts`, `src/translate.ts` | SQLite catalog, migrations, media/photo/model scanner, PIN locks, storage browsing, and Hermes `llama-server` title translation |
+| `src/heavy-turn.ts`, `src/machine-slots.ts` | Turns for heavy 3D and photo work, shared by every agent, MCP server and command on this computer |
 | `src/child-limits.ts` | One shared limit (number, memory, processor) for all background child processes |
 | `src/media.ts`, `src/media/` | Playback pipeline (`probe`, `decision`, `sessions`, `playlist`, `transcoder`, `artwork`, `captions`, `caption-setup`, `photos`, `models`) |
 | `shaders/` | Bundled `libplacebo` GLSL shaders (`cas.glsl`, `sharp-sr.glsl`, `anime-restore.glsl`) |
