@@ -31,6 +31,7 @@ async function scratch(t: any) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-settings-ui-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true });
+  await (await fetch(`http://127.0.0.1:${app.port}/api/settings`)).json(); // Its first answer waits for a GPU probe, which is slow on a busy computer.
   t.after(() => app.close());
   return { root, base: `http://127.0.0.1:${app.port}/#/settings/devices` };
 }

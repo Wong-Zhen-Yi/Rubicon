@@ -93,7 +93,7 @@ export function openPairDialog(onClose) {
     focusStatus,
     h('button.btn', { type: 'button', autofocus: true, onclick: () => focus.close() }, 'Close'),
   );
-  const permanentNote = h('p.muted.small', 'This pairing link does not expire. Choosing New code replaces it and stops the old link from working.');
+  const permanentNote = h('p.muted.small', 'This pairing link does not expire, and anyone who has it can watch. Choosing New code stops the old link from working; devices already paired stay paired until you remove them in Settings → Devices.');
   const body = h('div.pair-body', { hidden: true });
   const loading = h('p.pair-status', { role: 'status', hidden: true }, 'Getting a pairing code…');
   const error = h('p.pair-status.bad', { role: 'alert' });

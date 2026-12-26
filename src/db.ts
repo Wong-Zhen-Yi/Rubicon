@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 export type LibraryType = 'movies' | 'shows' | 'photos' | 'models';
@@ -120,7 +122,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   created_at INTEGER NOT NULL,
   last_seen INTEGER NOT NULL,
-  device TEXT
+  device TEXT,
+  can_manage INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS libraries (
   id INTEGER PRIMARY KEY,
@@ -269,7 +272,7 @@ CREATE TABLE IF NOT EXISTS root_scans (
 );
 `;
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const HDR_TRANSFERS_DB = new Set(['smpte2084', 'arib-std-b67']);
 
@@ -332,6 +335,8 @@ export interface Migration {
    */
   foreignKeysOff?: boolean;
   up(db: DatabaseSync): void;
+  /** Runs once every migration is saved, for what has to happen outside the database. Must not throw. */
+  after?(db: DatabaseSync, file: string): void;
 }
 
 const MIGRATIONS: Migration[] = [
@@ -454,10 +459,89 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 6,
+    up(db) {
+      // Paired devices watch; managing the server is allowed for each one (src/routes/access.ts).
+      const cols = db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[];
+      if (!cols.some((c) => c.name === 'can_manage')) {
+        db.exec('ALTER TABLE sessions ADD COLUMN can_manage INTEGER NOT NULL DEFAULT 0');
+      }
+      // Keep a hash of each device's token instead of the token (tokenKey in src/auth.ts). Devices stay paired.
+      // Emptying the table first, with secure_delete, leaves no token behind in the file's unused space.
+      const rows = db.prepare('SELECT rowid AS id, token, user_id, created_at, last_seen, device FROM sessions').all() as {
+        id: number; token: string; user_id: number; created_at: number; last_seen: number; device: string | null;
+      }[];
+      db.exec('PRAGMA secure_delete = ON; DELETE FROM sessions; PRAGMA secure_delete = OFF;');
+      const add = db.prepare('INSERT INTO sessions (rowid, token, user_id, created_at, last_seen, device) VALUES (?, ?, ?, ?, ?, ?)');
+      for (const r of rows) {
+        add.run(r.id, createHash('sha256').update(r.token).digest('hex'), r.user_id, r.created_at, r.last_seen, r.device);
+      }
+    },
+    after(db, file) {
+      try {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); // The log still has the tokens.
+      } catch {
+        // It is emptied when the database closes.
+      }
+      if (!forgetBackupSessions(file)) {
+        console.warn('Rubicon could not remove device sign-ins from an old database backup in its data folder. Delete the library.db.bak files there if you no longer need them.');
+      }
+    },
+  },
 ];
+
+/**
+ * Removes paired devices from the snapshots taken before version 6, which hold tokens that still work. Everything
+ * else in them stays. After going back to one, devices have to be paired again.
+ */
+function forgetBackupSessions(file: string): boolean {
+  if (file === ':memory:') return true;
+  const prefix = `${path.basename(file)}.bak-v`;
+  let names: string[];
+  try {
+    names = fs.readdirSync(path.dirname(file));
+  } catch {
+    return false;
+  }
+  let ok = true;
+  for (const name of names) {
+    if (!name.startsWith(prefix) || !/^\d+-\d+$/.test(name.slice(prefix.length))) continue;
+    if (Number.parseInt(name.slice(prefix.length), 10) >= 6) continue;
+    const backup = path.join(path.dirname(file), name);
+    try {
+      const db = new DatabaseSync(backup);
+      try {
+        // secure_delete overwrites the rows; VACUUM drops what earlier removals left in unused pages.
+        db.exec('PRAGMA secure_delete = ON; DELETE FROM sessions; VACUUM; PRAGMA wal_checkpoint(TRUNCATE)');
+      } finally {
+        db.close();
+      }
+      keepPrivate(backup);
+    } catch {
+      ok = false;
+    }
+  }
+  return ok;
+}
+
+/** Lets only the account that runs the server read `file`. Windows keeps the data folder in the user's own profile. */
+function keepPrivate(file: string) {
+  if (process.platform === 'win32') return;
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    // Another account owns it, or the file system has no permissions.
+  }
+}
 
 export function openDb(file: string, migrations: readonly Migration[] = MIGRATIONS): DatabaseSync {
   const existed = file !== ':memory:' && fs.existsSync(file) && fs.statSync(file).size > 0;
+  if (file !== ':memory:') {
+    // SQLite gives its -wal and -shm files the same permissions as the database.
+    fs.closeSync(fs.openSync(file, 'a', 0o600));
+    for (const f of [file, `${file}-wal`, `${file}-shm`]) if (fs.existsSync(f)) keepPrivate(f);
+  }
   const db = new DatabaseSync(file);
   try {
     initializeDb(db, file, existed, migrations);
@@ -496,6 +580,7 @@ function initializeDb(db: DatabaseSync, file: string, existed: boolean, migratio
       }
       const backup = `${file}.bak-v${currentVersion}-${Date.now()}`;
       fs.copyFileSync(file, backup);
+      keepPrivate(backup);
     }
     for (const m of migrations) {
       if (m.version <= currentVersion) continue;
@@ -515,6 +600,7 @@ function initializeDb(db: DatabaseSync, file: string, existed: boolean, migratio
         if (m.foreignKeysOff) db.exec('PRAGMA foreign_keys = ON');
       }
     }
+    for (const m of migrations) if (m.version > currentVersion) m.after?.(db, file);
   }
 }
 

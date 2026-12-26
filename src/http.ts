@@ -11,6 +11,7 @@ export type ErrorCode =
   | 'WRONG_PIN'
   | 'PIN_PAUSED'
   | 'HOST_ONLY'
+  | 'NOT_MANAGER'
   | 'INVITE_INVALID'
   | 'SOURCE_UNAVAILABLE'
   | 'CAPACITY_BUSY'
@@ -38,6 +39,7 @@ export interface Ctx {
   local: boolean;
   /** The paired device making the request, when it isn't the local computer. */
   device: Device | null;
+  /** Identifies the paired device's sign-in, for telling its sessions apart. A hash: the secret itself stays in the cookie. */
   token: string | undefined;
   body<T = any>(): Promise<T>;
   /** Call for an answer that stays open as long as the client likes, so it doesn't count as the server being busy. */

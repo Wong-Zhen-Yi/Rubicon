@@ -5,6 +5,7 @@ import {
   type LockedFolder,
 } from '../lock.ts';
 import { resolveRealPath, storagePath } from '../storage.ts';
+import { requireManager } from './access.ts';
 import { intParam, requireLocal, route, type Deps } from './helpers.ts';
 
 function unlockCookie(ctx: Ctx, token: string, clear = false) {
@@ -109,6 +110,7 @@ export function registerLockRoutes(r: Router, d: Deps) {
     } else if (album !== undefined) {
       folder = lockPath(catalog.albumFolder(album));
     } else if (chosen !== undefined) {
+      requireManager(ctx); // Any folder on the server, not only one shown in a library.
       folder = storagePath(chosen);
       const real = await resolveRealPath(folder);
       if (locks.hidden(folder) || (real !== folder && locks.hidden(real))) {

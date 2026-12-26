@@ -94,7 +94,7 @@ test('every playback and pairing route answers in the shape clients rely on', { 
   const episode = (await call('GET /api/series/:id', { id: series })).json.episodes[0].id;
 
   await t.test('pairing', async () => {
-    await expect({ local: 'boolean', device: 'null', canPair: 'boolean' }, 'GET /api/me');
+    await expect({ local: 'boolean', canManage: 'boolean', device: 'null', canPair: 'boolean' }, 'GET /api/me');
     const { json: p } = await expect({ ...CODE, links: [{ label: 'string', url: 'string', svg: 'string' }] }, 'POST /api/pair', {}, { body: {} });
     await expect({ ...CODE, links: [{ label: 'string', url: 'string', rows: ['string'] }] }, 'POST /api/control/pair', {}, { body: {} });
     await expect({ status: 'string' }, 'GET /api/pair/:code', { code: p.code });
@@ -105,16 +105,19 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     assert.equal(badInvite.json.code, 'INVITE_INVALID');
     await call('POST /api/pair/redeem', {}, { body: ['not an object'], status: 400 });
 
-    const DEVICE = { id: 'number', name: 'string', pairedAt: 'number', lastSeen: 'number', current: 'boolean' };
+    const DEVICE = { id: 'number', name: 'string', pairedAt: 'number', lastSeen: 'number', canManage: 'boolean', current: 'boolean' };
     const { json: devices } = await expect([DEVICE], 'GET /api/devices');
     app.store.update({ trustLocal: false });
     try {
-      await expect({ local: 'boolean', device: { id: 'number', name: 'string' } }, 'GET /api/me', {}, { cookie: redeemed.cookie });
+      await expect({ local: 'boolean', canManage: 'boolean', device: { id: 'number', name: 'string' } }, 'GET /api/me', {}, { cookie: redeemed.cookie });
       const unpaired = await call('GET /api/me', {}, { status: 401 });
       assert.equal(unpaired.json.code, 'UNPAIRED');
     } finally {
       app.store.update({ trustLocal: true });
     }
+    await expect(OK, 'PUT /api/devices/:id', { id: devices[0].id }, { body: { canManage: true } });
+    await call('PUT /api/devices/:id', { id: devices[0].id }, { body: { canManage: 'yes' }, status: 400 });
+    await call('PUT /api/devices/:id', { id: 999 }, { body: { canManage: true }, status: 404 });
     await expect(OK, 'DELETE /api/devices/:id', { id: devices[0].id });
     await expect(OK, 'POST /api/devices/forget');
     await expect(OK, 'DELETE /api/control/pair/:code', { code: 'NOPE' });
@@ -200,7 +203,7 @@ test('every playback and pairing route answers in the shape clients rely on', { 
       preferenceChanged: () => {},
       checkNow: () => { checked = true; },
     }) } as unknown as Deps);
-    const ctx = { body: async () => ({ automatic: false }) } as Ctx;
+    const ctx = { local: true, body: async () => ({ automatic: false }) } as Ctx;
     try {
       const put = router.match('PUT', '/api/updates');
       assert.ok(put && put !== 'method');
@@ -360,9 +363,10 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     }
   });
 
-  await t.test('a paired phone can mount and search server folders', async () => {
+  await t.test('a paired phone that may manage the server can mount and search its folders', async () => {
     const { json: p } = await call('POST /api/control/pair', {}, { body: {} });
-    const { cookie } = await call('POST /api/pair/redeem', {}, { body: { code: p.code } });
+    const { cookie, json: paired } = await call('POST /api/pair/redeem', {}, { body: { code: p.code } });
+    await call('PUT /api/devices/:id', { id: paired.device.id }, { body: { canManage: true } });
     const folder = path.join(tmp, 'Movies');
     const param = encodeURIComponent(folder);
     const search = `GET /api/fs/search?path=${param}&q=tEsT+mOvIe`;
@@ -460,7 +464,7 @@ test('Windows storage paths accept drive roots and UNC shares', () => {
 
 test('a route whose answer drifts from its contract fails instead of sending it', async () => {
   const router = new Router();
-  const device = { id: 1, name: 'Test phone', pairedAt: 1, lastSeen: 2 };
+  const device = { id: 1, name: 'Test phone', pairedAt: 1, lastSeen: 2, canManage: false };
   let devices: object[] = [device];
   registerRoutes(router, { auth: { devices: () => devices }, catalog: {} } as unknown as Deps);
   const route = router.match('GET', '/api/devices');

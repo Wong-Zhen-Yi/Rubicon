@@ -8,6 +8,8 @@ export const ok = object({ ok: oneOf(true) });
 export const me = object({
   /** The request comes from the computer running the server. */
   local: boolean,
+  /** This device may change libraries, settings and other devices, not only watch. Always true on the server's own computer. */
+  canManage: boolean,
   device: nullable(deviceName),
   /** Only sent to the server's own computer: there is an address to put in a pairing link. */
   canPair: optional(boolean),
@@ -40,6 +42,7 @@ export const redeemRequest = body({ code: anything });
 export const redeemed = object({ device: deviceName });
 
 /** Times are in seconds. */
-export const devices = array(object({ id: number, name: string, pairedAt: number, lastSeen: number, current: boolean }));
+export const devices = array(object({ id: number, name: string, pairedAt: number, lastSeen: number, canManage: boolean, current: boolean }));
+export const devicePermission = body({ canManage: boolean });
 
 export type PairingStatus = Infer<typeof pairingStatus>;
