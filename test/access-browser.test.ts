@@ -22,6 +22,7 @@ test('a phone sees only what it may do', { skip: !chrome && 'needs Chrome' }, as
   await app.scanner.idle();
   const { code } = await post('/api/control/pair', 'POST', {}, { Authorization: 'Bearer tray' });
 
+  await (await fetch(`${base}/api/settings`)).json(); // Its first answer waits for a GPU probe, which is slow on a busy computer.
   app.store.update({ trustLocal: false });
   const page = await openChrome(`${base}/#/pair/${code.replace('-', '')}`, '390,844', path.join(root, 'profile'));
   t.after(() => page.close());

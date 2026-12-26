@@ -126,6 +126,8 @@ export function registerPairingRoutes(r: Router, d: Pick<Deps, 'auth' | 'pairing
       await revoke(ctx.token);
     }
     const { token, device } = auth.pairDevice(name);
+    // It proved who it was with its old cookie, so it keeps what it was allowed to do.
+    if (ctx.device?.canManage) auth.setCanManage(device.id, true);
     ctx.res.setHeader('Set-Cookie', sessionCookie(ctx, token, DEVICE_COOKIE_AGE));
     // Session lives only in the HttpOnly cookie — never echo the token in JSON.
     return { device: { id: device.id, name: device.name } };

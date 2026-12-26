@@ -576,6 +576,8 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     assert.equal(firstStatus.status, 'paired');
     assert.equal(firstStatus.device, 'Safari on iPhone');
     assert.equal(typeof firstStatus.pairedAt, 'number');
+    const { device: again } = await redeem.json();
+    assert.equal((await call(`/api/devices/${again.id}`, { method: 'PUT', body: { canManage: true } })).status, 200);
     const linkCode = new URL(p.links[0].url).hash.split('/').pop();
     const second = await call('/api/pair/redeem', { method: 'POST', body: { code: linkCode } });
     assert.equal(second.status, 200);
@@ -605,6 +607,7 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     assert.equal((await call('/api/me', { cookie: deviceCookie })).status, 401, 'the old entry is gone');
     deviceCookie = replaced.headers.get('set-cookie')!.split(';')[0];
     assert.equal((await (await call('/api/devices', { cookie: deviceCookie })).json()).length, count);
+    assert.equal((await (await call('/api/me', { cookie: deviceCookie })).json()).canManage, true, 'it keeps what it was allowed to do');
     app.store.update({ trustLocal: true });
 
     // Cancelling a link stops further pairings until a new code is requested.
