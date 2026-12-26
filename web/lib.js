@@ -408,3 +408,77 @@ export const store = {
     } catch {}
   },
 };
+
+/** Orders names the way people do ("Part 2" before "Part 10"). localeCompare with options sets up a collator for every pair. */
+export const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;
+
+/** Cards added to a long list at a time, and how far below the screen, in pixels, its end is kept. */
+const LIST_BATCH = 80;
+const LIST_AHEAD = 800;
+
+/**
+ * A long list in `host`, built as its end nears the screen, so a library of thousands of folders opens and sorts at
+ * once. `show` takes its sections: each has an element `el` and, for one with cards, the `items`, the element inside
+ * it that holds their cards (`body`), and `card(item)`, which makes one. `onAdd` runs after cards are added.
+ */
+export function longList(host, onAdd = () => {}) {
+  const end = h('div.photo-more', { 'aria-hidden': 'true' });
+  let sections = [];
+  let at = 0; // the section being filled, and how many of its cards are there
+  let added = 0;
+
+  const add = (room = LIST_BATCH) => {
+    while (at < sections.length && room > 0) {
+      const { el, body, items = [], card } = sections[at];
+      if (!added) end.before(el);
+      const next = items.slice(added, added + room);
+      body?.append(...next.map(card));
+      added += next.length;
+      room -= next.length + 1;
+      if (added < items.length) break;
+      at++;
+      added = 0;
+    }
+    end.hidden = at >= sections.length;
+    // Watching it afresh reports an end that is still near the screen, as on a very tall one.
+    observer.unobserve(end);
+    if (!end.hidden) observer.observe(end);
+    onAdd();
+  };
+  const observer = new IntersectionObserver((entries) => {
+    if (entries.some((e) => e.isIntersecting)) add();
+  }, { rootMargin: `${LIST_AHEAD}px 0px` });
+
+  /** Builds enough to scroll to `y`. A list that isn't on the page has no height to go by, and is left as it is. */
+  const reach = (y) => {
+    while (!end.hidden && end.getClientRects().length && end.getBoundingClientRect().top + scrollY < y + innerHeight + LIST_AHEAD) add();
+  };
+  // End goes to the end of the whole list, not of the part built so far.
+  const onKey = (e) => {
+    if (e.key === 'End' && !e.defaultPrevented && !end.hidden && !e.target.closest?.('input, select, textarea')) add(Infinity);
+  };
+  addEventListener('keydown', onKey);
+
+  return {
+    reach,
+    show(next) {
+      // A folder pinned or a project closed far down the page leaves the scroll alone: the page keeps its height
+      // meanwhile, and the browser doesn't follow the cards as they come back.
+      const { style: page } = document.documentElement;
+      page.overflowAnchor = 'none';
+      host.style.minHeight = `${host.offsetHeight}px`;
+      sections = next;
+      at = 0;
+      added = 0;
+      host.replaceChildren(end);
+      add();
+      reach(scrollY);
+      host.style.minHeight = '';
+      page.overflowAnchor = '';
+    },
+    stop() {
+      observer.disconnect();
+      removeEventListener('keydown', onKey);
+    },
+  };
+}

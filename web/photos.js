@@ -1,6 +1,6 @@
 // Photos libraries: the album list (All Photos first), an album's or the whole library's photo grid, and photo cards
 // for Home. The full-screen viewer is in photo-viewer.js.
-import { api, bytes, emptyState, fill, h, icon, store } from './lib.js';
+import { api, byName, bytes, emptyState, fill, h, icon, longList, store } from './lib.js';
 import { hiddenNote, hideButton } from './hide.js';
 import { lockButton } from './lock.js';
 import { albumQuery, modelGridView } from './models.js';
@@ -51,7 +51,7 @@ export function photoCard(p) {
 }
 
 const ALBUM_SORTS = {
-  name: { label: 'Name', compare: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }) },
+  name: { label: 'Name', compare: (a, b) => byName(a.name, b.name) },
   newest: { label: 'Newest photos', compare: (a, b) => (b.lastShotAt ?? 0) - (a.lastShotAt ?? 0) },
   oldest: { label: 'Oldest photos', compare: (a, b) => (a.firstShotAt ?? 0) - (b.firstShotAt ?? 0) },
   count: { label: 'Most photos', compare: (a, b) => b.count - a.count },
@@ -85,7 +85,6 @@ export function photosLibraryView(data) {
       filterTimer = setTimeout(draw, 120);
     },
   });
-  const grid = h('div.grid.album-grid');
   const count = h('div.sub');
   const allCard = albumCard({ href: `#/photos/${lib.id}`, name: 'All Photos', all: true, ...allPhotos });
   const albumEntries = albums.map((a) => ({
@@ -95,44 +94,26 @@ export function photosLibraryView(data) {
   }));
   const nodeFor = (entry) => (entry.node ??= albumCard({ href: `#/album/${entry.a.id}`, ...entry.a }));
   const noMatches = h('p.muted', 'No albums match.');
-  const ALBUM_BATCH = 80;
-  const sentinel = h('div.photo-more', { 'aria-hidden': 'true', hidden: true });
-  let pendingNodes = [];
-  let renderedCount = 0;
-  const appendMore = () => {
-    if (renderedCount >= pendingNodes.length) {
-      sentinel.hidden = true;
-      return;
-    }
-    const next = pendingNodes.slice(renderedCount, renderedCount + ALBUM_BATCH);
-    renderedCount += next.length;
-    grid.append(...next.map((item) => (item === allCard || item === noMatches ? item : nodeFor(item))));
-    sentinel.hidden = renderedCount >= pendingNodes.length;
-  };
-  const observer = new IntersectionObserver((entries) => {
-    if (entries.some((e) => e.isIntersecting)) appendMore();
-  }, { rootMargin: '800px 0px' });
-  observer.observe(sentinel);
+  const content = h('div');
+  const list = longList(content);
   const draw = () => {
     const term = filter.value.trim().toLowerCase();
     const shown = albumEntries
       .filter((e) => !term || e.search.includes(term))
       .sort((x, y) => ALBUM_SORTS[sort].compare(x.a, y.a));
-    pendingNodes = term ? shown : [allCard, ...shown];
-    if (term && !shown.length) pendingNodes = [noMatches];
-    renderedCount = 0;
-    grid.replaceChildren();
-    appendMore();
+    const items = term ? shown : [allCard, ...shown];
+    if (!items.length) items.push(noMatches);
+    const grid = h('div.grid.album-grid');
+    list.show([{ el: grid, body: grid, items, card: (x) => (x === allCard || x === noMatches ? x : nodeFor(x)) }]);
     count.textContent = `${photoCount(allPhotos.count)} in ${albums.length.toLocaleString()} album${albums.length === 1 ? '' : 's'}`;
   };
   draw();
   fill(el,
     hiddenNote(lib),
     h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', h('label.search-field.compact', icon('search'), filter), select, hideButton(lib))),
-    grid,
-    sentinel,
+    content,
   );
-  return { el, cleanup: () => { clearTimeout(filterTimer); observer.disconnect(); } };
+  return { el, reach: list.reach, cleanup: () => { clearTimeout(filterTimer); list.stop(); } };
 }
 
 /**

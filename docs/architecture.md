@@ -180,7 +180,7 @@ Answers that touched an unlocked folder are sent with `Cache-Control: no-store`.
 
 ## Web client (`web/`)
 
-`web/` uses plain browser ES modules with no framework or bundler. Shared navigation and card rendering live in `web/nav.js` and `web/cards.js` so views (`app.js`, `browse.js`, `player.js`, `photos.js`, `models.js`, `settings.js`, `lock.js`, `hide.js`, `pair.js`) form a strict DAG with zero circular imports (verified by `npm run check`). `web/live.js` subscribes to `GET /api/events` for live watch-state updates, and `web/enhance.js` provides optional WebGL2 Direct Play enhancement.
+`web/` uses plain browser ES modules with no framework or bundler. Shared navigation and card rendering live in `web/nav.js` and `web/cards.js` so views (`app.js`, `browse.js`, `player.js`, `photos.js`, `models.js`, `settings.js`, `lock.js`, `hide.js`, `pair.js`) form a strict DAG with zero circular imports (verified by `npm run check`). `web/live.js` subscribes to `GET /api/events` for live watch-state updates, and `web/enhance.js` provides optional WebGL2 Direct Play enhancement. Lists of folders and albums are built with `longList` in `web/lib.js`: 80 cards at first, and more as the end nears the screen.
 
 ## Notes for future native or mobile clients
 
