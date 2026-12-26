@@ -240,6 +240,8 @@ test('locked folders are hidden from every route until a device enters the PIN',
     app.store.update({ trustLocal: true });
     assert.equal(redeemed.status, 200);
     phoneCookie = unlockCookie(redeemed);
+    // Allowed to manage, so that it can ask for every route below.
+    assert.equal((await desktop(`/api/devices/${redeemed.json.device.id}`, { method: 'PUT', body: { canManage: true } })).status, 200);
   }
 
   // What's in the library before anything is locked.

@@ -5,7 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { Auth } from './auth.ts';
+import { Auth, tokenKey } from './auth.ts';
 import { ConfigStore } from './config.ts';
 import { openDb } from './db.ts';
 import { HttpError, Router, createStaticHandler, parseCookies, readJson, sendJson, type Ctx } from './http.ts';
@@ -390,7 +390,7 @@ export async function startServer(opts: StartOptions = {}) {
 
       let bodyPromise: Promise<any> | undefined;
       const ctx: Ctx = {
-        req, res, params: match.params, query: url.searchParams, user, local, device, token,
+        req, res, params: match.params, query: url.searchParams, user, local, device, token: token && tokenKey(token),
         body: () => (bodyPromise ??= peekedBody !== undefined ? Promise.resolve(peekedBody) : readJson(req)),
         keepOpen: finished,
       };

@@ -25,7 +25,7 @@ export interface PlaySession {
   libraryId: number;
   itemPath: string;
   itemContainer: string | null;
-  /** Paired device token that created this session, or null for local sessions. */
+  /** The paired device that created this session (its key in src/auth.ts), or null for local sessions. */
   ownerToken: string | null;
   /** Lock owner & unlock token active when the session was created. */
   lockOwner?: string;
@@ -238,7 +238,9 @@ export class PlaySessions {
   authorize(sid: string, auth: Auth): 'ok' | 'missing' | 'revoked' {
     const sess = this.sessions.get(sid);
     if (!sess) return 'missing';
-    if (sess.ownerToken && !auth.deviceForToken(sess.ownerToken)) {
+    // A headless server that is updating may run this file with the auth.ts it started with, which has no keys.
+    const owner = (key: string) => (typeof auth.deviceForKey === 'function' ? auth.deviceForKey(key) : auth.deviceForToken(key));
+    if (sess.ownerToken && !owner(sess.ownerToken)) {
       void this.stopSession(sid);
       return 'revoked';
     }

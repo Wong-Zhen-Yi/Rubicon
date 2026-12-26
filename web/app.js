@@ -642,7 +642,7 @@ function renderRail() {
 
   if (compactNavigation.matches) {
     fill(rail, primary,
-      railDisclosure('Libraries', 'film', libraries.length ? libraries : [h('a', { href: '#/settings/libraries' }, 'Manage libraries')]),
+      railDisclosure('Libraries', 'film', libraries.length ? libraries : [h('a', { href: '#/settings/libraries' }, state.me?.canManage ? 'Manage libraries' : 'See libraries')]),
       railDisclosure('More', 'gear', [...studios, saved, activity, lockEntry, settings, pair]),
     );
   } else {
@@ -819,7 +819,8 @@ async function redeemPairing(code) {
 let librariesReady = Promise.resolve();
 
 async function start(me) {
-  state.me = me;
+  // A server that hasn't restarted after an update doesn't say who may manage it.
+  state.me = { ...me, canManage: me.canManage ?? me.local };
   fill(app);
   live.start();
   if (me?.local) startLiveJobs();
@@ -865,7 +866,7 @@ function showSplash(me) {
   const pair = me.local
     ? h('div.splash-pair', { hidden: true },
       h('div.qr-frame'),
-      h('p.muted.small', 'Scan to pair a device'),
+      h('p.muted.small', 'Scan to pair a device. This code keeps working until you replace it.'),
     )
     : null;
   fill(app,
@@ -883,7 +884,7 @@ function showSplash(me) {
   // Skip the pair POST when /api/me already knows no QR address exists (loopback-only host).
   if (pair && me.canPair) {
     const qr = pair.querySelector('.qr-frame');
-    const paired = (device) => fill(pair.querySelector('p'), `Paired ${device}. Scan to pair another device`);
+    const paired = (device) => fill(pair.querySelector('p'), `Paired ${device}. Scan to pair another device.`);
     loadPairingQr(qr, paired).then((ok) => {
       if (ok && app.contains(pair)) pair.hidden = false;
     });
@@ -969,6 +970,10 @@ function drawHome(el, data) {
       homeTitle(false),
       emptyState('Every library is hidden', 'Your files haven’t moved. Choose what to show in Settings.', h('a.btn.primary', { href: '#/settings/libraries' }, icon('eye'), 'Choose libraries')),
     );
+    return cleanups;
+  }
+  if (!data.recent.length && !state.me?.canManage) {
+    el.append(homeTitle(false), emptyState('Nothing to watch yet', 'Libraries are added on the computer running Rubicon.'));
     return cleanups;
   }
   if (!data.recent.length) {
@@ -1454,7 +1459,7 @@ async function seriesView({ params, query }) {
             `${n.position ? 'Resume' : 'Play'} ${episodeCode(n)}`.trim())
         : null,
       saveButton(s),
-      n && canUpscaleVideo(upscale, n.width, n.height) ? upscaleToggle(upscale) : null,
+      state.me?.canManage && n && canUpscaleVideo(upscale, n.width, n.height) ? upscaleToggle(upscale) : null,
       lockButton({ series: s.id }, 'show'),
       h('button.btn', {
         type: 'button',
@@ -1629,7 +1634,7 @@ async function itemView({ params }) {
   ]);
   const m = it.media;
   const isEp = it.kind === 'episode';
-  const canUpscale = Boolean(m.video?.width && m.video?.height && canUpscaleVideo(upscale, m.video.width, m.video.height));
+  const canUpscale = Boolean(state.me?.canManage && m.video?.width && m.video?.height && canUpscaleVideo(upscale, m.video.width, m.video.height));
   const actions = h('div.actions');
   const facts = h('div.facts');
   /** Everything that depends on how much has been watched. */
@@ -1728,9 +1733,11 @@ function channels(n) {
 
 // ---------- Search ----------
 async function searchView({ query }) {
-  const files = query.get('mode') === 'files';
+  // Looking through the server's folders is part of managing it.
+  const canBrowse = Boolean(state.me?.canManage);
+  const files = canBrowse && query.get('mode') === 'files';
   const heading = h('div.page-head', h('h1', 'Search'));
-  const tabs = h('nav.tabs', { 'aria-label': 'Search type' },
+  const tabs = !canBrowse ? null : h('nav.tabs', { 'aria-label': 'Search type' },
     h('a', { href: '#/search', 'aria-current': files ? undefined : 'page' }, 'Titles'),
     h('a', { href: '#/search?mode=files', 'aria-current': files ? 'page' : undefined }, 'Files & folders'),
   );

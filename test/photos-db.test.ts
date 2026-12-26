@@ -69,7 +69,7 @@ test('migration 3 allows photos libraries and keeps every video row', (t) => {
   const db = openDb(file);
   cleanup.defer(() => db.close());
   assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 5);
+  assert.equal(SCHEMA_VERSION, 6);
   for (const [table, n] of [['libraries', 2], ['series', 1], ['items', 2], ['progress', 2], ['root_scans', 1], ['root_mounts', 1]] as const) {
     assert.equal(count(db, table), n, `${table} rows survive`);
   }
@@ -131,7 +131,7 @@ test('migration 4 allows 3D model libraries and keeps photo libraries whole', (t
 
   const db = openDb(file);
   cleanup.defer(() => db.close());
-  assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 5);
+  assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 6);
   assert.equal(count(db, 'photos'), 1, 'photos survive the rebuild');
   assert.equal(count(db, 'albums'), 1);
   assert.equal((db.prepare('SELECT whole_computer FROM libraries WHERE id = 1').get() as any).whole_computer, 1, 'the whole-computer choice is kept');

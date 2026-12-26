@@ -34,6 +34,7 @@ export const api = {
   'DELETE /api/pair/:code': { response: pairing.ok },
   'POST /api/pair/redeem': { request: pairing.redeemRequest, response: pairing.redeemed },
   'GET /api/devices': { response: pairing.devices },
+  'PUT /api/devices/:id': { request: pairing.devicePermission, response: pairing.ok },
   'DELETE /api/devices/:id': { response: pairing.ok },
   'POST /api/devices/forget': { response: pairing.ok },
   'POST /api/control/pair': { request: pairing.pairRequest, response: pairing.trayPairingCode },

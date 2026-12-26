@@ -215,7 +215,7 @@ export function lockButton(what, noun) {
 }
 
 /** Settings → Locked folders. */
-export async function lockedFoldersTab({ libraries = [] } = {}) {
+export async function lockedFoldersTab({ libraries = [], canManage = false } = {}) {
   const panel = h('div.panel.s-stack');
   const draw = async () => {
     await refreshLock();
@@ -228,7 +228,7 @@ export async function lockedFoldersTab({ libraries = [] } = {}) {
         actions: h('div.toolbar',
           s.unlocked.length ? h('button.btn', { type: 'button', onclick: async () => { await lockNow(); draw(); } }, icon('lock'), 'Lock now') : null,
           h('button.btn', { type: 'button', onclick: async () => { await openUnlock(); draw(); } }, icon('unlock'), 'Unlock a folder'),
-          h('button.btn.primary', { type: 'button', onclick: () => lockByPath(draw, libraries) }, icon('plus'), 'Lock a folder'),
+          canManage && h('button.btn.primary', { type: 'button', onclick: () => lockByPath(draw, libraries) }, icon('plus'), 'Lock a folder'),
         ),
       }),
       s.retryAfter ? h('div.s-alert.bad', { role: 'alert' }, icon('info'), `Too many wrong PINs. This device can try again in ${s.retryAfter} seconds.`) : null,
@@ -273,7 +273,7 @@ export async function lockedFoldersTab({ libraries = [] } = {}) {
                 } }, 'Remove lock'),
               ),
             )))
-          : h('p.s-card-desc', 'Locked folders you unlock on this device appear here so you can change their PIN or remove the lock. Use Lock a folder above, or open any movie, show or album and choose Lock.'),
+          : h('p.s-card-desc', `Locked folders you unlock on this device appear here so you can change their PIN or remove the lock. ${canManage ? 'Use Lock a folder above, or open' : 'To lock one, open'} any movie, show or album and choose Lock.`),
         h('p.muted.small.s-local-note', icon('info'), 'Locking hides folders inside Rubicon only — files stay untouched on disk and other programs on this computer can still open them.'),
       ),
       s.canReset ? forgotten(draw) : null,
@@ -283,7 +283,7 @@ export async function lockedFoldersTab({ libraries = [] } = {}) {
   return { el: panel, cleanup: onLockChange(() => draw()) };
 }
 
-/** Lock any folder chosen from the server's storage browser (works from both this computer and paired phones). */
+/** Lock any folder chosen from the server's storage browser (this computer, and devices that may manage the server). */
 async function lockByPath(draw, libraries = []) {
   const folder = await chooseStorage({ title: 'Lock a folder', button: 'Choose folder', libraries, onChoose: (path) => path });
   if (!folder) return;

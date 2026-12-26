@@ -81,7 +81,7 @@ after(async () => {
 
 test('full flow: pairing, libraries, browsing, playback, progress', { skip: !hasFfmpeg && 'ffmpeg not installed' }, async (t) => {
   await t.test('this computer is trusted without pairing', async () => {
-    assert.deepEqual(await (await call('/api/me')).json(), { local: true, device: null, canPair: false });
+    assert.deepEqual(await (await call('/api/me')).json(), { local: true, canManage: true, device: null, canPair: false });
     assert.equal((await call('/api/libraries')).status, 200);
     // Opened through a domain name, it could be DNS rebinding from a web page, so it isn't trusted.
     assert.equal((await withHost('GET', '/api/me', 'evil.example:8420')).status, 401);
@@ -101,6 +101,11 @@ test('full flow: pairing, libraries, browsing, playback, progress', { skip: !has
     assert.equal(me.local, false);
     assert.equal(me.device.name, 'Safari on iPhone');
     assert.equal((await call('/api/pair', { method: 'POST', cookie: deviceCookie })).status, 403, 'paired devices cannot pair others');
+    // The rest of this file manages the server from the phone, which it has to be allowed to do (test/access.test.ts).
+    assert.equal(me.canManage, false);
+    app.store.update({ trustLocal: true });
+    assert.equal((await call(`/api/devices/${me.device.id}`, { method: 'PUT', body: { canManage: true } })).status, 200);
+    app.store.update({ trustLocal: false });
   });
 
   await t.test('writes with a cookie require the X-Requested-With header', async () => {

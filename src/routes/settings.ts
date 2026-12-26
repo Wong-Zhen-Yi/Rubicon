@@ -4,6 +4,7 @@ import { HttpError, type Ctx, type Router } from '../http.ts';
 import { checkFolder, listFolder, resolveRealPath, searchFolder, storageKey, storagePath, systemLocations } from '../storage.ts';
 import { isLocalModelUrl, listLocalModels } from '../translate.ts';
 import { installedCommit } from '../update.ts';
+import { requireManager } from './access.ts';
 import { intParam, requireLocal, route, type Deps } from './helpers.ts';
 
 /** Settings naming programs or local endpoints the server runs. Only the computer running it may change them (see PUT /api/settings). */
@@ -23,7 +24,8 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
     return d.translator;
   };
   r.get('/api/translate', () => translator().currentStatus());
-  r.post('/api/translate', () => {
+  r.post('/api/translate', (ctx) => {
+    requireManager(ctx);
     translator().schedule();
     return translator().currentStatus();
   });
@@ -119,6 +121,7 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
   });
 
   route(r, 'GET /api/settings', async (ctx) => {
+    requireManager(ctx);
     const upscale = await media.readyUpscaleStatus();
     return {
       config: store.config,
@@ -139,6 +142,7 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
   });
 
   route(r, 'PUT /api/settings', async (ctx) => {
+    requireManager(ctx);
     const body = await ctx.body();
     const allowed: (keyof Config)[] = [
       'ffmpegPath', 'ffprobePath', 'hwAccel', 'vaapiDevice', 'maxTranscodes', 'maxHlsCacheBytes',
@@ -171,7 +175,8 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
     };
   };
   route(r, 'GET /api/updates', updateStatus);
-  route(r, 'PUT /api/updates', async (_ctx, body) => {
+  route(r, 'PUT /api/updates', async (ctx, body) => {
+    requireManager(ctx);
     const updater = d.updater?.();
     if (!updater) throw new HttpError(409, 'Updates are unavailable for this server launch.');
     const { automatic } = await body();
@@ -179,7 +184,8 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
     updater.preferenceChanged();
     return updateStatus();
   });
-  route(r, 'POST /api/updates/check', () => {
+  route(r, 'POST /api/updates/check', (ctx) => {
+    requireManager(ctx);
     const updater = d.updater?.();
     if (!updater) throw new HttpError(409, 'Updates are unavailable for this server launch.');
     updater.checkNow();
@@ -203,6 +209,7 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
   const cannotOpen = () => new HttpError(400, 'Rubicon cannot open that folder. Check that it is connected and accessible to the server.');
 
   route(r, 'GET /api/fs', async (ctx) => {
+    requireManager(ctx);
     const folder = ctx.query.get('path') || (process.platform === 'win32' ? '' : '/');
     if (!folder) return { path: '', parent: null, dirs: await filterVisible(await roots()) };
     const abs = storagePath(folder);
@@ -216,13 +223,20 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
     };
   });
 
-  route(r, 'GET /api/fs/locations', async () => ({
-    platform: process.platform,
-    roots: await filterVisible(await roots()),
-    mounts: await filterVisible(catalog.listMounts()),
-  }));
-  route(r, 'GET /api/fs/mounts', () => filterVisible(catalog.listMounts()));
-  route(r, 'POST /api/fs/mounts', async (_ctx, body) => {
+  route(r, 'GET /api/fs/locations', async (ctx) => {
+    requireManager(ctx);
+    return {
+      platform: process.platform,
+      roots: await filterVisible(await roots()),
+      mounts: await filterVisible(catalog.listMounts()),
+    };
+  });
+  route(r, 'GET /api/fs/mounts', (ctx) => {
+    requireManager(ctx);
+    return filterVisible(catalog.listMounts());
+  });
+  route(r, 'POST /api/fs/mounts', async (ctx, body) => {
+    requireManager(ctx);
     const abs = storagePath((await body()).path);
     const real = await resolveRealPath(abs);
     if (locks.hidden(abs) || (real !== abs && locks.hidden(real))) {
@@ -232,12 +246,14 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
     return catalog.addMount(abs, storageKey(abs));
   });
   route(r, 'DELETE /api/fs/mounts/:id', (ctx) => {
+    requireManager(ctx);
     catalog.removeMount(intParam(ctx, 'id'));
     return { ok: true };
   });
 
   let searches = 0;
   route(r, 'GET /api/fs/search', async (ctx) => {
+    requireManager(ctx);
     if (searches >= 2) throw new HttpError(429, 'Other folder searches are running. Try again in a moment.');
     const controller = new AbortController();
     const cancel = () => controller.abort();

@@ -42,9 +42,13 @@ const NAV_GROUPS = [
 
 const TABS = NAV_GROUPS.flatMap((g) => g.items);
 
+/** Sections made only of server settings, which a device that can watch but not manage has no use for. */
+const MANAGER_TABS = new Set(['drives', 'playback', 'language', 'server']);
+const tabShown = (id) => Boolean(state.me?.canManage) || !MANAGER_TABS.has(id);
+
 /** What the Settings search finds. `target` is the id of the row or section it scrolls to. */
 const SEARCH_INDEX = [
-  { tab: 'devices', target: 'set-paired', title: 'Paired devices', keywords: 'pair qr code link phone tablet browser unpair remove' },
+  { tab: 'devices', target: 'set-paired', title: 'Paired devices', keywords: 'manage permission access pair qr code link phone tablet browser unpair remove' },
   { tab: 'devices', target: 'set-autoplay', title: 'Autoplay next video', keywords: 'next episode continuous playback' },
   { tab: 'devices', target: 'set-splash', title: 'Privacy screen', keywords: 'splash hide cover welcome open' },
   { tab: 'appearance', target: 'set-theme', title: 'Theme', keywords: 'dark light oled black color mode' },
@@ -87,7 +91,7 @@ function reveal(id) {
 
 export async function settingsView({ params }) {
   const tab = params[0] ?? TABS[0].id;
-  if (!tabMeta(tab)) {
+  if (!tabMeta(tab) || !tabShown(tab)) {
     go(`/settings/${TABS[0].id}`, { replace: true });
     return {};
   }
@@ -96,14 +100,14 @@ export async function settingsView({ params }) {
     drives: drivesTab,
     devices: devicesTab,
     appearance: appearanceTab,
-    locks: () => lockedFoldersTab({ libraries: state.libraries }),
+    locks: () => lockedFoldersTab({ libraries: state.libraries, canManage: Boolean(state.me?.canManage) }),
   }[tab] ?? (() => serverTab(tab));
 
   const out = await view();
   const counts = { libraries: state.libraries?.length, locks: lockState.unlocked?.length };
 
   const nav = h('nav.s-nav', { 'aria-label': 'Settings sections' },
-    NAV_GROUPS.map((group) => h('div.s-nav-group',
+    NAV_GROUPS.map((group) => ({ ...group, items: group.items.filter((item) => tabShown(item.id)) })).filter((group) => group.items.length).map((group) => h('div.s-nav-group',
       h('div.s-nav-group-label', group.label),
       group.items.map((item) => h('a.s-nav-item', {
         href: `#/settings/${item.id}`,
@@ -190,6 +194,7 @@ function settingsSearch(tab, nav) {
   function draw() {
     const terms = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
     hits = terms.length ? SEARCH_INDEX.filter((item) => {
+      if (!tabShown(item.tab) || (item.target === 'set-captions' && !state.me?.canManage)) return false;
       const text = `${item.title} ${item.keywords} ${tabMeta(item.tab).label}`.toLowerCase();
       return terms.every((t) => text.includes(t));
     }) : [];
@@ -242,6 +247,7 @@ function settingsSearch(tab, nav) {
 
 // ---------- Libraries ----------
 async function librariesTab() {
+  const manage = Boolean(state.me?.canManage);
   const panel = h('div.panel');
   const status = h('div');
   const translateStatus = h('div');
@@ -265,8 +271,8 @@ async function librariesTab() {
         description: libs.length ? 'Hide leaves a library out of the side bar, Home, Search and Watchlist on every device. Anyone can show it again here. To keep it private, use Lock.' : null,
         action: libs.length ? [
           h('button.btn.small.ghost', { type: 'button', onclick: scanAll }, icon('refresh'), 'Scan all'),
-          h('button.btn.small.ghost', { type: 'button', onclick: translateAll, title: 'Translate titles in other languages to English, on this computer' }, icon('translate'), 'Translate'),
-          h('button.btn.small', { type: 'button', onclick: () => editLibrary(null, draw) }, icon('plus'), 'Add library'),
+          manage && h('button.btn.small.ghost', { type: 'button', onclick: translateAll, title: 'Translate titles in other languages to English, on this computer' }, icon('translate'), 'Translate'),
+          manage && h('button.btn.small', { type: 'button', onclick: () => editLibrary(null, draw) }, icon('plus'), 'Add library'),
         ] : null,
       },
         libs.length
@@ -286,15 +292,17 @@ async function librariesTab() {
               h('div.s-item-actions',
                 h('button.btn.small', { type: 'button', 'data-hide': l.id, 'aria-label': `${l.hidden ? 'Show' : 'Hide'} ${l.name}`, onclick: () => toggleHidden(l) }, icon(l.hidden ? 'eye' : 'eyeOff'), l.hidden ? 'Show' : 'Hide'),
                 h('button.btn.small', { type: 'button', 'aria-label': `Scan ${l.name}`, onclick: () => scanOne(l) }, 'Scan'),
-                h('button.btn.small', { type: 'button', 'aria-label': `Edit ${l.name}`, onclick: () => editLibrary(l, draw) }, 'Edit'),
+                manage && h('button.btn.small', { type: 'button', 'aria-label': `Edit ${l.name}`, onclick: () => editLibrary(l, draw) }, 'Edit'),
                 h('button.btn.small', { type: 'button', 'aria-label': l.locked ? `Lock ${l.name} again` : `Lock ${l.name}`, onclick: () => lockLibrary(l) }, icon('lock'), 'Lock'),
-                h('button.btn.small.danger', { type: 'button', 'aria-label': `Remove ${l.name}`, onclick: () => removeLibrary(l) }, 'Remove'),
+                manage && h('button.btn.small.danger', { type: 'button', 'aria-label': `Remove ${l.name}`, onclick: () => removeLibrary(l) }, 'Remove'),
               ),
             ))
           : emptyState(
               'No libraries yet',
-              'Add a folder of movies, TV shows, photos or 3D models. For shows, use one folder per show with season folders inside, like Shows/Severance/Season 1.',
-              h('button.btn.primary', { type: 'button', onclick: () => editLibrary(null, draw) }, icon('plus'), 'Add library'),
+              manage
+                ? 'Add a folder of movies, TV shows, photos or 3D models. For shows, use one folder per show with season folders inside, like Shows/Severance/Season 1.'
+                : 'Libraries are added on the computer running Rubicon.',
+              manage && h('button.btn.primary', { type: 'button', onclick: () => editLibrary(null, draw) }, icon('plus'), 'Add library'),
             ),
       ),
     );
@@ -688,7 +696,7 @@ async function devicesTab() {
       sectionHeader({
         title: 'Devices',
         subtitle: local
-          ? 'Phones, tablets and computers that can watch on this server. They stay paired until you remove them.'
+          ? 'Phones, tablets and computers that can watch on this server. They stay paired until you remove them. Let a device manage the server only if you trust whoever uses it.'
           : 'Devices that can watch on this server. Pair new ones from the computer running Rubicon.',
       }),
       settingCard({
@@ -700,11 +708,12 @@ async function devicesTab() {
           ? devices.map((d) => h('div.list-item',
               h('div.s-icon-tile', icon(/iPhone|iPad|Android/.test(d.name) ? 'phone' : 'laptop')),
               h('div.grow.s-item-body',
-                h('div.s-item-title', d.name, d.current ? statusPill('ok', 'This device') : null),
+                h('div.s-item-title', d.name, d.current ? statusPill('ok', 'This device') : null, d.canManage ? statusPill('accent', 'Can manage') : null),
                 h('div.s-row-desc', `Paired ${new Date(d.pairedAt * 1000).toLocaleDateString()} · Last used ${ago(d.lastSeen)}`),
               ),
               h('div.s-item-actions',
-                h('button.btn.small.danger', { type: 'button', onclick: () => remove(d) }, d.current ? 'Unpair this device' : 'Remove')),
+                local && h('button.btn.small', { type: 'button', 'data-manage': d.id, 'aria-label': d.canManage ? `Let ${d.name} only watch` : `Let ${d.name} manage the server`, onclick: () => setCanManage(d) }, d.canManage ? 'Only watch' : 'Let it manage'),
+                (d.current || state.me.canManage) && h('button.btn.small.danger', { type: 'button', onclick: () => remove(d) }, d.current ? 'Unpair this device' : 'Remove')),
             ))
           : emptyState(
               'No paired devices yet',
@@ -743,6 +752,23 @@ async function devicesTab() {
     });
     return settingCard({ title: 'This device', description: 'Saved in this browser only.' },
       autoplay.row, splash.row, touch ? h('div.s-row', homeShortcutHelp()) : null);
+  };
+
+  const setCanManage = async (d) => {
+    const canManage = !d.canManage;
+    if (canManage && !(await confirmDialog({
+      title: `Let ${d.name} manage the server?`,
+      text: 'It will be able to look through this computer’s folders, add and remove libraries with their watch history, change settings and remove other devices.',
+      confirm: 'Let it manage',
+    }))) return;
+    try {
+      await api(`/api/devices/${d.id}`, { method: 'PUT', body: { canManage } });
+      toast(canManage ? `${d.name} can manage the server` : `${d.name} can only watch`);
+      await draw();
+      panel.querySelector(`[data-manage="${d.id}"]`)?.focus({ preventScroll: true });
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   };
 
   const remove = async (d) => {
@@ -1154,6 +1180,7 @@ function serverSettings(initial) {
 }
 
 async function serverTab(tab) {
+  if (tab === 'captions' && !state.me?.canManage) return captionsTab(null);
   const server = serverSettings(await api('/api/settings'));
   return { playback: playbackTab, captions: captionsTab, language: languageTab, server: systemTab }[tab](server);
 }
@@ -1277,6 +1304,8 @@ function playbackTab(server) {
 }
 
 async function captionsTab(server) {
+  const header = sectionHeader({ title: 'Subtitles', subtitle: server ? 'How subtitles look, and captions for movies that have none.' : 'How subtitles look.' });
+  if (!server) return { el: h('div.panel', header, subtitleAppearance()) };
   const { canChangePrograms: local, config } = server.settings;
   const status = await api('/api/captions/setup').catch(() => null);
   const fields = local ? [
@@ -1290,7 +1319,7 @@ async function captionsTab(server) {
   const captions = captionSetup(status, config, fields, () => server.reload().catch(() => {}));
   return {
     el: h('div.panel',
-      sectionHeader({ title: 'Subtitles', subtitle: 'How subtitles look, and captions for movies that have none.' }),
+      header,
       subtitleAppearance(),
       captions.el,
     ),

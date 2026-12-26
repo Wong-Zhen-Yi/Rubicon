@@ -21,6 +21,17 @@ A self-hosted media server, in the spirit of Plex and Jellyfin. Point it at your
 - [ffmpeg](https://ffmpeg.org/download.html), including `ffprobe`
 - Git for automatic updates
 
+## Security: read this first
+
+- **Use it on your own network only.** Never forward its port on your router or put it on the public internet. To watch away from home, use a VPN such as Tailscale, or an HTTPS reverse proxy that asks for its own sign-in.
+- **It listens on your whole network by default** (`0.0.0.0:8420`), and there is no password. Other devices see nothing until they are paired. On a network you share with strangers, such as guest Wi-Fi or a dorm, set `host` to `127.0.0.1`.
+- **It speaks plain HTTP.** Anyone on the same network who can watch the traffic can see what you play and copy a paired device's sign-in. A VPN or an HTTPS proxy prevents that.
+- **The pairing code doesn't expire.** Anyone who sees the QR code, link or code can pair a device and watch, until you choose **New code**. That doesn't unpair devices, so look through **Settings → Devices** too.
+- **Paired devices can watch, not manage.** Let one manage the server only if you trust whoever uses it: see [Pairing devices](#pairing-devices).
+- **Behind a reverse proxy on the same computer, set `trustLocal` to `false`.** Otherwise a proxy that doesn't send `X-Forwarded-For` makes every visitor look like this computer.
+
+[SECURITY.md](SECURITY.md) says what is stored, and how to report a problem.
+
 ## Quick start
 
 ### Windows
@@ -112,7 +123,7 @@ Hiding isn't private: any paired device can show the library again, and links to
 
 ### Locked folders
 
-Choose **Lock this movie**, **Lock this show**, **Lock this album**, **Lock this library**, or **Lock this folder** on its page, or **Settings → Locked folders → Lock a folder** on the computer running Rubicon, and pick a 6-digit PIN. Each locked folder has its own PIN. Until it's entered, the folder is hidden on every device: its titles, thumbnails, Home shelves, Continue watching, search results, library counts and the folder browser all leave it out, and its pages answer as if it didn't exist.
+Choose **Lock this movie**, **Lock this show**, **Lock this album**, **Lock this library**, or **Lock this folder** on its page, or **Settings → Locked folders → Lock a folder** on the computer running Rubicon or a device that may manage it, and pick a 6-digit PIN. Each locked folder has its own PIN. Until it's entered, the folder is hidden on every device: its titles, thumbnails, Home shelves, Continue watching, search results, library counts and the folder browser all leave it out, and its pages answer as if it didn't exist.
 
 **Unlock** in the side bar (under **More** on a phone) asks for a PIN and shows every folder that PIN opens, on that device only: unlocking on a phone doesn't unlock the desktop app. A folder stays shown until the device has been idle for 15 minutes, **Lock now** is pressed, the browser closes or the server restarts. Five wrong PINs make a device wait 30 seconds, then twice as long after each wrong one; 20 wrong PINs from all devices within an hour pause unlocking everywhere for an hour.
 
@@ -131,7 +142,7 @@ It uses the server's data folder, or `RUBICON_DATA_DIR` when that's set: for the
 
 ### Search files and mount drives
 
-Open **Search → Files & folders** on desktop or a paired phone. Choose a server location or enter a full folder path, then search that folder and its subfolders by name. File results open their containing folder. The same search is available under **Browse** when adding or editing a library.
+Open **Search → Files & folders** on the server computer, or on a device that may [manage the server](#pairing-devices). Choose a server location or enter a full folder path, then search that folder and its subfolders by name. File results open their containing folder. The same search is available under **Browse** when adding or editing a library.
 
 Use **Settings → Storage → Mount drive** to save a drive, share, or folder as a location in Rubicon. It appears in **Locations** for file search and library setup. To index videos on the drive for playback, add a folder from it under **Settings → Libraries**. **Unmount** removes the saved location. Existing libraries keep their configured paths.
 
@@ -141,7 +152,7 @@ On Windows, choose a drive letter, enter a path such as `D:\Media`, or use a UNC
 
 Rubicon starts with the installed version. It checks GitHub in the background after startup and every minute while running. When a new commit reaches the official `Main` branch, Rubicon waits for playback sessions, library scans, and current requests to finish. It then fast-forwards the checkout and restarts the server at the same address. Reload an open browser tab or Electron window to pick up the new web interface.
 
-Open **Settings → Server & updates → Software updates** on desktop or a paired device to see the running version and the last check. **Install updates automatically** saves the server's preference. **Check and install updates** runs a check on demand and installs any eligible update when the server is idle, even if automatic checks are off.
+Open **Settings → Server & updates → Software updates** on the server computer, or on a device that may manage it, to see the running version and the last check. **Install updates automatically** saves the server's preference. **Check and install updates** runs a check on demand and installs any eligible update when the server is idle, even if automatic checks are off.
 
 Install with `git clone https://github.com/Wong-Zhen-Yi/Rubicon.git` to get automatic updates. The checkout must be on `Main`, track the official `origin/Main`, and have no changes to tracked files. Existing `master` checkouts are not switched automatically; preserve any local changes or commits before switching to `Main`. Rubicon preserves local commits and edits. It keeps serving the installed version if GitHub is unreachable. If Rubicon runs as a service, its service user needs write access to the checkout.
 
@@ -166,7 +177,11 @@ The same link or code stays active permanently across restarts and can pair mult
 
 **Settings → Devices**, the page Settings opens on, lists every paired device with when it was last used, removes them, and holds device preferences such as autoplay. A paired device stays paired, however long it goes unused, until it is removed there, so a phone never has to ask for the pairing code again. Everyone shares one watch history. The browser tab title stays **Rubicon**, so movie and show names do not appear in the device’s browsing history.
 
-Pairing needs the server to accept connections from other devices (`host` set to `0.0.0.0`, the default). The active pairing code is stored in `library.db`. Paired devices have almost the same access as the server computer, including settings, so only pair devices you trust. The one exception is program paths and local model settings: they can only be changed on the server computer.
+Pairing needs the server to accept connections from other devices (`host` set to `0.0.0.0`, the default). The active pairing code is stored in `library.db`.
+
+A paired device can browse, watch, mark things as watched, start a scan, hide a library and lock folders with a PIN. It can't look through the server's folders, add, change or remove libraries, change server settings, install updates or remove other devices, and it isn't told where your files are.
+
+To run the server from your own phone, choose **Let it manage** beside it in **Settings → Devices** on the server computer. **Only watch** takes that back. Even then, only the server computer can pair devices, choose which ones may manage, and set program paths and local models. Devices paired before this existed start out as watch-only.
 
 On Linux, if the pairing dialog says Rubicon only listens on this computer, restart it with `RUBICON_HOST=0.0.0.0 ./start.sh` to listen on the network. For a persistent setting, set `"host": "0.0.0.0"` in `config.json`, or update `RUBICON_HOST` in the launcher or systemd service if it is set there.
 
@@ -365,4 +380,4 @@ npm run describe-api       # JSON manifest of contracted API routes (--md for Ma
 
 - No online metadata yet (posters, descriptions and cast from TMDB/TVDB); titles come from file names.
 - When the video is copied rather than re-encoded, a seek lands on the nearest keyframe at or before the point you picked.
-- Use it on your home network or behind a VPN or HTTPS reverse proxy. It doesn't serve HTTPS itself, so on plain HTTP anyone on the same network can watch the traffic and copy a paired device's cookie. Behind an HTTPS proxy that sets `X-Forwarded-Proto`, the cookie is marked `Secure`.
+- It doesn't serve HTTPS itself (see [Security](#security-read-this-first)). Behind an HTTPS proxy that sets `X-Forwarded-Proto`, the cookie is marked `Secure`.
