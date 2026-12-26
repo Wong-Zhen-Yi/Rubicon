@@ -131,7 +131,7 @@ test('MCP initialize returns instructions, all tools have annotations, and mcp:c
   const cfg = JSON.parse(cfgOut);
   assert.equal(cfg.name, 'rubicon');
   assert.equal(cfg.env.RUBICON_OFFLOAD_DEVICE, 'room-pc');
-  assert.ok(cfg.args[0].endsWith(path.join('src', 'mcp.ts')));
+  assert.ok(cfg.args[0].endsWith(path.join('src', 'mcp-start.js')));
 });
 
 test('MCP one-call workflows: studio3d_pipe preview, compact responses, photo_edit compare, and HTML slider', { skip: !hasFfmpeg && 'ffmpeg not installed' }, async (t) => {
