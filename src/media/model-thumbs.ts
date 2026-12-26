@@ -2,7 +2,6 @@
 // reusing web/model-3d.js so every device gets cached turntable GIFs on first visit.
 import { once } from 'node:events';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type { Catalog } from '../catalog.ts';
 import { startHelper } from '../child-limits.ts';
@@ -10,6 +9,7 @@ import type { ModelRow } from '../db.ts';
 import { run } from '../ffmpeg.ts';
 import type { Locks } from '../lock.ts';
 import { BLENDER_MODEL_FORMATS } from '../model-meta.ts';
+import { makeWorkDir } from '../work-dir.ts';
 import type { ModelArt } from './models.ts';
 
 export type ModelThumbLocks = Pick<Locks, 'isLocked' | 'unscoped'>;
@@ -124,7 +124,7 @@ export interface HeadlessSession {
 }
 
 async function openHeadlessSession(bin: string, origin: string, token: string, signal: AbortSignal): Promise<HeadlessSession> {
-  const profile = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rubicon-prewarm-'));
+  const profile = await makeWorkDir('work', 'covers');
   const url = `${origin}/model-prewarm.html`;
   const args = [
     '--headless=new', '--no-first-run', '--disable-background-networking', '--disable-extensions',
