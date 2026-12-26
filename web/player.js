@@ -1636,7 +1636,7 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
 
   let captionTimer;
   const refreshCaptions = async () => {
-    const fresh = await api(`/api/items/${it.id}`).catch(() => null);
+    const fresh = await api(`/api/items/${it.id}`, { background: true }).catch(() => null);
     if (destroyed) return;
     if (fresh) {
       const pending = captionState;

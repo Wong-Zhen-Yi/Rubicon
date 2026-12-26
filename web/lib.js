@@ -36,7 +36,8 @@ export function forgetListings() {
   held = new Map();
 }
 
-export async function api(path, { method = 'GET', body, keepalive, signal } = {}) {
+/** `background` marks automatic page requests so they do not keep folders unlocked. */
+export async function api(path, { method = 'GET', body, keepalive, signal, background } = {}) {
   const store = held;
   const had = method === 'GET' ? store.get(path) : undefined;
   const res = await fetch(path, {
@@ -46,6 +47,7 @@ export async function api(path, { method = 'GET', body, keepalive, signal } = {}
     credentials: 'same-origin',
     headers: {
       'X-Requested-With': 'rubicon',
+      ...(background ? { 'X-Rubicon-Background': '1' } : {}),
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(had ? { 'If-None-Match': had.tag } : {}),
     },

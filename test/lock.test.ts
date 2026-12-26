@@ -1125,6 +1125,107 @@ test('organizeLooseEpisodes leaves locked loose episodes untouched on disk', asy
   assert.equal(fs.existsSync(path.join(showsRoot, 'Open Show', 'Open Show S01E01.mkv')), true);
 });
 
+test('only what a person does keeps a folder unlocked, not what an open page asks for by itself', { skip: !hasFfmpeg && 'needs ffmpeg' }, async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-poll-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const movies = path.join(tmp, 'Movies');
+  const locked = path.join(movies, 'Private');
+  fs.mkdirSync(locked, { recursive: true });
+  const made = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=s=64x36:d=1',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(locked, 'Test Movie (2001).mp4')]);
+  assert.equal(made.status, 0, String(made.stderr));
+
+  const app = await startServer({ dataDir: path.join(tmp, 'data'), port: 0, host: '127.0.0.1', quiet: true, controlToken: 'tray' });
+  cleanup.defer(() => app.close());
+  const base = `http://127.0.0.1:${app.port}`;
+  const lib = (await request(base, '/api/libraries', { method: 'POST', body: { name: 'Films', type: 'movies', paths: [movies] } })).json;
+  await app.scanner.idle();
+  const item = (await request(base, `/api/libraries/${lib.id}`)).json.items[0].id;
+  const pin = '246810';
+  assert.equal((await request(base, '/api/lock/folders', { method: 'POST', body: { path: locked, pin } })).status, 200);
+  const code = (await request(base, '/api/control/pair', { method: 'POST', body: {}, headers: { Authorization: 'Bearer tray' } })).json.code;
+
+  /** Unlocks as this computer or as a phone, and returns how to ask as that device. */
+  const device = async (local: boolean) => {
+    app.store.update({ trustLocal: local });
+    const paired = local ? '' : (await request(base, '/api/pair/redeem', { method: 'POST', body: { code } })).headers['set-cookie']![0].split(';')[0];
+    const unlock = await request(base, '/api/lock/unlock', { method: 'POST', cookie: paired, body: { pin } });
+    assert.equal(unlock.status, 200, unlock.text);
+    const cookie = [paired, unlock.headers['set-cookie']![0].split(';')[0]].filter(Boolean).join('; ');
+    return (url: string, method = 'GET', body?: unknown, headers?: Record<string, string>) => {
+      app.store.update({ trustLocal: local });
+      // A stream never ends, so look at its status only.
+      return url.endsWith('/events') && local
+        ? new Promise<{ status: number; json?: any }>((resolve, reject) => {
+          const req = http.get(base + url, { headers: { Cookie: cookie } }, (res) => {
+            resolve({ status: res.statusCode! });
+            res.destroy();
+          });
+          req.on('error', reject);
+        })
+        : request(base, url, { method, body, cookie, headers });
+    };
+  };
+  type Ask = Awaited<ReturnType<typeof device>>;
+  const secondsLeft = async (ask: Ask) => (await ask('/api/lock')).json.expiresIn as number | null;
+  const desktop = await device(true);
+  const phone = await device(false);
+  const plan = (await desktop(`/api/items/${item}/play`, 'POST', { format: 'mp4', vc: ['h264'], ac: ['aac'], containers: ['mp4'] })).json;
+  assert.equal(plan.mode, 'direct');
+
+  const background = { 'X-Rubicon-Background': '1' };
+  const cases: { ask: Ask; url: string; method?: string; body?: unknown; headers?: Record<string, string>; status?: number; renews: boolean }[] = [
+    // What open pages repeat by themselves.
+    ...['/api/scan', '/api/translate', '/api/captions/setup', '/api/updates', '/api/activity', '/api/lock', '/api/events', '/api/studio/3d/events']
+      .map((url) => ({ ask: desktop, url, renews: false })),
+    { ask: desktop, url: '/api/jobs/events', renews: false },
+    { ask: desktop, url: '/api/jobs?limit=80', renews: false },
+    { ask: desktop, url: `/api/pair/${code}`, renews: false },
+    { ask: phone, url: '/api/scan', renews: false },
+    { ask: phone, url: '/api/jobs/events', status: 403, renews: false },
+    { ask: desktop, url: '/api/home', headers: background, renews: false },
+    { ask: desktop, url: `/api/items/${item}`, headers: background, renews: false },
+    // What a person does: browsing, changing something, watching.
+    { ask: desktop, url: '/api/home', renews: true },
+    { ask: phone, url: '/api/libraries', renews: true },
+    { ask: desktop, url: `/api/items/${item}`, renews: true },
+    { ask: desktop, url: '/api/scan', method: 'POST', body: {}, renews: true },
+    { ask: desktop, url: '/api/activity', method: 'POST', body: { action: 'resume' }, renews: true },
+    { ask: desktop, url: '/api/settings', method: 'PUT', body: { autoCaptions: false }, renews: true },
+    { ask: desktop, url: plan.url, renews: true },
+    { ask: desktop, url: `/api/items/${item}/progress`, method: 'POST', body: { position: 1, duration: 1 }, renews: true },
+  ];
+  const wrong: string[] = [];
+  for (const { ask, url, method, body, headers, status = 200, renews } of cases) {
+    for (const used of [desktop, phone]) await used('/api/libraries'); // Starts both devices' 15 minutes again.
+    t.mock.timers.tick(5 * 60_000);
+    assert.equal(await secondsLeft(ask), 600);
+    const res = await ask(url, method, body, headers);
+    const name = `${ask === phone ? 'phone' : 'desktop'} ${method ?? 'GET'} ${url}${headers ? ' (background)' : ''}`;
+    assert.equal(res.status, status, name);
+    const left = await secondsLeft(ask);
+    if (left !== (renews ? 900 : 600)) wrong.push(`${name}: ${left} s left`);
+  }
+  assert.deepEqual(wrong, []);
+
+  // Two hours of watching, with a report of the position now and then, never lose the unlock.
+  for (let i = 0; i < 12; i++) {
+    t.mock.timers.tick(10 * 60_000);
+    assert.equal((await desktop(`/api/items/${item}/progress`, 'POST', { position: 1, duration: 1 })).status, 200);
+  }
+  assert.equal((await desktop(`/api/items/${item}`)).status, 200);
+  // Pages that are only left open do, 15 minutes after the last use.
+  for (let i = 0; i < 15; i++) {
+    t.mock.timers.tick(60_000);
+    await desktop('/api/scan');
+    await desktop('/api/jobs/events');
+  }
+  assert.equal(await secondsLeft(desktop), null);
+  assert.equal((await desktop(`/api/items/${item}`)).status, 404, 'the movie is hidden again');
+});
+
 test('a kept listing never outlives an unlock, and its tag says nothing about locked folders', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-tags-'));

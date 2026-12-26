@@ -20,6 +20,10 @@ const LISTING_ROUTE = /^\/api\/(?:home|libraries(?:\/\d+(?:\/(?:photos|models))?
 const PUBLIC_ROUTES = new Set(['POST /api/pair/redeem']);
 /** What the pairing screens ask for: the start page's QR code, "Pair a device" and the tray's pairing window. */
 const PAIRING_ROUTE = /^\/api\/(?:control\/)?pair(?:\/|$)/;
+/** Reads that open pages repeat by themselves: status polling, live updates and what those bring in. */
+const AUTOMATIC_READ = /^\/api\/(?:activity|captions\/setup|events|jobs(?:\/.*)?|lock|pair\/[^/]+|scan|studio\/3d\/events|translate|updates)$/;
+/** Pages send this with any other request that nobody asked for, such as loading a list again after a live update. */
+const BACKGROUND_HEADER = 'x-rubicon-background';
 /** Opening a title: the graphics card is checked right away, since it may be needed in a moment. */
 const PLAYBACK_ROUTE = /^\/api\/(?:items|play|hls)\//;
 /** Background work stays off this long after a pairing screen last asked for something. Open ones ask every 30 s. */
@@ -414,10 +418,12 @@ export async function startServer(opts: StartOptions = {}) {
         body: () => (bodyPromise ??= peekedBody !== undefined ? Promise.resolve(peekedBody) : readJson(req)),
         keepOpen: finished,
       };
-      // Each request sees only the locked folders its device has unlocked (src/lock.ts). Status polling and the
-      // event stream don't count as using the device, so an open page alone doesn't keep folders unlocked.
       const isEventStream = url.pathname === '/api/events' || url.pathname === '/api/studio/3d/events';
-      const renew = !polling && !prewarm && routeKey !== 'GET /api/lock' && !isEventStream;
+      // Each request sees only the locked folders its device has unlocked (src/lock.ts). What a page asks for by
+      // itself doesn't count as using the device, so an open page alone doesn't keep folders unlocked.
+      const automatic = req.headers[BACKGROUND_HEADER] !== undefined
+        || ((method === 'GET' || method === 'HEAD') && AUTOMATIC_READ.test(url.pathname));
+      const renew = !automatic && !prewarm;
       // Real user/CLI/agent activity immediately pauses any running automatic background scan.
       const passiveRead = (method === 'GET' || method === 'HEAD') && (
         polling || url.pathname === '/api/scan' || url.pathname === '/api/lock'

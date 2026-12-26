@@ -309,3 +309,77 @@ test('folder pickers offer the libraries even when the library list loads slowly
     return !!(await wait(() => [...document.querySelectorAll('.storage-page .picker-list button')].find((b) => b.textContent.includes('Models')), 'Models in file search', 5000));
   `);
 });
+
+test('pages say which requests they make by themselves', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-background-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const models = path.join(root, 'Models');
+  fs.mkdirSync(path.join(models, 'Ships'), { recursive: true });
+  fs.writeFileSync(path.join(models, 'Ships', 'boat.glb'), glbTriangle());
+  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true });
+  t.after(() => app.close());
+  const base = `http://127.0.0.1:${app.port}`;
+  await fetch(base + '/api/libraries', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'test' },
+    body: JSON.stringify({ name: 'Models', type: 'models', paths: [models] }),
+  });
+  await app.scanner.idle();
+
+  const page = await openChrome(base, '1280,800', path.join(root, 'profile'), SOFTWARE_WEBGL);
+  try {
+    const out = await page.run(`${PRELUDE}
+      const asked = [];
+      const real = window.fetch.bind(window);
+      let running = false;
+      window.fetch = (url, init) => {
+        const pathname = new URL(url, location.origin).pathname;
+        const background = new Headers(init?.headers).has('X-Rubicon-Background');
+        if ((init?.method ?? 'GET') === 'GET') asked.push({ pathname, background });
+        if (pathname === '/api/scan' && (init?.method ?? 'GET') === 'GET') {
+          const status = { running, libraryName: 'Models', found: 1, processed: 1, added: 0, removed: 0, finishedAt: 1, errors: [], roots: [] };
+          return Promise.resolve(new Response(JSON.stringify(status), { headers: { 'Content-Type': 'application/json' } }));
+        }
+        return real(url, init);
+      };
+      const of = (pathname) => asked.filter((x) => x.pathname === pathname).map((x) => x.background);
+
+      // Opening a page is a person's doing. Drawing the list again when an automatic scan ends is not.
+      running = true;
+      location.hash = '#/settings/libraries';
+      await wait(() => of('/api/scan').length, 'the scan status');
+      const opened = of('/api/libraries');
+      asked.length = 0;
+      running = false;
+      await wait(() => of('/api/libraries').length >= 2, 'the libraries, drawn again');
+      const afterScan = of('/api/libraries');
+
+      // Another device finished something: Home loads its shelves again.
+      asked.length = 0;
+      location.hash = '#/';
+      await wait(() => of('/api/home').length, 'Home');
+      const home = of('/api/home');
+      await settle();
+      const streams = [];
+      window.EventSource = class extends EventTarget {
+        constructor(url) { super(); this.url = url; streams.push(this); }
+        close() {}
+      };
+      let hidden = true;
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+      document.dispatchEvent(new Event('visibilitychange'));
+      hidden = false;
+      document.dispatchEvent(new Event('visibilitychange'));
+      const live = await wait(() => streams.find((x) => x.url.startsWith('/api/events')), 'the live stream');
+      asked.length = 0;
+      live.dispatchEvent(new MessageEvent('watch', { data: JSON.stringify({ items: [{ itemId: 1, position: 0, resume: 0, watched: true, updatedAt: 1 }] }) }));
+      await wait(() => of('/api/home').length, 'Home again');
+      return { opened, afterScan, home, live: of('/api/home') };
+    `);
+    assert.ok(out.opened.length && out.opened.every((b: boolean) => !b), 'opening Settings is use');
+    assert.deepEqual(out.afterScan, [true, true]);
+    assert.deepEqual(out.home, [false]);
+    assert.deepEqual(out.live, [true]);
+  } finally {
+    await page.close();
+  }
+});
