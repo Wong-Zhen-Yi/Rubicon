@@ -452,11 +452,12 @@ async function render() {
 
   // Keep the previous page on screen while the next one loads; only an empty shell gets a placeholder.
   if (!main.hasChildNodes()) fill(main, skeleton());
-  const show = async (el) => {
+  const show = async (el, reach) => {
     const initial = firstRender;
     firstRender = false;
     await (initial ? (fn) => fn() : swapView)(async () => {
       fill(main, el);
+      reach?.(restoreY); // A list built as it is scrolled: far enough to go back to where it was.
       restoreScroll(restoreY);
       // Let the title artwork decode (briefly) so the poster doesn't morph into an empty box.
       const hero = main.querySelector('.title-layout > .art img');
@@ -484,7 +485,7 @@ async function render() {
     onWatch = out?.onWatch ?? null;
     contentKey = key;
     setBusy(false);
-    if (out?.el) await show(out.el);
+    if (out?.el) await show(out.el, out.reach);
     if (seq !== renderSeq) return;
     out?.onShown?.();
     document.title = 'Rubicon';
