@@ -193,6 +193,7 @@ CREATE TABLE IF NOT EXISTS progress (
   PRIMARY KEY (user_id, item_id)
 );
 CREATE INDEX IF NOT EXISTS progress_recent ON progress(user_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS progress_item ON progress(item_id);
 CREATE TABLE IF NOT EXISTS albums (
   id INTEGER PRIMARY KEY,
   library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,

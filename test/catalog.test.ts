@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
-import { Catalog } from '../src/catalog.ts';
+import { Catalog, ensureCatalogTables } from '../src/catalog.ts';
 import { openDb, SCHEMA_VERSION } from '../src/db.ts';
 import type { ProbeResult } from '../src/ffmpeg.ts';
 import { Scanner } from '../src/scanner.ts';
@@ -597,4 +597,44 @@ test('a hidden library leaves Home, search, Surprise me and saved titles, and co
   catalog.setLibraryHidden(kids, true);
   catalog.deleteLibrary(kids);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM hidden_libraries').get()!.n, 0);
+});
+
+test('removing an item finds its watch history by index, on new and older databases, and leaves the rest', () => {
+  const { dir, db, user, catalog } = setup('progress-index');
+  const lib = (name: string) => catalog.createLibrary(name, 'movies', [path.join(dir, name)]).id;
+  const add = (libraryId: number, name: string) => {
+    const id = Number(db.prepare(
+      "INSERT INTO items (library_id, kind, path, size, mtime, title, sort_title, added_at) VALUES (?, 'movie', ?, 1, 1, ?, ?, 1)",
+    ).run(libraryId, path.join(dir, name), name, name).lastInsertRowid);
+    catalog.recordProgress(user, id, 40, 100);
+    return id;
+  };
+  const plan = (on: DatabaseSync) =>
+    on.prepare('EXPLAIN QUERY PLAN DELETE FROM progress WHERE item_id = 1').all().map((r) => String(r.detail)).join('; ');
+  const usesIndex = /^SEARCH progress USING (COVERING )?INDEX progress_item \(item_id=\?\)$/;
+  const kept = () => db.prepare('SELECT item_id FROM progress ORDER BY item_id').all().map((r) => r.item_id);
+
+  // A new database, and one from before the index, opened by this version.
+  assert.match(plan(db), usesIndex);
+  const file = path.join(dir, 'older.db');
+  const older = openDb(file);
+  older.exec('DROP INDEX progress_item');
+  assert.doesNotMatch(plan(older), usesIndex);
+  older.close();
+  const reopened = openDb(file);
+  databases.push(reopened);
+  assert.match(plan(reopened), usesIndex);
+  // A headless server that updated itself still runs the old src/db.ts: the catalog adds the index itself.
+  reopened.exec('DROP INDEX progress_item');
+  ensureCatalogTables(reopened);
+  assert.match(plan(reopened), usesIndex);
+
+  const first = lib('First');
+  const second = lib('Second');
+  const [a, b, c] = [add(first, 'Test Movie A'), add(first, 'Test Movie B'), add(second, 'Test Movie C')];
+  catalog.finalizeLibraryScan(first, [a]);
+  assert.deepEqual(kept(), [b, c]);
+  catalog.deleteLibrary(first);
+  assert.deepEqual(kept(), [c]);
+  assert.deepEqual(catalog.getHome(user).continueWatching.map((i) => i.id), [c]);
 });
