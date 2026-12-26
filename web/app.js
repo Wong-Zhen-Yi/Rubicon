@@ -1417,9 +1417,9 @@ async function libraryView({ params, query }) {
 
 // ---------- Series ----------
 async function seriesView({ params, query }) {
-  const [data, upscale] = await Promise.all([
+  const upscale = askUpscale();
+  const [data] = await Promise.all([
     api(`/api/series/${params[0]}`),
-    api('/api/upscale').catch(() => null),
     librariesReady.catch(() => {}),
   ]);
   const s = data.series;
@@ -1465,7 +1465,7 @@ async function seriesView({ params, query }) {
             `${n.position ? 'Resume' : 'Play'} ${episodeCode(n)}`.trim())
         : null,
       saveButton(s),
-      n && canUpscaleVideo(upscale, n.width, n.height) ? upscaleToggle(upscale) : null,
+      n ? upscaleToggle(upscale, n.width, n.height) : null,
       lockButton({ series: s.id }, 'show'),
       h('button.btn', {
         type: 'button',
@@ -1608,18 +1608,39 @@ function canUpscaleVideo(upscale, width, height) {
   return height < boxH;
 }
 
-function upscaleToggle(upscaleState) {
-  const boxH = upscaleState?.target || 1080;
-  const label = `Upscale to ${boxH === 2160 ? '4K' : `${boxH}p`}`;
+let upscaleAsk = null;
+/**
+ * Asks whether the server can upscale: `status` is its answer, null when that failed, or undefined until `ready`. The
+ * first answer after the server starts takes seconds, because it tries the graphics card, so title pages don't wait for
+ * it. Pages opened meanwhile share one request: a browser allows only six at a time.
+ */
+function askUpscale() {
+  if (upscaleAsk) return upscaleAsk;
+  const ask = { status: undefined };
+  ask.ready = api('/api/upscale').catch(() => null).then((status) => {
+    ask.status = status;
+    if (status) store.set('upscaleSeen', { available: status.available, target: status.target });
+    upscaleAsk = null;
+  });
+  upscaleAsk = ask;
+  return ask;
+}
+
+/**
+ * The upscaling switch for a video of this size. Until the answer of `askUpscale` is here it can't be seen or used,
+ * but it takes up its space if the last answer says it will be needed, so the buttons after it don't move.
+ */
+function upscaleToggle(upscale, width, height) {
+  const waiting = upscale.status === undefined;
+  const text = h('span');
   const input = h('input', {
     type: 'checkbox',
-    checked: upscaleState.enabled,
     async onchange() {
       const next = input.checked;
       input.disabled = true;
       try {
         await api('/api/settings', { method: 'PUT', body: { upscale: next } });
-        upscaleState.enabled = next;
+        upscale.status.enabled = next;
       } catch (err) {
         input.checked = !next;
         toast(err.message, 'error');
@@ -1628,19 +1649,35 @@ function upscaleToggle(upscaleState) {
       }
     },
   });
-  return h('label.check', input, label);
+  const label = h('label.check', input, text);
+  const draw = (status) => {
+    const boxH = status?.target || 1080;
+    text.textContent = `Upscale to ${boxH === 2160 ? '4K' : `${boxH}p`}`;
+    input.checked = Boolean(status?.enabled);
+    label.hidden = !canUpscaleVideo(status, width, height);
+  };
+  draw(waiting ? store.get('upscaleSeen', { available: true }) : upscale.status);
+  if (waiting) {
+    label.style.visibility = 'hidden';
+    upscale.ready.then(() => {
+      // Without the switch its space stays empty: closing it would move the buttons.
+      if (!canUpscaleVideo(upscale.status, width, height)) return;
+      draw(upscale.status);
+      label.style.visibility = '';
+    });
+  }
+  return label;
 }
 
 // ---------- Item ----------
 async function itemView({ params }) {
-  const [it, upscale] = await Promise.all([
+  const upscale = askUpscale();
+  const [it] = await Promise.all([
     api(`/api/items/${params[0]}`),
-    api('/api/upscale').catch(() => null),
     librariesReady.catch(() => {}),
   ]);
   const m = it.media;
   const isEp = it.kind === 'episode';
-  const canUpscale = Boolean(m.video?.width && m.video?.height && canUpscaleVideo(upscale, m.video.width, m.video.height));
   const actions = h('div.actions');
   const facts = h('div.facts');
   /** Everything that depends on how much has been watched. */
@@ -1663,7 +1700,7 @@ async function itemView({ params }) {
     fill(actions,
       resume ? h('a.btn.primary', { href: `#/watch/${it.id}?t=${Math.floor(it.position)}` }, icon('play'), `Resume from ${clock(it.position)}`) : null,
       h(resume ? 'a.btn' : 'a.btn.primary', { href: `#/watch/${it.id}` }, icon('play'), resume ? 'Play from start' : 'Play'),
-      canUpscale ? upscaleToggle(upscale) : null,
+      m.video?.width ? upscaleToggle(upscale, m.video.width, m.video.height) : null,
       state.me?.local ? h('a.btn', { href: `#/studio/video?itemId=${it.id}` }, icon('scissors'), 'Edit video') : null,
       saveButton(it), watchBtn,
       isEp ? null : lockButton({ item: it.id }, 'movie'),
