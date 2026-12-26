@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { availableParallelism } from 'node:os';
 import path from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
+import { setImmediate as breathe, setTimeout as sleep } from 'node:timers/promises';
 import { LowMemoryError, memoryForHeavy } from '../child-limits.ts';
 import { mediaInfo, type Catalog, type MediaInfo, type SubtitleTrack } from '../catalog.ts';
 import type { ConfigStore } from '../config.ts';
@@ -18,6 +18,8 @@ const GENERATED: SubtitleTrack = {
 };
 const JOB_TIMEOUT = 12 * 60 * 60 * 1000;
 const WAIT_POLL_MS = 15_000;
+/** Movies looked at before the server gets a turn to answer requests. */
+const MOVIES_PER_TURN = 50;
 
 /** Backfills and caches English dialogue captions one movie at a time, entirely on this machine. */
 export class Captions {
@@ -119,20 +121,6 @@ export class Captions {
     return this.store.path('cache', 'subs', `auto-${item.id}-${key}.vtt`);
   }
 
-  private countUnlockedMovies(): number {
-    if (!this.locks) return this.catalog.movieCount();
-    let total = 0;
-    let afterId = 0;
-    for (;;) {
-      const batch = this.catalog.captionMovies(afterId, 200);
-      if (!batch.length) return total;
-      for (const movie of batch) {
-        afterId = movie.id;
-        if (!this.locks.isLocked(movie.path, movie.library_id)) total++;
-      }
-    }
-  }
-
   private async generate() {
     const { autoCaptions, captionModelPath, whisperPath } = this.store.config;
     const signal = this.controller.signal;
@@ -143,29 +131,29 @@ export class Captions {
     try {
       if (!fs.statSync(captionModelPath).isFile()) throw new Error('Expected a model file.');
       const bin = whisperPath || resolveHomebrewBinary('whisper-cli');
-      this.total = this.countUnlockedMovies();
-      let afterId = 0;
-      for (;;) {
-        const movies = this.catalog.captionMovies(afterId, 50);
-        if (!movies.length) return;
-        for (const movie of movies) {
-          if (this.paused || signal.aborted || !this.store.config.autoCaptions || this.store.config.captionModelPath !== captionModelPath || this.store.config.whisperPath !== whisperPath) return;
-          afterId = movie.id;
-          if (this.locks?.isLocked(movie.path, movie.library_id)) continue;
-          if (this.readyFile(movie)) { this.checked++; continue; }
-          const audio = mediaInfo(movie).audio;
-          const track = audio.find((a) => a.default) ?? audio[0];
-          if (!track || !fs.existsSync(movie.path)) { this.checked++; continue; }
-          try {
-            if (!(await this.makeCaptions(movie, track.index, captionModelPath, bin))) return;
-            this.completed++;
-          } catch (err) {
-            if (signal.aborted) return;
-            if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw err;
-            this.failed.add(this.cacheFile(movie));
-          }
-          this.checked++;
+      const list = this.catalog.captionList().filter((m) => !this.locks?.isLocked(m.path, m.library_id));
+      this.total = list.length;
+      for (const [i, listed] of list.entries()) {
+        if (i % MOVIES_PER_TURN === 0) await breathe();
+        // Anything may have changed during a pause, and after a stop the database may be closed.
+        if (this.paused || signal.aborted || !this.store.config.autoCaptions || this.store.config.captionModelPath !== captionModelPath || this.store.config.whisperPath !== whisperPath) return;
+        const movie = this.catalog.findItem(listed.id);
+        // Deleted or moved since the list was read. A scan that finds moved or new movies starts another pass when it ends.
+        if (movie?.kind !== 'movie' || movie.path !== listed.path) continue;
+        if (this.locks?.isLocked(movie.path, movie.library_id)) continue;
+        if (this.readyFile(movie)) { this.checked++; continue; }
+        const audio = mediaInfo(movie).audio;
+        const track = audio.find((a) => a.default) ?? audio[0];
+        if (!track || !fs.existsSync(movie.path)) { this.checked++; continue; }
+        try {
+          if (!(await this.makeCaptions(movie, track.index, captionModelPath, bin))) return;
+          this.completed++;
+        } catch (err) {
+          if (signal.aborted) return;
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw err;
+          this.failed.add(this.cacheFile(movie));
         }
+        this.checked++;
       }
     } catch {
       this.problem = true;

@@ -1281,13 +1281,10 @@ export class Catalog implements CatalogStore {
     return row ? { path: row.path, libraryId: row.library_id } : null;
   }
 
-  movieCount() {
-    return Number(this.stmt("SELECT COUNT(*) AS n FROM items WHERE kind = 'movie'").get()!.n);
-  }
-
-  captionMovies(afterId: number, limit: number): ItemRow[] {
-    return this.stmt("SELECT * FROM items WHERE kind = 'movie' AND id > ? ORDER BY id LIMIT ?")
-      .all(afterId, limit) as unknown as ItemRow[];
+  /** Every movie, locked or not: the caption pass works through this list and must leave locked ones out itself. */
+  captionList(): Pick<ItemRow, 'id' | 'path' | 'library_id'>[] {
+    return this.stmt("SELECT id, path, library_id FROM items WHERE kind = 'movie' ORDER BY id")
+      .all() as unknown as Pick<ItemRow, 'id' | 'path' | 'library_id'>[];
   }
 
   findImageSource(id: number): ImageSource | null {
