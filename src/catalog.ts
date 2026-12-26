@@ -381,7 +381,9 @@ export function ensureCatalogTables(db: DatabaseSync) {
     );
     CREATE INDEX IF NOT EXISTS items_library_sort ON items(library_id, series_id, sort_title, id);
     CREATE INDEX IF NOT EXISTS items_series_added ON items(library_id, added_at DESC, series_id);
-    CREATE INDEX IF NOT EXISTS models_album_size ON models(album_id, size DESC, changed_at DESC, sort_name DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS models_album_cover ON models(album_id, size DESC, changed_at DESC, sort_name DESC, id DESC, format);
+    DROP INDEX IF EXISTS models_album_size; -- models_album_cover without the format
+    CREATE INDEX IF NOT EXISTS models_library_name ON models(library_id, sort_name, id);
     CREATE INDEX IF NOT EXISTS models_library_size ON models(library_id, size DESC, sort_name DESC, id DESC);`);
   const progressCols = db.prepare('PRAGMA table_info(progress)').all() as { name: string }[];
   if (!progressCols.some((c) => c.name === 'change_seq')) {
@@ -578,7 +580,8 @@ type AlbumListRow = AlbumRow & {
 };
 
 function albumSummary(a: AlbumListRow, kind: Gallery = 'photos'): AlbumSummary {
-  const rel = path.relative(a.root, a.path);
+  // `relative` is slow, and a list can have thousands of folders.
+  const rel = a.path.startsWith(a.root + path.sep) ? a.path.slice(a.root.length + 1) : path.relative(a.root, a.path);
   const crumbs = rel && !rel.startsWith('..') ? rel.split(path.sep).slice(0, -1) : [];
   if (kind !== 'models') {
     return {
@@ -616,6 +619,7 @@ const GALLERY: Record<Gallery, { table: string; date: string }> = {
 
 type ModelListRow = Pick<ModelRow, 'id' | 'album_id' | 'name' | 'format' | 'size' | 'mtime' | 'changed_at'>;
 const MODEL_COLS = 'm.id, m.album_id, m.name, m.format, m.size, m.mtime, m.changed_at';
+const MODEL_DRAWABLE = `m.size <= CASE m.format WHEN 'glb' THEN ${300 * 1024 * 1024} ELSE ${50 * 1024 * 1024} END`;
 /**
  * Picks the main model for a folder or library cover: a manual per-album override first, then the largest file
  * browsers can draw as a thumbnail (GLB up to 300 MB via light copies; other formats and Blender quick-converts
@@ -626,19 +630,21 @@ const MODEL_COLS = 'm.id, m.album_id, m.name, m.format, m.size, m.mtime, m.chang
 const MODEL_COVER_ORDER_JOINED = `CASE
   WHEN o.model_id IS NOT NULL THEN -1
   WHEN f.model_id IS NOT NULL THEN 2
-  WHEN m.format = 'glb' AND m.size <= ${300 * 1024 * 1024} THEN 0
-  WHEN m.format != 'glb' AND m.size <= ${50 * 1024 * 1024} THEN 0
+  WHEN ${MODEL_DRAWABLE} THEN 0
   ELSE 1
 END ASC, m.size DESC, m.changed_at DESC, m.sort_name DESC, m.id DESC`;
 
-/** Library-wide cover ranking for All Models: ignores per-album manual overrides and muted folders. Expects LEFT JOINs `hidden_albums h` and `model_thumb_failures f`. */
-const ALL_MODELS_COVER_ORDER_JOINED = `CASE
-  WHEN h.album_id IS NOT NULL THEN 3
-  WHEN f.model_id IS NOT NULL THEN 2
-  WHEN m.format = 'glb' AND m.size <= ${300 * 1024 * 1024} THEN 0
-  WHEN m.format != 'glb' AND m.size <= ${50 * 1024 * 1024} THEN 0
-  ELSE 1
-END ASC, m.size DESC, m.changed_at DESC, m.sort_name DESC, m.id DESC`;
+const MODEL_NOT_FAILED = 'NOT EXISTS (SELECT 1 FROM model_thumb_failures f WHERE f.model_id = m.id AND f.mtime = m.mtime)';
+const MODEL_NOT_MUTED = 'm.album_id NOT IN (SELECT album_id FROM hidden_albums)';
+
+/**
+ * The ranking above for whole lists: the id of the largest model that passes the first of `tests` any model passes.
+ * Each test walks an index from the largest model down, so nothing is ranked or sorted. The planner picks the size
+ * index because of the test on `size`; INDEXED BY can't be used on a filtered table.
+ */
+const modelCover = (table: string, where: string, tests: string[]) => `COALESCE(${tests.map((test) => `(
+  SELECT m.id FROM ${table} m WHERE ${where} AND m.size >= 0 AND ${test}
+  ORDER BY m.size DESC, m.changed_at DESC, m.sort_name DESC, m.id DESC LIMIT 1)`).join(', ')})`;
 
 /** What models can be sorted by. Every column runs the same way, so the viewer can find neighbours by comparing rows. */
 const MODEL_SORTS = {
@@ -1394,8 +1400,8 @@ export class Catalog implements CatalogStore {
   // ---- Photos -----------------------------------------------------------------------------
   private albums(libraryId: number, kind: Gallery = 'photos'): AlbumSummary[] {
     const table = this.galleryRows(kind);
+    const albumsTbl = this.albumsTable();
     if (kind !== 'models') {
-      const albumsTbl = this.albumsTable();
       // The cover is one index lookup per album, not a ranking of every photo. Each part reads the filtered tables, so
       // a locked photo is never counted and never the cover.
       const rows = this.db.prepare(
@@ -1417,42 +1423,29 @@ export class Catalog implements CatalogStore {
       return rows.map((r) => albumSummary(r, kind));
     }
     const rows = this.stmt(
-      `WITH ranked AS (
-         SELECT m.album_id, m.id, m.mtime, m.size, m.name, m.format, m.changed_at AS d,
-                ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY ${MODEL_COVER_ORDER_JOINED}) AS rn
-         FROM ${table} m
-         LEFT JOIN album_cover_overrides o ON o.album_id = m.album_id AND o.model_id = m.id
-         LEFT JOIN model_thumb_failures f ON f.model_id = m.id AND f.mtime = m.mtime
-         WHERE m.library_id = ?
-       ),
-       stats AS (
-         SELECT album_id, COUNT(*) AS n, MIN(d) AS first, MAX(d) AS last, SUM(size) AS bytes,
-                SUM(CASE WHEN size < ${HELPER_MODEL_MAX_BYTES} THEN 1 ELSE 0 END) AS helper_count,
-                MAX(size) AS max_size,
-                GROUP_CONCAT(DISTINCT format) AS formats,
-                MAX(CASE WHEN rn = 1 THEN id END) AS cover,
-                MAX(CASE WHEN rn = 1 THEN mtime END) AS cover_mtime,
-                MAX(CASE WHEN rn = 1 THEN name END) AS cover_name
-         FROM ranked
-         GROUP BY album_id
-       ),
-       tag_groups AS (
-         SELECT album_id, GROUP_CONCAT(tag, char(10)) AS tags
-         FROM album_tags
-         GROUP BY album_id
-       )
-       SELECT a.*, s.n, s.first, s.last, s.bytes, s.helper_count, s.max_size, s.formats,
-              s.cover, s.cover_mtime, s.cover_name,
+      `SELECT a.*, s.n, s.first, s.last, s.bytes, s.helper_count, s.max_size, s.formats,
+              c.id AS cover, c.mtime AS cover_mtime, c.name AS cover_name,
               CASE WHEN o.model_id IS NOT NULL THEN 1 END AS cover_override,
               CASE WHEN p.album_id IS NOT NULL THEN 1 END AS pinned,
               CASE WHEN h.album_id IS NOT NULL THEN 1 END AS hidden,
-              tg.tags AS tags
-       FROM ${this.albumsTable()} a
-       JOIN stats s ON s.album_id = a.id
-       LEFT JOIN album_cover_overrides o ON o.album_id = a.id AND o.model_id = s.cover
+              (SELECT GROUP_CONCAT(t.tag, char(10)) FROM album_tags t WHERE t.album_id = a.id) AS tags
+       FROM ${albumsTbl} a
+       JOIN (
+         SELECT album_id, COUNT(*) AS n, MIN(changed_at) AS first, MAX(changed_at) AS last, SUM(size) AS bytes,
+                SUM(CASE WHEN size < ${HELPER_MODEL_MAX_BYTES} THEN 1 ELSE 0 END) AS helper_count,
+                MAX(size) AS max_size,
+                GROUP_CONCAT(DISTINCT format) AS formats
+         FROM ${table}
+         WHERE album_id IN (SELECT id FROM ${albumsTbl} WHERE library_id = ?)
+         GROUP BY album_id
+       ) s ON s.album_id = a.id
+       JOIN ${table} c ON c.id = ${modelCover(table, 'm.album_id = a.id', [
+         'm.id = (SELECT model_id FROM album_cover_overrides WHERE album_id = a.id)',
+         `${MODEL_NOT_FAILED} AND ${MODEL_DRAWABLE}`, MODEL_NOT_FAILED, 'TRUE',
+       ])}
+       LEFT JOIN album_cover_overrides o ON o.album_id = a.id AND o.model_id = c.id
        LEFT JOIN album_pins p ON p.album_id = a.id
        LEFT JOIN hidden_albums h ON h.album_id = a.id
-       LEFT JOIN tag_groups tg ON tg.album_id = a.id
        WHERE a.library_id = ?
        ORDER BY a.sort_name, a.id`,
     ).all(libraryId, libraryId) as unknown as AlbumListRow[];
@@ -1663,10 +1656,10 @@ export class Catalog implements CatalogStore {
     const { n, bytes } = this.stmt(`SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM ${modelsTbl} WHERE library_id = ?`)
       .get(libraryId) as { n: number; bytes: number };
     const cover = this.stmt(
-      `SELECT m.id, m.mtime FROM ${modelsTbl} m
-       LEFT JOIN hidden_albums h ON h.album_id = m.album_id
-       LEFT JOIN model_thumb_failures f ON f.model_id = m.id AND f.mtime = m.mtime
-       WHERE m.library_id = ? ORDER BY ${ALL_MODELS_COVER_ORDER_JOINED} LIMIT 1`,
+      `SELECT id, mtime FROM ${modelsTbl} WHERE id = ${modelCover(modelsTbl, 'm.library_id = ?1', [
+        `${MODEL_NOT_MUTED} AND ${MODEL_NOT_FAILED} AND ${MODEL_DRAWABLE}`, `${MODEL_NOT_MUTED} AND ${MODEL_NOT_FAILED}`,
+        MODEL_NOT_MUTED, 'TRUE',
+      ])}`,
     ).get(libraryId) as { id: number; mtime: number } | undefined;
     return { count: n, size: bytes, cover: cover ? `/api/models/${cover.id}/thumb?v=${cover.mtime}` : null };
   }

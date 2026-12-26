@@ -247,8 +247,9 @@ CREATE TABLE IF NOT EXISTS models (
 );
 CREATE INDEX IF NOT EXISTS models_album ON models(album_id, sort_name, id);
 CREATE INDEX IF NOT EXISTS models_album_changed ON models(album_id, changed_at DESC, sort_name DESC, id DESC);
-CREATE INDEX IF NOT EXISTS models_album_size ON models(album_id, size DESC, changed_at DESC, sort_name DESC, id DESC);
+CREATE INDEX IF NOT EXISTS models_album_cover ON models(album_id, size DESC, changed_at DESC, sort_name DESC, id DESC, format);
 CREATE INDEX IF NOT EXISTS models_library ON models(library_id, changed_at, sort_name, id);
+CREATE INDEX IF NOT EXISTS models_library_name ON models(library_id, sort_name, id);
 CREATE INDEX IF NOT EXISTS models_library_size ON models(library_id, size DESC, sort_name DESC, id DESC);
 CREATE INDEX IF NOT EXISTS models_added ON models(library_id, added_at DESC, changed_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS pairing_codes (
