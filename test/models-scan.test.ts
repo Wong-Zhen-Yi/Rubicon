@@ -151,7 +151,8 @@ test('rescans keep unchanged models, update changed ones and remove deleted ones
   assert.equal(after.get(path.join(root, 'A', 'one.glb'))!.id, before.get(path.join(root, 'A', 'one.glb'))!.id, 'the same row, updated');
   assert.equal(after.get(path.join(root, 'A', 'one.glb'))!.mtime, 1_700_000_000_000);
   assert.deepEqual((catalog.browseLibrary(1, lib.id) as any).albums.map((a: any) => a.name), ['A']);
-  assert.deepEqual([...catalog.modelVersions().values()], [1_700_000_000_000]);
+  const ids = [...before.values()].map((m) => m.id);
+  assert.deepEqual([...catalog.modelVersions(new Set(ids)).values()], [1_700_000_000_000]);
 });
 
 test('a whole-computer search for models skips system, program and avoided folders and compiler output', async (t) => {

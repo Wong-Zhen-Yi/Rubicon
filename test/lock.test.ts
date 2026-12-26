@@ -883,7 +883,7 @@ test('Artwork hides locked sidecars, sends no-store for unresized large posters,
   fs.writeFileSync(path.join(subsDir, '999-s0-100.vtt'), 'drop');
   fs.writeFileSync(path.join(subsDir, 'auto-999-abcdef.vtt'), 'keep-whisper');
 
-  const removed = await artwork.pruneCache(new Set([1]));
+  const removed = await artwork.pruneCache((ids) => new Set([1].filter((id) => ids.has(id))));
   assert.equal(removed, 2);
   assert.equal(fs.existsSync(path.join(thumbsDir, 'item-1-100.jpg')), true);
   assert.equal(fs.existsSync(path.join(thumbsDir, 'item-999-100.jpg')), false);

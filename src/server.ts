@@ -114,8 +114,8 @@ async function loadLibrary(core: {
   scanner.onIdle = () => {
     translator.schedule();
     media.captions.schedule();
-    void media.photos.prune(catalog.photoVersions());
-    void media.models.prune(catalog.modelVersions());
+    void media.photos.prune((ids) => catalog.photoVersions(ids)).catch(() => {});
+    void media.models.prune((ids) => catalog.modelVersions(ids)).catch(() => {});
     void media.pruneCaches().catch(() => {});
     media.modelThumbs.schedule();
   };
