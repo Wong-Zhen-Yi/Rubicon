@@ -188,6 +188,7 @@ export class Locks {
     active: () => this.folders.length > 0 && !!this.scope(),
     hidden: (file) => this.hidden(file),
     hiddenLibrary: (libraryId) => this.hiddenLibrary(libraryId),
+    hiddenKeys: (platform) => this.hiddenKeys(platform),
   };
 
   constructor(db: DatabaseSync, opts: LockOptions = {}) {
@@ -350,6 +351,26 @@ export class Locks {
       else hidden = true;
     }
     return hidden;
+  }
+
+  /** What the current request is kept from seeing, for list queries to find by index (see `RowFilter`). */
+  private hiddenKeys(platform: NodeJS.Platform): { paths: string[]; libraries: number[] } | null {
+    if (platform !== this.platform) return null;
+    const scope = this.scope();
+    const paths: string[] = [];
+    const libraries: number[] = [];
+    if (!scope) return { paths, libraries };
+    const sep = platform === 'win32' ? '\\' : '/';
+    for (const f of this.folders) {
+      // A list doesn't say which folders its rows are in, so it counts as holding files from every unlocked one.
+      if (scope.unlocked.has(f.id)) scope.sawLocked = true;
+      else if (f.libraryId !== undefined) {
+        if (Number.isSafeInteger(f.libraryId)) libraries.push(f.libraryId);
+      } else if (!f.key || f.key.endsWith(sep) || /[\0\ufffd]/.test(f.key) || !f.key.isWellFormed()) {
+        return null; // A name SQLite may hold in other bytes than JavaScript shows, or not a plain folder.
+      } else paths.push(f.key);
+    }
+    return { paths, libraries };
   }
 
   /** Whether a device may see `file` (and optionally its library), outside its own requests (for events). */
