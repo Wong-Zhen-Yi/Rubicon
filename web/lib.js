@@ -9,13 +9,18 @@ export class ApiError extends Error {
   }
 }
 
-export async function api(path, { method = 'GET', body, keepalive, signal } = {}) {
+/** `background`: the page asks by itself, not because someone did something, so it doesn't keep locked folders open. */
+export async function api(path, { method = 'GET', body, keepalive, signal, background } = {}) {
   const res = await fetch(path, {
     method,
     keepalive,
     signal,
     credentials: 'same-origin',
-    headers: { 'X-Requested-With': 'rubicon', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+    headers: {
+      'X-Requested-With': 'rubicon',
+      ...(background ? { 'X-Rubicon-Background': '1' } : {}),
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   let data = null;

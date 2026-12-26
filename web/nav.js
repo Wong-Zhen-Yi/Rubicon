@@ -33,6 +33,6 @@ export function redraw() {
   return handlers.redraw();
 }
 
-export function refreshLibraries() {
-  return handlers.refreshLibraries();
+export function refreshLibraries(opts) {
+  return handlers.refreshLibraries(opts);
 }

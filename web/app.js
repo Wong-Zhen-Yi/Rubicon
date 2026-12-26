@@ -560,8 +560,8 @@ function placeRailMenu(disclosure) {
   menu.style.right = 'auto';
 }
 
-async function reloadLibraries() {
-  state.libraries = await api('/api/libraries');
+async function reloadLibraries(opts) {
+  state.libraries = await api('/api/libraries', opts);
   renderRail();
 }
 
@@ -917,17 +917,18 @@ async function watchlistView() {
     titles.length ? h('div.grid', titles.map(x => x.kind ? movieCard(x) : seriesCard(x)))
       : emptyState('Save something for later', 'Open the ••• menu on a title to add it to this device’s watchlist.', h('a.btn', { href: '#/' }, 'Browse Home')));
   draw();
-  const refresh = async () => {
+  const refresh = async (opts) => {
     try {
-      titles = await savedTitles();
+      titles = await savedTitles(opts);
       if (el.isConnected) draw();
     } catch (error) { toast(error.message); }
   };
-  const changes = onStateChange(titles.filter(x => x.kind), refresh);
-  window.addEventListener('watchlistchange', refresh);
+  const changes = onStateChange(titles.filter(x => x.kind), () => refresh({ background: true }));
+  const onSaved = () => refresh();
+  window.addEventListener('watchlistchange', onSaved);
   return { el, onWatch: changes.handle, cleanup() {
     changes.cancel();
-    window.removeEventListener('watchlistchange', refresh);
+    window.removeEventListener('watchlistchange', onSaved);
   } };
 }
 
@@ -943,7 +944,7 @@ async function homeView() {
   if (!data.recent.length) await listed;
   let cleanups = drawHome(el, data);
   const changes = onStateChange(data.continueWatching, async () => {
-    const fresh = await api('/api/home').catch(() => null);
+    const fresh = await api('/api/home', { background: true }).catch(() => null);
     if (!fresh || !el.isConnected) return;
     // Put every shelf back where it was scrolled to.
     const tracks = () => [...el.querySelectorAll('.shelf')].map((x) => [x.querySelector('h2').textContent, x.querySelector('.row')]);
@@ -1377,7 +1378,7 @@ async function libraryView({ params, query }) {
   );
   // Shows count their episodes, which only the server knows.
   const changes = onStateChange([], async () => {
-    const fresh = await api(`/api/libraries/${lib.id}`).catch(() => null);
+    const fresh = await api(`/api/libraries/${lib.id}`, { background: true }).catch(() => null);
     if (!fresh?.series || !active) return;
     const byId = new Map(fresh.series.map((x) => [x.id, x]));
     for (const e of entries) {
@@ -1447,8 +1448,8 @@ async function seriesView({ params, query }) {
     );
     fill(list, ...data.episodes.filter((e) => e.season === current).map((e) => episodeRow(e, () => refresh())));
   };
-  const refresh = async () => {
-    const fresh = await api(`/api/series/${s.id}`);
+  const refresh = async (opts) => {
+    const fresh = await api(`/api/series/${s.id}`, opts);
     data.episodes = fresh.episodes;
     data.nextUp = fresh.nextUp;
     keepFocus(list, drawSeason);
@@ -1508,7 +1509,7 @@ async function seriesView({ params, query }) {
     seasons.length > 1 ? tabs : null,
     list,
   );
-  const changes = onStateChange(data.episodes, () => el.isConnected && refresh().catch(() => {}));
+  const changes = onStateChange(data.episodes, () => el.isConnected && refresh({ background: true }).catch(() => {}));
   return {
     el,
     onWatch(items) {

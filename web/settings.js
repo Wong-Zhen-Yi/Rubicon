@@ -249,10 +249,10 @@ async function librariesTab() {
   let translateTimer;
   let scanClosed = false;
 
-  const draw = async () => {
-    const libs = await api('/api/libraries');
+  const draw = async (opts) => {
+    const libs = await api('/api/libraries', opts);
     state.libraries = libs;
-    refreshLibraries().catch(() => {});
+    refreshLibraries(opts).catch(() => {});
     fill(panel,
       sectionHeader({
         title: 'Libraries',
@@ -349,7 +349,7 @@ async function librariesTab() {
       if (!document.hidden) translateTimer = setTimeout(() => pollTranslate(), 1500);
     } else if (translating) {
       translating = false;
-      refreshLibraries().catch(() => {});
+      refreshLibraries({ background: true }).catch(() => {});
     }
   };
 
@@ -397,7 +397,7 @@ async function librariesTab() {
       wasRunning = true;
     } else if (wasRunning) {
       wasRunning = false;
-      draw();
+      draw({ background: true });
     }
     if (!document.hidden) timer = setTimeout(poll, s.running ? 1500 : 10000);
   };

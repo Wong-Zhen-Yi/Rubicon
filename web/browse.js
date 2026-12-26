@@ -79,11 +79,11 @@ export function libraryTools(lib, entries, grid, refresh) {
 const savedKeys = () => store.get('watchlist', []);
 const keyOf = x => (x.kind ? 'i' : 's') + x.id;
 
-export async function savedTitles() {
+export async function savedTitles(opts) {
   const keys = savedKeys();
   const titles = [];
   for (let i = 0; i < keys.length; i += 100) {
-    titles.push(...await api('/api/saved?keys=' + keys.slice(i, i + 100).join(',')));
+    titles.push(...await api('/api/saved?keys=' + keys.slice(i, i + 100).join(','), opts));
   }
   return titles;
 }

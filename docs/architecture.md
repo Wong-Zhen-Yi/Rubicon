@@ -171,7 +171,7 @@ Titles written in non-Latin scripts are translated once locally and cached in `t
 
 ## Locked folders (`src/lock.ts`)
 
-`locked_folders` stores path keys (or `library:<id>` for whole-computer libraries) and scrypt PIN hashes. Nothing on disk changes. Unlocks live in memory as random tokens in the HttpOnly, SameSite=Strict `rubicon_unlock` cookie, scoped to the unlocking device, and expire after 15 idle minutes, on Lock now, on browser close, or on server restart.
+`locked_folders` stores path keys (or `library:<id>` for whole-computer libraries) and scrypt PIN hashes. Nothing on disk changes. Unlocks live in memory as random tokens in the HttpOnly, SameSite=Strict `rubicon_unlock` cookie, scoped to the unlocking device, and expire after 15 idle minutes, on Lock now, on browser close, or on server restart. Requests a page makes by itself don't count as use: `AUTOMATIC_READ` in `src/server.ts` lists the reads that only ever repeat by themselves, and `api(path, { background: true })` marks any other one. A new timer or stream in `web/` needs one of the two.
 
 Hiding happens on the server via `Locks.run` (`AsyncLocalStorage`) and SQLite functions `lock_active()` / `locked(path)` / `locked_library(id)` inside `Catalog`'s `visible()` subqueries. Locked IDs answer `404` like missing ones. Agent/CLI requests (`isAgentRequest`) are denied unlock/reset (`403 AGENT_FORBIDDEN`) and always run with `denyUnlock: true`, ignoring unlock cookies or headers. Background title translation and Whisper captions skip locked folders and libraries via `locks.isLocked(...)`, and 3D model sidecar serving (`src/media/models.ts`) checks `locks.hidden(...)` on every resolved asset path.
 

@@ -122,7 +122,7 @@ class StudioViewport {
     this.redraw();
   }
 
-  async loadGlb(url, { resetCamera = false } = {}) {
+  async loadGlb(url, { resetCamera = false, background = false } = {}) {
     if (!this.T || !this.scene) await this.init();
     if (this.disposed) return;
     const T = this.T;
@@ -131,6 +131,7 @@ class StudioViewport {
       if (!this.draco) this.draco = new T.DRACOLoader().setDecoderPath('/vendor/draco/');
       loader.setDRACOLoader(this.draco);
     }
+    if (background) loader.setRequestHeader({ 'X-Rubicon-Background': '1' });
     const gltf = await loader.loadAsync(url);
     if (this.disposed) return;
 
@@ -301,13 +302,13 @@ export async function studio3dView() {
   }
   const unsubLiveJobs = subscribeLiveJobs(syncLiveJobsButton);
 
-  async function refreshProjectList() {
-    const r = await api('/api/studio/3d/projects');
+  async function refreshProjectList(opts) {
+    const r = await api('/api/studio/3d/projects', opts);
     state.projects = r.projects ?? [];
   }
 
-  async function loadProject(id, { resetCamera = true, build = true, preserveSelection = false } = {}) {
-    const data = await api(`/api/studio/3d/projects/${encodeURIComponent(id)}`);
+  async function loadProject(id, { resetCamera = true, build = true, preserveSelection = false, background = false } = {}) {
+    const data = await api(`/api/studio/3d/projects/${encodeURIComponent(id)}`, { background });
     state.scene = data.scene;
     state.pipe = data.pipe;
     state.canUndo = Boolean(data.canUndo);
@@ -325,7 +326,7 @@ export async function studio3dView() {
       }
     }
     renderAll();
-    if (build) await rebuildViewport({ resetCamera });
+    if (build) await rebuildViewport({ resetCamera, background });
   }
 
   async function applyOps(ops, { resetCamera = false } = {}) {
@@ -367,7 +368,7 @@ export async function studio3dView() {
     }
   }
 
-  async function rebuildViewport({ resetCamera = false } = {}) {
+  async function rebuildViewport({ resetCamera = false, background = false } = {}) {
     if (!state.scene) return;
     const seq = ++buildSeq;
     state.building = true;
@@ -376,13 +377,14 @@ export async function studio3dView() {
       const res = await api(`/api/studio/3d/projects/${encodeURIComponent(state.scene.id)}/build`, {
         method: 'POST',
         body: { solid: false },
+        background,
       });
       if (seq !== buildSeq) return;
       state.lastEval = res.eval;
       state.building = false;
       renderHud();
       if (res.ok && res.glbUrl) {
-        await viewport.loadGlb(res.glbUrl, { resetCamera });
+        await viewport.loadGlb(res.glbUrl, { resetCamera, background });
       }
     } catch (err) {
       if (seq !== buildSeq) return;
@@ -1081,10 +1083,10 @@ export async function studio3dView() {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'updated' && state.scene && msg.projectId === state.scene.id && msg.revision !== state.scene.revision) {
-          void loadProject(state.scene.id, { resetCamera: false, preserveSelection: true });
+          void loadProject(state.scene.id, { resetCamera: false, preserveSelection: true, background: true });
         } else if (msg.type === 'deleted' && state.scene && msg.projectId === state.scene.id) {
-          void refreshProjectList().then(() => {
-            if (state.projects.length) return loadProject(state.projects[0].id, { resetCamera: true });
+          void refreshProjectList({ background: true }).then(() => {
+            if (state.projects.length) return loadProject(state.projects[0].id, { resetCamera: true, background: true });
           });
         }
       } catch {}
