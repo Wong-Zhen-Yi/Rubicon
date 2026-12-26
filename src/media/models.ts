@@ -9,6 +9,7 @@ import { HttpError, sendFile } from '../http.ts';
 import type { Locks } from '../lock.ts';
 import { BLENDER_MODEL_FORMATS, blenderToGlbScript, findModelResource, read3mfThumbnail, readBlendThumbnail } from '../model-meta.ts';
 import { JobPool } from './artwork.ts';
+import { batches, cacheFileBatches, idsIn } from './cache-files.ts';
 import { writeLightGlb } from './glb-light.ts';
 
 export type ModelArtLocks = Pick<Locks, 'hidden' | 'isLocked'>;
@@ -365,18 +366,23 @@ export class ModelArt {
     this.blender = null;
   }
 
-  /** Deletes cached thumbnails and conversions of models that are gone or have changed. */
-  async prune(current: Map<number, number>) {
+  /** Deletes cached thumbnails and conversions of models that are gone or have changed. `versions` looks up models' file times by id. */
+  async prune(versions: (ids: Set<number>) => Map<number, number>) {
     const dir = this.store.path('cache', 'models');
-    const names = await fs.promises.readdir(dir).catch(() => [] as string[]);
-    for (const name of names) {
-      // Still being written.
-      if (this.busy && name.includes('.tmp')) continue;
-      const m = name.match(/^(\d+)-(\d+)(?:-b2)?(?:-light-\d+)?\.(jpg|gif|glb)$/);
-      if (m && current.get(Number(m[1])) === Number(m[2]) && !(m[3] === 'glb' && !name.includes('-b2') && !name.includes('-light-'))) continue;
-      await fs.promises.rm(path.join(dir, name), { force: true }).catch(() => {});
+    for await (const names of cacheFileBatches(dir)) {
+      const current = versions(idsIn(names, /^(\d+)-/));
+      for (const name of names) {
+        // Still being written.
+        if (this.busy && name.includes('.tmp')) continue;
+        const m = name.match(/^(\d+)-(\d+)(?:-b2)?(?:-light-\d+)?\.(jpg|gif|glb)$/);
+        if (m && current.get(Number(m[1])) === Number(m[2]) && !(m[3] === 'glb' && !name.includes('-b2') && !name.includes('-light-'))) continue;
+        await fs.promises.rm(path.join(dir, name), { force: true }).catch(() => {});
+      }
     }
-    for (const id of this.noPreview.keys()) if (!current.has(id)) this.noPreview.delete(id);
+    for await (const ids of batches([...this.noPreview.keys()])) {
+      const current = versions(new Set(ids));
+      for (const id of ids) if (!current.has(id)) this.noPreview.delete(id);
+    }
   }
 
   private async fromPreview(model: ModelRow, out: string) {

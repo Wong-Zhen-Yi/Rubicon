@@ -7,6 +7,7 @@ import { resolveHomebrewBinary, run, type FFmpeg } from '../ffmpeg.ts';
 import { HttpError, sendFile } from '../http.ts';
 import { BROWSER_PHOTO_FORMATS, RAW_PHOTO_FORMATS } from '../photo-meta.ts';
 import { JobPool } from './artwork.ts';
+import { cacheFileBatches, idsIn } from './cache-files.ts';
 
 /** Grid tiles: short side up to 360 px. Viewer placeholder: long side up to 1600 px. */
 const THUMB = { s: 360, m: 1600 };
@@ -109,15 +110,17 @@ export class PhotoArt {
     if (!res.destroyed) sendFile(req, res, out, { type: 'image/jpeg', cache: 'private, max-age=86400' });
   }
 
-  /** Deletes cached pictures of photos that are gone or have changed. `current` maps photo id to file time. */
-  async prune(current: Map<number, number>) {
+  /** Deletes cached pictures of photos that are gone or have changed. `versions` looks up photos' file times by id. */
+  async prune(versions: (ids: Set<number>) => Map<number, number>) {
     const dir = this.store.path('cache', 'photos');
-    const names = await fs.promises.readdir(dir).catch(() => [] as string[]);
-    for (const name of names) {
-      const m = name.match(/^(\d+)-(\d+)-/);
-      if (m && current.get(Number(m[1])) === Number(m[2])) continue;
-      if (!m && !name.endsWith('.tmp.jpg') && !name.endsWith('.raw.jpg')) continue;
-      await fs.promises.rm(path.join(dir, name), { force: true }).catch(() => {});
+    for await (const names of cacheFileBatches(dir)) {
+      const current = versions(idsIn(names, /^(\d+)-(\d+)-/));
+      for (const name of names) {
+        const m = name.match(/^(\d+)-(\d+)-/);
+        if (m && current.get(Number(m[1])) === Number(m[2])) continue;
+        if (!m && !name.endsWith('.tmp.jpg') && !name.endsWith('.raw.jpg')) continue;
+        await fs.promises.rm(path.join(dir, name), { force: true }).catch(() => {});
+      }
     }
   }
 

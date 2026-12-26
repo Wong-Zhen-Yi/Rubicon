@@ -95,7 +95,7 @@ test('MediaService defers upscale GPU probing when upscaling is disabled at star
   assert.equal(probes, 1, 'subsequent checks reuse cached probe result');
 });
 
-test('Catalog batched savedTitles, listItemIds, getHome shows fast-path, and joined model album queries', async (t) => {
+test('Catalog batched savedTitles, existingItemIds, getHome shows fast-path, and joined model album queries', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-cat-eff-'));
   const cleanup = cleanupStack(t);
   cleanup.defer(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -141,7 +141,7 @@ test('Catalog batched savedTitles, listItemIds, getHome shows fast-path, and joi
   const saved = catalog.savedTitles(user, [`s${seriesIds[2]}`, `i${movies[1].id}`, 'i999999', `i${movies[0].id}`]);
   assert.deepEqual(saved.map((x) => x.title), ['Show 3', 'Beta', 'Alpha']);
 
-  assert.equal(catalog.listItemIds().size, 27);
+  assert.deepEqual([...catalog.existingItemIds(new Set([1, 27, 28, 999999]))], [1, 27]);
 
   const home = catalog.getHome(user);
   const recentShows = home.recent.find((r) => r.library.id === sLib.id)!;

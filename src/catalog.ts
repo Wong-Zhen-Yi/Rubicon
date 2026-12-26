@@ -1265,9 +1265,10 @@ export class Catalog implements CatalogStore {
     return (this.stmt(`SELECT * FROM ${this.itemsTable()} WHERE id = ?`).get(id) as ItemRow | undefined) ?? null;
   }
 
-  /** Every video item ID across all libraries, for lightweight cache pruning without loading full rows. */
-  listItemIds(): Set<number> {
-    const rows = this.stmt('SELECT id FROM items').all() as { id: number }[];
+  /** Which of these video items still exist, locked or not, so cached artwork of removed ones can be deleted. */
+  existingItemIds(ids: Set<number>): Set<number> {
+    const rows = this.stmt('SELECT id FROM items WHERE id IN (SELECT value FROM json_each(?))')
+      .all(JSON.stringify([...ids])) as { id: number }[];
     return new Set(rows.map((r) => r.id));
   }
 
@@ -1583,9 +1584,15 @@ export class Catalog implements CatalogStore {
     };
   }
 
-  /** Every photo's id and file time, so cached thumbnails of removed or changed photos can be deleted. */
-  photoVersions(): Map<number, number> {
-    const rows = this.db.prepare('SELECT id, mtime FROM photos').all() as { id: number; mtime: number }[];
+  /** The file times of these photos, locked or not, so cached thumbnails of removed or changed ones can be deleted. */
+  photoVersions(ids: Set<number>): Map<number, number> {
+    return this.fileTimes('photos', ids);
+  }
+
+  /** One JSON parameter rather than one per id, which SQLite limits. */
+  private fileTimes(table: 'photos' | 'models', ids: Set<number>): Map<number, number> {
+    const rows = this.stmt(`SELECT id, mtime FROM ${table} WHERE id IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify([...ids])) as { id: number; mtime: number }[];
     return new Map(rows.map((r) => [r.id, r.mtime]));
   }
 
@@ -1713,10 +1720,9 @@ export class Catalog implements CatalogStore {
     };
   }
 
-  /** Every model's id and file time, so cached thumbnails and conversions of removed or changed models can go. */
-  modelVersions(): Map<number, number> {
-    const rows = this.db.prepare('SELECT id, mtime FROM models').all() as { id: number; mtime: number }[];
-    return new Map(rows.map((r) => [r.id, r.mtime]));
+  /** The file times of these models, locked or not, so cached files of removed or changed ones can be deleted. */
+  modelVersions(ids: Set<number>): Map<number, number> {
+    return this.fileTimes('models', ids);
   }
 
   /** Remembers that `modelId` at `mtime` could not be rendered as a thumbnail, so folder covers pick another model. */
