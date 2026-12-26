@@ -568,7 +568,7 @@ type AlbumListRow = AlbumRow & {
   cover_mtime: number | null;
   cover_name?: string | null;
   cover_override?: number;
-  bytes: number | null;
+  bytes?: number | null;
   helper_count?: number | null;
   max_size?: number | null;
   formats?: string | null;
@@ -1395,26 +1395,24 @@ export class Catalog implements CatalogStore {
 
   // ---- Photos -----------------------------------------------------------------------------
   private albums(libraryId: number, kind: Gallery = 'photos'): AlbumSummary[] {
-    const { date } = GALLERY[kind];
     const table = this.galleryRows(kind);
     if (kind !== 'models') {
+      const albumsTbl = this.albumsTable();
+      // The cover is one index lookup per album, not a ranking of every photo. Each part reads the filtered tables, so
+      // a locked photo is never counted and never the cover.
       const rows = this.db.prepare(
-        `WITH ranked AS (
-           SELECT m.album_id, m.id, m.mtime, m.size, m.${date} AS d,
-                  ROW_NUMBER() OVER (PARTITION BY m.album_id ORDER BY m.${date} DESC, m.sort_name DESC, m.id DESC) AS rn
-           FROM ${table} m
-           WHERE m.library_id = ?
-         ),
-         stats AS (
-           SELECT album_id, COUNT(*) AS n, MIN(d) AS first, MAX(d) AS last, SUM(size) AS bytes,
-                  MAX(CASE WHEN rn = 1 THEN id END) AS cover,
-                  MAX(CASE WHEN rn = 1 THEN mtime END) AS cover_mtime
-           FROM ranked
+        `SELECT a.*, s.n, s.first, s.last, c.id AS cover, c.mtime AS cover_mtime
+         FROM ${albumsTbl} a
+         JOIN (
+           SELECT album_id, COUNT(*) AS n, MIN(shot_at) AS first, MAX(shot_at) AS last
+           FROM ${table}
+           WHERE album_id IN (SELECT id FROM ${albumsTbl} WHERE library_id = ?)
            GROUP BY album_id
+         ) s ON s.album_id = a.id
+         JOIN ${table} c ON c.id = (
+           SELECT p.id FROM ${table} p WHERE p.album_id = a.id
+           ORDER BY p.shot_at DESC, p.sort_name DESC, p.id DESC LIMIT 1
          )
-         SELECT a.*, s.n, s.first, s.last, s.bytes, s.cover, s.cover_mtime
-         FROM ${this.albumsTable()} a
-         JOIN stats s ON s.album_id = a.id
          WHERE a.library_id = ?
          ORDER BY a.sort_name, a.id`,
       ).all(libraryId, libraryId) as unknown as AlbumListRow[];

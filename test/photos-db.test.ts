@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { Catalog } from '../src/catalog.ts';
 import { openDb, SCHEMA_VERSION } from '../src/db.ts';
 import { cleanupStack } from './cleanup.ts';
 
@@ -100,6 +101,31 @@ test('a fresh database has the photo tables', (t) => {
   db.exec('DELETE FROM libraries');
   assert.equal(count(db, 'photos'), 0);
   assert.equal(count(db, 'albums'), 0);
+});
+
+test('an album\'s cover is its newest photo, ties go to the last name and then the last added, and empty albums are left out', (t) => {
+  const db = openDb(':memory:');
+  t.after(() => db.close());
+  const catalog = new Catalog(db);
+  db.exec(`
+    INSERT INTO libraries (id, name, type, paths, created_at) VALUES (1, 'Pictures', 'photos', '["/p"]', 1), (2, 'Other', 'photos', '["/q"]', 1);
+    INSERT INTO albums (id, library_id, root, path, name, sort_name, added_at) VALUES
+      (1, 1, '/p', '/p/Newest', 'Newest', 'b', 1), (2, 1, '/p', '/p/Name', 'Name', 'a', 1), (3, 1, '/p', '/p/Id', 'Id', 'a', 1),
+      (4, 1, '/p', '/p/Empty', 'Empty', 'a', 1), (5, 2, '/q', '/q/Other', 'Other', 'a', 1);
+    INSERT INTO photos (id, library_id, album_id, path, size, mtime, name, sort_name, format, shot_at, added_at) VALUES
+      (1, 1, 1, '/p/Newest/a.jpg', 1, 11, 'a.jpg', 'a.jpg', 'jpg', 9, 1), (2, 1, 1, '/p/Newest/z.jpg', 1, 12, 'z.jpg', 'z.jpg', 'jpg', -5, 1),
+      (3, 1, 2, '/p/Name/b.jpg', 1, 13, 'b.jpg', 'b.jpg', 'jpg', 7, 1), (4, 1, 2, '/p/Name/a.jpg', 1, 14, 'a.jpg', 'a.jpg', 'jpg', 7, 1),
+      (5, 1, 3, '/p/Id/A.jpg', 1, 15, 'A.jpg', 'a.jpg', 'jpg', 7, 1), (6, 1, 3, '/p/Id/a.jpg', 1, 16, 'a.jpg', 'a.jpg', 'jpg', 7, 1),
+      (7, 2, 5, '/q/Other/a.jpg', 1, 17, 'a.jpg', 'a.jpg', 'jpg', 8, 1);
+  `);
+  const albums = (id: number) => (catalog.browseLibrary(1, id) as any).albums
+    .map((a: any) => [a.name, a.count, a.cover, a.firstShotAt, a.lastShotAt]);
+  assert.deepEqual(albums(1), [
+    ['Name', 2, '/api/photos/3/thumb?v=13', 7, 7],
+    ['Id', 2, '/api/photos/6/thumb?v=16', 7, 7],
+    ['Newest', 2, '/api/photos/1/thumb?v=11', -5, 9],
+  ]);
+  assert.deepEqual(albums(2), [['Other', 1, '/api/photos/7/thumb?v=17', 8, 8]]);
 });
 
 test('migration 4 allows 3D model libraries and keeps photo libraries whole', (t) => {
