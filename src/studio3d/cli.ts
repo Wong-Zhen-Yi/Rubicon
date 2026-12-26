@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defaultDataDir } from '../config.ts';
+import { heavyTurn } from '../heavy-turn.ts';
 import { LiveJobReporter, liveJobsDirFor, makeFileArtifact } from '../live-jobs.ts';
 import { ModelRenderSession, type ViewSpec } from '../model-render.ts';
 import {
@@ -131,6 +132,14 @@ async function main() {
   if (flags.help) {
     console.log(USAGE);
     return;
+  }
+
+  if ((positional.length && (cmd === 'render' || cmd === 'parts')) || typeof flags.render === 'string') {
+    const [width, height] = parseSize(typeof flags.size === 'string' ? flags.size : undefined) ?? [];
+    // The turn ends with this process.
+    await heavyTurn(cmd === 'parts' ? 'studio3d_build_parts' : 'studio3d_render', {
+      execution: 'local', engine: flags.engine, width, height, frames: Number(flags.frames) || undefined,
+    }, { onWait: (reason) => console.error(reason) });
   }
 
   if (cmd === 'create') {

@@ -17,6 +17,7 @@ import { BLENDER_MODEL_FORMATS, blenderToGlbScript, BROWSER_MODEL_FORMATS, MODEL
 import { sampleSystemMemory } from './job-queue.ts';
 import { evalBobPipe } from './studio3d/engine.ts';
 import { colorToRgb } from './studio3d/scene.ts';
+import { heavyTurn } from './heavy-turn.ts';
 import { checkScriptFree, readOutlines, wrapPlateScript, type WrapShell } from './wrap-plate.ts';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -2100,6 +2101,12 @@ async function runCli(argv: string[]) {
     else throw new Error(`Unexpected argument: ${a}`);
   }
   if (!file) throw new Error('Specify a 3D model file path.');
+
+  if (!inspect && !measurements) {
+    // The turn ends with this process.
+    await heavyTurn(drawing ? 'compare_3d_to_drawing' : turntable ? 'render_3d_turntable' : 'render_3d_model', { path: file },
+      { onWait: (reason) => console.error(reason) });
+  }
 
   if (drawing) {
     if (views && views.length > 1) throw new Error('--drawing compares one view; give a single name in --views.');

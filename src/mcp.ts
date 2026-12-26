@@ -31,6 +31,7 @@ import {
   type RouteVia,
 } from './compute-link.ts';
 import { defaultDataDir } from './config.ts';
+import { heavyTurn, type HeavyTurnOptions } from './heavy-turn.ts';
 import {
   estimateWorkloadProfile,
   JobQueue,
@@ -1115,6 +1116,7 @@ interface McpRuntime {
   discoverCache: Map<string, { at: number; value: Awaited<ReturnType<typeof discoverPeers>> }>;
   jobQueue: JobQueue;
   liveReporter: LiveJobReporter | null;
+  heavyTurns?: HeavyTurnOptions;
 }
 
 interface LiveProgressSink {
@@ -1276,7 +1278,13 @@ async function platePreview(session: ModelRenderSession, args: Record<string, un
 
 export function createMcpHandler(
   session: ModelRenderSession,
-  opts: { onCleanup?: (fn: () => Promise<void>) => void; queueOptions?: JobQueueOptions; liveJobsDir?: string } = {},
+  opts: {
+    onCleanup?: (fn: () => Promise<void>) => void;
+    queueOptions?: JobQueueOptions;
+    liveJobsDir?: string;
+    /** Set to let heavy work take turns with every other agent on this computer. */
+    heavyTurns?: HeavyTurnOptions;
+  } = {},
 ) {
   const serverInfo = { name: 'rubicon', version: readVersion() };
   let videoMgr: VideoStudioManager | null = null;
@@ -1303,6 +1311,7 @@ export function createMcpHandler(
     discoverCache: new Map(),
     jobQueue,
     liveReporter,
+    heavyTurns: opts.heavyTurns,
   };
   opts.onCleanup?.(async () => {
     jobQueue.close();
@@ -1370,7 +1379,7 @@ export function createMcpHandler(
             },
           };
           const t0 = performance.now();
-          const result = await callTool(session, runtime, name, args, undefined, sink);
+          const result = await callToolInTurn(session, runtime, name, args, undefined, sink);
           const elapsedMs = performance.now() - t0;
           const textBlock = (result.content ?? []).find((c): c is { type: 'text'; text: string } => c.type === 'text');
           let parsed: unknown;
@@ -1387,7 +1396,7 @@ export function createMcpHandler(
           );
           return { jsonrpc: '2.0', id, result };
         }
-        const result = await callTool(session, runtime, name, args);
+        const result = await callToolInTurn(session, runtime, name, args);
         return { jsonrpc: '2.0', id, result };
       }
       return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${String(method)}` } };
@@ -1586,6 +1595,33 @@ async function renderScenePreview(
     };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/** Runs a tool, after waiting for a turn when it is heavy work on this computer (src/heavy-turn.ts). */
+async function callToolInTurn(
+  session: ModelRenderSession,
+  runtime: McpRuntime,
+  name: string,
+  args: Record<string, any>,
+  signal?: AbortSignal,
+  sink?: LiveProgressSink,
+  queued = false,
+): Promise<{ isError?: boolean; content: ({ type: string; text?: string; data?: string; mimeType?: string })[] }> {
+  let done = () => {};
+  if (runtime.heavyTurns && QUEUEABLE_TOOL_SET.has(name)) {
+    try {
+      done = await heavyTurn(name, args, {
+        ...runtime.heavyTurns, signal, memoryChecked: queued, onWait: (reason) => sink?.setProgress?.(reason),
+      });
+    } catch (err) {
+      return { isError: true, content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }] };
+    }
+  }
+  try {
+    return await callTool(session, runtime, name, args, signal, sink);
+  } finally {
+    done();
   }
 }
 
@@ -2714,7 +2750,7 @@ async function callTool(
             }
           },
         };
-        const res = await callTool(session, runtime, toolName, toolArgs, jobSignal, sink);
+        const res = await callToolInTurn(session, runtime, toolName, toolArgs, jobSignal, sink, true);
         const textBlocks = (res.content ?? []).filter((c): c is { type: 'text'; text: string } => c.type === 'text');
         const imgBlocks = (res.content ?? []).filter((c): c is { type: 'image'; data: string; mimeType: string } => c.type === 'image').slice(0, 2);
         const rawText = textBlocks.map((b) => b.text).join('\n');
@@ -2860,7 +2896,7 @@ async function runStdioServer() {
   const session = new ModelRenderSession();
   const cleanups: (() => Promise<void>)[] = [];
   const liveJobsDir = process.env.RUBICON_LIVE_JOBS === '0' ? undefined : liveJobsDirFor(defaultDataDir());
-  const handle = createMcpHandler(session, { onCleanup: (fn) => cleanups.push(fn), liveJobsDir });
+  const handle = createMcpHandler(session, { onCleanup: (fn) => cleanups.push(fn), liveJobsDir, heavyTurns: {} });
   let shuttingDown = false;
   const closeAll = () => Promise.allSettled([session.close(), ...cleanups.map((fn) => fn())]);
   const shutdown = (code = 0) => {
