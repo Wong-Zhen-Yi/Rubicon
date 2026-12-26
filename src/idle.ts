@@ -16,6 +16,12 @@ export const DEFAULT_APP_COOLDOWN_MS = 2 * 60_000;
 export const TOOL_ACTIVITY_LEASE_MS = 90_000;
 /** Minimum gap between two os.cpus() samples for a meaningful CPU utilization reading. */
 const CPU_SAMPLE_WINDOW_MS = 200;
+/**
+ * Bounds for the wait before checking again while someone is using the computer. The upper one keeps a different
+ * reason for being busy from going unnoticed, and stays below the 60s after which a CPU sample is too old to reuse.
+ */
+const MIN_RETRY_MS = 15_000;
+const MAX_RETRY_MS = 45_000;
 
 /** Shared temp-dir lease file so standalone tools (MCP / render CLI) signal activity without touching Rubicon's data folder. */
 export function defaultToolActivityFile(): string {
@@ -80,6 +86,8 @@ export interface IdleSnapshot {
   cpuUsage: number;
   /** Why the PC is currently considered busy, or null when idle. */
   reason: 'userActive' | 'cpuBusy' | 'playbackActive' | 'rubiconActive' | null;
+  /** How long to wait before checking again, when recent keyboard or mouse input is all that makes the PC busy. */
+  retryMs?: number;
 }
 
 export interface CpuTotals {
@@ -326,13 +334,14 @@ export class PcIdleMonitor {
 
   /** Probe current PC idle status. Only runs OS commands when called. */
   async check(): Promise<IdleSnapshot> {
-    const threshold = Math.max(0, this.thresholdSeconds());
     const t = this.now();
     const [inputIdle, cpuUsage, externalToolActive] = await Promise.all([
       this.readInputIdle(),
       this.sampleCpu(),
       this.toolActivityFile ? isExternalToolActive(this.toolActivityFile, t) : Promise.resolve(false),
     ]);
+    // Read after the slow part, so a setting changed meanwhile counts at once.
+    const threshold = Math.max(0, this.thresholdSeconds());
     const playbackBusy = this.isPlaybackBusy();
     const rubiconActive = externalToolActive || this.isRubiconActive();
 
@@ -350,6 +359,10 @@ export class PcIdleMonitor {
         cpuUsage,
         reason,
       };
+      // The PC can't become idle before the threshold is reached, and on Windows each check starts PowerShell.
+      if (reason === 'userActive') {
+        snap.retryMs = Math.min(MAX_RETRY_MS, Math.max(MIN_RETRY_MS, (threshold - snap.idleSeconds) * 1000));
+      }
       this.lastSnapshot = snap;
       return snap;
     }

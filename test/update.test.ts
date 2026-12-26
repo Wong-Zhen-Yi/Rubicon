@@ -177,6 +177,50 @@ test('a running server fetches a published commit and waits for playback before 
   assert.equal(await (await fetch(staticUrl)).text(), 'manual update');
 });
 
+test('a running server checks for updates every 10 minutes unless told otherwise', async (t) => {
+  const { upstream, local, latest } = checkout(t);
+  // The updater works on the checkout it is loaded from, so load a copy from the synthetic one.
+  fs.mkdirSync(path.join(local, 'src'));
+  const copy = path.join(local, 'src/update.ts');
+  fs.copyFileSync(new URL('../src/update.ts', import.meta.url), copy);
+  git(local, 'pull', '-q', '--ff-only');
+  const { watchForUpdates } = await import(pathToFileURL(copy).href) as typeof import('../src/update.ts');
+
+  const previous = process.env.RUBICON_UPDATE_INTERVAL_SECONDS;
+  delete process.env.RUBICON_UPDATE_INTERVAL_SECONDS;
+  t.after(() => { if (previous !== undefined) process.env.RUBICON_UPDATE_INTERVAL_SECONDS = previous; });
+  // Only the clock is fake. Git really runs, so wait for it with the real timer from `delay`.
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const updater = watchForUpdates(latest, () => true, () => false, () => assert.fail('restarted while busy'));
+  t.after(() => updater.stop());
+  const phaseAfterCheck = async () => {
+    for (let attempt = 0; attempt < 500 && updater.status().phase === 'checking'; attempt++) await delay(20);
+    await delay(0); // Let the updater set its next timer.
+    return updater.status().phase;
+  };
+  // The updater wakes every 5 seconds and fetches only when the interval has passed.
+  const pass = async (ms: number) => {
+    for (let passed = 0; passed < ms; passed += 5_000) {
+      t.mock.timers.tick(5_000);
+      await phaseAfterCheck();
+    }
+  };
+
+  t.mock.timers.tick(0);
+  assert.equal(await phaseAfterCheck(), 'current', 'the first check runs at startup');
+  const published = commitFile(upstream, 'app.txt', 'published');
+  await pass(595_000);
+  assert.deepEqual(updater.status(), { phase: 'current', checkedAt: 1_000_000, target: null });
+  await pass(5_000);
+  assert.deepEqual(updater.status(), { phase: 'waiting', checkedAt: 1_600_000, target: published });
+
+  const next = commitFile(upstream, 'app.txt', 'next');
+  updater.checkNow();
+  t.mock.timers.tick(0);
+  await phaseAfterCheck();
+  assert.deepEqual(updater.status(), { phase: 'waiting', checkedAt: 1_600_000, target: next }, 'a manual check does not wait');
+});
+
 test('the server honors the update opt-outs', (t) => {
   const { upstream, local } = checkout(t);
   fs.mkdirSync(path.join(upstream, 'src'));

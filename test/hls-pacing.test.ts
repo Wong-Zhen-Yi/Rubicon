@@ -44,10 +44,16 @@ before(async () => {
   if (skip) return;
   const dir = path.join(tmp, 'media', 'Movies', 'Pacing Test (2001)');
   fs.mkdirSync(dir, { recursive: true });
-  const r = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y',
-    '-f', 'lavfi', '-i', 'testsrc=size=160x120:rate=24', '-f', 'lavfi', '-i', 'sine', '-t', '420',
-    '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '48', '-pix_fmt', 'yuv420p', '-c:a', 'aac', path.join(dir, 'Pacing Test (2001).mp4')]);
-  if (r.status !== 0) throw new Error(r.stderr.toString());
+  // Seven minutes of video: ten seconds, encoded once and repeated.
+  const part = path.join(tmp, 'part.mp4');
+  for (const args of [
+    ['-f', 'lavfi', '-i', 'testsrc=size=160x120:rate=24', '-f', 'lavfi', '-i', 'sine', '-t', '10',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '48', '-pix_fmt', 'yuv420p', '-c:a', 'aac', part],
+    ['-stream_loop', '41', '-i', part, '-c', 'copy', path.join(dir, 'Pacing Test (2001).mp4')],
+  ]) {
+    const r = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', ...args]);
+    if (r.status !== 0) throw new Error(r.stderr.toString());
+  }
   app = await startServer({ dataDir: path.join(tmp, 'data'), port: 0, host: '127.0.0.1', quiet: true, controlToken: 'x' });
   base = `http://127.0.0.1:${app.port}`;
   await call('/api/libraries', { method: 'POST', body: { name: 'Movies', type: 'movies', paths: [path.join(tmp, 'media', 'Movies')] } });

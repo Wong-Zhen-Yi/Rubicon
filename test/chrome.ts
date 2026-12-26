@@ -24,9 +24,14 @@ export async function openChrome(url: string, size: string, profile: string, ext
     '--headless=new', '--no-sandbox', '--no-first-run', '--disable-background-networking', `--window-size=${size}`,
     '--remote-debugging-port=0', '--user-data-dir=' + profile, ...extraArgs, url,
   ], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const exited = new Promise<void>((resolve) => browser.once('exit', () => resolve()));
   const close = async () => {
     browser.kill();
-    await once(browser, 'close').catch(() => {});
+    // A Chrome that ignores the request is ended, so a test never waits for it without end.
+    const force = setTimeout(() => browser.kill('SIGKILL'), 5000);
+    await exited;
+    clearTimeout(force);
+    browser.stderr!.destroy(); // Its own helpers may hold this open for longer.
   };
   try {
     let stderr = '';
@@ -53,15 +58,21 @@ export async function openChrome(url: string, size: string, profile: string, ext
     const ws = new WebSocket(pageWs);
     await once(ws, 'open');
     let nextId = 1;
-    const send = (method: string, params: object) => new Promise<any>((resolve) => {
+    const pending = new Map<number, { resolve: (msg: any) => void; reject: (err: Error) => void }>();
+    ws.addEventListener('message', (ev: MessageEvent) => {
+      const msg = JSON.parse(String(ev.data));
+      pending.get(msg.id)?.resolve(msg);
+      pending.delete(msg.id);
+    });
+    // Chrome crashed, or ran out of memory: no answer will come.
+    ws.addEventListener('close', () => {
+      for (const { reject } of pending.values()) reject(new Error(`Chrome closed before it answered: ${stderr.slice(-500)}`));
+      pending.clear();
+    });
+    const send = (method: string, params: object) => new Promise<any>((resolve, reject) => {
+      if (ws.readyState !== WebSocket.OPEN) return reject(new Error('Chrome is no longer running.'));
       const id = nextId++;
-      const onMsg = (ev: MessageEvent) => {
-        const msg = JSON.parse(String(ev.data));
-        if (msg.id !== id) return;
-        ws.removeEventListener('message', onMsg);
-        resolve(msg);
-      };
-      ws.addEventListener('message', onMsg);
+      pending.set(id, { resolve, reject });
       ws.send(JSON.stringify({ id, method, params }));
     });
     return {

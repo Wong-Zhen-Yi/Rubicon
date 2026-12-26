@@ -105,7 +105,7 @@ async function loadLibrary(core: {
     ]),
     idle: {
       enabled: () => store.config.scanOnlyWhenIdle || core.pairingNow(),
-      check: async () => !core.pairingNow() && (!store.config.scanOnlyWhenIdle || (await idleMonitor.check()).idle),
+      check: async () => !core.pairingNow() && (!store.config.scanOnlyWhenIdle || idleMonitor.check()),
     },
   }, locks);
   const translator = new TitleTranslator(db, () => store.config, fetch, locks);
