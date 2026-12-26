@@ -51,6 +51,7 @@ PIN-locked folders and locked libraries are strictly off-limits to every AI agen
 
 ```sh
 npm run check                  # Verify 0 circular imports in src/ & web/, SKILL.md parity, and shader //!HOOK headers
+npm run typecheck              # Type-check in about a second; needs no npm install and no TypeScript of your own
 npm run test:unit              # Fast unit tests (no ffmpeg/Chrome required)
 npm test                       # Full Node test suite (unit + integration)
 npm run fixture -- --seed      # Start an isolated synthetic Rubicon server and print { url, port, dataDir, mediaDir }

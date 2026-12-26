@@ -1,0 +1,9 @@
+{
+  "name": "rubicon-typecheck",
+  "description": "The TypeScript compiler `npm run typecheck` uses. Installed once per computer, outside the repository.",
+  "private": true,
+  "dependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "7.0.2"
+  }
+}
