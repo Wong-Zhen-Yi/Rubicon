@@ -5,7 +5,7 @@ import { createLiveJobsBoard, startLiveJobs } from './live-jobs.js';
 export async function computeLinkView() {
   startLiveJobs();
   const topBar = h('div.st3-toolbar');
-  const liveBoard = createLiveJobsBoard({ title: 'Live Build Jobs' });
+  const liveBoard = createLiveJobsBoard({ title: 'Live Build Jobs', showHeaderLink: true, headerLinkLabel: 'Open Live Stage' });
   const liveWrap = h('div.stc-live-span', liveBoard.el);
   const content = h('div.stc-grid');
   const root = h('section.studio-page.stc-root', topBar, content);

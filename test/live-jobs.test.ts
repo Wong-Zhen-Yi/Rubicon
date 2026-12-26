@@ -271,11 +271,47 @@ test('GUI shows live-building jobs across rail, Compute & Link, 3D Studio, Activ
     location.hash = '#/studio/compute';
   `);
 
-  // 1. Verify rail indicator + Compute & Link live build card + part progress + 3D preview modal
+  // 1. Verify always-visible Live Builds nav link + floating bottom-right dock on Home (#/)
+  const homeDockCheck = await page.run(`
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    location.hash = '#/';
+    for (let i = 0; i < 60; i++) {
+      const dock = document.querySelector('.lj-dock');
+      if (dock && !dock.hidden) break;
+      await wait(120);
+    }
+    const navLink = document.querySelector('.rail a[data-path="/studio/live"]');
+    const dock = document.querySelector('.lj-dock');
+    const dockVisibleOnHome = Boolean(dock && !dock.hidden);
+    const dockText = dock?.textContent || '';
+    const watchBtn = dock?.querySelector('a[href="#/studio/live"]');
+    watchBtn?.click();
+    for (let i = 0; i < 60; i++) {
+      if (location.hash === '#/studio/live' && document.querySelector('.lj-stage-body canvas.st3-canvas')) break;
+      await wait(120);
+    }
+    return {
+      hasNavLink: Boolean(navLink),
+      dockVisibleOnHome,
+      dockText,
+      landedHash: location.hash,
+      dockHiddenOnLivePage: Boolean(document.querySelector('.lj-dock')?.hidden),
+      hasInline3dStage: Boolean(document.querySelector('.lj-stage-body canvas.st3-canvas')),
+    };
+  `);
+  assert.equal(homeDockCheck.hasNavLink, true, JSON.stringify(homeDockCheck));
+  assert.equal(homeDockCheck.dockVisibleOnHome, true, JSON.stringify(homeDockCheck));
+  assert.match(homeDockCheck.dockText, /Build parts: mech_armor/);
+  assert.equal(homeDockCheck.landedHash, '#/studio/live');
+  assert.equal(homeDockCheck.dockHiddenOnLivePage, true);
+  assert.equal(homeDockCheck.hasInline3dStage, true, 'split-screen Live Builds stage renders 3D canvas automatically');
+
+  // 2. Verify rail indicator + Compute & Link live build card + part progress + 3D preview modal
   const computeCheck = await page.run(`
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    location.hash = '#/studio/compute';
     for (let i = 0; i < 60; i++) {
-      if (document.querySelector('.lj-job-card.is-running')) break;
+      if (document.querySelector('.stc-grid .lj-job-card.is-running')) break;
       await wait(120);
     }
     const pill = document.querySelector('.rail [data-live-jobs-pill]');

@@ -476,6 +476,7 @@ export function createLiveJobsBoard(opts = {}) {
   let filter = opts.defaultFilter || 'all'; // 'all' | 'active' | 'done' | 'failed'
   let latest = getLiveJobsState();
   let tickTimer = 0;
+  let selectedJobId = opts.selectedJobId ?? null;
 
   function syncTicker() {
     const hasRunning = Boolean(latest.snapshot?.jobs?.some((j) => j.status === 'running'));
@@ -495,6 +496,7 @@ export function createLiveJobsBoard(opts = {}) {
   function renderJobCard(job) {
     const isRunning = job.status === 'running';
     const isQueued = job.status === 'queued';
+    const isSelected = Boolean(opts.onSelectJob && selectedJobId === job.id);
     const elapsed = liveElapsedMs(job);
     const startMs = isRunning && job.startedAt ? Date.parse(job.startedAt) : null;
     const statusCls = job.status === 'done' ? 'ok' : job.status === 'failed' ? 'err' : isRunning ? 'live' : 'warn';
@@ -509,9 +511,33 @@ export function createLiveJobsBoard(opts = {}) {
 
     // Prefer a combined GLB first when launching 3D preview
     const primaryModel = previewModels.find((m) => /combined|all|full/i.test(m.name)) || previewModels[0];
+    const openPreview = (art) => {
+      if (opts.onSelectJob) opts.onSelectJob(job, art);
+      else openLiveArtifactModal(job, art);
+    };
 
-    return h('article.lj-job-card' + (isRunning ? '.is-running' : isQueued ? '.is-queued' : ''),
-      { 'data-job-id': job.id, 'data-status': job.status },
+    return h('article.lj-job-card'
+      + (isRunning ? '.is-running' : isQueued ? '.is-queued' : '')
+      + (opts.onSelectJob ? '.is-selectable' : '')
+      + (isSelected ? '.is-selected' : ''),
+      {
+        'data-job-id': job.id,
+        'data-status': job.status,
+        ...(opts.onSelectJob ? {
+          tabIndex: 0,
+          onclick: (e) => {
+            if (e.target.closest('button, a')) return;
+            opts.onSelectJob(job, null);
+          },
+          onkeydown: (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              if (e.target.closest('button, a')) return;
+              e.preventDefault();
+              opts.onSelectJob(job, null);
+            }
+          },
+        } : {}),
+      },
       h('div.lj-job-head',
         h('div.lj-job-title-wrap',
           isRunning ? h('span.lj-dot.pulse', { 'aria-hidden': 'true' }) : null,
@@ -566,8 +592,8 @@ export function createLiveJobsBoard(opts = {}) {
             const openWarn = part.closed === false ? ' ⚠' : '';
             const elTag = partArt ? 'button.lj-part-chip.' + cls : 'span.lj-part-chip.' + cls;
             return h(elTag, {
-              ...(partArt ? { type: 'button', title: `Preview ${part.name} in 3D`, onclick: () => openLiveArtifactModal(job, partArt) } : {}),
-              title: part.error || `${part.name}: ${part.status}${tris}`,
+              ...(partArt ? { type: 'button', onclick: () => openPreview(partArt) } : {}),
+              title: part.error || (partArt ? `Preview ${part.name} in 3D` : `${part.name}: ${part.status}${tris}`),
             }, `${mark} ${part.name}${tris}${openWarn}`);
           }))
         : null,
@@ -579,13 +605,13 @@ export function createLiveJobsBoard(opts = {}) {
               h('button.lj-thumb-btn', {
                 type: 'button',
                 title: `View ${img.name}`,
-                onclick: () => openLiveArtifactModal(job, img),
+                onclick: () => openPreview(img),
               }, h('img.lj-thumb', { src: cacheBustUrl(img.url, img.updatedAt || job.finishedAt), alt: img.name })),
             ),
             primaryModel
               ? h('button.btn.small.primary', {
                   type: 'button',
-                  onclick: () => openLiveArtifactModal(job, primaryModel),
+                  onclick: () => openPreview(primaryModel),
                 }, icon('cube'), previewModels.length > 1 ? `Preview 3D (${previewModels.length})` : `Preview ${primaryModel.name}`)
               : null,
             ...otherFiles.slice(0, 3).map((f) =>
@@ -642,7 +668,7 @@ export function createLiveJobsBoard(opts = {}) {
             )
           : null,
         opts.showHeaderLink
-          ? h('a.btn.small', { href: '#/studio/compute' }, 'Open Compute & Link')
+          ? h('a.btn.small.primary', { href: opts.headerHref || '#/studio/live' }, opts.headerLinkLabel || 'Open Live Builds')
           : h('button.btn.small', { type: 'button', onclick: () => void refreshLiveJobs() }, icon('refresh'), 'Refresh'),
       ),
     );
@@ -688,9 +714,361 @@ export function createLiveJobsBoard(opts = {}) {
 
   return {
     el: root,
+    setSelectedJobId(id) {
+      if (selectedJobId === id) return;
+      selectedJobId = id;
+      render();
+    },
     destroy() {
       unsub();
       if (tickTimer) { clearInterval(tickTimer); tickTimer = 0; }
+    },
+  };
+}
+
+// ---------- Dedicated Split-Screen Live Builds Workspace (#/studio/live) ----------
+
+function pickDefaultArtifact(job) {
+  const arts = (job?.artifacts ?? []).filter((a) => a.url && (a.kind === 'model' || a.kind === 'image'));
+  if (!arts.length) return null;
+  const combined = arts.find((a) => a.kind === 'model' && /combined|all|full/i.test(a.name));
+  if (combined) return combined;
+  // Prefer the newest artifact (most recently built part or render) so the stage updates live as parts finish.
+  return arts[arts.length - 1];
+}
+
+export async function liveBuildsView() {
+  startLiveJobs();
+
+  const topBar = h('div.st3-toolbar');
+  const stageHead = h('div.lj-stage-head');
+  const stageTabs = h('div.lj-stage-tabs');
+  const stageControls = h('div.lj-stage-controls');
+  const stageBody = h('div.lj-stage-body');
+  const stagePanel = h('section.lj-stage-panel', stageHead, stageTabs, stageControls, stageBody);
+
+  let autoFollow = true;
+  let selectedJobId = null;
+  let selectedArtId = null;
+  let wireframe = false;
+  let viewer = null;
+  let lastStageKey = '';
+  let latest = getLiveJobsState();
+
+  const board = createLiveJobsBoard({
+    title: 'Current & Recent Builds',
+    onSelectJob(job, art) {
+      autoFollow = false;
+      selectedJobId = job.id;
+      selectedArtId = art?.id || null;
+      board.setSelectedJobId(selectedJobId);
+      renderToolbar();
+      void renderStage({ resetCamera: true });
+    },
+  });
+
+  const listCol = h('div.lj-split-list', board.el);
+  const split = h('div.lj-split', listCol, stagePanel);
+  const root = h('section.studio-page.lj-page', topBar, split);
+
+  function pickDisplayedJob() {
+    const jobs = latest.snapshot?.jobs ?? [];
+    if (!jobs.length) return null;
+    if (autoFollow) {
+      const running = jobs.find((j) => j.status === 'running');
+      if (running) return running;
+      const queued = jobs.find((j) => j.status === 'queued');
+      if (queued) return queued;
+      const withPreview = jobs.find((j) => j.artifacts?.some((a) => a.url && (a.kind === 'model' || a.kind === 'image')));
+      return withPreview || jobs[0];
+    }
+    const pinned = jobs.find((j) => j.id === selectedJobId);
+    return pinned || jobs[0];
+  }
+
+  function renderToolbar() {
+    const snap = latest.snapshot;
+    const { running, queued } = activeLiveCounts(snap);
+    const mem = snap?.memory;
+    const act = snap?.active;
+    const lim = snap?.limits;
+
+    fill(topBar,
+      h('div.st3-group',
+        h('span.st3-title', icon('activity'), 'Live Builds'),
+        running > 0
+          ? h('span.st3-badge.live', h('span.lj-dot.pulse', { style: { marginRight: '5px', verticalAlign: 'middle' } }), `${running} building live`)
+          : h('span.st3-badge' + (latest.connected ? '.ok' : ''), latest.connected ? 'Live Stream Ready' : 'Connecting…'),
+        queued > 0 ? h('span.st3-badge.warn', `${queued} queued`) : null,
+        mem && act && lim
+          ? h('span.lj-meta-pill', `RAM ${(mem.availableMb / 1024).toFixed(1)}/${(mem.totalMb / 1024).toFixed(1)} GB free · Heavy ${act.localHeavy}/${lim.maxLocalHeavy} · Light ${act.localLight}/${lim.maxLocalLight}`)
+          : null,
+      ),
+      h('div.st3-group',
+        h('label.st3-check',
+          h('input', {
+            type: 'checkbox',
+            checked: autoFollow,
+            onchange: (e) => {
+              autoFollow = e.target.checked;
+              if (autoFollow) selectedArtId = null;
+              syncSelectionAndStage(false);
+            },
+          }),
+          'Auto-follow latest',
+        ),
+        h('a.btn', { href: '#/studio/3d' }, icon('cube'), '3D Studio'),
+        h('a.btn', { href: '#/studio/compute' }, icon('link'), 'Compute & Link'),
+      ),
+    );
+  }
+
+  async function renderStage({ resetCamera = false } = {}) {
+    const job = pickDisplayedJob();
+    if (!job) {
+      if (viewer) { viewer.dispose(); viewer = null; }
+      lastStageKey = '';
+      fill(stageHead, h('strong', 'Live Preview Stage'));
+      stageTabs.hidden = true;
+      stageControls.hidden = true;
+      fill(stageBody,
+        h('div.lj-stage-empty',
+          icon('cube'),
+          h('h3', 'No builds running right now'),
+          h('p.muted', 'Any 3D model, multi-part build, Bob-Pipe script, render, photo edit, or offloaded job from 3D Studio, MCP agents, or the CLI will stream here automatically with live 3D and image previews.'),
+          h('div.st3-row-actions',
+            h('a.btn.primary', { href: '#/studio/3d' }, icon('cube'), 'Open 3D Studio'),
+            h('a.btn', { href: '#/studio/compute' }, icon('link'), 'Compute & Link'),
+          ),
+        ),
+      );
+      return;
+    }
+
+    const previewable = (job.artifacts ?? []).filter((a) => a.url && (a.kind === 'model' || a.kind === 'image'));
+    let art = selectedArtId ? previewable.find((a) => a.id === selectedArtId) : null;
+    if (!art) {
+      art = pickDefaultArtifact(job);
+      if (art && !autoFollow) selectedArtId = art.id;
+    }
+
+    const isRunning = job.status === 'running';
+    const statusCls = job.status === 'done' ? 'ok' : job.status === 'failed' ? 'err' : isRunning ? 'live' : 'warn';
+
+    fill(stageHead,
+      h('div.lj-modal-title',
+        isRunning ? h('span.lj-dot.pulse', { 'aria-hidden': 'true' }) : null,
+        h('strong', job.label || job.kind),
+        h('span.st3-badge.' + statusCls, STATUS_LABELS[job.status] || job.status),
+        job.progress ? h('span.muted.small', job.progress) : null,
+      ),
+      h('div.st3-row-actions',
+        art?.url ? h('a.btn.small', { href: art.url, download: art.name }, icon('download'), 'Download') : null,
+        art?.url ? h('button.btn.small', { type: 'button', onclick: () => openLiveArtifactModal(job, art) }, icon('expand'), 'Expand') : null,
+      ),
+    );
+
+    if (previewable.length > 1) {
+      stageTabs.hidden = false;
+      fill(stageTabs, previewable.map((a) => h('button.st3-pill' + (art && a.id === art.id ? '.active' : ''), {
+        type: 'button',
+        onclick: () => {
+          autoFollow = false;
+          selectedJobId = job.id;
+          selectedArtId = a.id;
+          renderToolbar();
+          void renderStage({ resetCamera: true });
+        },
+      }, a.name)));
+    } else {
+      stageTabs.hidden = true;
+      fill(stageTabs);
+    }
+
+    if (!art) {
+      if (viewer) { viewer.dispose(); viewer = null; }
+      lastStageKey = '';
+      stageControls.hidden = true;
+      const pct = typeof job.progressTotal === 'number' && job.progressTotal > 0
+        ? Math.max(0, Math.min(100, Math.round(((job.progressDone ?? 0) / job.progressTotal) * 100)))
+        : null;
+      fill(stageBody,
+        h('div.lj-stage-empty',
+          isRunning ? h('span.lj-dot.pulse', { style: { width: '14px', height: '14px' } }) : icon('cube'),
+          h('h3', isRunning ? 'Building live…' : job.status === 'queued' ? 'Queued…' : 'No visual preview for this job'),
+          h('p.muted', job.waitReason || job.progress || job.error || job.summary || 'Waiting for the first .glb or render image to land…'),
+          (isRunning || job.status === 'queued')
+            ? h('div.lj-progress-bar' + (pct === null && isRunning ? '.indeterminate' : ''), { style: { width: 'min(360px, 100%)' } },
+                h('div.lj-progress-fill', { style: { width: pct !== null ? `${pct}%` : '35%' } }),
+              )
+            : null,
+        ),
+      );
+      return;
+    }
+
+    const stageKey = `${job.id}:${art.id}:${art.updatedAt || job.finishedAt || ''}`;
+    if (stageKey === lastStageKey) return;
+    const switchedAsset = !lastStageKey.startsWith(`${job.id}:${art.id}:`);
+    lastStageKey = stageKey;
+    const url = cacheBustUrl(art.url, art.updatedAt || job.finishedAt || Date.now());
+
+    if (art.kind === 'image') {
+      if (viewer) { viewer.dispose(); viewer = null; }
+      stageControls.hidden = true;
+      fill(stageControls);
+      fill(stageBody, h('img.lj-modal-img', { src: url, alt: art.name }));
+      return;
+    }
+
+    stageControls.hidden = false;
+    fill(stageControls,
+      h('div.st3-cam-pills', ...['iso', 'front', 'right', 'top'].map((v) =>
+        h('button.st3-pill', { type: 'button', onclick: () => viewer?.frame(v) }, v.toUpperCase()),
+      )),
+      h('button.btn.small' + (wireframe ? '.primary' : ''), {
+        type: 'button',
+        onclick: (e) => {
+          wireframe = !wireframe;
+          viewer?.setWireframe(wireframe);
+          e.currentTarget.classList.toggle('primary', wireframe);
+        },
+      }, icon('wire'), 'Wireframe'),
+      h('span.muted.small', `${art.name} · Drag to orbit · Auto-updates live`),
+    );
+
+    if (!viewer) {
+      const canvas = h('canvas.st3-canvas');
+      fill(stageBody, canvas);
+      viewer = new MiniModelPreview(canvas);
+    }
+    try {
+      await viewer.load(url, { resetCamera: resetCamera || switchedAsset });
+    } catch (err) {
+      fill(stageBody, h('p.error-text', `Could not load 3D preview: ${err?.message || err}`));
+    }
+  }
+
+  function syncSelectionAndStage(resetCamera = false) {
+    const job = pickDisplayedJob();
+    selectedJobId = job?.id ?? null;
+    board.setSelectedJobId(selectedJobId);
+    renderToolbar();
+    void renderStage({ resetCamera });
+  }
+
+  const unsub = subscribeLiveJobs((next) => {
+    latest = next;
+    syncSelectionAndStage(false);
+  });
+
+  if (!latest.snapshot) void refreshLiveJobs();
+
+  return {
+    el: root,
+    title: 'Live Builds',
+    cleanup() {
+      unsub();
+      board.destroy();
+      viewer?.dispose();
+      viewer = null;
+    },
+  };
+}
+
+// ---------- Floating Bottom-Right Live Build Dock (visible from any page while building) ----------
+
+export function mountLiveJobsDock(host, getRoutePath) {
+  const dock = h('aside.lj-dock', { hidden: true, 'aria-live': 'polite' });
+  host.append(dock);
+  let dismissedForKey = '';
+  let tickTimer = 0;
+
+  function renderDock() {
+    const { snapshot: snap } = getLiveJobsState();
+    const path = getRoutePath();
+    const activeJobs = (snap?.jobs ?? []).filter((j) => j.status === 'running' || j.status === 'queued');
+    const running = activeJobs.filter((j) => j.status === 'running');
+    const activeKey = activeJobs.map((j) => j.id).sort().join(',');
+
+    if (!activeJobs.length || path === '/studio/live') {
+      if (!activeJobs.length) dismissedForKey = '';
+      dock.hidden = true;
+      if (tickTimer) { clearInterval(tickTimer); tickTimer = 0; }
+      return;
+    }
+    if (dismissedForKey && dismissedForKey === activeKey) {
+      dock.hidden = true;
+      if (tickTimer) { clearInterval(tickTimer); tickTimer = 0; }
+      return;
+    }
+
+    const primary = running[0] || activeJobs[0];
+    const isRunning = primary.status === 'running';
+    const startMs = isRunning && primary.startedAt ? Date.parse(primary.startedAt) : null;
+    const elapsed = liveElapsedMs(primary);
+    const hasRatio = typeof primary.progressTotal === 'number' && primary.progressTotal > 0;
+    const pct = hasRatio
+      ? Math.max(0, Math.min(100, Math.round(((primary.progressDone ?? 0) / primary.progressTotal) * 100)))
+      : null;
+    const thumb = (primary.artifacts ?? []).find((a) => a.kind === 'image' && a.url);
+
+    dock.hidden = false;
+    fill(dock,
+      h('div.lj-dock-head',
+        h('div.lj-dock-title',
+          h('span.lj-dot' + (isRunning ? '.pulse' : ''), { 'aria-hidden': 'true' }),
+          h('strong', isRunning ? 'Live Building' : 'Build Queued'),
+          activeJobs.length > 1 ? h('span.st3-tag', `+${activeJobs.length - 1} more`) : null,
+        ),
+        h('div.st3-row-actions',
+          elapsed !== null
+            ? h('span.lj-elapsed', startMs ? { 'data-dock-start': String(startMs) } : null, formatDuration(elapsed))
+            : null,
+          h('button.st3-mini-btn', {
+            type: 'button',
+            title: 'Hide until next build',
+            'aria-label': 'Dismiss live build dock',
+            onclick: () => { dismissedForKey = activeKey; dock.hidden = true; },
+          }, '✕'),
+        ),
+      ),
+      h('div.lj-dock-body',
+        thumb ? h('img.lj-dock-thumb', { src: cacheBustUrl(thumb.url, thumb.updatedAt), alt: thumb.name }) : null,
+        h('div.lj-dock-info',
+          h('div.lj-dock-label', primary.label || primary.kind),
+          h('div.lj-progress-bar' + (pct === null && isRunning ? '.indeterminate' : ''),
+            h('div.lj-progress-fill', { style: { width: pct !== null ? `${pct}%` : (isRunning ? '38%' : '0%') } }),
+          ),
+          h('div.lj-progress-text', primary.waitReason || primary.progress || (isRunning ? `Running ${primary.kind}…` : 'Queued…')),
+        ),
+      ),
+      h('div.lj-dock-actions',
+        h('a.btn.small.primary', { href: '#/studio/live' }, icon('activity'), 'Watch Live'),
+        primary.cancellable ? h('button.btn.small', { type: 'button', onclick: () => void cancelLiveJob(primary.id) }, 'Cancel') : null,
+      ),
+    );
+
+    if (isRunning && !tickTimer) {
+      tickTimer = setInterval(() => {
+        for (const el of dock.querySelectorAll('[data-dock-start]')) {
+          const started = Number(el.dataset.dockStart);
+          if (Number.isFinite(started)) el.textContent = formatDuration(Date.now() - started);
+        }
+      }, 500);
+    } else if (!isRunning && tickTimer) {
+      clearInterval(tickTimer);
+      tickTimer = 0;
+    }
+  }
+
+  const unsub = subscribeLiveJobs(renderDock);
+  return {
+    syncRoute: renderDock,
+    destroy() {
+      unsub();
+      if (tickTimer) { clearInterval(tickTimer); tickTimer = 0; }
+      dock.remove();
     },
   };
 }
