@@ -1,5 +1,6 @@
 import type { WatchEvents } from '../events.ts';
 import { HttpError, type Ctx, type Router } from '../http.ts';
+import { libraryFor, requireManager } from './access.ts';
 import { intParam, pageParams, route, scanStatusFor, validateLibrary, type Deps } from './helpers.ts';
 
 /** The order 3D models were asked for: `sort` is name, changed or size; `order` is asc or desc. */
@@ -9,21 +10,21 @@ export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents, a
   const { catalog, scanner, media, locks } = d;
 
   // ---- Browsing ---------------------------------------------------------------------------
-  route(r, 'GET /api/libraries', () => catalog.listLibraries().map((l) => (
-    locks.libraryLockIds(l.id, l.paths).length ? { ...l, locked: true } : l
+  route(r, 'GET /api/libraries', (ctx) => catalog.listLibraries().map((l) => libraryFor(ctx,
+    locks.libraryLockIds(l.id, l.paths).length ? { ...l, locked: true } : l,
   )));
 
   route(r, 'GET /api/libraries/:id', (ctx) => {
     const out = catalog.browseLibrary(ctx.user!.id, intParam(ctx, 'id'), ctx.query.get('sort'), ctx.query.get('order'));
     if (!out) throw new HttpError(404, 'Library not found.');
-    return out;
+    return { ...out, library: libraryFor(ctx, out.library) };
   });
 
   route(r, 'GET /api/libraries/:id/photos', (ctx) => {
     const library = catalog.getLibrary(intParam(ctx, 'id'));
     if (!library || library.type !== 'photos') throw new HttpError(404, 'Photos library not found.');
     const { offset, limit } = pageParams(ctx);
-    return { library, ...catalog.photoPage({ libraryId: library.id }, offset, limit) };
+    return { library: libraryFor(ctx, library), ...catalog.photoPage({ libraryId: library.id }, offset, limit) };
   });
 
   route(r, 'GET /api/albums/:id', (ctx) => {
@@ -74,7 +75,7 @@ export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents, a
     const library = catalog.getLibrary(intParam(ctx, 'id'));
     if (!library || library.type !== 'models') throw new HttpError(404, '3D models library not found.');
     const { offset, limit } = pageParams(ctx);
-    return { library, ...catalog.modelPage({ libraryId: library.id }, offset, limit, modelSort(ctx)) };
+    return { library: libraryFor(ctx, library), ...catalog.modelPage({ libraryId: library.id }, offset, limit, modelSort(ctx)) };
   });
 
   route(r, 'GET /api/models/:id', async (ctx) => {
@@ -126,7 +127,10 @@ export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents, a
     return { ...out, autoCaptions };
   });
 
-  route(r, 'GET /api/home', (ctx) => catalog.getHome(ctx.user!.id));
+  route(r, 'GET /api/home', (ctx) => {
+    const home = catalog.getHome(ctx.user!.id);
+    return { ...home, recent: home.recent.map((r) => ({ ...r, library: libraryFor(ctx, r.library) })) };
+  });
 
   route(r, 'GET /api/search', (ctx) => catalog.search(ctx.user!.id, ctx.query.get('q') ?? ''));
 
@@ -172,6 +176,7 @@ export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents, a
 
   // ---- Library administration & scans -----------------------------------------------------
   r.post('/api/libraries', async (ctx) => {
+    requireManager(ctx);
     const { name, type, paths, wholeComputer } = await validateLibrary(await ctx.body(), [], locks);
     const lib = catalog.createLibrary(name, type, paths, wholeComputer);
     scanner.enqueue([lib.id]);
@@ -179,6 +184,7 @@ export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents, a
   });
 
   r.put('/api/libraries/:id', async (ctx) => {
+    requireManager(ctx);
     const id = intParam(ctx, 'id');
     const lib = catalog.getLibrary(id);
     if (!lib) throw new HttpError(404, 'Library not found.');
@@ -200,6 +206,7 @@ export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents, a
   });
 
   r.delete('/api/libraries/:id', (ctx) => {
+    requireManager(ctx);
     const id = intParam(ctx, 'id');
     if (!catalog.getLibrary(id)) throw new HttpError(404, 'Library not found.');
     if (scanner.status.running && scanner.status.libraryId === id) {
@@ -214,6 +221,7 @@ export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents, a
     const id = intParam(ctx, 'id');
     if (!catalog.getLibrary(id)) throw new HttpError(404, 'Library not found.');
     const body = await ctx.body();
+    if (body?.confirmEmpty) requireManager(ctx); // Forgets everything in a folder that turned up empty.
     scanner.enqueue([id], { confirmEmpty: Boolean(body?.confirmEmpty) });
     return scanStatusFor(d, ctx);
   });

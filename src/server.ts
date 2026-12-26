@@ -5,16 +5,18 @@ import net from 'node:net';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { Auth } from './auth.ts';
+import { Auth, tokenKey } from './auth.ts';
 import { ConfigStore } from './config.ts';
 import { openDb } from './db.ts';
-import { HttpError, Router, createStaticHandler, parseCookies, readJson, sendJson, type Ctx } from './http.ts';
+import { HttpError, Router, createStaticHandler, heldCopy, parseCookies, readJson, sendJson, sendNotModified, type Ctx } from './http.ts';
 import { isAgentRequest, Locks, lockOwner, unlockToken } from './lock.ts';
 import { isOwnAddress, isTailnetPeer, networkAddresses, tailscaleAddresses } from './network.ts';
 import { Pairing } from './pairing.ts';
 import { watchForUpdates, type Updater } from './update.ts';
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
+/** Listings made only from library.db, the title language and what the request may see: see `listingRevision`. */
+const LISTING_ROUTE = /^\/api\/(?:home|libraries(?:\/\d+(?:\/(?:photos|models))?)?|series\/\d+|albums\/\d+)$/;
 const PUBLIC_ROUTES = new Set(['POST /api/pair/redeem']);
 /** What the pairing screens ask for: the start page's QR code, "Pair a device" and the tray's pairing window. */
 const PAIRING_ROUTE = /^\/api\/(?:control\/)?pair(?:\/|$)/;
@@ -118,8 +120,8 @@ async function loadLibrary(core: {
   scanner.onIdle = () => {
     translator.schedule();
     media.captions.schedule();
-    void media.photos.prune(catalog.photoVersions());
-    void media.models.prune(catalog.modelVersions());
+    void media.photos.prune((ids) => catalog.photoVersions(ids)).catch(() => {});
+    void media.models.prune((ids) => catalog.modelVersions(ids)).catch(() => {});
     void media.pruneCaches().catch(() => {});
     media.modelThumbs.schedule();
   };
@@ -188,6 +190,24 @@ async function loadLibrary(core: {
     if (store.config.hwAccel !== 'none') void ff.pickEncoder();
     if (store.config.upscale) void media.refreshUpscale();
   };
+  // Keyed, so that a client can't read anything from a revision, and new on every start.
+  const revisionKey = crypto.randomBytes(32);
+  const changesStmt = db.prepare('SELECT total_changes() AS n');
+  /**
+   * Stands for everything a listing is made from, so an equal one means the client's copy is still right. Any write to
+   * library.db changes it: SQLite counts this program's in total_changes() and other programs' in data_version. `local`
+   * is part of it because trust in this computer is a setting, not a row. Null for answers the client must not keep:
+   * Shuffle, and everything a device sees while it has a folder unlocked.
+   */
+  const listingRevision = (url: URL, userId: number, local: boolean): string | null => {
+    if (!LISTING_ROUTE.test(url.pathname) || url.searchParams.get('sort') === 'random') return null;
+    const version = locks.lockedVersion();
+    if (version === null) return null;
+    const { n } = changesStmt.get() as { n: number };
+    return crypto.createHmac('sha256', revisionKey)
+      .update(JSON.stringify([version, n, catalog.englishTitles, userId, local, url.pathname + url.search]))
+      .digest('base64url');
+  };
   const start = () => {
     warmTimer = setInterval(() => { if (!core.pairingNow()) warmUp(); }, WARM_UP_MS).unref();
     scheduleScans();
@@ -205,7 +225,7 @@ async function loadLibrary(core: {
     translator.stop();
     await Promise.all([scanner.stop(), media.stopAll()]);
   };
-  return { ff, scanner, media, locks, router, start, warmUp, onListening, close, isHlsMediaFile, isPlayMediaFile };
+  return { ff, scanner, media, locks, router, listingRevision, start, warmUp, onListening, close, isHlsMediaFile, isPlayMediaFile };
 }
 
 export async function startServer(opts: StartOptions = {}) {
@@ -394,7 +414,7 @@ export async function startServer(opts: StartOptions = {}) {
 
       let bodyPromise: Promise<any> | undefined;
       const ctx: Ctx = {
-        req, res, params: match.params, query: url.searchParams, user, local, device, token,
+        req, res, params: match.params, query: url.searchParams, user, local, device, token: token && tokenKey(token),
         body: () => (bodyPromise ??= peekedBody !== undefined ? Promise.resolve(peekedBody) : readJson(req)),
         keepOpen: finished,
       };
@@ -417,12 +437,17 @@ export async function startServer(opts: StartOptions = {}) {
         lib?.media.modelThumbs.yieldToUser();
         if (!pairingRoute && (!pairingNow() || PLAYBACK_ROUTE.test(url.pathname))) lib?.warmUp();
       }
-      const handle = () => match.handler(ctx);
+      let revision: string | null = null;
+      const handle = () => {
+        if (lib && user && method === 'GET') revision = lib.listingRevision(url, user.id, local);
+        const held = revision && heldCopy(req);
+        return held && held.revision === revision ? sendNotModified(res, held.tag) : match.handler(ctx);
+      };
       const result = lib
         ? await lib.locks.run(res, unlockToken(req), lockOwner(ctx), renew, handle, { denyUnlock: isAgentRequest(req) || prewarm })
         : await handle();
       if (routeKey === 'POST /api/pair/redeem') holdBackground(quietMs.paired);
-      if (!res.headersSent && !res.writableEnded) await sendJson(res, 200, result ?? { ok: true });
+      if (!res.headersSent && !res.writableEnded) await sendJson(res, 200, result ?? { ok: true }, revision);
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
       if (status === 500) console.error(`[http] ${method} ${url.pathname}:`, err);

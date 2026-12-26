@@ -69,8 +69,12 @@ test('a folder locks from its page, unlocks with the PIN pad and closes when loc
       await wait(() => document.querySelector('dialog[open] h1')?.textContent.includes('again'), 'the second PIN pad');
       await typePin('000000');
       const mismatch = await wait(() => document.querySelector('dialog[open] .error-text:not([hidden])')?.textContent, 'the mismatch message');
+      const asked = [];
+      const { fetch } = window;
+      window.fetch = (url, init) => { asked.push([url, init?.headers?.['If-None-Match'] ?? null]); return fetch(url, init); };
       await typePin('482913');
       await wait(() => location.hash === '#/' && !document.querySelector('dialog[open]'), 'Home, after the folder hid');
+      const list = await wait(() => asked.find(([url]) => url === '/api/libraries'), 'the side bar asking again');
       location.hash = '#/library/${lib.id}';
       await wait(() => folderNames().length === 1, 'one folder left');
       const hidden = folderNames();
@@ -91,11 +95,12 @@ test('a folder locks from its page, unlocks with the PIN pad and closes when loc
       lockEntry().click();
       await wait(() => !document.querySelector('.model-viewer') && location.hash === '#/', 'the viewer closed');
       await wait(() => lockEntry().textContent.includes('Unlock'), 'Unlock in the rail');
-      return { short, mismatch, hidden, entry, wrong, shown };
+      return { short, mismatch, hidden, entry, wrong, shown, keptTag: list[1] };
     `);
     assert.equal(out.short, 'Enter all 6 digits.');
     assert.match(out.mismatch, /don’t match/);
     assert.deepEqual(out.hidden, ['Ships']);
+    assert.equal(out.keptTag, null, 'the page dropped the listings it kept when the folder locked');
     assert.equal(out.entry, 'Unlock');
     assert.match(out.wrong, /doesn’t open any folder/);
     assert.deepEqual(out.shown.sort(), ['Okapi Parts', 'Ships']);
@@ -136,7 +141,7 @@ test('a folder locks from its page, unlocks with the PIN pad and closes when loc
   assert.deepEqual([after.mode, after.mtimeMs, after.size], [before.stat.mode, before.stat.mtimeMs, before.stat.size]);
 });
 
-test('a paired phone can set up a folder PIN from Settings → Locked folders', { skip: !chrome && 'needs Chrome' }, async (t) => {
+test('a paired phone that may manage the server can set up a folder PIN from Settings → Locked folders', { skip: !chrome && 'needs Chrome' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-phone-setup-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const models = path.join(root, 'Models');
@@ -162,6 +167,13 @@ test('a paired phone can set up a folder PIN from Settings → Locked folders', 
 
   const phone = await openChrome(`${base}/#/pair/${code}`, '390,844', path.join(root, 'profile-phone'));
   try {
+    // Choosing any folder on the server is for devices that may manage it. The app asks what it may do when it starts.
+    await phone.run(`${PRELUDE} await wait(() => document.querySelector('.rail, .splash-card button, .auth-card button'), 'pairing');`);
+    app.store.update({ trustLocal: true });
+    const [{ id }] = await (await fetch(base + '/api/devices')).json();
+    await fetch(`${base}/api/devices/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'test' }, body: '{"canManage":true}' });
+    app.store.update({ trustLocal: false });
+    await phone.run('setTimeout(() => location.reload(), 0); await new Promise((r) => setTimeout(r, 50));').catch(() => {});
     const out = await phone.run(`${PRELUDE}
       const typePin = async (pin) => {
         const boxes = await wait(() => { const b = document.querySelectorAll('dialog[open] .pin-box'); return b.length === 6 && b; }, 'the PIN pad');

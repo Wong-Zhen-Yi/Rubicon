@@ -16,7 +16,7 @@ import { ConfigStore } from '../src/config.ts';
 import { now, openDb, type ModelRow } from '../src/db.ts';
 import { FFmpeg } from '../src/ffmpeg.ts';
 import { HttpError, Router } from '../src/http.ts';
-import { folderKey, IDLE_MS, insideFolder, isAgentRequest, Locks } from '../src/lock.ts';
+import { folderKey, IDLE_MS, insideFolder, isAgentRequest, Locks, resetLocks } from '../src/lock.ts';
 import { startServer } from '../src/main.ts';
 import { Artwork } from '../src/media/artwork.ts';
 import { Captions } from '../src/media/captions.ts';
@@ -116,8 +116,13 @@ test('each PIN opens only its own folders, for one device, until it is idle', as
   // Unlocking lasts 15 minutes from the last use. Status checks don't count as use.
   tick(IDLE_MS - 1000);
   assert.equal(locks.run(res, phone.token, 'device:phone', false, () => !locks.hidden('/media/A/x.jpg')), true);
+  const tagged = (token?: string) => locks.run(res, token, 'device:phone', false, () => locks.lockedVersion()) !== null;
+  assert.equal(tagged(), true);
+  assert.equal(tagged(phone.token), false, 'nothing seen while a folder is unlocked may be kept');
+  assert.equal(locks.lockedVersion(), null, 'nor anything outside a request, which sees every folder');
   tick(2000);
   assert.equal(sees(phone.token, 'device:phone', '/media/A/x.jpg'), false, 'idle for 15 minutes');
+  assert.equal(tagged(phone.token), true);
 
   const again = await locks.unlock('111111', 'device:phone', phone.token);
   tick(IDLE_MS - 1000);
@@ -169,6 +174,56 @@ function diskState(dir: string) {
 }
 
 const SECRETS = ['Zebra', 'Walrus', 'Narwhal', 'Okapi', 'Quokka'];
+
+test('an unlock ends with its lock, and never opens a later lock that gets the same number', async (t) => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-reuse-')), 'library.db');
+  const db = new DatabaseSync(file);
+  const other = new DatabaseSync(file); // Another program, as `npm run reset-locks` is.
+  t.after(() => {
+    db.close();
+    other.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  });
+  const locks = new Locks(db, { platform: 'linux', log: () => {} });
+  const sees = (token: string, film: string) => locks.visibleTo(token, 'device:a', film);
+
+  const first = await locks.add('/media/First', '111111');
+  const { token } = await locks.unlock('111111', 'device:a', undefined);
+  assert.equal(sees(token, '/media/First/film.mkv'), true);
+
+  // Removed and replaced before the server looked at the locks again.
+  assert.equal(resetLocks(other, undefined, 'linux'), 1);
+  const second = await locks.add('/media/Second', '222222');
+  assert.equal(second.id, first.id, 'SQLite gives the number out again');
+  assert.equal(sees(token, '/media/Second/film.mkv'), false);
+  assert.deepEqual(locks.unlockedFolders(token, 'device:a'), []);
+
+  // The same folder locked again, with a request in between that sees the locks gone.
+  await locks.unlock('222222', 'device:a', token);
+  resetLocks(other, '/media/Second', 'linux');
+  assert.equal(sees(token, '/media/Second/film.mkv'), true, 'not locked any more');
+  await locks.add('/media/Second', '333333');
+  assert.equal(sees(token, '/media/Second/film.mkv'), false);
+
+  // Replaced while the PIN of the old one was being checked.
+  const checking = locks.unlock('333333', 'device:a', token);
+  locks.removePath('/media/Second');
+  other.prepare("INSERT INTO locked_folders (path, path_key, pin_hash, added_at) VALUES ('/media/Third', '/media/Third', 'x', 1)").run();
+  assert.equal(sees(token, '/media/Third/film.mkv'), false);
+  await refused(checking, 403);
+  assert.equal(sees(token, '/media/Third/film.mkv'), false);
+});
+
+test('a removed lock leaves other unlocks alone, and so does a new PIN', async () => {
+  const { locks } = lockBench();
+  const [a, b] = [await locks.add('/media/A', '111111'), await locks.add('/media/B', '111111')];
+  const { token } = await locks.unlock('111111', 'local', undefined);
+  await locks.changePin(b.id, '222222');
+  await locks.add('/media/C', '333333');
+  assert.deepEqual(locks.unlockedFolders(token, 'local').map((f) => f.id), [a.id, b.id]);
+  locks.remove(a.id);
+  assert.deepEqual(locks.unlockedFolders(token, 'local').map((f) => f.id), [b.id]);
+});
 
 test('locked folders are hidden from every route until a device enters the PIN', { skip: !hasFfmpeg && 'ffmpeg not installed' }, async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-'));
@@ -240,6 +295,8 @@ test('locked folders are hidden from every route until a device enters the PIN',
     app.store.update({ trustLocal: true });
     assert.equal(redeemed.status, 200);
     phoneCookie = unlockCookie(redeemed);
+    // Allowed to manage, so that it can ask for every route below.
+    assert.equal((await desktop(`/api/devices/${redeemed.json.device.id}`, { method: 'PUT', body: { canManage: true } })).status, 200);
   }
 
   // What's in the library before anything is locked.
@@ -883,7 +940,7 @@ test('Artwork hides locked sidecars, sends no-store for unresized large posters,
   fs.writeFileSync(path.join(subsDir, '999-s0-100.vtt'), 'drop');
   fs.writeFileSync(path.join(subsDir, 'auto-999-abcdef.vtt'), 'keep-whisper');
 
-  const removed = await artwork.pruneCache(new Set([1]));
+  const removed = await artwork.pruneCache((ids) => new Set([1].filter((id) => ids.has(id))));
   assert.equal(removed, 2);
   assert.equal(fs.existsSync(path.join(thumbsDir, 'item-1-100.jpg')), true);
   assert.equal(fs.existsSync(path.join(thumbsDir, 'item-999-100.jpg')), false);
@@ -1167,4 +1224,101 @@ test('only what a person does keeps a folder unlocked, not what an open page ask
   }
   assert.equal(await secondsLeft(desktop), null);
   assert.equal((await desktop(`/api/items/${item}`)).status, 404, 'the movie is hidden again');
+});
+
+test('a kept listing never outlives an unlock, and its tag says nothing about locked folders', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-tags-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(root, { recursive: true, force: true }));
+  const models = path.join(root, 'Models');
+  for (const name of ['Ships', 'Narwhal']) {
+    fs.mkdirSync(path.join(models, name), { recursive: true });
+    fs.writeFileSync(path.join(models, name, `${name}.glb`), glbTriangle());
+  }
+  const dataDir = path.join(root, 'data');
+  const app = await startServer({ dataDir, host: '127.0.0.1', port: 0, quiet: true, controlToken: '' });
+  cleanup.defer(() => app.close());
+  const base = `http://127.0.0.1:${app.port}`;
+  const post = (url: string, body: unknown, cookie?: string) => request(base, url, { method: 'POST', body, cookie });
+  const lib = (await post('/api/libraries', { name: 'Models', type: 'models', paths: [models] })).json.id;
+  await app.scanner.idle();
+  const url = `/api/libraries/${lib}`;
+  const narwhal = (await request(base, url)).json.albums.find((a: any) => a.name === 'Narwhal').id;
+  const urls = ['/api/home', '/api/libraries', url, `${url}/models`, `/api/albums/${narwhal}`];
+  const ask = (at: string, tag?: string, cookie?: string, headers: Record<string, string> = {}) =>
+    request(base, at, { cookie, headers: { ...headers, ...(tag ? { 'If-None-Match': tag } : {}) } });
+
+  // Copies made before the folder locked are out of date at once.
+  const open = new Map<string, string>();
+  for (const at of urls) open.set(at, (await ask(at)).headers.etag!);
+  assert.equal((await post('/api/lock/folders', { path: path.join(models, 'Narwhal'), pin: '246810' })).status, 200);
+  const locked = new Map<string, string>();
+  for (const at of urls) {
+    const res = await ask(at, open.get(at));
+    assert.equal(res.status, at === `/api/albums/${narwhal}` ? 404 : 200, at);
+    assert.doesNotMatch(res.text, /Narwhal/, at);
+    if (res.status === 200) locked.set(at, res.headers.etag!);
+    else assert.equal(res.headers.etag, undefined, 'a hidden folder looks like one that never was');
+  }
+
+  // Unlocked answers carry no tag, whatever the request sends.
+  const unlock = async (cookie?: string) => {
+    const res = await post('/api/lock/unlock', { pin: '246810' }, cookie);
+    assert.equal(res.status, 200);
+    return res.headers['set-cookie']![0].split(';')[0];
+  };
+  const seesNarwhal = async (cookie: string) => {
+    for (const at of urls) {
+      for (const tag of [undefined, open.get(at), locked.get(at)]) {
+        const res = await ask(at, tag, cookie);
+        assert.equal(res.status, 200, at);
+        assert.equal(res.headers.etag, undefined, at);
+        assert.equal(res.headers['cache-control'], 'no-store', at);
+        if (at !== '/api/libraries') assert.match(res.text, /Narwhal/, at);
+      }
+    }
+  };
+  /** The locked view, from the copy made before unlocking or in full; never from a copy that had the folder in it. */
+  const seesNothing = async (cookie?: string, headers?: Record<string, string>) => {
+    for (const [at, tag] of locked) {
+      assert.equal((await ask(at, tag, cookie, headers)).status, 304, at);
+      for (const other of [undefined, open.get(at)]) {
+        const res = await ask(at, other, cookie, headers);
+        assert.equal(res.status, 200, at);
+        assert.doesNotMatch(res.text, /Narwhal/, at);
+        assert.equal(res.headers.etag, tag, 'the same tag whether or not the device had the folder unlocked');
+      }
+    }
+    assert.equal((await ask(`/api/albums/${narwhal}`, open.get(`/api/albums/${narwhal}`), cookie, headers)).status, 404);
+  };
+  await seesNothing();
+  let cookie = await unlock();
+  await seesNarwhal(cookie);
+  await seesNothing(undefined);
+  // Agents get the locked view even with an unlocked device's cookie.
+  await seesNothing(cookie, { 'X-Rubicon-Agent': 'test-agent' });
+  await seesNothing(cookie, { 'X-Requested-With': 'cli-anything-rubicon' });
+
+  // Lock now.
+  assert.equal((await post('/api/lock/lock', {}, cookie)).status, 200);
+  await seesNothing(cookie);
+
+  // Fifteen idle minutes.
+  cookie = await unlock();
+  t.mock.timers.tick(IDLE_MS - 1000);
+  await seesNarwhal(cookie);
+  t.mock.timers.tick(IDLE_MS + 1000);
+  await seesNothing(cookie);
+
+  // No tag holds a name, a number or the lock's row.
+  for (const tag of [...open.values(), ...locked.values()].filter(Boolean)) assert.match(tag, /^"[\w-]{43}\.[\w-]{43}"$/);
+
+  // Resetting the locks from another program shows the folder again.
+  const other = openDb(path.join(dataDir, 'library.db'));
+  assert.equal(resetLocks(other), 1);
+  other.close();
+  const res = await ask(url, locked.get(url));
+  assert.equal(res.status, 200);
+  assert.match(res.text, /Narwhal/);
 });

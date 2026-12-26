@@ -1,7 +1,7 @@
 // 3D model libraries: the album list (All Models first), an album's or the whole library's model grid, and model
 // cards for Home. Tiles without a thumbnail get one drawn by this browser, one at a time, and sent to the server so
 // every device has it. The viewer is in model-viewer.js; the 3D drawing in model-3d.js, loaded only when needed.
-import { announce, api, bytes, emptyState, fill, h, icon, store, toast } from './lib.js';
+import { announce, api, byName, bytes, emptyState, fill, h, icon, longList, store, toast } from './lib.js';
 import { hiddenNote, hideButton } from './hide.js';
 import { lockButton } from './lock.js';
 
@@ -151,10 +151,21 @@ export function resumeModelThumbs() {
   if (queue.length) void drain();
 }
 
-function viewportScore(id) {
+/** What waits for a picture on this page, by model: one look at the page, not one for every job. */
+function waitingTargets() {
+  const byId = new Map();
+  for (const el of document.querySelectorAll('[data-model-thumb], [data-model-cover]')) {
+    const id = Number(el.dataset.modelThumb ?? el.dataset.modelCover);
+    if (byId.has(id)) byId.get(id).push(el);
+    else byId.set(id, [el]);
+  }
+  return byId;
+}
+
+function viewportScore(targets) {
   let best = Infinity;
   const mid = innerHeight / 2;
-  for (const el of thumbTargets(id)) {
+  for (const el of targets) {
     const r = el.getBoundingClientRect();
     if (r.width === 0 && r.height === 0) continue;
     if (r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth) return 0;
@@ -166,17 +177,18 @@ function viewportScore(id) {
 
 /** Picks the next connected job, preferring tiles currently on screen over ones scrolled out of view. */
 function pickNextJob() {
+  const waiting = waitingTargets();
   for (let i = queue.length - 1; i >= 0; i--) {
-    if (!thumbTargets(queue[i].id).length) {
+    if (!waiting.has(queue[i].id)) {
       pending.delete(queue[i].id);
       queue.splice(i, 1);
     }
   }
   if (!queue.length) return null;
   let bestIdx = 0;
-  let bestScore = viewportScore(queue[0].id);
+  let bestScore = viewportScore(waiting.get(queue[0].id));
   for (let i = 1; i < queue.length && bestScore > 0; i++) {
-    const score = viewportScore(queue[i].id);
+    const score = viewportScore(waiting.get(queue[i].id));
     if (score < bestScore) {
       bestScore = score;
       bestIdx = i;
@@ -528,7 +540,7 @@ export function modelCard(m) {
 }
 
 const ALBUM_SORTS = {
-  name: { label: 'Name', compare: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }) },
+  name: { label: 'Name', compare: (a, b) => byName(a.name, b.name) },
   newest: { label: 'Recently changed', compare: (a, b) => (b.lastShotAt ?? 0) - (a.lastShotAt ?? 0) },
   count: { label: 'Most models', compare: (a, b) => b.count - a.count },
   size: { label: 'Largest', compare: (a, b) => b.size - a.size },
@@ -771,6 +783,7 @@ export function modelsLibraryView(data) {
   const crumbBar = h('div.model-crumb-bar', { hidden: true });
   const workspace = h('div.model-workspace');
   const content = h('div.model-workspace-main');
+  const list = longList(content, () => requeueCovers(content));
   const inspectorHost = h('aside.model-inspector', { hidden: true, 'aria-label': 'Folder inspector' });
   workspace.append(content, inspectorHost);
 
@@ -951,34 +964,31 @@ export function modelsLibraryView(data) {
       ].filter((s) => s.items.length);
 
       if (!shelves.length) {
-        content.replaceChildren(noMatches);
+        list.show([{ el: noMatches }]);
       } else {
         // Clone lightweight wrappers only when an album appears in multiple shelves; reuse primary node on first occurrence.
         const used = new Set();
-        const sections = shelves.map((s) => {
-          const cards = s.items.map((e) => {
-            if (!used.has(e.a.id)) {
-              used.add(e.a.id);
-              const n = nodeFor(e);
-              n._sync(e.a, e.a.crumbs);
-              return n;
-            }
-            return albumCard({
-              href: `#/album/${e.a.id}`,
-              fallback: makeFallback('album', e.a.id, e.a.count),
-              ...e.a,
-              onPin: () => void togglePin(e),
-              onInspect: () => { inspectedId = inspectedId === e.a.id ? null : e.a.id; renderInspector(); },
-            });
+        const card = (e) => {
+          if (!used.has(e.a.id)) {
+            used.add(e.a.id);
+            const n = nodeFor(e);
+            n._sync(e.a, e.a.crumbs);
+            return n;
+          }
+          return albumCard({
+            href: `#/album/${e.a.id}`,
+            fallback: makeFallback('album', e.a.id, e.a.count),
+            ...e.a,
+            onPin: () => void togglePin(e),
+            onInspect: () => { inspectedId = inspectedId === e.a.id ? null : e.a.id; renderInspector(); },
           });
-          return h('section.model-shelf',
-            h('div.model-shelf-head', h('h2', s.title), h('span.muted.small', `${s.items.length} folder${s.items.length === 1 ? '' : 's'}`)),
-            h('div.grid.album-grid', ...cards),
-          );
-        });
-        content.replaceChildren(...sections);
+        };
+        list.show(shelves.map((s) => {
+          const body = h('div.grid.album-grid');
+          const head = h('div.model-shelf-head', h('h2', s.title), h('span.muted.small', `${s.items.length} folder${s.items.length === 1 ? '' : 's'}`));
+          return { el: h('section.model-shelf', head, body), body, items: s.items, card };
+        }));
       }
-      requeueCovers(content);
       return;
     }
 
@@ -1011,16 +1021,21 @@ export function modelsLibraryView(data) {
           const bl = Math.max(...b.entries.map((e) => e.a.lastShotAt ?? 0));
           return bl - al;
         }
-        return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+        return byName(a.name, b.name);
       });
 
       const sections = [];
       if (!filtering) {
-        sections.push(h('div.grid.album-grid.model-all-row', allCard));
+        sections.push({ el: h('div.grid.album-grid.model-all-row', allCard) });
       }
       if (!orderedGroups.length) {
-        sections.push(noMatches);
+        sections.push({ el: noMatches });
       } else {
+        const card = (e) => {
+          const n = nodeFor(e);
+          n._sync(e.a, e.project?.subCrumbs ?? []);
+          return n;
+        };
         for (const g of orderedGroups) {
           const isOpen = openProjects.has(g.key) || Boolean(term);
           const head = h('div.model-project-head',
@@ -1043,18 +1058,12 @@ export function modelsLibraryView(data) {
               h('button.btn.ghost.small', { type: 'button', onclick: () => { drillKey = g.key; draw(); } }, 'Focus →'),
             ),
           );
-          const body = isOpen
-            ? h('div.grid.album-grid.model-project-body', ...g.entries.map((e) => {
-                const n = nodeFor(e);
-                n._sync(e.a, e.project?.subCrumbs ?? []);
-                return n;
-              }))
-            : null;
-          sections.push(h('section.model-project', { class: isOpen ? 'is-open' : undefined }, head, body));
+          const body = isOpen ? h('div.grid.album-grid.model-project-body') : null;
+          const el = h('section.model-project', { class: isOpen ? 'is-open' : undefined }, head, body);
+          sections.push({ el, body, items: isOpen ? g.entries : [], card });
         }
       }
-      content.replaceChildren(...sections);
-      requeueCovers(content);
+      list.show(sections);
       return;
     }
 
@@ -1062,36 +1071,15 @@ export function modelsLibraryView(data) {
     const grid = h('div.grid.album-grid');
     const items = filtering ? shown : [allCard, ...shown];
     if (filtering && !shown.length) items.push(noMatches);
-    const BATCH = 80;
-    let rendered = 0;
-    const sentinel = h('div.photo-more', { 'aria-hidden': 'true', hidden: true });
-    const appendMore = () => {
-      if (rendered >= items.length) {
-        sentinel.hidden = true;
-        return;
-      }
-      const next = items.slice(rendered, rendered + BATCH);
-      rendered += next.length;
-      const frag = next.map((item) => {
-        if (item === allCard || item === noMatches) return item;
-        const n = nodeFor(item);
-        n._sync(item.a, drillKey ? (item.project?.subCrumbs ?? []) : item.a.crumbs);
-        return n;
-      });
-      grid.append(...frag);
-      requeueCovers(grid);
-      sentinel.hidden = rendered >= items.length;
+    const card = (item) => {
+      if (item === allCard || item === noMatches) return item;
+      const n = nodeFor(item);
+      n._sync(item.a, drillKey ? (item.project?.subCrumbs ?? []) : item.a.crumbs);
+      return n;
     };
-    gridObserver?.disconnect();
-    gridObserver = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting)) appendMore();
-    }, { rootMargin: '800px 0px' });
-    gridObserver.observe(sentinel);
-    appendMore();
-    content.replaceChildren(grid, sentinel);
+    list.show([{ el: grid, body: grid, items, card }]);
   };
 
-  let gridObserver = null;
   draw();
   fill(el,
     hiddenNote(lib),
@@ -1100,7 +1088,7 @@ export function modelsLibraryView(data) {
     crumbBar,
     workspace,
   );
-  return { el, cleanup: () => { clearTimeout(filterTimer); gridObserver?.disconnect(); } };
+  return { el, reach: list.reach, cleanup: () => { clearTimeout(filterTimer); list.stop(); } };
 }
 
 /**

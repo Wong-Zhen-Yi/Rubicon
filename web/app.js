@@ -1,4 +1,4 @@
-import { ApiError, announce, api, emptyState, fill, clock, episodeCode, h, icon, languageName, libraryIcon, prefs, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
+import { ApiError, announce, api, emptyState, fill, forgetListings, clock, episodeCode, h, icon, languageName, libraryIcon, prefs, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
 import { hiddenNote, hideButton, setLibraryHidden } from './hide.js';
 import { canGoBack, go, refreshLibraries, registerNavigation, state } from './nav.js';
 import { art, frameCard, gridSection, movieCard, seriesCard, shelf, spotlight, watchHref } from './cards.js';
@@ -452,11 +452,12 @@ async function render() {
 
   // Keep the previous page on screen while the next one loads; only an empty shell gets a placeholder.
   if (!main.hasChildNodes()) fill(main, skeleton());
-  const show = async (el) => {
+  const show = async (el, reach) => {
     const initial = firstRender;
     firstRender = false;
     await (initial ? (fn) => fn() : swapView)(async () => {
       fill(main, el);
+      reach?.(restoreY); // A list built as it is scrolled: far enough to go back to where it was.
       restoreScroll(restoreY);
       // Let the title artwork decode (briefly) so the poster doesn't morph into an empty box.
       const hero = main.querySelector('.title-layout > .art img');
@@ -484,7 +485,7 @@ async function render() {
     onWatch = out?.onWatch ?? null;
     contentKey = key;
     setBusy(false);
-    if (out?.el) await show(out.el);
+    if (out?.el) await show(out.el, out.reach);
     if (seq !== renderSeq) return;
     out?.onShown?.();
     document.title = 'Rubicon';
@@ -507,6 +508,7 @@ function skeleton() {
 
 window.addEventListener('hashchange', render);
 window.addEventListener('rubicon:signed-out', () => {
+  forgetListings();
   state.me = null;
   showPairScreen('This device isn’t paired any more. Pair it again to keep watching.');
 });
@@ -642,7 +644,7 @@ function renderRail() {
 
   if (compactNavigation.matches) {
     fill(rail, primary,
-      railDisclosure('Libraries', 'film', libraries.length ? libraries : [h('a', { href: '#/settings/libraries' }, 'Manage libraries')]),
+      railDisclosure('Libraries', 'film', libraries.length ? libraries : [h('a', { href: '#/settings/libraries' }, state.me?.canManage ? 'Manage libraries' : 'See libraries')]),
       railDisclosure('More', 'gear', [...studios, saved, activity, lockEntry, settings, pair]),
     );
   } else {
@@ -822,7 +824,8 @@ let librariesReady = Promise.resolve();
 let earlyHome = null;
 
 async function start(me, home = null) {
-  state.me = me;
+  // A server that hasn't restarted after an update doesn't say who may manage it.
+  state.me = { ...me, canManage: me.canManage ?? me.local };
   fill(app);
   live.start();
   if (me?.local) startLiveJobs();
@@ -876,7 +879,7 @@ function showSplash(me) {
   const pair = me.local
     ? h('div.splash-pair', { hidden: true },
       h('div.qr-frame'),
-      h('p.muted.small', 'Scan to pair a device'),
+      h('p.muted.small', 'Scan to pair a device. This code keeps working until you replace it.'),
     )
     : null;
   fill(app,
@@ -894,7 +897,7 @@ function showSplash(me) {
   // Skip the pair POST when /api/me already knows no QR address exists (loopback-only host).
   if (pair && me.canPair) {
     const qr = pair.querySelector('.qr-frame');
-    const paired = (device) => fill(pair.querySelector('p'), `Paired ${device}. Scan to pair another device`);
+    const paired = (device) => fill(pair.querySelector('p'), `Paired ${device}. Scan to pair another device.`);
     loadPairingQr(qr, paired).then((ok) => {
       if (ok && app.contains(pair)) pair.hidden = false;
     });
@@ -981,6 +984,10 @@ function drawHome(el, data) {
       homeTitle(false),
       emptyState('Every library is hidden', 'Your files haven’t moved. Choose what to show in Settings.', h('a.btn.primary', { href: '#/settings/libraries' }, icon('eye'), 'Choose libraries')),
     );
+    return cleanups;
+  }
+  if (!data.recent.length && !state.me?.canManage) {
+    el.append(homeTitle(false), emptyState('Nothing to watch yet', 'Libraries are added on the computer running Rubicon.'));
     return cleanups;
   }
   if (!data.recent.length) {
@@ -1466,7 +1473,7 @@ async function seriesView({ params, query }) {
             `${n.position ? 'Resume' : 'Play'} ${episodeCode(n)}`.trim())
         : null,
       saveButton(s),
-      n ? upscaleToggle(upscale, n.width, n.height) : null,
+      state.me?.canManage && n ? upscaleToggle(upscale, n.width, n.height) : null,
       lockButton({ series: s.id }, 'show'),
       h('button.btn', {
         type: 'button',
@@ -1701,7 +1708,7 @@ async function itemView({ params }) {
     fill(actions,
       resume ? h('a.btn.primary', { href: `#/watch/${it.id}?t=${Math.floor(it.position)}` }, icon('play'), `Resume from ${clock(it.position)}`) : null,
       h(resume ? 'a.btn' : 'a.btn.primary', { href: `#/watch/${it.id}` }, icon('play'), resume ? 'Play from start' : 'Play'),
-      m.video?.width ? upscaleToggle(upscale, m.video.width, m.video.height) : null,
+      state.me?.canManage && m.video?.width ? upscaleToggle(upscale, m.video.width, m.video.height) : null,
       state.me?.local ? h('a.btn', { href: `#/studio/video?itemId=${it.id}` }, icon('scissors'), 'Edit video') : null,
       saveButton(it), watchBtn,
       isEp ? null : lockButton({ item: it.id }, 'movie'),
@@ -1777,9 +1784,11 @@ function channels(n) {
 
 // ---------- Search ----------
 async function searchView({ query }) {
-  const files = query.get('mode') === 'files';
+  // Looking through the server's folders is part of managing it.
+  const canBrowse = Boolean(state.me?.canManage);
+  const files = canBrowse && query.get('mode') === 'files';
   const heading = h('div.page-head', h('h1', 'Search'));
-  const tabs = h('nav.tabs', { 'aria-label': 'Search type' },
+  const tabs = !canBrowse ? null : h('nav.tabs', { 'aria-label': 'Search type' },
     h('a', { href: '#/search', 'aria-current': files ? undefined : 'page' }, 'Titles'),
     h('a', { href: '#/search?mode=files', 'aria-current': files ? 'page' : undefined }, 'Files & folders'),
   );

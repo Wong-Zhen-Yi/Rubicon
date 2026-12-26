@@ -178,9 +178,7 @@ export class MediaService {
   }
 
   pruneCaches() {
-    const collectIds = () => this.catalog.listItemIds();
-    const validItemIds = this.locks ? this.locks.unscoped(collectIds) : collectIds();
-    return this.artwork.pruneCache(validItemIds);
+    return this.artwork.pruneCache((ids) => this.catalog.existingItemIds(ids));
   }
 
   private upscaleDecisionOptions(overrides?: UpscaleOverrides) {

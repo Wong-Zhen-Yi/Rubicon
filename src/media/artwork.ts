@@ -8,6 +8,7 @@ import type { ItemRow } from '../db.ts';
 import type { FFmpeg } from '../ffmpeg.ts';
 import { HttpError, sendFile } from '../http.ts';
 import type { Locks } from '../lock.ts';
+import { cacheFileBatches, idsIn } from './cache-files.ts';
 
 export type ArtworkLocks = Pick<Locks, 'hidden' | 'unscoped'>;
 
@@ -216,9 +217,10 @@ export class Artwork {
 
   /**
    * Removes stale temporary files and cached artwork/subtitles for removed items (or older than `maxAgeMs`).
+   * `existing` answers which of the item ids found in file names are still in the library.
    * Never touches Whisper auto-caption files (`auto-*`, `whisper-*`) in `cache/subs`.
    */
-  async pruneCache(validItemIds?: Set<number>, maxAgeMs = 30 * 24 * 60 * 60_000): Promise<number> {
+  async pruneCache(existing?: (ids: Set<number>) => Set<number>, maxAgeMs = 30 * 24 * 60 * 60_000): Promise<number> {
     const cutoff = Date.now() - maxAgeMs;
     const tempCutoff = Date.now() - 60 * 60_000;
     let removed = 0;
@@ -238,46 +240,56 @@ export class Artwork {
 
     // 1. Thumbnails, seek frames, animated previews
     const thumbsDir = this.store.path('cache', 'thumbs');
-    for (const name of await fs.promises.readdir(thumbsDir).catch(() => [] as string[])) {
-      const file = path.join(thumbsDir, name);
-      if (name.includes('.tmp')) {
-        await removeIf(file, await isStale(file, tempCutoff));
-        continue;
-      }
-      const m = name.match(/^(?:item|seek|preview-v2)-(\d+)-/);
-      if (m && validItemIds) {
-        await removeIf(file, !validItemIds.has(Number(m[1])));
-      } else if (maxAgeMs > 0) {
-        await removeIf(file, await isStale(file, cutoff));
+    const thumbName = /^(?:item|seek|preview-v2)-(\d+)-/;
+    for await (const names of cacheFileBatches(thumbsDir)) {
+      const known = existing?.(idsIn(names, thumbName));
+      for (const name of names) {
+        const file = path.join(thumbsDir, name);
+        if (name.includes('.tmp')) {
+          await removeIf(file, await isStale(file, tempCutoff));
+          continue;
+        }
+        const m = name.match(thumbName);
+        if (m && known) {
+          await removeIf(file, !known.has(Number(m[1])));
+        } else if (maxAgeMs > 0) {
+          await removeIf(file, await isStale(file, cutoff));
+        }
       }
     }
 
     // 2. Extracted subtitle VTT caches (only Artwork's `<id>-<s|x><n>-<mtime>.vtt` and stale `.tmp`)
     const subsDir = this.store.path('cache', 'subs');
-    for (const name of await fs.promises.readdir(subsDir).catch(() => [] as string[])) {
-      const file = path.join(subsDir, name);
-      if (name.startsWith('auto-') || name.startsWith('whisper-')) continue;
-      if (name.includes('.tmp')) {
-        await removeIf(file, await isStale(file, tempCutoff));
-        continue;
-      }
-      const m = name.match(/^(\d+)-[sx]\d+-\d+\.vtt$/);
-      if (!m) continue;
-      if (validItemIds) {
-        await removeIf(file, !validItemIds.has(Number(m[1])));
-      } else if (maxAgeMs > 0) {
-        await removeIf(file, await isStale(file, cutoff));
+    const subName = /^(\d+)-[sx]\d+-\d+\.vtt$/;
+    for await (const names of cacheFileBatches(subsDir)) {
+      const known = existing?.(idsIn(names, subName));
+      for (const name of names) {
+        const file = path.join(subsDir, name);
+        if (name.startsWith('auto-') || name.startsWith('whisper-')) continue;
+        if (name.includes('.tmp')) {
+          await removeIf(file, await isStale(file, tempCutoff));
+          continue;
+        }
+        const m = name.match(subName);
+        if (!m) continue;
+        if (known) {
+          await removeIf(file, !known.has(Number(m[1])));
+        } else if (maxAgeMs > 0) {
+          await removeIf(file, await isStale(file, cutoff));
+        }
       }
     }
 
     // 3. Resized poster cache
     const postersDir = this.store.path('cache', 'posters');
-    for (const name of await fs.promises.readdir(postersDir).catch(() => [] as string[])) {
-      const file = path.join(postersDir, name);
-      if (name.includes('.tmp')) {
-        await removeIf(file, await isStale(file, tempCutoff));
-      } else if (maxAgeMs > 0) {
-        await removeIf(file, await isStale(file, cutoff));
+    for await (const names of cacheFileBatches(postersDir)) {
+      for (const name of names) {
+        const file = path.join(postersDir, name);
+        if (name.includes('.tmp')) {
+          await removeIf(file, await isStale(file, tempCutoff));
+        } else if (maxAgeMs > 0) {
+          await removeIf(file, await isStale(file, cutoff));
+        }
       }
     }
     this.posterFailures.clear();

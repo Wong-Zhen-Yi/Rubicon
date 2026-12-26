@@ -4,6 +4,7 @@ import { HttpError, parseCookies, type Ctx, type Router } from '../http.ts';
 import { isLoopbackHost, isPairingAddress, networkAddresses } from '../network.ts';
 import { formatCode, type PairingCode } from '../pairing.ts';
 import { qrRows, qrSvg } from '../qr.ts';
+import { canManage, requireManager } from './access.ts';
 import { intParam, requireLocal, route, type Deps } from './helpers.ts';
 
 const SESSION_COOKIE = 'rubicon_session';
@@ -76,12 +77,15 @@ export function registerPairingRoutes(r: Router, d: Pick<Deps, 'auth' | 'pairing
   // canPair lets the splash skip POST /api/pair when no QR address exists (avoids a console 409).
   route(r, 'GET /api/me', (ctx) => {
     // The app asks on every start: renew the cookie so a paired browser never runs into the 400-day cap.
-    const cookie = parseCookies(ctx.req.headers.cookie);
-    if (ctx.device && ctx.token && (cookie.rubicon_session ?? cookie.ovs_session) === ctx.token) {
-      ctx.res.setHeader('Set-Cookie', sessionCookie(ctx, ctx.token, DEVICE_COOKIE_AGE));
+    // With an Authorization header, that is what identified the device, and the cookie may be anything.
+    const cookies = parseCookies(ctx.req.headers.cookie);
+    const cookie = cookies.rubicon_session ?? cookies.ovs_session;
+    if (ctx.device && cookie && !ctx.req.headers.authorization) {
+      ctx.res.setHeader('Set-Cookie', sessionCookie(ctx, cookie, DEVICE_COOKIE_AGE));
     }
     return {
       local: ctx.local,
+      canManage: canManage(ctx),
       device: ctx.device ? { id: ctx.device.id, name: ctx.device.name } : null,
       ...(ctx.local ? { canPair: pairingOrigins(ctx).length > 0 } : {}),
     };
@@ -122,14 +126,26 @@ export function registerPairingRoutes(r: Router, d: Pick<Deps, 'auth' | 'pairing
       await revoke(ctx.token);
     }
     const { token, device } = auth.pairDevice(name);
+    // It proved who it was with its old cookie, so it keeps what it was allowed to do.
+    if (ctx.device?.canManage) auth.setCanManage(device.id, true);
     ctx.res.setHeader('Set-Cookie', sessionCookie(ctx, token, DEVICE_COOKIE_AGE));
     // Session lives only in the HttpOnly cookie — never echo the token in JSON.
     return { device: { id: device.id, name: device.name } };
   });
 
-  route(r, 'GET /api/devices', (ctx) => auth.devices().map((dev) => ({ ...dev, current: dev.id === ctx.device?.id })));
+  route(r, 'GET /api/devices', (ctx) => auth.devices().map((dev) => ({
+    ...dev, canManage: dev.canManage === true, current: dev.id === ctx.device?.id,
+  })));
+  route(r, 'PUT /api/devices/:id', async (ctx, body) => {
+    requireLocal(ctx, 'Choose what a device may do on the computer running Rubicon.');
+    const { canManage: allowed } = await body();
+    if (!auth.setCanManage(intParam(ctx, 'id'), allowed)) throw new HttpError(404, 'That device is not paired.');
+    return { ok: true };
+  });
   route(r, 'DELETE /api/devices/:id', async (ctx) => {
-    const removedToken = auth.removeDevice(intParam(ctx, 'id'));
+    const id = intParam(ctx, 'id');
+    if (id !== ctx.device?.id) requireManager(ctx); // Any device can unpair itself.
+    const removedToken = auth.removeDevice(id);
     if (!removedToken) throw new HttpError(404, 'That device is not paired.');
     await revoke(removedToken);
     return { ok: true };

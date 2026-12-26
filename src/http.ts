@@ -11,6 +11,7 @@ export type ErrorCode =
   | 'WRONG_PIN'
   | 'PIN_PAUSED'
   | 'HOST_ONLY'
+  | 'NOT_MANAGER'
   | 'INVITE_INVALID'
   | 'SOURCE_UNAVAILABLE'
   | 'CAPACITY_BUSY'
@@ -38,6 +39,7 @@ export interface Ctx {
   local: boolean;
   /** The paired device making the request, when it isn't the local computer. */
   device: Device | null;
+  /** Identifies the paired device's sign-in, for telling its sessions apart. A hash: the secret itself stays in the cookie. */
   token: string | undefined;
   body<T = any>(): Promise<T>;
   /** Call for an answer that stays open as long as the client likes, so it doesn't count as the server being busy. */
@@ -212,13 +214,35 @@ function compressAsync(body: Buffer, enc: Encoding, brotliQuality: number): Prom
 /** Smaller than this, compressing saves less than it costs. */
 const COMPRESS_MIN_BYTES = 1024;
 
-function writeJson(res: ServerResponse, status: number, data: unknown): Promise<void> {
+/** The two halves of the ETag the client sent: the revision its copy was made at, and the hash of its text. */
+export function heldCopy(req: IncomingMessage): { tag: string; revision: string; hash: string } | null {
+  const m = /"([\w-]+)\.([\w-]+)"/.exec(req.headers['if-none-match'] ?? '');
+  return m && { tag: m[0], revision: m[1], hash: m[2] };
+}
+
+/** Tells the client that its copy is still right. */
+export function sendNotModified(res: ServerResponse, tag: string) {
+  res.writeHead(304, { ETag: tag, 'Cache-Control': 'no-store', Vary: 'Accept-Encoding' });
+  res.end();
+}
+
+function writeJson(res: ServerResponse, status: number, data: unknown, revision?: string | null): Promise<void> {
   const raw = Buffer.from(JSON.stringify(data));
   const headers: Record<string, string | number> = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     Vary: 'Accept-Encoding',
   };
+  if (revision && status === 200) {
+    const hash = createHash('sha256').update(raw).digest('base64url');
+    const tag = `"${revision}.${hash}"`;
+    // Something changed since the client asked, but not in this answer.
+    if (heldCopy(res.req)?.hash === hash) {
+      sendNotModified(res, tag);
+      return Promise.resolve();
+    }
+    headers.ETag = tag;
+  }
   // Library listings run to hundreds of kilobytes; compressed they are a fraction of that.
   const enc = raw.length >= COMPRESS_MIN_BYTES ? pickEncoding(res.req) : null;
   if (!enc) {
@@ -245,9 +269,10 @@ function writeJson(res: ServerResponse, status: number, data: unknown): Promise<
   );
 }
 
-export function sendJson(res: ServerResponse, status: number, data: unknown): Promise<void> {
+/** `revision` stands for everything the answer is made from. With one, the client may keep the answer and ask again with its ETag. */
+export function sendJson(res: ServerResponse, status: number, data: unknown, revision?: string | null): Promise<void> {
   if (claimedResponses.has(res)) return Promise.resolve();
-  return writeJson(res, status, data);
+  return writeJson(res, status, data, revision);
 }
 
 export function parseCookies(header: string | undefined): Record<string, string> {

@@ -10,6 +10,7 @@ import { test, type TestContext } from 'node:test';
 import { ready, watch } from '../src/contracts/events.ts';
 import { WatchEvents } from '../src/events.ts';
 import type { Ctx } from '../src/http.ts';
+import { tokenKey } from '../src/auth.ts';
 import { startServer } from '../src/main.ts';
 
 const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
@@ -162,7 +163,7 @@ test('watch state is pushed to paired devices', { skip: !hasFfmpeg && 'ffmpeg no
     const cookie = await pair();
     const s = await listen(url, { Cookie: cookie });
     await s.next();
-    const seenAt = () => app.db.prepare('SELECT last_seen FROM sessions WHERE token = ?').get(decodeURIComponent(cookie.split('=')[1])) as { last_seen: number };
+    const seenAt = () => app.db.prepare('SELECT last_seen FROM sessions WHERE token = ?').get(tokenKey(decodeURIComponent(cookie.split('=')[1]))) as { last_seen: number };
     const before = seenAt().last_seen;
     await new Promise((r) => setTimeout(r, 2200));
     assert.equal(app.isIdle(), true);

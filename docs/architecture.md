@@ -10,7 +10,7 @@ The server owns all state and every side effect: the SQLite database, the scanne
 
 1. Serves `web/` for any path outside `/api/`. These files are public.
 2. Refuses requests that a browser says came from another site (`Sec-Fetch-Site`), unless they carry a bearer token.
-3. Works out who is asking. A request from this computer is **local** (when `trustLocal` is enabled). Otherwise the `rubicon_session` cookie or a bearer token has to belong to a paired **device** (or, with `RUBICON_TRUST_TAILNET=1`, a direct Tailscale peer). Either one gets the shared household profile.
+3. Works out who is asking. A request from this computer is **local** (when `trustLocal` is enabled). Otherwise the `rubicon_session` cookie or a bearer token has to belong to a paired **device** (or, with `RUBICON_TRUST_TAILNET=1`, a direct Tailscale peer). Either one gets the shared household profile. Routes that manage the server (folders, libraries, settings, updates, other devices) also call `requireManager` (`src/routes/access.ts`), which lets in the local computer and devices it has allowed; library folder paths are left out for everyone else. `test/access.test.ts` lists those routes.
 4. Requires `X-Requested-With` on writes that don't use a bearer token.
 5. Detects AI/CLI agent requests (`isAgentRequest` in `src/lock.ts`: `X-Rubicon-Agent` or `X-Requested-With: cli-anything-*`) and forces `denyUnlock: true` on the request's lock scope so agents never see unlocked folders.
 6. Finds the route with `Router.match` (`src/http.ts`), calls the handler inside `Locks.run`, and sends what it returns as JSON. Errors are always `{ "error": "message", "code"?: "CODE" }`.
@@ -57,13 +57,14 @@ Route handlers register contracted endpoints by key (`route('GET /api/devices', 
 
 | Route | Who | Answer |
 | --- | --- | --- |
-| `GET /api/me` | anyone allowed in | whether the caller is local, its device, and (local only) whether pairing is possible |
+| `GET /api/me` | anyone allowed in | whether the caller is local, whether it may manage the server, its device, and (local only) whether pairing is possible |
 | `POST /api/pair` | local | the permanent pairing code, links and SVG QR codes; `{ reset: true }` replaces it |
 | `GET /api/pair/:code` | local | `waiting`, `paired` or `expired` |
 | `DELETE /api/pair/:code` | local | cancels the code |
 | `POST /api/pair/redeem` | public | pairs the caller and sets its cookie |
 | `GET /api/devices` | anyone allowed in | paired devices |
-| `DELETE /api/devices/:id` | anyone allowed in | unpairs a device and stops its streams |
+| `PUT /api/devices/:id` | local | takes `{ canManage }`: lets a device manage the server, or only watch |
+| `DELETE /api/devices/:id` | managers, and the device itself | unpairs a device and stops its streams |
 | `POST /api/devices/forget` | anyone allowed in | unpairs the caller |
 | `POST /api/control/pair`, `GET` and `DELETE /api/control/pair/:code` | tray app | as above, with QR codes as rows of text |
 
@@ -163,7 +164,7 @@ Titles written in non-Latin scripts are translated once locally and cached in `t
 
 | Tables | Owner module | Purpose |
 | --- | --- | --- |
-| `users`, `devices`, `pairing_codes` | `src/auth.ts`, `src/pairing.ts` | Household profile, paired device tokens, and permanent pairing code |
+| `users`, `sessions`, `pairing_codes` | `src/auth.ts`, `src/pairing.ts` | Household profile, paired devices (a hash of each one's token, and whether it may manage), and permanent pairing code |
 | `libraries`, `series`, `items`, `progress`, `translations` | `src/catalog.ts`, `src/scanner.ts`, `src/translate.ts` | Video libraries, shows, movies/episodes, watch state, and cached English titles |
 | `albums`, `photos`, `models` | `src/catalog.ts`, `src/scanner.ts` | Photo and 3D model folder albums and gallery entries |
 | `locked_folders` | `src/lock.ts` | Locked folder/library keys and scrypt PIN hashes |
@@ -179,7 +180,7 @@ Answers that touched an unlocked folder are sent with `Cache-Control: no-store`.
 
 ## Web client (`web/`)
 
-`web/` uses plain browser ES modules with no framework or bundler. Shared navigation and card rendering live in `web/nav.js` and `web/cards.js` so views (`app.js`, `browse.js`, `player.js`, `photos.js`, `models.js`, `settings.js`, `lock.js`, `hide.js`, `pair.js`) form a strict DAG with zero circular imports (verified by `npm run check`). `web/live.js` subscribes to `GET /api/events` for live watch-state updates, and `web/enhance.js` provides optional WebGL2 Direct Play enhancement.
+`web/` uses plain browser ES modules with no framework or bundler. Shared navigation and card rendering live in `web/nav.js` and `web/cards.js` so views (`app.js`, `browse.js`, `player.js`, `photos.js`, `models.js`, `settings.js`, `lock.js`, `hide.js`, `pair.js`) form a strict DAG with zero circular imports (verified by `npm run check`). `web/live.js` subscribes to `GET /api/events` for live watch-state updates, and `web/enhance.js` provides optional WebGL2 Direct Play enhancement. Lists of folders and albums are built with `longList` in `web/lib.js`: 80 cards at first, and more as the end nears the screen.
 
 ## Notes for future native or mobile clients
 
