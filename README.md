@@ -337,6 +337,7 @@ npm run dev                # restarts on file changes
 npm run check              # verify 0 circular imports, SKILL.md parity, and shader headers
 npm run typecheck          # type-check src/, test/ and scripts/ (about a second after the first run)
 npm run test:unit          # fast unit tests (no ffmpeg/Chrome needed)
+npm run test:changed       # only the tests that can notice your changes
 npm test                   # full test suite (unit + integration with ffmpeg/Chrome)
 npm run fixture -- --seed  # isolated synthetic server for agent/CLI testing
 npm run describe-api       # JSON manifest of contracted API routes (--md for Markdown)
