@@ -69,8 +69,12 @@ test('a folder locks from its page, unlocks with the PIN pad and closes when loc
       await wait(() => document.querySelector('dialog[open] h1')?.textContent.includes('again'), 'the second PIN pad');
       await typePin('000000');
       const mismatch = await wait(() => document.querySelector('dialog[open] .error-text:not([hidden])')?.textContent, 'the mismatch message');
+      const asked = [];
+      const { fetch } = window;
+      window.fetch = (url, init) => { asked.push([url, init?.headers?.['If-None-Match'] ?? null]); return fetch(url, init); };
       await typePin('482913');
       await wait(() => location.hash === '#/' && !document.querySelector('dialog[open]'), 'Home, after the folder hid');
+      const list = await wait(() => asked.find(([url]) => url === '/api/libraries'), 'the side bar asking again');
       location.hash = '#/library/${lib.id}';
       await wait(() => folderNames().length === 1, 'one folder left');
       const hidden = folderNames();
@@ -91,11 +95,12 @@ test('a folder locks from its page, unlocks with the PIN pad and closes when loc
       lockEntry().click();
       await wait(() => !document.querySelector('.model-viewer') && location.hash === '#/', 'the viewer closed');
       await wait(() => lockEntry().textContent.includes('Unlock'), 'Unlock in the rail');
-      return { short, mismatch, hidden, entry, wrong, shown };
+      return { short, mismatch, hidden, entry, wrong, shown, keptTag: list[1] };
     `);
     assert.equal(out.short, 'Enter all 6 digits.');
     assert.match(out.mismatch, /don’t match/);
     assert.deepEqual(out.hidden, ['Ships']);
+    assert.equal(out.keptTag, null, 'the page dropped the listings it kept when the folder locked');
     assert.equal(out.entry, 'Unlock');
     assert.match(out.wrong, /doesn’t open any folder/);
     assert.deepEqual(out.shown.sort(), ['Okapi Parts', 'Ships']);

@@ -1,7 +1,7 @@
 // Folders locked with a PIN (src/lock.ts). Each locked folder has its own 6-digit PIN. Entering it shows that folder
 // on this device only, until the device is idle for 15 minutes, "Lock now" is pressed or the browser closes. The
 // server hides locked folders; nothing on disk changes. This device only ever hears about folders it has unlocked.
-import { api, confirmDialog, fill, h, icon, toast, uid } from './lib.js';
+import { api, confirmDialog, fill, forgetListings, h, icon, toast, uid } from './lib.js';
 import { chooseStorage } from './storage.js';
 import { copyChip, sectionHeader, settingCard, statusPill } from './settings-ui.js';
 
@@ -16,6 +16,7 @@ export function onLockChange(fn) {
 }
 
 function changed(kind) {
+  forgetListings();
   for (const fn of listeners) {
     try { fn(kind); } catch {}
   }

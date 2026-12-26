@@ -238,6 +238,14 @@ export class Locks {
     });
   }
 
+  /**
+   * The database version the locks were read at, for a request that sees no locked folder. Null while it has one
+   * unlocked (or outside a request): that answer must not be kept, since the unlock ends without the database changing.
+   */
+  lockedVersion(): number | null {
+    return this.scope()?.unlocked.size === 0 ? this.dataVersion : null;
+  }
+
   private scope() {
     const s = this.scopes.getStore();
     return s?.active ? s : undefined;
