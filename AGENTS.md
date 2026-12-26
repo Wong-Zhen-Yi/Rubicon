@@ -53,10 +53,19 @@ PIN-locked folders and locked libraries are strictly off-limits to every AI agen
 npm run check                  # Verify 0 circular imports in src/ & web/, SKILL.md parity, and shader //!HOOK headers
 npm run typecheck              # Type-check in about a second; needs no npm install and no TypeScript of your own
 npm run test:unit              # Fast unit tests (no ffmpeg/Chrome required)
+npm run test:changed           # Only the test files that can notice what differs from origin/Main
 npm test                       # Full Node test suite (unit + integration)
 npm run fixture -- --seed      # Start an isolated synthetic Rubicon server and print { url, port, dataDir, mediaDir }
 npm run describe-api           # Print machine-readable JSON manifest of contracted API routes (--md for Markdown)
 ```
+
+### Sharing the computer
+
+Several agents often work on this computer at once, and it has run out of memory because of that.
+
+- **Tests:** while working, run `npm run test:changed` or name the files (`npm test -- test/lock.test.ts`). Run the full `npm test` once, before the pull request. Don't call `node --test "test/*.test.ts"`: the runner shares one limit between all test runs on the computer, and that command doesn't.
+- **Temporary files:** on Linux `/tmp` may be held in memory and capped per user. Put large files, repository copies and builds under `/var/tmp` or in a git worktree, and delete them when done.
+- **Bob, Blender, Unreal and other builds of your own:** run one at a time through the shared lock or the Computer Link pool (`pool_status` shows what is running), not several in the background.
 
 ### Invariants to preserve
 
