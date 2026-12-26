@@ -379,9 +379,9 @@ export function ensureCatalogTables(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS hidden_albums (
       album_id INTEGER PRIMARY KEY REFERENCES albums(id) ON DELETE CASCADE
     );
+    CREATE INDEX IF NOT EXISTS progress_item ON progress(item_id);
     CREATE INDEX IF NOT EXISTS items_library_sort ON items(library_id, series_id, sort_title, id);
     CREATE INDEX IF NOT EXISTS items_series_added ON items(library_id, added_at DESC, series_id);
-    CREATE INDEX IF NOT EXISTS progress_item ON progress(item_id);
     CREATE INDEX IF NOT EXISTS models_album_size ON models(album_id, size DESC, changed_at DESC, sort_name DESC, id DESC);
     CREATE INDEX IF NOT EXISTS models_library_size ON models(library_id, size DESC, sort_name DESC, id DESC);`);
   const progressCols = db.prepare('PRAGMA table_info(progress)').all() as { name: string }[];
