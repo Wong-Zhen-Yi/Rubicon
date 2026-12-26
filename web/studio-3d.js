@@ -1,6 +1,7 @@
 // Rubicon 3D Studio — Interactive Blender-inspired + Bob-Pipe hybrid 3D workspace.
 // Zero-bundler ES module reusing Rubicon's bundled Three.js (web/vendor/three.js).
 import { api, fill, h, icon, toast } from './lib.js';
+import { activeLiveCounts, createLiveJobsBoard, getLiveJobsState, subscribeLiveJobs } from './live-jobs.js';
 
 const PRESET_LABELS = {
   studio_pedestal: 'Studio Pedestal',
@@ -243,6 +244,7 @@ export async function studio3dView() {
     building: false,
     rendering: false,
     renderModal: null,
+    showLiveJobs: false,
     computePeers: computeInfo?.peers ?? [],
     renderTarget: 'local', // 'local' or peer.id
   };
@@ -252,8 +254,10 @@ export async function studio3dView() {
   const outliner = h('aside.st3-outliner');
   const canvas = h('canvas.st3-canvas');
   const hud = h('div.st3-hud');
+  const liveBoard = createLiveJobsBoard({ compact: true, showHeaderLink: true, title: 'Live Builds' });
+  const liveDrawer = h('div.st3-live-drawer', { hidden: true }, liveBoard.el);
   const renderOverlay = h('div.st3-render-overlay', { hidden: true });
-  const viewportWrap = h('div.st3-viewport', canvas, hud, renderOverlay);
+  const viewportWrap = h('div.st3-viewport', canvas, hud, liveDrawer, renderOverlay);
   const pipeDrawer = h('div.st3-pipe-drawer');
   const centerCol = h('div.st3-center', viewportWrap, pipeDrawer);
   const inspector = h('aside.st3-inspector');
@@ -263,6 +267,26 @@ export async function studio3dView() {
   const viewport = new StudioViewport(canvas);
   let sse = null;
   let buildSeq = 0;
+  let liveBtn = null;
+
+  function syncLiveJobsButton() {
+    if (!liveBtn) return;
+    const { snapshot } = getLiveJobsState();
+    const { running, total } = activeLiveCounts(snapshot);
+    const totalJobs = snapshot?.jobs?.length ?? 0;
+    liveBtn.hidden = totalJobs === 0 && !state.showLiveJobs;
+    liveBtn.classList.toggle('primary', running > 0 || state.showLiveJobs);
+    liveBtn.setAttribute('aria-pressed', String(state.showLiveJobs));
+    fill(liveBtn,
+      running > 0 ? h('span.lj-dot.pulse', { 'aria-hidden': 'true' }) : icon('activity'),
+      running > 0
+        ? `${running} Live Build${running === 1 ? '' : 's'}`
+        : total > 0
+          ? `${total} Queued`
+          : `Builds (${totalJobs})`,
+    );
+  }
+  const unsubLiveJobs = subscribeLiveJobs(syncLiveJobsButton);
 
   async function refreshProjectList() {
     const r = await api('/api/studio/3d/projects');
@@ -548,9 +572,19 @@ export async function studio3dView() {
         (statusInfo.bobAvailable || state.renderTarget !== 'local')
           ? h('button.btn.primary', { type: 'button', disabled: state.rendering, onclick: () => runPathTrace('png') }, state.rendering ? 'Rendering…' : (state.renderTarget === 'local' ? 'Path-Trace' : 'Offload Render'))
           : null,
+        (liveBtn = h('button.btn', {
+          type: 'button',
+          hidden: true,
+          onclick: () => {
+            state.showLiveJobs = !state.showLiveJobs;
+            liveDrawer.hidden = !state.showLiveJobs;
+            syncLiveJobsButton();
+          },
+        })),
         exportSelect,
       ),
     );
+    syncLiveJobsButton();
   }
 
   function renderOutliner() {
@@ -1055,6 +1089,8 @@ export async function studio3dView() {
     },
     cleanup() {
       window.removeEventListener('keydown', onKeyDown);
+      unsubLiveJobs();
+      liveBoard.destroy();
       sse?.close();
       viewport.dispose();
     },

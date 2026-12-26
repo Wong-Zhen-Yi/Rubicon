@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { HttpError, sendFile, type Router } from '../http.ts';
+import { makeFileArtifact, type LiveJobReporter } from '../live-jobs.ts';
 import {
   evalBobPipe,
   findBlenderBinary,
@@ -20,7 +21,7 @@ import {
 } from '../studio3d/scene.ts';
 import { route, type Deps } from './helpers.ts';
 
-export function registerStudio3DRoutes(r: Router, d: Deps) {
+export function registerStudio3DRoutes(r: Router, d: Deps, liveJobs?: LiveJobReporter) {
   let storeInstance: Studio3DStore | null = null;
   const studio = () => {
     if (!storeInstance) storeInstance = new Studio3DStore(d.store.dataDir);
@@ -102,13 +103,35 @@ export function registerStudio3DRoutes(r: Router, d: Deps) {
     const body = (await ctx.body().catch(() => null)) as { solid?: boolean } | null;
     const scene = studio().get(ctx.params.id);
     if (!scene) throw new HttpError(404, '3D Studio project not found.');
-    const built = await studio().buildPreview(ctx.params.id, Boolean(body?.solid));
-    return {
-      ok: built.eval.ok,
-      revision: scene.revision,
-      glbUrl: `/api/studio/3d/projects/${encodeURIComponent(scene.id)}/preview.glb?r=${scene.revision}`,
-      eval: built.eval,
-    };
+    const live = liveJobs?.startJob({
+      kind: 'studio3d_build',
+      label: `3D Studio build: ${scene.name}`,
+      lane: 'local_light',
+      estimatedMemMb: 256,
+      progress: `Building rev ${scene.revision}`,
+    });
+    const t0 = performance.now();
+    try {
+      const built = await studio().buildPreview(ctx.params.id, Boolean(body?.solid));
+      const glbUrl = `/api/studio/3d/projects/${encodeURIComponent(scene.id)}/preview.glb?r=${scene.revision}`;
+      if (live) {
+        const art = makeFileArtifact(built.glbPath, `${scene.name}.glb`);
+        liveJobs?.finishJob(live.id, built.eval.ok ? 'done' : 'failed', {
+          elapsedMs: performance.now() - t0,
+          error: built.eval.error,
+          artifacts: art ? [{ ...art, url: glbUrl }] : undefined,
+        });
+      }
+      return {
+        ok: built.eval.ok,
+        revision: scene.revision,
+        glbUrl,
+        eval: built.eval,
+      };
+    } catch (err) {
+      if (live) liveJobs?.finishJob(live.id, 'failed', { elapsedMs: performance.now() - t0, error: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
   });
 
   r.add('GET', '/api/studio/3d/projects/:id/preview.glb', async (ctx) => {
@@ -126,23 +149,42 @@ export function registerStudio3DRoutes(r: Router, d: Deps) {
     const body = (await ctx.body().catch(() => null)) as { width?: number; height?: number; spp?: number; format?: 'png' | 'gif' } | null;
     const scene = studio().get(ctx.params.id);
     if (!scene) throw new HttpError(404, '3D Studio project not found.');
+    const fmt = body?.format === 'gif' ? 'gif' : 'png';
+    const live = liveJobs?.startJob({
+      kind: 'studio3d_render',
+      label: `3D Studio render: ${scene.name} (.${fmt})`,
+      lane: 'local_heavy',
+      estimatedMemMb: fmt === 'gif' ? 1280 : 768,
+      progress: fmt === 'gif' ? 'Rendering turntable animation…' : 'Path-tracing scene…',
+    });
+    const t0 = performance.now();
     try {
       const out = await studio().renderProject(ctx.params.id, {
         width: typeof body?.width === 'number' ? body.width : undefined,
         height: typeof body?.height === 'number' ? body.height : undefined,
         spp: typeof body?.spp === 'number' ? body.spp : undefined,
-        format: body?.format === 'gif' ? 'gif' : 'png',
+        format: fmt,
       });
       const file = path.basename(out.renderPath);
+      const url = `/api/studio/3d/projects/${encodeURIComponent(scene.id)}/renders/${encodeURIComponent(file)}`;
+      if (live) {
+        const art = makeFileArtifact(out.renderPath, file);
+        liveJobs?.finishJob(live.id, 'done', {
+          elapsedMs: performance.now() - t0,
+          artifacts: art ? [{ ...art, url }] : undefined,
+        });
+      }
       return {
         ok: true,
-        url: `/api/studio/3d/projects/${encodeURIComponent(scene.id)}/renders/${encodeURIComponent(file)}`,
+        url,
         filename: file,
         elapsedMs: out.eval.elapsedMs,
         parts: out.eval.parts,
       };
     } catch (err) {
-      throw new HttpError(400, err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (live) liveJobs?.finishJob(live.id, 'failed', { elapsedMs: performance.now() - t0, error: msg });
+      throw new HttpError(400, msg);
     }
   });
 

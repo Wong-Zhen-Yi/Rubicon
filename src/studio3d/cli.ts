@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { defaultDataDir } from '../config.ts';
+import { LiveJobReporter, liveJobsDirFor, makeFileArtifact } from '../live-jobs.ts';
 import { ModelRenderSession, type ViewSpec } from '../model-render.ts';
 import {
   buildStudio3DScene,
@@ -190,6 +192,10 @@ async function main() {
     return;
   }
 
+  const liveReporter = process.env.RUBICON_LIVE_JOBS === '0'
+    ? null
+    : new LiveJobReporter({ dir: liveJobsDirFor(defaultDataDir()), source: 'cli' });
+
   if (cmd === 'pipe') {
     const src = positional[0] ?? '-';
     const pipe = src === '-' ? await readStdin() : fs.readFileSync(path.resolve(src), 'utf8');
@@ -201,39 +207,60 @@ async function main() {
     const frames = typeof flags.frames === 'string' ? Number(flags.frames) : undefined;
     const fps = typeof flags.fps === 'string' ? Number(flags.fps) : undefined;
 
-    if (out && ext === '.blend') {
-      const tmpPipe = path.join(os.tmpdir(), `rubicon-cli-${Date.now()}.pipe`);
-      fs.writeFileSync(tmpPipe, pipe, 'utf8');
-      try {
-        const check = await evalBobPipe({ pipe, solid: Boolean(flags.solid), renderPath, size, spp, frames, fps });
-        if (!check.ok) {
-          console.log(JSON.stringify(check, null, 2));
-          process.exitCode = 1;
-          return;
-        }
-        const blend = await exportSceneToBlend(tmpPipe, out);
-        console.log(JSON.stringify({ ...check, written: [...check.written, blend.path], blendEngine: blend.engine }, null, 2));
-      } finally {
-        fs.rmSync(tmpPipe, { force: true });
-      }
-      return;
-    }
-
-    const res = await evalBobPipe({
-      pipe,
-      solid: Boolean(flags.solid),
-      outGlb: ext === '.glb' ? out : undefined,
-      outStl: ext === '.stl' ? out : undefined,
-      outObj: ext === '.obj' ? out : undefined,
-      renderPath,
-      size,
-      spp,
-      frames,
-      fps,
+    const live = liveReporter?.startJob({
+      kind: 'studio3d_pipe',
+      label: `CLI Pipe: ${src === '-' ? (out ? path.basename(out) : 'stdin') : path.basename(src)}`,
+      lane: renderPath ? 'local_heavy' : 'local_light',
+      estimatedMemMb: renderPath ? 768 : 256,
     });
-    console.log(JSON.stringify(res, null, 2));
-    if (!res.ok) process.exitCode = 1;
-    return;
+    const t0 = performance.now();
+    try {
+      if (out && ext === '.blend') {
+        const tmpPipe = path.join(os.tmpdir(), `rubicon-cli-${Date.now()}.pipe`);
+        fs.writeFileSync(tmpPipe, pipe, 'utf8');
+        try {
+          const check = await evalBobPipe({ pipe, solid: Boolean(flags.solid), renderPath, size, spp, frames, fps });
+          if (!check.ok) {
+            if (live) liveReporter?.finishJob(live.id, 'failed', { elapsedMs: performance.now() - t0, error: check.error });
+            console.log(JSON.stringify(check, null, 2));
+            process.exitCode = 1;
+            return;
+          }
+          const blend = await exportSceneToBlend(tmpPipe, out);
+          if (live) {
+            const arts = [...check.written, ...(renderPath ? [renderPath] : [])].map((f) => makeFileArtifact(f)).filter((a): a is NonNullable<typeof a> => Boolean(a));
+            liveReporter?.finishJob(live.id, 'done', { elapsedMs: performance.now() - t0, artifacts: arts });
+          }
+          console.log(JSON.stringify({ ...check, written: [...check.written, blend.path], blendEngine: blend.engine }, null, 2));
+        } finally {
+          fs.rmSync(tmpPipe, { force: true });
+        }
+        return;
+      }
+
+      const res = await evalBobPipe({
+        pipe,
+        solid: Boolean(flags.solid),
+        outGlb: ext === '.glb' ? out : undefined,
+        outStl: ext === '.stl' ? out : undefined,
+        outObj: ext === '.obj' ? out : undefined,
+        renderPath,
+        size,
+        spp,
+        frames,
+        fps,
+      });
+      if (live) {
+        const arts = [...res.written, ...(renderPath ? [renderPath] : [])].map((f) => makeFileArtifact(f)).filter((a): a is NonNullable<typeof a> => Boolean(a));
+        liveReporter?.finishJob(live.id, res.ok ? 'done' : 'failed', { elapsedMs: performance.now() - t0, error: res.error, artifacts: arts });
+      }
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.ok) process.exitCode = 1;
+      return;
+    } catch (err) {
+      if (live) liveReporter?.finishJob(live.id, 'failed', { elapsedMs: performance.now() - t0, error: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
   }
 
   if (cmd === 'parts') {
@@ -250,24 +277,59 @@ async function main() {
     };
     const stop = new AbortController();
     process.once('SIGINT', () => stop.abort());
-    const res = await buildParts({
-      folder,
-      outDir: flags.out,
-      cwd: process.cwd(),
-      prepend: list('prepend'),
-      only: list('only'),
-      combined: text('combined'),
-      seconds: num('seconds'),
-      memoryMb: num('memory'),
-      workers: num('workers'),
-      force: Boolean(flags.force),
-      solid: !flags['allow-open'],
-      signal: stop.signal,
-      onProgress: process.stderr.isTTY ? (done, total, name) => process.stderr.write(`${done}/${total} ${name}\n`) : undefined,
+    const live = liveReporter?.startJob({
+      kind: 'studio3d_build_parts',
+      label: `CLI Parts: ${path.basename(path.resolve(folder))}`,
+      lane: 'local_heavy',
+      estimatedMemMb: 1024,
     });
-    console.log(JSON.stringify(flags.full ? res : shortPartsResult(res), null, 2));
-    if (!res.ok) process.exitCode = 1;
-    return;
+    const t0 = performance.now();
+    try {
+      const res = await buildParts({
+        folder,
+        outDir: flags.out,
+        cwd: process.cwd(),
+        prepend: list('prepend'),
+        only: list('only'),
+        combined: text('combined'),
+        seconds: num('seconds'),
+        memoryMb: num('memory'),
+        workers: num('workers'),
+        force: Boolean(flags.force),
+        solid: !flags['allow-open'],
+        signal: stop.signal,
+        onStart: (total) => {
+          if (live) liveReporter?.updateJob(live.id, { progressDone: 0, progressTotal: total, progress: `Building 0/${total} parts` });
+        },
+        onProgress: (done, total, name, part) => {
+          if (process.stderr.isTTY) process.stderr.write(`${done}/${total} ${name}\n`);
+          if (live && part) {
+            liveReporter?.addPart(live.id, {
+              name: part.name,
+              status: part.status,
+              triangles: part.triangles,
+              closed: part.closed,
+              ms: part.ms,
+              error: part.error,
+              file: part.file,
+            }, done, total);
+          }
+        },
+      });
+      if (live) {
+        if (res.combined?.file) liveReporter?.addArtifact(live.id, res.combined.file);
+        liveReporter?.finishJob(live.id, res.ok ? 'done' : 'failed', {
+          elapsedMs: performance.now() - t0,
+          summary: `${res.built} built, ${res.unchanged} unchanged, ${res.failed} failed`,
+        });
+      }
+      console.log(JSON.stringify(flags.full ? res : shortPartsResult(res), null, 2));
+      if (!res.ok) process.exitCode = 1;
+      return;
+    } catch (err) {
+      if (live) liveReporter?.finishJob(live.id, stop.signal.aborted ? 'cancelled' : 'failed', { elapsedMs: performance.now() - t0, error: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
   }
 
   if (cmd === 'build' || cmd === 'export') {

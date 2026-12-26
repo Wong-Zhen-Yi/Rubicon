@@ -928,10 +928,12 @@ export class ComputeLinkManager {
   private config: ComputeLinkConfig;
   private jobs = new Map<string, OffloadJob>();
   private activeChildren = new Map<string, ChildProcess>();
+  private readonly onJobChange?: () => void;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, opts: { onJobChange?: () => void } = {}) {
     this.file = path.join(dataDir, 'compute-links.json');
     this.jobsDir = path.join(dataDir, 'compute-jobs');
+    this.onJobChange = opts.onJobChange;
     fs.mkdirSync(this.jobsDir, { recursive: true });
     this.config = this.load();
   }
@@ -1135,6 +1137,7 @@ export class ComputeLinkManager {
     if (job.status === 'queued' || job.status === 'uploading' || job.status === 'running' || job.status === 'downloading') {
       job.status = 'cancelled';
       job.finishedAt = new Date().toISOString();
+      this.onJobChange?.();
       return true;
     }
     return false;
@@ -1188,10 +1191,12 @@ export class ComputeLinkManager {
       log: [],
     };
     this.jobs.set(id, job);
+    this.onJobChange?.();
 
     const log = (line: string) => {
       job.log.push(line);
       if (job.log.length > 80) job.log.shift();
+      this.onJobChange?.();
     };
 
     try {
@@ -1350,6 +1355,7 @@ export class ComputeLinkManager {
       return job;
     } finally {
       this.activeChildren.delete(id);
+      this.onJobChange?.();
     }
   }
 }

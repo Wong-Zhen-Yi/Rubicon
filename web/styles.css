@@ -1897,3 +1897,161 @@ html.photo-open { overflow: hidden; }
 @media (max-width: 1080px) {
   .stc-grid { grid-template-columns: 1fr; }
 }
+
+/* ---------- Live Build Jobs (Rail, Compute & Link, 3D Studio, Activity) ---------- */
+@keyframes lj-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+@keyframes lj-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(280%); }
+}
+
+.lj-dot {
+  width: 8px; height: 8px; border-radius: 50%; flex: none;
+  background: var(--dim); display: inline-block;
+}
+.lj-dot.ok { background: var(--ok); }
+.lj-dot.pulse {
+  background: var(--lamp);
+  box-shadow: 0 0 0 3px rgba(242, 181, 68, 0.22);
+  animation: lj-pulse 1.3s ease-in-out infinite;
+}
+.st3-badge.live {
+  border-color: var(--lamp); color: var(--lamp);
+  background: rgba(242, 181, 68, 0.14);
+}
+
+.lj-board {
+  display: flex; flex-direction: column; gap: 10px;
+  background: var(--wall); border: 1px solid var(--line); border-radius: 10px; padding: 14px;
+}
+.lj-board.compact { padding: 10px 12px; }
+.lj-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.lj-header-left, .lj-header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.lj-title { font-family: var(--display); font-size: 16px; font-weight: 600; margin: 0; }
+
+.lj-resources {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 8px 10px; border-radius: 8px; background: var(--booth); border: 1px solid var(--line);
+}
+.lj-mem-box { flex: 1 1 240px; display: flex; flex-direction: column; gap: 5px; }
+.lj-mem-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+.lj-mem-bar { height: 6px; border-radius: 999px; background: var(--seat); overflow: hidden; }
+.lj-mem-fill { height: 100%; border-radius: 999px; background: var(--ok); transition: width 0.25s ease; }
+.lj-mem-fill.warn { background: var(--alarm); }
+.lj-lanes { display: flex; flex-wrap: wrap; gap: 6px; }
+.lj-lane-pill {
+  font-size: 11.5px; padding: 3px 8px; border-radius: 999px;
+  background: var(--wall); border: 1px solid var(--line); color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.lj-list { display: flex; flex-direction: column; gap: 8px; }
+.lj-empty { margin: 2px 0; }
+.lj-job-card {
+  display: flex; flex-direction: column; gap: 7px; padding: 10px 12px;
+  border-radius: 8px; background: var(--booth); border: 1px solid var(--line);
+}
+.lj-job-card.is-running {
+  border-color: var(--lamp);
+  box-shadow: inset 3px 0 0 var(--lamp);
+}
+.lj-job-card.is-queued { border-style: dashed; }
+.lj-job-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.lj-job-title-wrap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.lj-job-label { font-size: 13.5px; word-break: break-word; }
+.lj-meta-pill {
+  font-size: 11px; padding: 1px 6px; border-radius: 999px;
+  background: var(--seat); color: var(--dim); font-variant-numeric: tabular-nums;
+}
+.lj-job-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.lj-elapsed { font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
+
+.lj-progress-wrap { display: flex; flex-direction: column; gap: 4px; }
+.lj-progress-bar {
+  position: relative; height: 6px; border-radius: 999px; background: var(--seat); overflow: hidden;
+}
+.lj-progress-fill {
+  height: 100%; border-radius: 999px; background: var(--lamp); transition: width 0.2s ease;
+}
+.lj-progress-bar.indeterminate .lj-progress-fill {
+  width: 35% !important;
+  animation: lj-indeterminate 1.4s ease-in-out infinite;
+}
+.lj-progress-text { font-size: 12px; color: var(--dim); }
+
+.lj-parts-grid { display: flex; flex-wrap: wrap; gap: 5px; }
+.lj-part-chip {
+  font-size: 11.5px; padding: 2px 7px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--wall); color: var(--screen);
+  font-variant-numeric: tabular-nums;
+}
+button.lj-part-chip { cursor: pointer; }
+button.lj-part-chip:hover { border-color: var(--lamp); background: var(--seat); }
+.lj-part-chip.ok { border-color: rgba(125, 226, 188, 0.4); }
+.lj-part-chip.err { border-color: var(--alarm); color: var(--alarm); }
+.lj-part-chip.muted { color: var(--dim); }
+
+.lj-artifacts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.lj-thumb-btn {
+  padding: 0; border: 1px solid var(--line); border-radius: 6px; background: #0d1017;
+  overflow: hidden; cursor: pointer; line-height: 0;
+}
+.lj-thumb-btn:hover { border-color: var(--lamp); }
+.lj-thumb { max-width: 150px; max-height: 96px; display: block; object-fit: contain; }
+
+/* Live Jobs pill in the navigation rail */
+.rail-live-jobs {
+  display: flex; align-items: center; gap: 7px;
+  padding: 7px 10px; margin: 4px 0; border-radius: 8px;
+  background: rgba(242, 181, 68, 0.12); border: 1px solid rgba(242, 181, 68, 0.45);
+  color: var(--screen); text-decoration: none; font-size: 12.5px; font-weight: 500;
+}
+.rail-live-jobs:hover { background: rgba(242, 181, 68, 0.2); }
+.rail-live-jobs .lj-rail-sub {
+  margin-left: auto; font-size: 11px; color: var(--lamp); font-variant-numeric: tabular-nums;
+}
+.rail-live-badge {
+  margin-left: auto; font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
+  background: var(--lamp); color: var(--lamp-ink); font-variant-numeric: tabular-nums;
+}
+
+/* Compute & Link full-width top span for Live Build Jobs */
+.stc-live-span { grid-column: 1 / -1; }
+
+/* 3D Studio live-builds floating drawer */
+.st3-live-drawer {
+  position: absolute; top: 10px; right: 10px; width: min(440px, calc(100% - 20px));
+  max-height: calc(100% - 20px); overflow-y: auto; z-index: 4;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); border-radius: 10px;
+}
+
+/* Live Artifact Preview Modal */
+.lj-modal-overlay {
+  position: fixed; inset: 0; z-index: 60; background: rgba(8, 10, 16, 0.82);
+  display: grid; place-items: center; padding: 20px;
+}
+.lj-modal-card {
+  width: min(980px, 100%); height: min(760px, 92vh);
+  display: flex; flex-direction: column; gap: 8px; padding: 12px;
+  background: var(--wall); border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+}
+.lj-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.lj-modal-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.lj-modal-tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+.lj-modal-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.lj-modal-stage {
+  flex: 1; min-height: 220px; border-radius: 8px; overflow: hidden;
+  border: 1px solid var(--line); background: #161a24;
+  display: grid; place-items: center; position: relative;
+}
+.lj-modal-img { max-width: 100%; max-height: 100%; object-fit: contain; }
+
+@media (prefers-reduced-motion: reduce) {
+  .lj-dot.pulse, .lj-progress-bar.indeterminate .lj-progress-fill { animation: none; }
+}

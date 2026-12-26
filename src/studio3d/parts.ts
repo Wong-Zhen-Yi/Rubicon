@@ -44,7 +44,8 @@ export interface BuildPartsOptions {
   /** Also write all parts together into this .glb. */
   combined?: string;
   signal?: AbortSignal;
-  onProgress?: (done: number, total: number, name: string) => void;
+  onStart?: (total: number, names: string[]) => void;
+  onProgress?: (done: number, total: number, name: string, part?: PartResult) => void;
   /** For tests. */
   memorySampler?: () => SystemMemorySnapshot;
 }
@@ -233,10 +234,11 @@ async function buildPartsNow(opts: BuildPartsOptions): Promise<BuildPartsResult>
   }
   const results = new Map<string, PartResult>();
   const total = chosen.length;
+  opts.onStart?.(total, chosen.map((p) => p.name));
 
   const finish = (r: PartResult) => {
     results.set(r.name, r);
-    opts.onProgress?.(results.size, total, r.name);
+    opts.onProgress?.(results.size, total, r.name, r);
   };
   const fail = (name: string, error: string, more: Partial<PartResult> = {}) => {
     const old = manifest.parts[name] && fs.existsSync(glbOf(name));

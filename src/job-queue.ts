@@ -94,12 +94,14 @@ export interface SubmitJobOptions {
 
 export interface JobRunnerContext {
   setProgress: (note: string) => void;
+  updateMeta: (patch: Record<string, unknown>) => void;
 }
 
 export interface JobQueueOptions {
   limits?: Partial<JobQueueLimits>;
   memorySampler?: () => SystemMemorySnapshot;
   onActivity?: () => void;
+  onChange?: () => void;
   stateFile?: string;
 }
 
@@ -317,6 +319,7 @@ export class JobQueue {
   private readonly limits: JobQueueLimits;
   private readonly memorySampler: () => SystemMemorySnapshot;
   private readonly onActivity?: () => void;
+  private readonly onChange?: () => void;
   private readonly stateFile?: string;
   private readonly entries = new Map<string, InternalJob<any>>();
   private readonly pendingIds: string[] = [];
@@ -331,6 +334,7 @@ export class JobQueue {
     const defaults = computeDefaultLimits(this.memorySampler());
     this.limits = { ...defaults, ...opts.limits };
     this.onActivity = opts.onActivity;
+    this.onChange = opts.onChange;
     this.stateFile = opts.stateFile;
   }
 
@@ -429,6 +433,7 @@ export class JobQueue {
     this.sortPending();
     this.persistSnapshot();
     this.onActivity?.();
+    this.onChange?.();
 
     queueMicrotask(() => this.pump());
     return this.cloneRecord(record);
@@ -475,6 +480,13 @@ export class JobQueue {
     const now = Date.now();
     const toStart: InternalJob<any>[] = [];
     const toExpire: InternalJob<any>[] = [];
+    let waitChanged = false;
+    const setWait = (rec: JobRecord, reason: string | undefined) => {
+      if (rec.waitReason !== reason) {
+        rec.waitReason = reason;
+        waitChanged = true;
+      }
+    };
 
     for (const id of this.pendingIds) {
       const entry = this.entries.get(id);
@@ -482,7 +494,7 @@ export class JobQueue {
       const r = entry.record;
 
       if (active.total >= this.limits.maxTotalConcurrent) {
-        r.waitReason = `waiting for global concurrency slot (${active.total}/${this.limits.maxTotalConcurrent} active)`;
+        setWait(r, `waiting for global concurrency slot (${active.total}/${this.limits.maxTotalConcurrent} active)`);
         continue;
       }
 
@@ -490,24 +502,24 @@ export class JobQueue {
         const dev = r.device || 'default';
         const devActive = active.byDevice[dev] ?? 0;
         if (devActive >= this.limits.maxOffloadPerDevice) {
-          r.waitReason = `waiting for offload slot on ${dev} (${devActive}/${this.limits.maxOffloadPerDevice} active)`;
+          setWait(r, `waiting for offload slot on ${dev} (${devActive}/${this.limits.maxOffloadPerDevice} active)`);
           continue;
         }
         active.total++;
         active.offload++;
         active.byDevice[dev] = devActive + 1;
-        r.waitReason = undefined;
+        setWait(r, undefined);
         toStart.push(entry);
         continue;
       }
 
       // Local lane concurrency check
       if (r.lane === 'local_heavy' && active.localHeavy >= this.limits.maxLocalHeavy) {
-        r.waitReason = `waiting for local heavy slot (${active.localHeavy}/${this.limits.maxLocalHeavy} active)`;
+        setWait(r, `waiting for local heavy slot (${active.localHeavy}/${this.limits.maxLocalHeavy} active)`);
         continue;
       }
       if (r.lane === 'local_light' && active.localLight >= this.limits.maxLocalLight) {
-        r.waitReason = `waiting for local light slot (${active.localLight}/${this.limits.maxLocalLight} active)`;
+        setWait(r, `waiting for local light slot (${active.localLight}/${this.limits.maxLocalLight} active)`);
         continue;
       }
 
@@ -523,9 +535,9 @@ export class JobQueue {
           toExpire.push(entry);
           continue;
         }
-        r.waitReason = !fitsLive
+        setWait(r, !fitsLive
           ? `waiting for memory: need ${r.estimatedMemMb} MB + ${this.limits.reserveMb} MB reserve, only ${mem.availableMb} MB available`
-          : `waiting for memory budget: committed ${active.committedLocalMb} MB + ${r.estimatedMemMb} MB exceeds ${maxLocalBudgetMb} MB cap`;
+          : `waiting for memory budget: committed ${active.committedLocalMb} MB + ${r.estimatedMemMb} MB exceeds ${maxLocalBudgetMb} MB cap`);
         continue;
       }
 
@@ -533,7 +545,7 @@ export class JobQueue {
       if (r.lane === 'local_heavy') active.localHeavy++;
       else active.localLight++;
       active.committedLocalMb += r.estimatedMemMb;
-      r.waitReason = undefined;
+      setWait(r, undefined);
       toStart.push(entry);
     }
 
@@ -555,7 +567,10 @@ export class JobQueue {
     } else {
       this.clearPollTimer();
     }
-    this.persistSnapshot();
+    if (toExpire.length || toStart.length || waitChanged) {
+      this.persistSnapshot();
+      if (toExpire.length || waitChanged) this.onChange?.();
+    }
   }
 
   private removePending(id: string) {
@@ -572,6 +587,7 @@ export class JobQueue {
     entry.abortController = ac;
     this.runningIds.add(r.id);
     this.onActivity?.();
+    this.onChange?.();
 
     const t0 = performance.now();
     let timedOut = false;
@@ -583,7 +599,16 @@ export class JobQueue {
 
     const ctx: JobRunnerContext = {
       setProgress: (note: string) => {
-        if (r.status === 'running') r.progress = note;
+        if (r.status === 'running') {
+          r.progress = note;
+          this.onChange?.();
+        }
+      },
+      updateMeta: (patch: Record<string, unknown>) => {
+        if (r.status === 'running' || r.status === 'done') {
+          r.meta = { ...(r.meta ?? {}), ...patch };
+          this.onChange?.();
+        }
       },
     };
 
@@ -617,6 +642,7 @@ export class JobQueue {
         this.recordFinished(entry);
         this.onActivity?.();
         this.persistSnapshot();
+        this.onChange?.();
         queueMicrotask(() => this.pump());
       });
   }
@@ -722,6 +748,7 @@ export class JobQueue {
       r.finishedAt = new Date().toISOString();
       this.recordFinished(entry);
       this.persistSnapshot();
+      this.onChange?.();
       return true;
     }
     if (r.status === 'running') {
@@ -730,6 +757,7 @@ export class JobQueue {
       r.error = 'Job was cancelled.';
       try { entry.abortController?.abort(new Error('Job was cancelled.')); } catch {}
       this.persistSnapshot();
+      this.onChange?.();
       return true;
     }
     return false;
@@ -765,6 +793,7 @@ export class JobQueue {
           finishedAt: j.finishedAt,
           elapsedMs: j.elapsedMs,
           waitReason: j.waitReason,
+          progress: j.progress,
           error: j.error,
         })),
       };

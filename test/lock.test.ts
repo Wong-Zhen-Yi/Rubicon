@@ -330,7 +330,7 @@ test('locked folders are hidden from every route until a device enters the PIN',
       && !/^\/api\/(me|pair|devices|control|play|hls|events|upscale|settings|captions|translate|updates)\b/.test(r)
       && !/^\/api\/studio\/(3d\/(projects\/:id|events)|photo\/file\/:name)/.test(r)
       && !/^\/api\/compute\/(discover|jobs)/.test(r)
-      && !/^\/api\/jobs\/:id$/.test(r),
+      && !/^\/api\/jobs\/(:id(\/artifacts\/:artifactId)?|events)$/.test(r),
   );
   assert.deepEqual(notSwept, [], 'every registered GET route that can show library contents is swept');
 

@@ -30,6 +30,7 @@ import {
   type ExecutionTarget,
   type RouteVia,
 } from './compute-link.ts';
+import { defaultDataDir } from './config.ts';
 import {
   estimateWorkloadProfile,
   JobQueue,
@@ -38,6 +39,13 @@ import {
   type JobRecord,
   type JobStatus,
 } from './job-queue.ts';
+import {
+  LiveJobReporter,
+  liveJobsDirFor,
+  makeFileArtifact,
+  type LiveJobArtifact,
+  type LiveJobPart,
+} from './live-jobs.ts';
 import { drawingOptions, drawingTool } from './drawing-compare.ts';
 import { writeModelGalleryHtml, writePhotoCompareHtml } from './mcp-html.ts';
 import {
@@ -1106,6 +1114,91 @@ interface McpRuntime {
   stopVideoStudio: () => Promise<void>;
   discoverCache: Map<string, { at: number; value: Awaited<ReturnType<typeof discoverPeers>> }>;
   jobQueue: JobQueue;
+  liveReporter: LiveJobReporter | null;
+}
+
+interface LiveProgressSink {
+  onStartParts?: (total: number, names: string[]) => void;
+  onPart?: (done: number, total: number, part: LiveJobPart) => void;
+  setProgress?: (note: string) => void;
+  addArtifact?: (filePath: string, customName?: string) => void;
+}
+
+const LIVE_TRACKED_MCP_TOOLS = new Set([
+  'studio3d_build_parts',
+  'studio3d_pipe',
+  'studio3d_render',
+  'studio3d_create',
+  'studio3d_edit',
+  'studio3d_export',
+  'render_3d_model',
+  'render_3d_turntable',
+  'compare_3d_models',
+  'compare_3d_to_drawing',
+  'fit_3d_plate',
+  'wrap_3d_plate',
+  'rig_3d_model',
+  'compute_offload_3d',
+  'compute_run',
+  'photo_edit',
+  'photo_batch',
+  'photo_compare',
+]);
+
+function makeLiveToolLabel(name: string, args: Record<string, any>): string {
+  const base = (p: unknown) => (typeof p === 'string' && p.trim() ? path.basename(p.trim()) : '');
+  if (name === 'studio3d_build_parts') {
+    const folder = base(args.folder);
+    const out = base(args.combined) || base(args.out_dir);
+    if (folder) return `Build parts: ${folder}`;
+    if (Array.isArray(args.parts)) return `Build ${args.parts.length} part${args.parts.length === 1 ? '' : 's'}${out ? ` → ${out}` : ''}`;
+    return 'Build 3D parts';
+  }
+  if (name === 'studio3d_pipe') {
+    const target = base(args.path) || base(args.out_glb) || base(args.out_stl) || base(args.render_path);
+    const frames = typeof args.frames === 'number' && args.frames > 1 ? ` (${args.frames}f)` : '';
+    return target ? `3D Pipe: ${target}${frames}` : `3D Pipe build${frames}`;
+  }
+  if (name === 'studio3d_render') return `3D Render: ${base(args.path) || 'scene'}`;
+  if (name === 'compute_offload_3d') return `Offload 3D → ${String(args.device || 'peer')}`;
+  if (name === 'compute_run') return `Compute Run → ${String(args.device || 'peer')}`;
+  if (name === 'photo_batch') return `Photo batch (${Array.isArray(args.files) ? args.files.length : 0} files)`;
+  const target = base(args.output_path) || base(args.path) || base(args.before_path);
+  return target ? `${name}: ${target}` : name;
+}
+
+function collectToolArtifacts(parsed: unknown): LiveJobArtifact[] {
+  if (!parsed || typeof parsed !== 'object') return [];
+  const obj = parsed as Record<string, any>;
+  const seen = new Set<string>();
+  const out: LiveJobArtifact[] = [];
+  const pushFile = (raw: unknown, customName?: string) => {
+    if (typeof raw !== 'string' || !raw.trim()) return;
+    const abs = path.resolve(raw.trim());
+    if (seen.has(abs)) return;
+    const art = makeFileArtifact(abs, customName);
+    if (art) {
+      seen.add(abs);
+      out.push(art);
+    }
+  };
+  if (Array.isArray(obj.written)) for (const f of obj.written) pushFile(f);
+  if (Array.isArray(obj.outputs)) for (const f of obj.outputs) pushFile(f);
+  pushFile(obj.renderPath);
+  pushFile(obj.previewPath);
+  pushFile(obj.preview);
+  pushFile(obj.outputPath);
+  pushFile(obj.comparePath);
+  pushFile(obj.output);
+  pushFile(obj.combined?.file);
+  pushFile(obj.sheet?.path);
+  if (Array.isArray(obj.images)) {
+    for (const img of obj.images) pushFile(img?.path);
+  }
+  if (Array.isArray(obj.parts)) {
+    for (const p of obj.parts) pushFile(p?.file, p?.name ? `${p.name}${path.extname(String(p.file || ''))}` : undefined);
+  }
+  return out;
 }
 
 const DISCOVER_CACHE_TTL_MS = 30_000;
@@ -1183,11 +1276,19 @@ async function platePreview(session: ModelRenderSession, args: Record<string, un
 
 export function createMcpHandler(
   session: ModelRenderSession,
-  opts: { onCleanup?: (fn: () => Promise<void>) => void; queueOptions?: JobQueueOptions } = {},
+  opts: { onCleanup?: (fn: () => Promise<void>) => void; queueOptions?: JobQueueOptions; liveJobsDir?: string } = {},
 ) {
   const serverInfo = { name: 'rubicon', version: readVersion() };
   let videoMgr: VideoStudioManager | null = null;
-  const jobQueue = new JobQueue(opts.queueOptions);
+  const liveReporter = opts.liveJobsDir ? new LiveJobReporter({ dir: opts.liveJobsDir, source: 'mcp' }) : null;
+  const userOnChange = opts.queueOptions?.onChange;
+  const jobQueue = new JobQueue({
+    ...opts.queueOptions,
+    onChange: () => {
+      userOnChange?.();
+      liveReporter?.syncQueue(jobQueue.list({ limit: 40 }));
+    },
+  });
   const runtime: McpRuntime = {
     videoStudio: () => {
       if (!videoMgr) {
@@ -1201,9 +1302,11 @@ export function createMcpHandler(
     },
     discoverCache: new Map(),
     jobQueue,
+    liveReporter,
   };
   opts.onCleanup?.(async () => {
     jobQueue.close();
+    liveReporter?.close();
     await runtime.stopVideoStudio();
   });
 
@@ -1238,6 +1341,52 @@ export function createMcpHandler(
       if (method === 'tools/call') {
         const name = typeof msg.params?.name === 'string' ? msg.params.name : '';
         const args = (msg.params?.arguments && typeof msg.params.arguments === 'object') ? msg.params.arguments : {};
+        if (runtime.liveReporter && LIVE_TRACKED_MCP_TOOLS.has(name)) {
+          const defaultOffloadDevice = process.env.RUBICON_OFFLOAD_DEVICE?.trim() || undefined;
+          const profile = estimateWorkloadProfile(name, args, defaultOffloadDevice);
+          const started = runtime.liveReporter.startJob({
+            kind: name,
+            label: makeLiveToolLabel(name, args),
+            lane: profile.lane,
+            device: profile.device,
+            estimatedMemMb: profile.estimatedMemMb,
+          });
+          const sink: LiveProgressSink = {
+            onStartParts: (total) => {
+              runtime.liveReporter?.updateJob(started.id, {
+                progressDone: 0,
+                progressTotal: total,
+                progress: `Building 0/${total} parts`,
+              });
+            },
+            onPart: (done, total, part) => {
+              runtime.liveReporter?.addPart(started.id, part, done, total);
+            },
+            setProgress: (note) => {
+              runtime.liveReporter?.updateJob(started.id, { progress: note });
+            },
+            addArtifact: (filePath, customName) => {
+              runtime.liveReporter?.addArtifact(started.id, filePath, customName);
+            },
+          };
+          const t0 = performance.now();
+          const result = await callTool(session, runtime, name, args, undefined, sink);
+          const elapsedMs = performance.now() - t0;
+          const textBlock = (result.content ?? []).find((c): c is { type: 'text'; text: string } => c.type === 'text');
+          let parsed: unknown;
+          try { parsed = textBlock?.text ? JSON.parse(textBlock.text) : undefined; } catch {}
+          const artifacts = collectToolArtifacts(parsed);
+          runtime.liveReporter.finishJob(
+            started.id,
+            result.isError ? 'failed' : 'done',
+            {
+              elapsedMs,
+              ...(result.isError ? { error: textBlock?.text?.slice(0, 600) || `${name} failed.` } : {}),
+              artifacts,
+            },
+          );
+          return { jsonrpc: '2.0', id, result };
+        }
         const result = await callTool(session, runtime, name, args);
         return { jsonrpc: '2.0', id, result };
       }
@@ -1446,6 +1595,7 @@ async function callTool(
   name: string,
   args: Record<string, any>,
   signal?: AbortSignal,
+  sink?: LiveProgressSink,
 ) {
   try {
     // ---------- Existing Three.js model render/inspect tools ----------
@@ -2062,7 +2212,26 @@ async function callTool(
         memoryMb: positive(args.memory_mb, 'memory_mb'),
         workers: positive(args.workers, 'workers'),
         signal,
+        onStart: (total, partNames) => {
+          sink?.onStartParts?.(total, partNames);
+        },
+        onProgress: (done, total, partName, part) => {
+          if (part) {
+            sink?.onPart?.(done, total, {
+              name: part.name,
+              status: part.status,
+              triangles: part.triangles,
+              closed: part.closed,
+              ms: part.ms,
+              error: part.error,
+              file: part.file,
+            });
+          } else {
+            sink?.setProgress?.(`${done}/${total} parts · ${partName}`);
+          }
+        },
       });
+      if (res.combined?.file) sink?.addArtifact?.(res.combined.file);
       return { isError: !res.ok, content: [{ type: 'text', text: toJson(args.full === true ? res : shortPartsResult(res)) }] };
     }
 
@@ -2503,8 +2672,49 @@ async function callTool(
         estimatedMemMb,
         timeoutMs,
         meta: { tool: toolName },
-      }, async (jobSignal) => {
-        const res = await callTool(session, runtime, toolName, toolArgs, jobSignal);
+      }, async (jobSignal, jobCtx) => {
+        const partsList: LiveJobPart[] = [];
+        const artifactsList: LiveJobArtifact[] = [];
+        const addArt = (filePath: string, customName?: string): LiveJobArtifact | null => {
+          const art = makeFileArtifact(filePath, customName);
+          if (!art) return null;
+          const idx = artifactsList.findIndex((a) => a.path === art.path);
+          if (idx >= 0) artifactsList[idx] = art;
+          else artifactsList.push(art);
+          return art;
+        };
+        const sink: LiveProgressSink = {
+          onStartParts: (total) => {
+            jobCtx.setProgress(`Building 0/${total} parts`);
+            jobCtx.updateMeta({ progressDone: 0, progressTotal: total });
+          },
+          onPart: (done, total, part) => {
+            let artifactId: string | undefined;
+            if (part.file) {
+              const art = addArt(part.file, `${part.name}${path.extname(part.file)}`);
+              if (art) artifactId = art.id;
+            }
+            const entry: LiveJobPart = { ...part, ...(artifactId ? { artifactId } : {}) };
+            const idx = partsList.findIndex((p) => p.name === part.name);
+            if (idx >= 0) partsList[idx] = entry;
+            else partsList.push(entry);
+            jobCtx.setProgress(`${done}/${total} parts · ${part.name}`);
+            jobCtx.updateMeta({
+              progressDone: done,
+              progressTotal: total,
+              currentStep: part.name,
+              parts: partsList.map((p) => ({ ...p })),
+              artifacts: artifactsList.map((a) => ({ ...a })),
+            });
+          },
+          setProgress: (note) => jobCtx.setProgress(note),
+          addArtifact: (filePath, customName) => {
+            if (addArt(filePath, customName)) {
+              jobCtx.updateMeta({ artifacts: artifactsList.map((a) => ({ ...a })) });
+            }
+          },
+        };
+        const res = await callTool(session, runtime, toolName, toolArgs, jobSignal, sink);
         const textBlocks = (res.content ?? []).filter((c): c is { type: 'text'; text: string } => c.type === 'text');
         const imgBlocks = (res.content ?? []).filter((c): c is { type: 'image'; data: string; mimeType: string } => c.type === 'image').slice(0, 2);
         const rawText = textBlocks.map((b) => b.text).join('\n');
@@ -2516,6 +2726,12 @@ async function callTool(
           parsed = rawText ? JSON.parse(rawText) : undefined;
         } catch {
           parsed = undefined;
+        }
+        for (const art of collectToolArtifacts(parsed)) {
+          if (art.path) addArt(art.path, art.name);
+        }
+        if (artifactsList.length) {
+          jobCtx.updateMeta({ artifacts: artifactsList.map((a) => ({ ...a })) });
         }
         return {
           ...(parsed !== undefined ? { summary: parsed } : { text: rawText }),
@@ -2643,7 +2859,8 @@ async function callTool(
 async function runStdioServer() {
   const session = new ModelRenderSession();
   const cleanups: (() => Promise<void>)[] = [];
-  const handle = createMcpHandler(session, { onCleanup: (fn) => cleanups.push(fn) });
+  const liveJobsDir = process.env.RUBICON_LIVE_JOBS === '0' ? undefined : liveJobsDirFor(defaultDataDir());
+  const handle = createMcpHandler(session, { onCleanup: (fn) => cleanups.push(fn), liveJobsDir });
   let shuttingDown = false;
   const closeAll = () => Promise.allSettled([session.close(), ...cleanups.map((fn) => fn())]);
   const shutdown = (code = 0) => {

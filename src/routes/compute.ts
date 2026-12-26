@@ -6,22 +6,72 @@ import {
   ComputeLinkManager,
   discoverPeers,
   executeWorkerPayload,
+  type OffloadJob,
   type OffloadTransport,
   type RouteVia,
 } from '../compute-link.ts';
-import { HttpError, sendFile, sendJson, type Router } from '../http.ts';
+import { HttpError, sendFile, sendJson, type Ctx, type Router } from '../http.ts';
 import { markExternalToolActive } from '../idle.ts';
-import { estimateWorkloadProfile, JobQueue, type JobPriority, type JobStatus } from '../job-queue.ts';
+import { estimateWorkloadProfile, JobQueue, type JobPriority, type JobQueueStatus, type JobStatus } from '../job-queue.ts';
+import {
+  artifactInfoForFile,
+  jobRecordToLiveJob,
+  liveJobsDirFor,
+  makeFileArtifact,
+  readExternalLiveJobs,
+  sanitizeLiveJobForHttp,
+  type LiveJobArtifact,
+  type LiveJobRecord,
+  type LiveJobReporter,
+} from '../live-jobs.ts';
 import type { PhotoEditRecipe } from '../photo-edit.ts';
 import { resolveRealPath } from '../storage.ts';
 import { evalBobPipe, Studio3DStore } from '../studio3d/engine.ts';
 import { compileSceneToPipe } from '../studio3d/scene.ts';
 import { requireLocal, route, type Deps } from './helpers.ts';
 
-export function registerComputeRoutes(r: Router, d: Deps) {
+export interface ComputeLiveHooks {
+  studioLive?: LiveJobReporter;
+  setStudioLiveListener?: (fn: () => void) => void;
+}
+
+function offloadToLiveJob(job: OffloadJob): LiveJobRecord {
+  const mappedStatus: JobStatus = job.status === 'uploading' || job.status === 'downloading' ? 'running' : job.status;
+  const lastLog = job.log?.length ? job.log[job.log.length - 1] : undefined;
+  const artifacts: LiveJobArtifact[] = (job.outputs ?? []).map((o) => ({
+    id: `off_${Buffer.from(o.name).toString('base64url').slice(0, 16)}`,
+    name: o.name,
+    kind: o.mimeType.startsWith('image/') ? 'image' : o.name.toLowerCase().endsWith('.glb') ? 'model' : 'file',
+    url: o.url,
+    mimeType: o.mimeType,
+    bytes: o.bytes,
+  }));
+  return {
+    id: job.id,
+    label: `${job.kind} → ${job.peerName}`,
+    kind: job.kind,
+    source: 'offload',
+    lane: 'offload',
+    device: job.peerName,
+    priority: 'normal',
+    status: mappedStatus,
+    estimatedMemMb: 64,
+    createdAt: job.startedAt,
+    startedAt: job.startedAt,
+    ...(job.finishedAt ? { finishedAt: job.finishedAt } : {}),
+    ...(job.elapsedMs !== undefined ? { elapsedMs: job.elapsedMs } : {}),
+    ...(mappedStatus === 'running' ? { progress: job.status === 'uploading' ? 'Uploading…' : job.status === 'downloading' ? 'Downloading…' : lastLog } : {}),
+    ...(job.summary ? { summary: job.summary } : {}),
+    ...(job.error ? { error: job.error } : {}),
+    ...(mappedStatus === 'running' || mappedStatus === 'queued' ? { cancellable: true } : {}),
+    ...(artifacts.length ? { artifacts } : {}),
+  };
+}
+
+export function registerComputeRoutes(r: Router, d: Deps, liveHooks?: ComputeLiveHooks) {
   let mgrInstance: ComputeLinkManager | null = null;
   const compute = () => {
-    if (!mgrInstance) mgrInstance = new ComputeLinkManager(d.store.dataDir);
+    if (!mgrInstance) mgrInstance = new ComputeLinkManager(d.store.dataDir, { onJobChange: () => scheduleBroadcast() });
     return mgrInstance;
   };
   let queueInstance: JobQueue | null = null;
@@ -30,10 +80,173 @@ export function registerComputeRoutes(r: Router, d: Deps) {
       queueInstance = new JobQueue({
         stateFile: path.join(d.store.dataDir, 'compute', 'queue.json'),
         onActivity: () => { void markExternalToolActive(); },
+        onChange: () => scheduleBroadcast(),
       });
     }
     return queueInstance;
   };
+
+  /** Map of jobId -> (artifactId -> absolute file path) populated whenever unified jobs are built. */
+  const artifactIndex = new Map<string, Map<string, string>>();
+  /** Offload job IDs already wrapped inside a JobQueue entry (so we don't duplicate them). */
+  const wrappedOffloadIds = new Set<string>();
+
+  /** Connected local SSE streams subscribed to live build & queue updates. */
+  const sseClients = new Set<Ctx>();
+  let liveDirWatcher: fs.FSWatcher | null = null;
+  let ssePollTimer: NodeJS.Timeout | null = null;
+  let sseHeartbeat: NodeJS.Timeout | null = null;
+  let broadcastTimer: NodeJS.Timeout | null = null;
+
+  function buildUnifiedStatus(filter?: { status?: JobStatus; limit?: number }): JobQueueStatus & { jobs: LiveJobRecord[] } {
+    const base = jobQueue().status({ limit: 0 });
+    const all = new Map<string, LiveJobRecord>();
+
+    for (const rec of jobQueue().list({ limit: 100 })) {
+      const live = jobRecordToLiveJob(rec, 'server', {
+        cancellable: rec.status === 'running' || rec.status === 'queued',
+      });
+      all.set(live.id, live);
+    }
+
+    for (const rec of liveHooks?.studioLive?.list() ?? []) {
+      if (!all.has(rec.id)) all.set(rec.id, rec);
+    }
+
+    if (mgrInstance) {
+      for (const off of mgrInstance.listJobs()) {
+        if (wrappedOffloadIds.has(off.id)) continue;
+        if (!all.has(off.id)) all.set(off.id, offloadToLiveJob(off));
+      }
+    }
+
+    if (d.store?.dataDir) {
+      for (const ext of readExternalLiveJobs(liveJobsDirFor(d.store.dataDir))) {
+        if (!all.has(ext.id)) all.set(ext.id, ext);
+      }
+    }
+
+    const active = {
+      total: 0,
+      localLight: 0,
+      localHeavy: 0,
+      offload: 0,
+      byDevice: {} as Record<string, number>,
+      committedLocalMb: 0,
+    };
+    let queued = 0;
+
+    const sanitized: LiveJobRecord[] = [];
+    const nextArtifactIndex = new Map<string, Map<string, string>>();
+
+    for (const job of all.values()) {
+      if (job.status === 'running') {
+        active.total++;
+        if (job.lane === 'local_light') {
+          active.localLight++;
+          active.committedLocalMb += job.estimatedMemMb;
+        } else if (job.lane === 'local_heavy') {
+          active.localHeavy++;
+          active.committedLocalMb += job.estimatedMemMb;
+        } else {
+          active.offload++;
+          const dev = job.device || 'default';
+          active.byDevice[dev] = (active.byDevice[dev] ?? 0) + 1;
+        }
+      } else if (job.status === 'queued') {
+        queued++;
+      }
+
+      const { publicJob, artifactPaths } = sanitizeLiveJobForHttp(job);
+      if (artifactPaths.size) nextArtifactIndex.set(job.id, artifactPaths);
+      sanitized.push(publicJob);
+    }
+
+    artifactIndex.clear();
+    for (const [k, v] of nextArtifactIndex) artifactIndex.set(k, v);
+
+    sanitized.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    let filtered = sanitized;
+    if (filter?.status) filtered = filtered.filter((j) => j.status === filter.status);
+    if (filter?.limit !== undefined && filter.limit >= 0) filtered = filtered.slice(0, filter.limit);
+
+    return {
+      memory: base.memory,
+      limits: base.limits,
+      active,
+      queued,
+      underMemoryPressure: base.underMemoryPressure,
+      jobs: filtered,
+    };
+  }
+
+  function pushSnapshotNow() {
+    if (!sseClients.size) return;
+    const snap = buildUnifiedStatus({ limit: 80 });
+    const payload = `event: jobs\ndata: ${JSON.stringify(snap)}\n\n`;
+    for (const ctx of sseClients) {
+      if (ctx.res.destroyed) {
+        sseClients.delete(ctx);
+        continue;
+      }
+      if (ctx.res.writableLength > (1 << 20)) {
+        ctx.res.destroy();
+        sseClients.delete(ctx);
+      } else {
+        ctx.res.write(payload);
+      }
+    }
+    if (!sseClients.size) stopWatchers();
+  }
+
+  function scheduleBroadcast() {
+    if (!sseClients.size || broadcastTimer) return;
+    broadcastTimer = setTimeout(() => {
+      broadcastTimer = null;
+      pushSnapshotNow();
+    }, 60);
+    broadcastTimer.unref();
+  }
+
+  function startWatchers() {
+    if (d.store?.dataDir && !liveDirWatcher) {
+      try {
+        const dir = liveJobsDirFor(d.store.dataDir);
+        fs.mkdirSync(dir, { recursive: true });
+        liveDirWatcher = fs.watch(dir, () => scheduleBroadcast());
+        liveDirWatcher.on('error', () => {
+          liveDirWatcher?.close();
+          liveDirWatcher = null;
+        });
+      } catch {
+        // Fallback poll timer below still keeps clients updated.
+      }
+    }
+    if (!ssePollTimer) {
+      ssePollTimer = setInterval(() => {
+        if (!sseClients.size) return stopWatchers();
+        pushSnapshotNow();
+      }, 1500);
+      ssePollTimer.unref();
+    }
+    if (!sseHeartbeat) {
+      sseHeartbeat = setInterval(() => {
+        for (const ctx of sseClients) {
+          if (!ctx.res.destroyed) ctx.res.write(': ping\n\n');
+        }
+      }, 25_000);
+      sseHeartbeat.unref();
+    }
+  }
+
+  function stopWatchers() {
+    if (broadcastTimer) { clearTimeout(broadcastTimer); broadcastTimer = null; }
+    if (liveDirWatcher) { try { liveDirWatcher.close(); } catch {} liveDirWatcher = null; }
+    if (ssePollTimer) { clearInterval(ssePollTimer); ssePollTimer = null; }
+    if (sseHeartbeat) { clearInterval(sseHeartbeat); sseHeartbeat = null; }
+  }
+
+  liveHooks?.setStudioLiveListener?.(() => scheduleBroadcast());
 
   route(r, 'GET /api/compute/status', (ctx) => ({
     ...compute().getSettings(),
@@ -246,21 +459,92 @@ export function registerComputeRoutes(r: Router, d: Deps) {
       : undefined;
     const limitRaw = Number(ctx.query.get('limit') || 50);
     const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(200, Math.round(limitRaw)) : 50;
-    const st = jobQueue().status({ status: validStatus, limit });
+    const st = buildUnifiedStatus({ status: validStatus, limit });
     return ctx.local ? st : { ...st, jobs: [] };
+  });
+
+  /** Live SSE stream pushing active/queued/recent build jobs (server queue, 3D Studio, offload, MCP, CLI). */
+  r.add('GET', '/api/jobs/events', (ctx) => {
+    requireLocal(ctx, 'Live build job updates are only available from this computer.');
+    ctx.res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    if (ctx.req.method === 'HEAD') {
+      ctx.res.end();
+      return null;
+    }
+    ctx.keepOpen();
+    sseClients.add(ctx);
+    startWatchers();
+    const initial = buildUnifiedStatus({ limit: 80 });
+    ctx.res.write(`retry: 3000\nevent: jobs\ndata: ${JSON.stringify(initial)}\n\n`);
+    const cleanup = () => {
+      sseClients.delete(ctx);
+      if (!sseClients.size) stopWatchers();
+    };
+    ctx.req.on('close', cleanup);
+    ctx.res.on('close', cleanup);
+    ctx.res.on('error', () => {
+      cleanup();
+      ctx.res.destroy();
+    });
+    return null;
   });
 
   r.add('GET', '/api/jobs/:id', (ctx) => {
     requireLocal(ctx, 'Job queue details are only available from this computer.');
-    const job = jobQueue().get(ctx.params.id);
-    if (!job) throw new HttpError(404, 'Queued job not found.');
-    return { job };
+    const queueJob = jobQueue().get(ctx.params.id);
+    if (queueJob) {
+      const live = jobRecordToLiveJob(queueJob, 'server', {
+        cancellable: queueJob.status === 'running' || queueJob.status === 'queued',
+      });
+      const { publicJob, artifactPaths } = sanitizeLiveJobForHttp(live);
+      if (artifactPaths.size) artifactIndex.set(live.id, artifactPaths);
+      return { job: publicJob };
+    }
+    const found = buildUnifiedStatus({ limit: 200 }).jobs.find((j) => j.id === ctx.params.id);
+    if (!found) throw new HttpError(404, 'Queued job not found.');
+    return { job: found };
+  });
+
+  /** Serve a previewable artifact (.glb, .png, .gif, .jpg, .webp, .stl, .obj) produced by a live build job. */
+  r.add('GET', '/api/jobs/:id/artifacts/:artifactId', async (ctx) => {
+    requireLocal(ctx, 'Job artifacts are only available from this computer.');
+    let jobArts = artifactIndex.get(ctx.params.id);
+    if (!jobArts?.has(ctx.params.artifactId)) {
+      buildUnifiedStatus({ limit: 200 });
+      jobArts = artifactIndex.get(ctx.params.id);
+    }
+    const filePath = jobArts?.get(ctx.params.artifactId);
+    if (!filePath) throw new HttpError(404, 'Artifact not found.');
+    const info = artifactInfoForFile(filePath);
+    if (!info) throw new HttpError(404, 'Artifact not found.');
+    const abs = path.resolve(filePath);
+    const real = await resolveRealPath(abs);
+    if (d.locks.hidden(abs) || (real !== abs && d.locks.hidden(real))) {
+      throw new HttpError(404, 'Artifact not found.');
+    }
+    if (!fs.statSync(abs, { throwIfNoEntry: false })?.isFile()) {
+      throw new HttpError(404, 'Artifact not found.');
+    }
+    sendFile(ctx.req, ctx.res, abs, { type: info.mimeType, cache: 'private, no-cache' });
+    return null;
   });
 
   r.add('POST', '/api/jobs/:id/cancel', (ctx) => {
     requireLocal(ctx, 'Cancelling queued jobs is only allowed from this computer.');
-    const cancelled = jobQueue().cancel(ctx.params.id);
-    return { ok: true, cancelled, job: jobQueue().get(ctx.params.id) ?? null };
+    let cancelled = jobQueue().cancel(ctx.params.id);
+    let job: unknown = jobQueue().get(ctx.params.id) ?? null;
+    if (!cancelled && !job && mgrInstance) {
+      cancelled = mgrInstance.cancelJob(ctx.params.id);
+      const off = mgrInstance.getJob(ctx.params.id);
+      if (off) job = offloadToLiveJob(off);
+    }
+    scheduleBroadcast();
+    return { ok: true, cancelled, job };
   });
 
   r.add('POST', '/api/jobs', async (ctx) => {
@@ -317,7 +601,8 @@ export function registerComputeRoutes(r: Router, d: Deps) {
         priority: body.priority,
         estimatedMemMb: body.estimatedMemMb ?? profile.estimatedMemMb,
         timeoutMs: body.timeoutMs ?? profile.timeoutMs,
-      }, async (signal) => {
+      }, async (signal, jobCtx) => {
+        jobCtx.setProgress(body.renderPath ? 'Rendering with Bob…' : 'Building 3D geometry…');
         const res = await evalBobPipe({
           pipe,
           solid: body.solid !== false,
@@ -332,6 +617,20 @@ export function registerComputeRoutes(r: Router, d: Deps) {
           signal,
         });
         if (!res.ok) throw new Error(res.error || 'Bob evaluation failed.');
+        const candidateFiles = [...res.written, body.outGlb, body.outStl, body.outObj, body.renderPath]
+          .filter((f): f is string => typeof f === 'string' && Boolean(f.trim()));
+        const seenFiles = new Set<string>();
+        const artifacts: LiveJobArtifact[] = [];
+        for (const f of candidateFiles) {
+          const abs = path.resolve(f);
+          if (seenFiles.has(abs)) continue;
+          const art = makeFileArtifact(abs);
+          if (art) {
+            seenFiles.add(abs);
+            artifacts.push(art);
+          }
+        }
+        if (artifacts.length) jobCtx.updateMeta({ artifacts });
         const { pipe: _omitted, ...compact } = res;
         return compact;
       });
@@ -362,19 +661,35 @@ export function registerComputeRoutes(r: Router, d: Deps) {
         priority: body.priority,
         estimatedMemMb: body.estimatedMemMb ?? 64,
         timeoutMs: body.timeoutMs ?? 15 * 60_000,
-      }, async () => compute().runJob({
-        peerId: body.peerId,
-        kind: body.offloadKind ?? 'studio3d_pipe',
-        pipe: body.pipe,
-        solid: body.solid,
-        width: body.width,
-        height: body.height,
-        spp: body.spp,
-        format: body.format,
-        command: body.command,
-        inputFiles,
-        expectedOutputs: body.expectedOutputs,
-      }));
+      }, async (_signal, jobCtx) => {
+        const off = await compute().runJob({
+          peerId: body.peerId,
+          kind: body.offloadKind ?? 'studio3d_pipe',
+          pipe: body.pipe,
+          solid: body.solid,
+          width: body.width,
+          height: body.height,
+          spp: body.spp,
+          format: body.format,
+          command: body.command,
+          inputFiles,
+          expectedOutputs: body.expectedOutputs,
+        });
+        wrappedOffloadIds.add(off.id);
+        const artifacts: LiveJobArtifact[] = (off.outputs ?? []).map((o) => ({
+          id: `off_${Buffer.from(o.name).toString('base64url').slice(0, 16)}`,
+          name: o.name,
+          kind: o.mimeType.startsWith('image/') ? 'image' : o.name.toLowerCase().endsWith('.glb') ? 'model' : 'file',
+          url: o.url,
+          mimeType: o.mimeType,
+          bytes: o.bytes,
+        }));
+        jobCtx.updateMeta({
+          ...(off.summary ? { summary: off.summary } : {}),
+          ...(artifacts.length ? { artifacts } : {}),
+        });
+        return off;
+      });
       sendJson(ctx.res, 202, { job, queue: jobQueue().status({ limit: 0 }) });
       return;
     }
