@@ -427,8 +427,7 @@ export function longList(host, onAdd = () => {}) {
   let at = 0; // the section being filled, and how many of its cards are there
   let added = 0;
 
-  const add = () => {
-    let room = LIST_BATCH;
+  const add = (room = LIST_BATCH) => {
     while (at < sections.length && room > 0) {
       const { el, body, items = [], card } = sections[at];
       if (!added) end.before(el);
@@ -456,7 +455,7 @@ export function longList(host, onAdd = () => {}) {
   };
   // End goes to the end of the whole list, not of the part built so far.
   const onKey = (e) => {
-    if (e.key === 'End' && !e.defaultPrevented && !e.target.closest?.('input, select, textarea')) reach(Infinity);
+    if (e.key === 'End' && !e.defaultPrevented && !end.hidden && !e.target.closest?.('input, select, textarea')) add(Infinity);
   };
   addEventListener('keydown', onKey);
 
