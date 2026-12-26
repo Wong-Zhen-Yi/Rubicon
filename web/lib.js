@@ -1,5 +1,7 @@
 // Small helpers shared by every view. No framework: views build DOM with h() and return it.
 
+import { ISO2 } from './languages.js';
+
 export class ApiError extends Error {
   constructor(status, message) {
     super(message);
@@ -228,7 +230,6 @@ export function episodeCode(item) {
 }
 
 const LANGS = new Intl.DisplayNames([navigator.language || 'en'], { type: 'language' });
-const ISO2 = { eng: 'en', fre: 'fr', fra: 'fr', ger: 'de', deu: 'de', spa: 'es', ita: 'it', jpn: 'ja', kor: 'ko', chi: 'zh', zho: 'zh', rus: 'ru', por: 'pt', dut: 'nl', nld: 'nl', swe: 'sv', nor: 'no', dan: 'da', fin: 'fi', pol: 'pl', tur: 'tr', ara: 'ar', hin: 'hi', tha: 'th', vie: 'vi', ind: 'id', may: 'ms', msa: 'ms', heb: 'he', gre: 'el', ell: 'el', cze: 'cs', ces: 'cs', hun: 'hu', rum: 'ro', ron: 'ro', ukr: 'uk' };
 export function languageName(code) {
   if (!code || code === 'und') return null;
   try {
