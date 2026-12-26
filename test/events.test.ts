@@ -43,7 +43,6 @@ async function library(t: TestContext) {
     await call('POST', '/api/libraries', { name, type, paths: [path.join(tmp, name)] });
   }
   await app.scanner.idle();
-  await call('GET', '/api/upscale'); // Title pages wait for this check of the graphics card, which is slow on a busy computer.
   const movieId: number = (await call('GET', '/api/libraries/1')).json.items[0].id;
   const seriesId: number = (await call('GET', '/api/libraries/2')).json.series[0].id;
   const episodes: number[] = (await call('GET', `/api/series/${seriesId}`)).json.episodes.map((e: any) => e.id);
