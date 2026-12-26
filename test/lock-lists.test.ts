@@ -1,8 +1,11 @@
 // Lists find locked rows by index (listedTable in src/catalog.ts). These tests hold that to the check it stands in for:
 // asking about every row, one by one. A difference would show someone a locked file.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { DatabaseSync } from 'node:sqlite';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { Catalog, pathRule, type RowFilter } from '../src/catalog.ts';
 import { openDb } from '../src/db.ts';
@@ -226,8 +229,9 @@ test('a path SQL compares itself is exactly what folderKey makes of it', () => {
 });
 
 /** A photo library with one locked album, on paths this computer would use. */
-function gallery(platform: NodeJS.Platform = 'linux') {
-  const db = openDb(':memory:');
+function gallery(file = ':memory:') {
+  const platform = 'linux';
+  const db = openDb(file);
   const cat = new Catalog(db, platform);
   let clock = 1_000_000;
   const locks = new Locks(db, { platform, now: () => clock });
@@ -276,11 +280,17 @@ test('a list is not cached when the request unlocked a folder, even with nothing
   db.close();
 });
 
-test('paths written behind the catalog’s back are hidden from the next request', async () => {
-  const { cat, locks, names, db, id } = gallery();
+test('paths another program writes to the database are hidden from the next request', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-lists-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { cat, locks, names, db, id } = gallery(path.join(dir, 'library.db'));
   await locks.add('/p/private', '111111');
-  db.prepare("UPDATE albums SET path = '/p/private/moved' WHERE name = 'open'").run();
-  db.prepare("UPDATE albums SET path = '/p//x/../private/odd' WHERE name = 'private0'").run();
+  assert.deepEqual(names(), ['open', 'private.old', 'private0']);
+  // Like an older Rubicon, it has none of the catalog's SQL functions.
+  const other = new DatabaseSync(path.join(dir, 'library.db'));
+  other.prepare("UPDATE albums SET path = '/p/private/moved' WHERE name = 'open'").run();
+  other.prepare("UPDATE albums SET path = '/p//x/../private/odd' WHERE name = 'private0'").run();
+  other.close();
   assert.deepEqual(names(), ['private.old']);
   // An album in a library that no longer exists is still checked.
   db.exec('PRAGMA foreign_keys = OFF');
