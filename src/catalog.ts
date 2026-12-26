@@ -381,6 +381,12 @@ export function ensureCatalogTables(db: DatabaseSync) {
     );
     CREATE INDEX IF NOT EXISTS progress_item ON progress(item_id);
     CREATE INDEX IF NOT EXISTS items_library_sort ON items(library_id, series_id, sort_title, id);
+    -- These hold all that show counts and search look at, so items themselves aren't read. Each starts with the
+    -- columns of the older index dropped after it, and does its work too.
+    CREATE INDEX IF NOT EXISTS items_series_stats ON items(series_id, season, episode, added_at);
+    DROP INDEX IF EXISTS items_series;
+    CREATE INDEX IF NOT EXISTS items_search ON items(kind, sort_title, id, title, series_id, season, episode, library_id);
+    DROP INDEX IF EXISTS items_kind_sort;
     CREATE INDEX IF NOT EXISTS items_series_added ON items(library_id, added_at DESC, series_id);
     CREATE INDEX IF NOT EXISTS models_album_cover ON models(album_id, size DESC, changed_at DESC, sort_name DESC, id DESC, format);
     DROP INDEX IF EXISTS models_album_size; -- models_album_cover without the format
@@ -891,6 +897,23 @@ export class Catalog implements CatalogStore {
       LEFT JOIN translations ts ON ts.source = s.title`;
   }
 
+  /**
+   * The 20 shows with the newest rows. `rows` selects `id` (the show) and `at`, newest first; `tie` orders shows with
+   * equal times. A few hundred rows mostly settle it. When they don't, as after adding a very long show, it reads more.
+   */
+  private newestSeries(rows: string, args: number[], tie: 'ASC' | 'DESC'): number[] {
+    const top = this.stmt(
+      `SELECT id, MAX(at) AS at, MIN(MIN(at)) OVER () AS oldest, SUM(COUNT(*)) OVER () AS n
+       FROM (${rows} LIMIT ?) GROUP BY id ORDER BY MAX(at) DESC, id ${tie} LIMIT 20`,
+    );
+    for (const limit of [200, 2000]) {
+      const found = top.all(...args, limit) as { id: number; at: number; oldest: number; n: number }[];
+      // Rows as old as the oldest one read may be left out, and could tie with the last show.
+      if (!found.length || found[0].n < limit || (found.length === 20 && found[19].at > found[0].oldest)) return found.map((s) => s.id);
+    }
+    return (top.all(...args, -1) as { id: number }[]).map((s) => s.id);
+  }
+
   /** A library as the current request may see it: without its locked folders, or null when every one is locked. */
   private visibleLibrary(l: LibraryRow): LibraryInfo | null {
     const out = libraryOut(l);
@@ -949,10 +972,16 @@ export class Catalog implements CatalogStore {
     const types = new Set(visibleLibs.map((l) => l.type));
     const tally = (sql: string) => new Map((this.stmt(sql).all() as { id: number; n: number }[]).map((r) => [r.id, r.n]));
     const counts: Partial<Record<LibraryType, Map<number, number>>> = {};
-    if (types.has('movies')) counts.movies = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${this.itemsTable()} GROUP BY library_id`);
+    // The only library of its kind owns the whole table, and SQLite counts a whole table without going row by row.
+    const whole = (type: Gallery) => {
+      const of = rows.filter((l) => l.type === type);
+      if (of.length !== 1 || this.hidesAnything()) return null;
+      return tally(`SELECT ${of[0].id} AS id, COUNT(*) AS n FROM ${GALLERY[type].table}`);
+    };
+    if (types.has('movies')) counts.movies = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${this.itemsTable()} WHERE library_id IN (SELECT id FROM libraries WHERE type = 'movies') GROUP BY library_id`);
     if (types.has('shows')) counts.shows = tally(`SELECT s.library_id AS id, COUNT(*) AS n FROM ${this.seriesTable()} s WHERE EXISTS (SELECT 1 FROM ${this.itemsTable()} i WHERE i.series_id = s.id) GROUP BY s.library_id`);
-    if (types.has('photos')) counts.photos = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${this.photosTable()} GROUP BY library_id`);
-    if (types.has('models')) counts.models = tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${this.modelsTable()} GROUP BY library_id`);
+    if (types.has('photos')) counts.photos = whole('photos') ?? tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${this.photosTable()} GROUP BY library_id`);
+    if (types.has('models')) counts.models = whole('models') ?? tally(`SELECT library_id AS id, COUNT(*) AS n FROM ${this.modelsTable()} GROUP BY library_id`);
     const hidden = this.hiddenLibraryIds();
     return visibleLibs.map((lib) => ({ ...lib, count: counts[lib.type]?.get(lib.id) ?? 0, ...(hidden.has(lib.id) ? { hidden: true } : {}) }));
   }
@@ -1142,14 +1171,12 @@ export class Catalog implements CatalogStore {
       .all(userId) as unknown as SummaryRow[];
     const continueIds = new Set(continueRows.map((r) => r.id));
 
-    const recentSeries = this.db
-      .prepare(
-        `SELECT i.series_id AS id, MAX(${ITEM_LAST_WATCHED}) AS last_watched
-         FROM progress p JOIN ${itemsTbl} i ON i.id = p.item_id
-         WHERE p.user_id = ? AND i.series_id IS NOT NULL AND i.library_id ${NOT_HIDDEN}
-         GROUP BY i.series_id HAVING last_watched IS NOT NULL ORDER BY last_watched DESC LIMIT 20`,
-      )
-      .all(userId) as { id: number }[];
+    const recentSeries = this.newestSeries(
+      `SELECT i.series_id AS id, p.updated_at AS at
+       FROM progress p JOIN ${itemsTbl} i ON i.id = p.item_id
+       WHERE p.user_id = ? AND (p.watched = 1 OR p.position > 0) AND i.series_id IS NOT NULL AND i.library_id ${NOT_HIDDEN}
+       ORDER BY p.updated_at DESC`,
+      [userId], 'DESC');
 
     const nextUp: ItemSummary[] = [];
     if (recentSeries.length) {
@@ -1161,7 +1188,7 @@ export class Catalog implements CatalogStore {
            LEFT JOIN progress p ON p.item_id = i.id AND p.user_id = ?
            WHERE i.series_id IN (${placeholders}) ${EPISODE_ORDER}`,
         )
-        .all(userId, ...recentSeries.map((s) => s.id)) as {
+        .all(userId, ...recentSeries) as {
           id: number; series_id: number; watched: number; position: number;
         }[];
       const bySeries = new Map<number, { id: number; watched: boolean; position: number }[]>();
@@ -1174,8 +1201,8 @@ export class Catalog implements CatalogStore {
         list.push({ id: row.id, watched: !!row.watched, position: row.position });
       }
       const selectedIds: number[] = [];
-      for (const s of recentSeries) {
-        const eps = bySeries.get(s.id) ?? [];
+      for (const id of recentSeries) {
+        const eps = bySeries.get(id) ?? [];
         const n = nextEpisode(eps);
         if (n && !continueIds.has(n.id) && eps.some((e) => e.watched)) selectedIds.push(n.id);
       }
@@ -1216,14 +1243,14 @@ export class Catalog implements CatalogStore {
         return { library: l.library, items: items.map(this.item) };
       }
       if (!this.hidesAnything()) {
-        const topSeries = this.stmt(
-          'SELECT series_id AS id FROM items WHERE library_id = ? AND series_id IS NOT NULL GROUP BY series_id ORDER BY MAX(added_at) DESC LIMIT 20',
-        ).all(l.id) as { id: number }[];
+        const topSeries = this.newestSeries(
+          `SELECT series_id AS id, added_at AS at FROM ${itemsTbl} WHERE library_id = ? AND series_id IS NOT NULL ORDER BY added_at DESC`,
+          [l.id], 'ASC');
         if (!topSeries.length) return { library: l.library, series: [] };
         const marks = topSeries.map(() => '?').join(', ');
         const series = this.db
           .prepare(`${seriesSql} WHERE s.id IN (${marks}) GROUP BY s.id ORDER BY last_added DESC`)
-          .all(userId, ...topSeries.map((s) => s.id)) as unknown as SeriesListRow[];
+          .all(userId, ...topSeries) as unknown as SeriesListRow[];
         return { library: l.library, series: series.map(this.series) };
       }
       const series = this.stmt(`${seriesSql} WHERE s.library_id = ? GROUP BY s.id ORDER BY last_added DESC LIMIT 20`)
@@ -1238,17 +1265,31 @@ export class Catalog implements CatalogStore {
     if (!q) return { movies: [], series: [], episodes: [] };
     const like = `%${q.replace(/[\\%_]/g, (c) => '\\' + c)}%`;
     // English titles are searchable only while they're shown, so a match never looks unrelated.
-    const en = this.englishTitles ? like : null;
+    const args = this.englishTitles ? [like, like] : [like];
+    const matches = (title: string) => this.englishTitles
+      ? `(${title} LIKE ? ESCAPE '\\' OR ${title} IN (SELECT source FROM translations WHERE english LIKE ? ESCAPE '\\'))`
+      : `${title} LIKE ? ESCAPE '\\'`;
+    // Each inner query picks the few rows to show from an index alone. Only those are then read in full.
     const summarySql = this.summarySelect();
+    const itemsTbl = this.itemsTable();
+    const episodeOrder = 's.sort_title, i.season, i.episode, i.sort_title, i.id';
     const movies = this.db
-      .prepare(`${summarySql} WHERE i.kind = 'movie' AND i.library_id ${NOT_HIDDEN} AND (i.title LIKE ? ESCAPE '\\' OR ti.english LIKE ? ESCAPE '\\') ORDER BY i.sort_title LIMIT 40`)
-      .all(userId, like, en) as unknown as SummaryRow[];
+      .prepare(`${summarySql} WHERE i.id IN (
+        SELECT i.id FROM ${itemsTbl} i WHERE i.kind = 'movie' AND i.library_id ${NOT_HIDDEN} AND ${matches('i.title')}
+        ORDER BY i.sort_title, i.id LIMIT 40) ORDER BY i.sort_title, i.id`)
+      .all(userId, ...args) as unknown as SummaryRow[];
     const episodes = this.db
-      .prepare(`${summarySql} WHERE i.kind = 'episode' AND i.library_id ${NOT_HIDDEN} AND (i.title LIKE ? ESCAPE '\\' OR ti.english LIKE ? ESCAPE '\\') ORDER BY s.sort_title, i.season, i.episode LIMIT 40`)
-      .all(userId, like, en) as unknown as SummaryRow[];
+      .prepare(`${summarySql} WHERE i.id IN (
+        SELECT i.id FROM ${itemsTbl} i LEFT JOIN series s ON s.id = i.series_id
+        WHERE i.kind = 'episode' AND i.library_id ${NOT_HIDDEN} AND ${matches('i.title')}
+        ORDER BY ${episodeOrder} LIMIT 40) ORDER BY ${episodeOrder}`)
+      .all(userId, ...args) as unknown as SummaryRow[];
     const series = this.db
-      .prepare(`${this.seriesSelect()} WHERE s.library_id ${NOT_HIDDEN} AND (s.title LIKE ? ESCAPE '\\' OR ts.english LIKE ? ESCAPE '\\') GROUP BY s.id ORDER BY s.sort_title LIMIT 40`)
-      .all(userId, like, en) as unknown as SeriesListRow[];
+      .prepare(`${this.seriesSelect()} WHERE s.id IN (
+        SELECT s.id FROM ${this.seriesTable()} s WHERE s.library_id ${NOT_HIDDEN} AND ${matches('s.title')}
+          AND EXISTS (SELECT 1 FROM ${itemsTbl} i WHERE i.series_id = s.id)
+        ORDER BY s.sort_title, s.id LIMIT 40) GROUP BY s.id ORDER BY s.sort_title, s.id`)
+      .all(userId, ...args) as unknown as SeriesListRow[];
     return { movies: movies.map(this.item), series: series.map(this.series), episodes: episodes.map(this.item) };
   }
 

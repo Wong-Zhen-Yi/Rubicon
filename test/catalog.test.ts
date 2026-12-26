@@ -9,6 +9,8 @@ import { Catalog, ensureCatalogTables } from '../src/catalog.ts';
 import { openDb, SCHEMA_VERSION } from '../src/db.ts';
 import type { ProbeResult } from '../src/ffmpeg.ts';
 import { Scanner } from '../src/scanner.ts';
+import { nextEpisode } from '../src/catalog.ts';
+import type { LibraryType } from '../src/db.ts';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-catalog-'));
 const databases: ReturnType<typeof openDb>[] = [];
@@ -552,6 +554,130 @@ test('albums cover CTE, photoDetail neighbor mtimes, and nested Catalog.transact
   const inAll = catalog.photoDetail(page[1].id, 'all')!;
   assert.equal(inAll.previousMtime, 3000);
   assert.equal(inAll.nextMtime, 1000);
+});
+
+test('search reads titles from an index and Home the newest rows, not every item', () => {
+  const { db, user, catalog } = setup('plans');
+  // As an older version left it. The newer indexes start with the same columns.
+  db.exec('CREATE INDEX items_series ON items(series_id, season, episode); CREATE INDEX items_kind_sort ON items(kind, sort_title, id)');
+  new Catalog(db);
+  const indexes = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'items'").all() as { name: string }[]).map((r) => r.name);
+  assert.ok(indexes.includes('items_search') && indexes.includes('items_series_stats'));
+  assert.ok(!indexes.includes('items_series') && !indexes.includes('items_kind_sort'));
+
+  catalog.createLibrary('Shows', 'shows', ['/none/shows']);
+  const plansOf = (run: () => void) => {
+    const sql = new Set<string>();
+    const prepare = db.prepare.bind(db);
+    db.prepare = (q) => { sql.add(q); return prepare(q); };
+    try { run(); } finally { db.prepare = prepare; }
+    return [...sql].map((q) => (prepare(`EXPLAIN QUERY PLAN ${q}`).all(...(q.match(/\?/g) ?? []).map(() => 1)) as { detail: string }[]).map((r) => r.detail));
+  };
+  for (const english of [false, true]) {
+    catalog.englishTitles = english;
+    const plans = plansOf(() => catalog.search(user, 'test'));
+    assert.equal(plans.length, 3);
+    for (const line of plans.flat().filter((d) => /^(SCAN|SEARCH) i\b/.test(d))) {
+      assert.match(line, /COVERING INDEX|INTEGER PRIMARY KEY/, `reads items it won't show: ${line}`);
+    }
+  }
+  const home = plansOf(() => catalog.getHome(user)).flat();
+  assert.ok(home.some((d) => d.includes('USING INDEX progress_recent')) && home.some((d) => d.includes('USING COVERING INDEX items_series_added')), home.join('\n'));
+});
+
+test('search, Home and library counts pick the same rows in the same order as reading everything', () => {
+  let seed = 7;
+  const ri = (n: number) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return Math.floor((seed / 0x80000000) * n); };
+  const pick = <T>(list: T[]) => list[ri(list.length)];
+  const words = ['Amber', 'river', '100%', 'a_b', 'back\\slash', 'ember', 'Zoo'];
+  const title = () => Array.from({ length: 1 + ri(2) }, () => pick(words)).join(' ');
+  // The newest show has more episodes than Home reads at first, then more than it reads next. Last, hundreds of shows tie.
+  for (const [round, longest] of [3, 260, 2100, 0, 1].entries()) {
+    const tied = round === 4;
+    const { db, user, catalog } = setup(`same-${round}`);
+    const run = (sql: string, ...args: (string | number | null)[]) => Number(db.prepare(sql).run(...args).lastInsertRowid);
+    const when = () => tied ? 1000 : 1000 + ri(pick([2, 40, 5000]));
+    db.exec('BEGIN');
+    const libs = (['movies', 'shows', 'shows', 'movies', 'photos', 'models', 'shows', ...(round % 2 ? ['photos'] : [])] as LibraryType[])
+      .map((type, i) => catalog.createLibrary(`Library ${i}`, type, [`/none/${i}`]));
+    const addItem = (lib: number, series: number | null, name: string, added: number) => {
+      const id = run(`INSERT INTO items (library_id, series_id, kind, path, size, mtime, title, sort_title, season, episode, added_at) VALUES (?, ?, ?, '', 1, 1, ?, ?, ?, ?, ?)`
+        .replace("''", `'/none/${lib}/${ri(4) ? 'Open' : 'Locked'}/' || abs(random())`),
+        lib, series, series ? 'episode' : 'movie', name, name.toLowerCase(), ri(5) ? 1 + ri(3) : null, ri(5) ? 1 + ri(4) : null, added);
+      if (round !== 3 && ri(3) === 0) run('INSERT INTO progress (user_id, item_id, position, watched, updated_at) VALUES (?, ?, ?, ?, ?)', user, id, ri(2) * 9, ri(2), added);
+    };
+    for (const [i, lib] of libs.entries()) {
+      if (lib.type === 'movies') for (let n = 0; n < 60; n++) addItem(lib.id, null, title(), when());
+      if (lib.type === 'shows') {
+        for (let n = 0; n < (tied ? 400 : 40); n++) {
+          const name = !tied && ri(2) ? title() : `${title()} ${n}`;
+          if (db.prepare('SELECT 1 FROM series WHERE library_id = ? AND sort_title = ?').get(lib.id, name.toLowerCase())) continue;
+          const id = catalog.ensureSeries(lib.id, name, name.toLowerCase(), null, null, null);
+          const many = i === 1 && n === 5 ? longest : ri(5); // some have no episodes
+          for (let e = 0; e < many; e++) addItem(lib.id, id, ri(2) ? `Episode ${e}` : title(), !tied && many === longest ? 9000 + (e >> 4) : when());
+        }
+      }
+      if (lib.type === 'photos' || lib.type === 'models') {
+        const album = catalog.ensureAlbum(lib.id, `/none/${i}`, `/none/${i}/Album`);
+        for (let n = ri(9); n >= 0; n--) {
+          run(`INSERT INTO ${lib.type} (library_id, album_id, path, size, mtime, name, sort_name, format, ${lib.type === 'photos' ? 'shot_at' : 'changed_at'}, added_at) VALUES (?, ?, ?, 1, 1, '', '', '', 1, 1)`,
+            lib.id, album, `/none/${i}/${ri(3) ? 'Open' : 'Locked'}/${n}`);
+        }
+      }
+    }
+    db.exec(`INSERT INTO translations SELECT DISTINCT title, 'English ' || title, title, 1 FROM items WHERE id % 3 = 0`);
+    db.exec(`INSERT OR IGNORE INTO translations SELECT DISTINCT title, 'Show ' || title, title, 1 FROM series WHERE id % 2 = 0`);
+    if (round % 2) catalog.setLibraryHidden(libs[2].id, true);
+    db.exec('COMMIT');
+
+    for (const locked of [false, true]) {
+      catalog.rowFilter = locked ? { active: () => true, hidden: (p) => p.includes('/Locked/') } : null;
+      const table = (name: string) => locked ? `(SELECT * FROM ${name} WHERE path NOT LIKE '%/Locked/%')` : name;
+      const ids = (sql: string, ...args: (string | number)[]) => (db.prepare(sql).all(...args) as { id: number }[]).map((r) => r.id);
+      const shown = 'NOT IN (SELECT library_id FROM hidden_libraries)';
+      for (const lib of catalog.listLibraries()) {
+        const n = ids(lib.type === 'shows' ? `SELECT DISTINCT series_id AS id FROM ${table('items')} i WHERE library_id = ? AND series_id IS NOT NULL`
+          : `SELECT id FROM ${table(lib.type === 'movies' ? 'items' : lib.type)} WHERE library_id = ?`, lib.id).length;
+        assert.equal(lib.count, n, `${lib.type} count, locked ${locked}`);
+      }
+
+      const home = catalog.getHome(user);
+      for (const r of home.recent) {
+        if (!('series' in r) || !r.series) continue;
+        // Shows added in the same second go by ID, the other way round while folders are locked.
+        const top = ids(`SELECT series_id AS id FROM ${table('items')} WHERE library_id = ? AND series_id IS NOT NULL GROUP BY series_id ORDER BY MAX(added_at) DESC, series_id ${locked ? 'DESC' : 'ASC'} LIMIT 20`, r.library.id);
+        assert.deepEqual(r.series.map((s) => s.id).sort((a, b) => a - b), top.sort((a, b) => a - b), `newest shows, locked ${locked}`);
+      }
+      const watchedLast = ids(`SELECT i.series_id AS id FROM progress p JOIN ${table('items')} i ON i.id = p.item_id
+        WHERE (p.watched = 1 OR p.position > 0) AND i.series_id IS NOT NULL AND i.library_id ${shown}
+        GROUP BY i.series_id ORDER BY MAX(p.updated_at) DESC, i.series_id DESC LIMIT 20`);
+      const continuing = new Set(home.continueWatching.map((e) => e.id));
+      const next = watchedLast.flatMap((id) => {
+        const episodes = catalog.episodesOf(user, id);
+        const n = nextEpisode(episodes);
+        return n && !continuing.has(n.id) && episodes.some((e) => e.watched) ? [n.id] : [];
+      });
+      assert.deepEqual(home.nextUp.map((e) => e.id), next, `Next Up, locked ${locked}`);
+
+      for (const english of [false, true]) {
+        catalog.englishTitles = english;
+        for (const q of ['e', 'river', 'episode 1', '%', '_', '\\', 'a_b', '100%', 'english', 'show a', 'nothing like it']) {
+          const like = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
+          const matching = (row: string) => `${row}.library_id ${shown} AND (${row}.title LIKE ? ESCAPE '\\' OR t.english LIKE ? ESCAPE '\\')`;
+          const args = [like, english ? like : ''];
+          const found = catalog.search(user, q);
+          const at = `search ${q}, English ${english}, locked ${locked}`;
+          assert.deepEqual(found.movies.map((m) => m.id), ids(`SELECT i.id FROM ${table('items')} i LEFT JOIN translations t ON t.source = i.title
+            WHERE i.kind = 'movie' AND ${matching('i')} ORDER BY i.sort_title, i.id LIMIT 40`, ...args), `${at}: movies`);
+          assert.deepEqual(found.episodes.map((e) => e.id), ids(`SELECT i.id FROM ${table('items')} i LEFT JOIN translations t ON t.source = i.title JOIN series s ON s.id = i.series_id
+            WHERE i.kind = 'episode' AND ${matching('i')} ORDER BY s.sort_title, i.season, i.episode, i.sort_title, i.id LIMIT 40`, ...args), `${at}: episodes`);
+          assert.deepEqual(found.series.map((s) => s.id), ids(`SELECT s.id FROM series s JOIN ${table('items')} i ON i.series_id = s.id LEFT JOIN translations t ON t.source = s.title
+            WHERE ${matching('s')} GROUP BY s.id ORDER BY s.sort_title, s.id LIMIT 40`, ...args), `${at}: shows`);
+        }
+      }
+      catalog.englishTitles = false;
+    }
+  }
 });
 
 test('a hidden library leaves Home, search, Surprise me and saved titles, and comes back whole', async () => {
