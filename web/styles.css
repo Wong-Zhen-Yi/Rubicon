@@ -2055,3 +2055,64 @@ button.lj-part-chip:hover { border-color: var(--lamp); background: var(--seat); 
 @media (prefers-reduced-motion: reduce) {
   .lj-dot.pulse, .lj-progress-bar.indeterminate .lj-progress-fill { animation: none; }
 }
+
+/* Dedicated Split-Screen Live Builds Workspace (#/studio/live) */
+.lj-job-card.is-selectable { cursor: pointer; transition: border-color 0.15s ease, background 0.15s ease; }
+.lj-job-card.is-selectable:hover { background: var(--seat); }
+.lj-job-card.is-selected { border-color: var(--lamp); background: var(--seat); }
+
+.lj-split {
+  flex: 1; min-height: 0; display: grid; gap: 12px;
+  grid-template-columns: minmax(340px, 460px) minmax(0, 1fr);
+}
+.lj-split-list { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
+.lj-split-list > .lj-board { flex: 1; }
+
+.lj-stage-panel {
+  min-height: 0; display: flex; flex-direction: column; gap: 8px;
+  background: var(--wall); border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+}
+.lj-stage-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.lj-stage-tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+.lj-stage-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.lj-stage-body {
+  flex: 1; min-height: 300px; border-radius: 8px; overflow: hidden;
+  border: 1px solid var(--line); background: #161a24;
+  display: grid; place-items: center; position: relative;
+}
+.lj-stage-empty {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  text-align: center; gap: 10px; padding: 28px; max-width: 440px;
+}
+.lj-stage-empty svg { width: 38px; height: 38px; color: var(--lamp); }
+.lj-stage-empty h3 { margin: 0; font-family: var(--display); font-size: 18px; }
+.lj-stage-empty p { margin: 0; font-size: 13.5px; }
+
+/* Floating Bottom-Right Live Build Dock */
+.lj-dock {
+  position: fixed; right: 16px; bottom: 16px; z-index: 45;
+  width: min(350px, calc(100vw - 24px));
+  display: flex; flex-direction: column; gap: 8px; padding: 11px 12px;
+  background: var(--wall); border: 1px solid var(--lamp); border-radius: 12px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5), inset 3px 0 0 var(--lamp);
+}
+body.has-mini-player .lj-dock { bottom: 116px; }
+.lj-dock-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.lj-dock-title { display: flex; align-items: center; gap: 7px; font-size: 13px; }
+.lj-dock-body { display: flex; align-items: center; gap: 10px; }
+.lj-dock-thumb {
+  width: 60px; height: 48px; object-fit: cover; border-radius: 6px;
+  border: 1px solid var(--line); background: #0d1017; flex: none;
+}
+.lj-dock-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.lj-dock-label {
+  font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.lj-dock-actions { display: flex; align-items: center; gap: 6px; }
+
+@media (max-width: 1080px) {
+  .lj-split { grid-template-columns: 1fr; overflow-y: auto; }
+  .lj-stage-body { min-height: 360px; }
+}

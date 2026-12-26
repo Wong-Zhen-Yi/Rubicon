@@ -3,7 +3,7 @@ import { hiddenNote, hideButton, setLibraryHidden } from './hide.js';
 import { canGoBack, go, refreshLibraries, registerNavigation, state } from './nav.js';
 import { art, frameCard, gridSection, movieCard, seriesCard, shelf, spotlight, watchHref } from './cards.js';
 import { applyChange, keepFocus, liveCard, onStateChange, redrawCards, watchLive } from './live.js';
-import { activeLiveCounts, getLiveJobsState, startLiveJobs, stopLiveJobs, subscribeLiveJobs } from './live-jobs.js';
+import { activeLiveCounts, getLiveJobsState, liveBuildsView, mountLiveJobsDock, startLiveJobs, stopLiveJobs, subscribeLiveJobs } from './live-jobs.js';
 import { homeShortcutHelp, loadPairingQr, openPairDialog } from './pair.js';
 import { playerView } from './player.js';
 import { settingsView } from './settings.js';
@@ -43,6 +43,7 @@ const routes = [
   [/^\/studio\/3d$/, studio3dView],
   [/^\/studio\/photo$/, photoStudioView],
   [/^\/studio\/video$/, videoStudioView],
+  [/^\/studio\/live$/, liveBuildsView],
   [/^\/studio\/compute$/, computeLinkView],
   [/^\/search$/, searchView],
   [/^\/settings(?:\/(\w+))?$/, async (ctx) => {
@@ -57,6 +58,7 @@ let onWatch = null;
 let renderSeq = 0;
 let activePlayer = null;
 let miniPlayerSeq = 0;
+let liveDock = null;
 const compactNavigation = matchMedia('(max-width: 760px)');
 compactNavigation.addEventListener('change', renderRail);
 window.addEventListener('resize', syncPhoneChrome, { passive: true });
@@ -371,6 +373,7 @@ async function render() {
   const key = routeKey(path, query);
   ensureShell();
   markRail(path);
+  liveDock?.syncRoute();
   const main = document.querySelector('.main');
 
   if (hit && hit[1] === photoView) {
@@ -520,6 +523,9 @@ function ensureShell() {
     ),
     h('div.player-host'),
   );
+  if (state.me?.local && !liveDock) {
+    liveDock = mountLiveJobsDock(app, () => currentRoute().path);
+  }
   renderRail();
   syncPhoneChrome();
 }
@@ -608,10 +614,13 @@ function renderRail() {
     h('a', { href: '#/studio/3d', 'data-path': '/studio/3d' }, icon('cube'), '3D Studio'),
     h('a', { href: '#/studio/photo', 'data-path': '/studio/photo' }, icon('edit'), 'Photo Studio'),
     h('a', { href: '#/studio/video', 'data-path': '/studio/video' }, icon('scissors'), 'Video Studio'),
-    h('a', { href: '#/studio/compute', 'data-path': '/studio/compute' }, icon('link'), 'Compute & Link', h('span.rail-live-badge', { 'data-live-jobs-badge': '', hidden: true })),
-  ];
+    state.me?.local
+      ? h('a', { href: '#/studio/live', 'data-path': '/studio/live' }, icon('activity'), 'Live Builds', h('span.rail-live-badge', { 'data-live-jobs-badge': '', hidden: true }))
+      : null,
+    h('a', { href: '#/studio/compute', 'data-path': '/studio/compute' }, icon('link'), 'Compute & Link'),
+  ].filter(Boolean);
   const livePill = state.me?.local
-    ? h('a.rail-live-jobs', { href: '#/studio/compute', 'data-live-jobs-pill': '', hidden: true },
+    ? h('a.rail-live-jobs', { href: '#/studio/live', 'data-live-jobs-pill': '', hidden: true },
         h('span.lj-dot.pulse', { 'aria-hidden': 'true' }),
         h('span', { 'data-live-jobs-text': '' }, 'Building'),
         h('span.lj-rail-sub', { 'data-live-jobs-sub': '' }),
@@ -696,6 +705,8 @@ function markRail(path) {
 function showPairScreen(notice = '') {
   live.stop();
   stopLiveJobs();
+  liveDock?.destroy();
+  liveDock = null;
   closeActivePlayer();
   dropView();
   const error = h('p.error-text', { id: 'pair-error', role: 'alert' }, notice);

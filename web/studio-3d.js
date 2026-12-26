@@ -274,7 +274,6 @@ export async function studio3dView() {
     const { snapshot } = getLiveJobsState();
     const { running, total } = activeLiveCounts(snapshot);
     const totalJobs = snapshot?.jobs?.length ?? 0;
-    liveBtn.hidden = totalJobs === 0 && !state.showLiveJobs;
     liveBtn.classList.toggle('primary', running > 0 || state.showLiveJobs);
     liveBtn.setAttribute('aria-pressed', String(state.showLiveJobs));
     fill(liveBtn,
@@ -283,7 +282,9 @@ export async function studio3dView() {
         ? `${running} Live Build${running === 1 ? '' : 's'}`
         : total > 0
           ? `${total} Queued`
-          : `Builds (${totalJobs})`,
+          : totalJobs > 0
+            ? `Live Builds (${totalJobs})`
+            : 'Live Builds',
     );
   }
   const unsubLiveJobs = subscribeLiveJobs(syncLiveJobsButton);
@@ -574,7 +575,6 @@ export async function studio3dView() {
           : null,
         (liveBtn = h('button.btn', {
           type: 'button',
-          hidden: true,
           onclick: () => {
             state.showLiveJobs = !state.showLiveJobs;
             liveDrawer.hidden = !state.showLiveJobs;
