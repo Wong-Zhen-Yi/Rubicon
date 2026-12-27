@@ -19,6 +19,7 @@ import { lockButton, lockNow, lockState, onLockChange, openUnlock, refreshLock }
 import { studio3dView } from './studio-3d.js';
 import { photoStudioView } from './studio-photo.js';
 import { videoStudioView } from './studio-video.js';
+import { obsStudioView } from './studio-obs.js';
 import { computeLinkView } from './studio-compute.js';
 
 export { canGoBack, emptyState, frameCard, go, movieCard, refreshLibraries, seriesCard, state };
@@ -43,6 +44,7 @@ const routes = [
   [/^\/studio\/3d$/, studio3dView],
   [/^\/studio\/photo$/, photoStudioView],
   [/^\/studio\/video$/, videoStudioView],
+  [/^\/studio\/obs$/, obsStudioView],
   [/^\/studio\/live$/, liveBuildsView],
   [/^\/studio\/compute$/, computeLinkView],
   [/^\/search$/, searchView],
@@ -616,6 +618,7 @@ function renderRail() {
     h('a', { href: '#/studio/3d', 'data-path': '/studio/3d' }, icon('cube'), '3D Studio'),
     h('a', { href: '#/studio/photo', 'data-path': '/studio/photo' }, icon('edit'), 'Photo Studio'),
     h('a', { href: '#/studio/video', 'data-path': '/studio/video' }, icon('scissors'), 'Video Studio'),
+    h('a', { href: '#/studio/obs', 'data-path': '/studio/obs' }, icon('broadcast'), 'Broadcast Studio'),
     state.me?.local
       ? h('a', { href: '#/studio/live', 'data-path': '/studio/live' }, icon('activity'), 'Live Builds', h('span.rail-live-badge', { 'data-live-jobs-badge': '', hidden: true }))
       : null,

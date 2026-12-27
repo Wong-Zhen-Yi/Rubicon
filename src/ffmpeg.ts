@@ -171,17 +171,17 @@ export class FFmpeg {
     return (await run(this.ffmpeg, args, { timeoutMs: 15000 })).code === 0;
   }
 
-  /** Whether the graphics encoder chosen in the settings runs here. Tested once; later calls reuse the answer. */
-  chosenEncoderWorks(): Promise<boolean> {
-    return this.encoders.available(encoderFor(this.cfg().hwAccel));
+  /** Whether the graphics encoder chosen in the settings (or a specific one) runs here. Tested once; later calls reuse the answer. */
+  chosenEncoderWorks(id?: Config['hwAccel']): Promise<boolean> {
+    return this.encoders.available(encoderFor(id ?? this.cfg().hwAccel));
   }
 
   /**
    * The encoder for a conversion: the one chosen in the settings if it runs here and can do it, otherwise any
    * other graphics encoder that does, otherwise the processor.
    */
-  pickEncoder(needs: EncoderNeeds = { codec: 'h264' }): Promise<EncoderAdapter> {
-    return this.encoders.pick(needs, encoderOrder(this.cfg().hwAccel));
+  pickEncoder(needs: EncoderNeeds = { codec: 'h264' }, preferred?: readonly Config['hwAccel'][]): Promise<EncoderAdapter> {
+    return this.encoders.pick(needs, preferred ?? encoderOrder(this.cfg().hwAccel));
   }
 
   /**

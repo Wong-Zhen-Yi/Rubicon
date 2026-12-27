@@ -21,7 +21,7 @@ const PUBLIC_ROUTES = new Set(['POST /api/pair/redeem']);
 /** What the pairing screens ask for: the start page's QR code, "Pair a device" and the tray's pairing window. */
 const PAIRING_ROUTE = /^\/api\/(?:control\/)?pair(?:\/|$)/;
 /** Reads that open pages repeat by themselves: status polling, live updates and what those bring in. */
-const AUTOMATIC_READ = /^\/api\/(?:activity|captions\/setup|events|jobs(?:\/.*)?|lock|pair\/[^/]+|scan|studio\/3d\/events|translate|updates)$/;
+const AUTOMATIC_READ = /^\/api\/(?:activity|captions\/setup|events|jobs(?:\/.*)?|lock|pair\/[^/]+|scan|studio\/(?:3d|obs)\/events|translate|updates)$/;
 /** Pages send this with any other request that nobody asked for, such as loading a list again after a live update. */
 const BACKGROUND_HEADER = 'x-rubicon-background';
 /** Opening a title: the graphics card is checked right away, since it may be needed in a moment. */
