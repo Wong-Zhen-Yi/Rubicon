@@ -10,6 +10,7 @@ import { registerPairingRoutes } from './routes/pairing.ts';
 import { registerPhotoStudioRoutes } from './routes/photo-studio.ts';
 import { registerPlaybackRoutes } from './routes/playback.ts';
 import { registerSettingsRoutes } from './routes/settings.ts';
+import { registerObsStudioRoutes } from './routes/studio-obs.ts';
 import { registerStudio3DRoutes } from './routes/studio3d.ts';
 import { registerVideoStudioRoutes } from './routes/video-studio.ts';
 
@@ -55,6 +56,7 @@ export function registerRoutes(r: Router, d: Deps) {
   registerStudio3DRoutes(r, d, studioLive);
   registerPhotoStudioRoutes(r, d);
   registerVideoStudioRoutes(r, d);
+  registerObsStudioRoutes(r, d);
   registerComputeRoutes(r, d, {
     studioLive,
     setStudioLiveListener: (fn) => { onStudioLiveChange = fn; },

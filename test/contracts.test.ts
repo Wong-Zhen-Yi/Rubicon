@@ -435,6 +435,23 @@ test('every playback and pairing route answers in the shape clients rely on', { 
       { present: 'boolean', installed: 'boolean', built: 'boolean', running: 'boolean', port: 'null', url: 'null', mcpUrl: 'null', mcpToken: 'null', error: 'null' },
       'GET /api/studio/video/status',
     );
+    const obsStatus = await call('GET /api/studio/obs/status');
+    assert.equal(obsStatus.json.available, true);
+    const obsCols = await call('GET /api/studio/obs/collections');
+    assert.ok(Array.isArray(obsCols.json.collections) && obsCols.json.collections.length >= 1);
+    const obsCreated = await call('POST /api/studio/obs/collections', {}, { body: { name: 'Contract OBS', template: 'minimal' } });
+    assert.equal(typeof obsCreated.json.collection.id, 'string');
+    await call('GET /api/studio/obs/collections/:id', { id: obsCreated.json.collection.id });
+    await expect(OK, 'DELETE /api/studio/obs/collections/:id', { id: obsCreated.json.collection.id });
+    const obsProfiles = await call('GET /api/studio/obs/profiles');
+    assert.ok(Array.isArray(obsProfiles.json.profiles) && obsProfiles.json.profiles.length >= 1);
+    const customProf = await call('POST /api/studio/obs/profiles', {}, { body: { name: 'Contract Profile' } });
+    seen.delete('POST /api/studio/obs/profiles');
+    await expect(OK, 'DELETE /api/studio/obs/profiles/:id', { id: customProf.json.profile.id });
+    await expect({ recordings: [] }, 'GET /api/studio/obs/recordings');
+    await call('DELETE /api/studio/obs/recordings/:id', { id: 'rec_missing' }, { status: 404 });
+    seen.add('DELETE /api/studio/obs/recordings/:id');
+    await expect({ assets: [] }, 'GET /api/studio/obs/assets');
     const computeStatus = await call('GET /api/compute/status');
     assert.equal(typeof computeStatus.json.trustTailnet, 'boolean');
     const updatedCompute = await call('PUT /api/compute/settings', {}, { body: { trustTailnet: false } });

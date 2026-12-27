@@ -54,6 +54,52 @@ export const videoStudioStatus = object({
   error: nullable(string),
 });
 
+export const obsStudioStatus = object({
+  available: boolean,
+  ffmpegAvailable: boolean,
+  local: boolean,
+  activeCollectionId: string,
+  activeProfileId: string,
+  studioMode: boolean,
+  transitions: array(string),
+  sourceTypes: array(string),
+  filterTypes: array(string),
+  recordFormats: array(string),
+  collectionCount: number,
+  profileCount: number,
+  recordingCount: number,
+  broadcast: anything,
+  state: anything,
+});
+
+export const obsStudioCollections = object({
+  collections: array(anything),
+});
+
+export const obsStudioCreateCollectionRequest = object({
+  name: optional(string),
+  template: optional(string),
+  duplicateFromId: optional(string),
+});
+
+export const obsStudioCollectionDetail = object({
+  collection: anything,
+  canUndo: boolean,
+  canRedo: boolean,
+});
+
+export const obsStudioProfiles = object({
+  profiles: array(anything),
+});
+
+export const obsStudioRecordings = object({
+  recordings: array(anything),
+});
+
+export const obsStudioAssets = object({
+  assets: array(anything),
+});
+
 export const computeSettings = object({
   trustTailnet: boolean,
   trustTailnetSaved: boolean,

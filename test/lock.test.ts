@@ -347,6 +347,7 @@ test('locked folders are hidden from every route until a device enters the PIN',
     `/api/fs/search?path=${encodeURIComponent(media)}&q=a`,
     '/api/fs/locations', '/api/fs/mounts', '/api/lock',
     '/api/studio/3d/status', '/api/studio/3d/projects', '/api/studio/photo/status', '/api/studio/video/status',
+    '/api/studio/obs/status', '/api/studio/obs/collections', '/api/studio/obs/profiles', '/api/studio/obs/recordings', '/api/studio/obs/assets',
     '/api/compute/status', '/api/jobs',
   ];
   /** Routes that take the id of something locked, with the name of what it is. */
@@ -385,7 +386,7 @@ test('locked folders are hidden from every route until a device enters the PIN',
   const notSwept = registeredGets.filter(
     (r) => !covered.has(r)
       && !/^\/api\/(me|pair|devices|control|play|hls|events|upscale|settings|captions|translate|updates)\b/.test(r)
-      && !/^\/api\/studio\/(3d\/(projects\/:id|events)|photo\/file\/:name)/.test(r)
+      && !/^\/api\/studio\/(3d\/(projects\/:id|events)|photo\/file\/:name|obs\/(collections\/:id(\/export-obs)?|recordings\/:id\/(file|thumb)|assets\/:name|live\/\*|encoders|events))/.test(r)
       && !/^\/api\/compute\/(discover|jobs)/.test(r)
       && !/^\/api\/jobs\/(:id(\/artifacts\/:artifactId)?|events)$/.test(r),
   );
@@ -1178,7 +1179,7 @@ test('only what a person does keeps a folder unlocked, not what an open page ask
   const background = { 'X-Rubicon-Background': '1' };
   const cases: { ask: Ask; url: string; method?: string; body?: unknown; headers?: Record<string, string>; status?: number; renews: boolean }[] = [
     // What open pages repeat by themselves.
-    ...['/api/scan', '/api/translate', '/api/captions/setup', '/api/updates', '/api/activity', '/api/lock', '/api/events', '/api/studio/3d/events']
+    ...['/api/scan', '/api/translate', '/api/captions/setup', '/api/updates', '/api/activity', '/api/lock', '/api/events', '/api/studio/3d/events', '/api/studio/obs/events']
       .map((url) => ({ ask: desktop, url, renews: false })),
     { ask: desktop, url: '/api/jobs/events', renews: false },
     { ask: desktop, url: '/api/jobs?limit=80', renews: false },
