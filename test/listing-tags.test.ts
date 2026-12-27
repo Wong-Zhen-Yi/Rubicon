@@ -13,11 +13,11 @@ const get = (base: string, url: string, tag?: string | null) =>
   fetch(base + url, { headers: { 'X-Requested-With': 'test', ...(tag ? { 'If-None-Match': tag } : {}) } });
 
 /** A server on made-up rows: 12 movies, a show, an album of photos and a folder of 3D models. */
-async function bench(t: any) {
+async function bench(t: any, controlToken = '') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-tags-'));
   const cleanup = cleanupStack(t);
   cleanup.defer(() => fs.rmSync(root, { recursive: true, force: true }));
-  const start = () => startServer({ dataDir: path.join(root, 'data'), host: '127.0.0.1', port: 0, quiet: true, controlToken: '' });
+  const start = () => startServer({ dataDir: path.join(root, 'data'), host: '127.0.0.1', port: 0, quiet: true, controlToken });
   let app = await start();
   cleanup.defer(() => app.close());
   const catalog = new Catalog(app.db);
@@ -116,6 +116,70 @@ test('a listing asked for again is not sent again, and any change to it is', asy
   assert.notEqual(same.headers.get('etag')!.split('.')[0], kept.split('.')[0], 'revisions start over');
   b.app.db.prepare('DELETE FROM items WHERE id = ?').run(b.movie);
   assert.equal((await get(b.base, movies, kept)).status, 200);
+});
+
+test('watch-only and managing paired devices do not share listing ETag revisions', async (t) => {
+  const b = await bench(t, 'tray');
+  const hdrs = { 'Content-Type': 'application/json', 'X-Requested-With': 'test' };
+  const pairRes = await fetch(`${b.base}/api/control/pair`, {
+    method: 'POST', headers: { ...hdrs, Authorization: 'Bearer tray' }, body: '{}',
+  });
+  assert.equal(pairRes.status, 200);
+  const { code } = await pairRes.json() as { code: string };
+  const redeem = async (ua: string) => {
+    const res = await fetch(`${b.base}/api/pair/redeem`, {
+      method: 'POST', headers: { ...hdrs, 'User-Agent': ua }, body: JSON.stringify({ code }),
+    });
+    assert.equal(res.status, 200);
+    const cookie = res.headers.get('set-cookie')!.split(';')[0];
+    return { cookie, device: (await res.json() as { device: { id: number } }).device };
+  };
+  const viewer = await redeem('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)');
+  const manager = await redeem('Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)');
+  const grant = await fetch(`${b.base}/api/devices/${manager.device.id}`, {
+    method: 'PUT', headers: hdrs, body: JSON.stringify({ canManage: true }),
+  });
+  assert.equal(grant.status, 200);
+  b.app.store.update({ trustLocal: false });
+
+  const ask = (url: string, cookie: string, tag?: string | null) => fetch(b.base + url, {
+    headers: { Cookie: cookie, 'X-Requested-With': 'test', ...(tag ? { 'If-None-Match': tag } : {}) },
+  });
+
+  for (const url of [
+    '/api/libraries',
+    '/api/home',
+    `/api/libraries/${b.lib.movies}`,
+    `/api/libraries/${b.lib.photos}/photos?limit=50`,
+    `/api/libraries/${b.lib.models}/models?limit=50`,
+  ]) {
+    const vRes = await ask(url, viewer.cookie);
+    assert.equal(vRes.status, 200, url);
+    const vTag = vRes.headers.get('etag');
+    assert.ok(vTag, url);
+    const vJson = await vRes.json() as any;
+    const vPaths = url === '/api/libraries' ? vJson[0].paths
+      : url === '/api/home' ? vJson.recent[0].library.paths
+      : vJson.library.paths;
+    assert.deepEqual(vPaths, [], `${url}: viewer receives no folder paths`);
+
+    // Manager presenting viewer's ETag must not get 304 — it needs the real library paths.
+    const mRes = await ask(url, manager.cookie, vTag);
+    assert.equal(mRes.status, 200, `${url}: manager must not get 304 for viewer ETag`);
+    const mTag = mRes.headers.get('etag');
+    assert.ok(mTag && mTag !== vTag, url);
+    const mJson = await mRes.json() as any;
+    const mPaths = url === '/api/libraries' ? mJson[0].paths
+      : url === '/api/home' ? mJson.recent[0].library.paths
+      : mJson.library.paths;
+    assert.ok(mPaths.length > 0, `${url}: manager receives folder paths`);
+
+    // Viewer presenting manager's ETag must likewise get 200 with redacted paths, not 304.
+    const vFromM = await ask(url, viewer.cookie, mTag);
+    assert.equal(vFromM.status, 200, `${url}: viewer must not get 304 for manager ETag`);
+    assert.equal((await ask(url, viewer.cookie, vTag)).status, 304, `${url}: viewer still gets 304 for its own ETag`);
+    assert.equal((await ask(url, manager.cookie, mTag)).status, 304, `${url}: manager still gets 304 for its own ETag`);
+  }
 });
 
 test('Shuffle, pages with files on disk behind them and errors are never tagged', async (t) => {
