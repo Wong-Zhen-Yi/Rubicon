@@ -7,7 +7,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { once } from 'node:events';
+import { startServer } from '../src/main.ts';
 import { qrSvg } from '../src/qr.ts';
+import { openChrome, PRELUDE, SOFTWARE_WEBGL } from './chrome.ts';
+import { cleanupStack } from './cleanup.ts';
 
 const chrome = [process.env.RUBICON_TEST_CHROME, 'google-chrome', 'chromium']
   .find((bin) => bin && spawnSync(bin, ['--version'], { timeout: 3000 }).status === 0);
@@ -178,4 +181,172 @@ test('loadPairingQr returns false when pairing is unavailable', { skip: !chrome 
       window.fetch = originalFetch;
     }
   `, 800, 700);
+});
+
+test('uniform compressible 3-column layout works across shell, studios, and settings', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'rubicon-uniform-cols-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => rm(root, { recursive: true, force: true }));
+
+  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true });
+  cleanup.defer(() => app.close());
+
+  const page = await openChrome(`http://127.0.0.1:${app.port}/`, '1440,900', path.join(root, 'chrome'), SOFTWARE_WEBGL);
+  cleanup.defer(() => page.close());
+
+  const report = await page.run(`
+    const errors = [];
+    window.addEventListener('error', (e) => errors.push(e.message || String(e)));
+    window.addEventListener('unhandledrejection', (e) => errors.push(String(e.reason)));
+    const widthOf = (sel) => Math.round(document.querySelector(sel)?.getBoundingClientRect().width || 0);
+    ${PRELUDE}
+    const waitWidth = (sel, target) => wait(() => Math.abs(widthOf(sel) - target) <= 2, sel + ' width ' + target);
+    await wait(() => document.querySelector('.shell') && document.querySelector('.shell-right'), '3-column shell');
+    await waitWidth('.rail', 244);
+    await waitWidth('.shell-right', 288);
+
+    // 1. Global app shell: left column (~244px), large middle column, right column (~288px)
+    const homeExpanded = {
+      left: widthOf('.rail'),
+      mid: widthOf('.main'),
+      right: widthOf('.shell-right'),
+      overflow: document.documentElement.scrollWidth > window.innerWidth,
+    };
+
+    // Compress both left and right columns in the shell
+    document.querySelector('.rail .col-toggle').click();
+    document.querySelector('.shell-right .col-toggle').click();
+    await waitWidth('.rail', 56);
+    await waitWidth('.shell-right', 44);
+    const homeCollapsed = {
+      left: widthOf('.rail'),
+      mid: widthOf('.main'),
+      right: widthOf('.shell-right'),
+      leftCollapsedAttr: document.querySelector('.rail')?.dataset.collapsed,
+      rightCollapsedAttr: document.querySelector('.shell-right')?.dataset.collapsed,
+    };
+
+    // Expand both back via toggle and collapsed rail strip
+    document.querySelector('.rail .col-toggle').click();
+    document.querySelector('.shell-right .u-col-rail-btn').click();
+    await waitWidth('.rail', 244);
+    await waitWidth('.shell-right', 288);
+    const homeRestored = {
+      left: widthOf('.rail'),
+      mid: widthOf('.main'),
+      right: widthOf('.shell-right'),
+    };
+
+    // 2. Settings: compressible left settings sidebar + right shell column + "/" auto-expands
+    location.hash = '#/settings/devices';
+    await wait(() => document.querySelector('.settings-aside .col-toggle'), 'settings toggle');
+    await waitWidth('.rail', 56);
+    await waitWidth('.settings-aside', 244);
+    await waitWidth('.shell-right', 288);
+    const settingsBefore = {
+      rail: widthOf('.rail'),
+      left: widthOf('.settings-aside'),
+      mid: widthOf('.settings-body'),
+      right: widthOf('.shell-right'),
+    };
+    document.querySelector('.settings-aside .col-toggle').click();
+    await waitWidth('.settings-aside', 44);
+    const settingsCollapsed = {
+      left: widthOf('.settings-aside'),
+      mid: widthOf('.settings-body'),
+    };
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+    await waitWidth('.settings-aside', 244);
+    const settingsSlashRestored = {
+      left: widthOf('.settings-aside'),
+      focusedSearch: document.activeElement === document.querySelector('.s-search input'),
+    };
+
+    // 3. Every studio page: uniform 3-column workspace (left ~244, large middle, right ~288), both compressible, no double right column
+    const studioRoutes = [
+      ['#/studio/3d', '.st3-root'],
+      ['#/studio/photo', '.stp-root'],
+      ['#/studio/video', '.stv-root'],
+      ['#/studio/obs', '.obs-root'],
+      ['#/studio/live', '.lj-page'],
+      ['#/studio/compute', '.stc-root'],
+    ];
+    const studios = [];
+    for (const [hash, rootSel] of studioRoutes) {
+      location.hash = hash;
+      await wait(() => document.querySelector(rootSel + ' .u-cols > .u-col-left') && document.querySelector(rootSel + ' .u-cols > .u-col-right'), '3-column studio ' + hash);
+      await waitWidth('.rail', 56);
+      await waitWidth(rootSel + ' .u-cols > .u-col-left', 244);
+      await waitWidth(rootSel + ' .u-cols > .u-col-right', 288);
+      const before = {
+        hash,
+        rail: widthOf('.rail'),
+        shellRightHidden: Boolean(document.querySelector('.shell-right')?.hidden),
+        left: widthOf(rootSel + ' .u-cols > .u-col-left'),
+        mid: widthOf(rootSel + ' .u-cols > .u-col-main'),
+        right: widthOf(rootSel + ' .u-cols > .u-col-right'),
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+      document.querySelector(rootSel + ' .u-cols > .u-col-left .col-toggle').click();
+      document.querySelector(rootSel + ' .u-cols > .u-col-right .col-toggle').click();
+      await waitWidth(rootSel + ' .u-cols > .u-col-left', 44);
+      await waitWidth(rootSel + ' .u-cols > .u-col-right', 44);
+      const collapsed = {
+        left: widthOf(rootSel + ' .u-cols > .u-col-left'),
+        mid: widthOf(rootSel + ' .u-cols > .u-col-main'),
+        right: widthOf(rootSel + ' .u-cols > .u-col-right'),
+      };
+      // Expand both back via vertical collapsed strips
+      document.querySelector(rootSel + ' .u-cols > .u-col-left > .u-col-rail-btn').click();
+      document.querySelector(rootSel + ' .u-cols > .u-col-right > .u-col-rail-btn').click();
+      await waitWidth(rootSel + ' .u-cols > .u-col-left', 244);
+      await waitWidth(rootSel + ' .u-cols > .u-col-right', 288);
+      const restored = {
+        left: widthOf(rootSel + ' .u-cols > .u-col-left'),
+        mid: widthOf(rootSel + ' .u-cols > .u-col-main'),
+        right: widthOf(rootSel + ' .u-cols > .u-col-right'),
+      };
+      studios.push({ before, collapsed, restored });
+    }
+
+    return { homeExpanded, homeCollapsed, homeRestored, settingsBefore, settingsCollapsed, settingsSlashRestored, studios, errors };
+  `);
+
+  assert.deepEqual(report.errors, []);
+  // Global shell assertions
+  assert.equal(report.homeExpanded.overflow, false);
+  assert.ok(Math.abs(report.homeExpanded.left - 244) <= 2, `left=${report.homeExpanded.left}`);
+  assert.ok(Math.abs(report.homeExpanded.right - 288) <= 2, `right=${report.homeExpanded.right}`);
+  assert.ok(report.homeExpanded.mid > report.homeExpanded.left + report.homeExpanded.right, `mid=${report.homeExpanded.mid}`);
+  assert.ok(Math.abs(report.homeCollapsed.left - 56) <= 2, `collapsed left=${report.homeCollapsed.left}`);
+  assert.ok(Math.abs(report.homeCollapsed.right - 44) <= 2, `collapsed right=${report.homeCollapsed.right}`);
+  assert.ok(report.homeCollapsed.mid > report.homeExpanded.mid + 400, `collapsed mid=${report.homeCollapsed.mid}`);
+  assert.equal(report.homeCollapsed.leftCollapsedAttr, 'true');
+  assert.equal(report.homeCollapsed.rightCollapsedAttr, 'true');
+  assert.ok(Math.abs(report.homeRestored.left - 244) <= 2);
+  assert.ok(Math.abs(report.homeRestored.right - 288) <= 2);
+
+  // Settings assertions
+  assert.ok(Math.abs(report.settingsBefore.rail - 56) <= 2, `settings rail=${report.settingsBefore.rail}`);
+  assert.ok(Math.abs(report.settingsBefore.left - 244) <= 2, `settings left=${report.settingsBefore.left}`);
+  assert.ok(Math.abs(report.settingsBefore.right - 288) <= 2, `settings right=${report.settingsBefore.right}`);
+  assert.ok(Math.abs(report.settingsCollapsed.left - 44) <= 2, `settings collapsed left=${report.settingsCollapsed.left}`);
+  assert.ok(report.settingsCollapsed.mid > report.settingsBefore.mid + 180);
+  assert.ok(Math.abs(report.settingsSlashRestored.left - 244) <= 2);
+  assert.equal(report.settingsSlashRestored.focusedSearch, true);
+
+  // Uniform 3-column studio assertions
+  for (const s of report.studios) {
+    assert.equal(s.before.overflow, false, `${s.before.hash} overflow`);
+    assert.equal(s.before.shellRightHidden, true, `${s.before.hash} hides global right column`);
+    assert.ok(Math.abs(s.before.rail - 56) <= 2, `${s.before.hash} rail=${s.before.rail}`);
+    assert.ok(Math.abs(s.before.left - 244) <= 2, `${s.before.hash} left=${s.before.left}`);
+    assert.ok(Math.abs(s.before.right - 288) <= 2, `${s.before.hash} right=${s.before.right}`);
+    assert.ok(s.before.mid > s.before.left + s.before.right, `${s.before.hash} large middle=${s.before.mid}`);
+    assert.ok(Math.abs(s.collapsed.left - 44) <= 2, `${s.before.hash} collapsed left=${s.collapsed.left}`);
+    assert.ok(Math.abs(s.collapsed.right - 44) <= 2, `${s.before.hash} collapsed right=${s.collapsed.right}`);
+    assert.ok(s.collapsed.mid > s.before.mid + 420, `${s.before.hash} expanded middle=${s.collapsed.mid}`);
+    assert.ok(Math.abs(s.restored.left - 244) <= 2, `${s.before.hash} restored left=${s.restored.left}`);
+    assert.ok(Math.abs(s.restored.right - 288) <= 2, `${s.before.hash} restored right=${s.restored.right}`);
+  }
 });

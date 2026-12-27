@@ -1,5 +1,6 @@
 // Rubicon Compute & Link — Tailscale peer linking + Computer Link (`cl`) job offloading workspace.
 import { api, bytes, fill, h, icon, toast } from './lib.js';
+import { createThreeColumnLayout } from './columns.js';
 import { createLiveJobsBoard, startLiveJobs } from './live-jobs.js';
 
 export async function computeLinkView() {
@@ -7,8 +8,17 @@ export async function computeLinkView() {
   const topBar = h('div.st3-toolbar');
   const liveBoard = createLiveJobsBoard({ title: 'Live Build Jobs', showHeaderLink: true, headerLinkLabel: 'Open Live Stage' });
   const liveWrap = h('div.stc-live-span', liveBoard.el);
-  const content = h('div.stc-grid');
-  const root = h('section.studio-page.stc-root', topBar, content);
+  const centerCol = h('div.stc-center');
+  const cols = createThreeColumnLayout({
+    storagePrefix: 'studioCompute',
+    className: 'stc-grid',
+    left: { title: 'Tailscale & Peers', iconName: 'link', className: 'stc-left' },
+    center: centerCol,
+    right: { title: 'Workers & History', iconName: 'server', className: 'stc-right' },
+  });
+  const leftBody = cols.left.body;
+  const rightBody = cols.right.body;
+  const root = h('section.studio-page.stc-root', topBar, cols.el);
 
   const state = {
     status: null,
@@ -191,7 +201,7 @@ export async function computeLinkView() {
     );
 
     if (!s) {
-      fill(content, h('p.muted', 'Loading compute status…'));
+      fill(centerCol, h('p.muted', 'Loading compute status…'));
       return;
     }
 
@@ -260,12 +270,51 @@ export async function computeLinkView() {
       ),
     );
 
-    // Card 2: Linked Computers + Quick Offload + Jobs
+    // Card 2: Linked Computers + Recent Jobs (Right Column) & Offload Runner (Middle Column)
     const linkedPeers = s.peers ?? [];
     const jobs = s.jobs ?? [];
 
+    const offloadRunnerCard = h('div.stc-card',
+      h('div.st3-panel-head', 'Run Offload Job'),
+      h('div.st3-grid2',
+        h('select.st3-select', {
+          onchange: (e) => { state.quickJob.peerId = e.target.value; },
+        },
+          ...linkedPeers.map((p) => h('option', { value: p.id, selected: p.id === (state.quickJob.peerId || s.defaultOffloadPeerId) }, p.name)),
+          !linkedPeers.length ? h('option', { value: '' }, 'No linked peer') : null,
+        ),
+        h('select.st3-select', {
+          onchange: (e) => { state.quickJob.kind = e.target.value; render(); },
+        },
+          h('option', { value: 'studio3d_pipe', selected: state.quickJob.kind === 'studio3d_pipe' }, '3D Bob-Pipe Render / Build'),
+          h('option', { value: 'command', selected: state.quickJob.kind === 'command' }, 'Computer Link Command (cl run)'),
+        ),
+      ),
+      state.quickJob.kind === 'studio3d_pipe'
+        ? h('textarea.st3-pipe-code', {
+            oninput: (e) => { state.quickJob.pipe = e.target.value; },
+          }, state.quickJob.pipe)
+        : h('input.st3-text', {
+            value: state.quickJob.command,
+            placeholder: 'Remote shell command to run via Computer Link…',
+            oninput: (e) => { state.quickJob.command = e.target.value; },
+          }),
+      h('div.st3-row-actions',
+        state.quickJob.kind === 'studio3d_pipe'
+          ? h('select.st3-select', { onchange: (e) => { state.quickJob.format = e.target.value; } },
+              ...['png', 'gif', 'glb', 'stl'].map((f) => h('option', { value: f, selected: state.quickJob.format === f }, `Output: .${f}`)),
+            )
+          : null,
+        h('button.btn.primary', {
+          type: 'button',
+          disabled: state.runningJob || !linkedPeers.length,
+          onclick: runQuickOffload,
+        }, state.runningJob ? 'Offloading…' : 'Offload Now'),
+      ),
+    );
+
     const linkedCard = h('div.stc-card',
-      h('div.st3-panel-head', `Linked Offload Computers (${linkedPeers.length})`),
+      h('div.st3-panel-head', `Linked Computers (${linkedPeers.length})`),
       linkedPeers.length
         ? h('div.stc-list', linkedPeers.map((p) => {
             const isDef = s.defaultOffloadPeerId === p.id;
@@ -283,52 +332,13 @@ export async function computeLinkView() {
                 ) : null,
               ),
               h('div.st3-row-actions',
-                h('button.btn', { type: 'button', disabled: state.probingId === p.id, onclick: () => probePeer(p.id) }, state.probingId === p.id ? 'Probing…' : 'Probe'),
-                !isDef ? h('button.btn', { type: 'button', onclick: () => setDefaultPeer(p.id) }, 'Set Default') : null,
-                h('button.btn', { type: 'button', onclick: () => unlinkPeer(p.id, p.name) }, 'Unlink'),
+                h('button.btn.small', { type: 'button', disabled: state.probingId === p.id, onclick: () => probePeer(p.id) }, state.probingId === p.id ? 'Probing…' : 'Probe'),
+                !isDef ? h('button.btn.small', { type: 'button', onclick: () => setDefaultPeer(p.id) }, 'Set Default') : null,
+                h('button.btn.small', { type: 'button', onclick: () => unlinkPeer(p.id, p.name) }, 'Unlink'),
               ),
             );
           }))
         : h('p.muted.small', 'No linked computers yet. Link a Tailscale peer on the left to offload 3D renders, photo edits, and commands.'),
-
-      h('div.st3-section',
-        h('div.st3-section-label', 'Run Offload Job'),
-        h('div.st3-grid2',
-          h('select.st3-select', {
-            onchange: (e) => { state.quickJob.peerId = e.target.value; },
-          },
-            ...linkedPeers.map((p) => h('option', { value: p.id, selected: p.id === (state.quickJob.peerId || s.defaultOffloadPeerId) }, p.name)),
-            !linkedPeers.length ? h('option', { value: '' }, 'No linked peer') : null,
-          ),
-          h('select.st3-select', {
-            onchange: (e) => { state.quickJob.kind = e.target.value; render(); },
-          },
-            h('option', { value: 'studio3d_pipe', selected: state.quickJob.kind === 'studio3d_pipe' }, '3D Bob-Pipe Render / Build'),
-            h('option', { value: 'command', selected: state.quickJob.kind === 'command' }, 'Computer Link Command (cl run)'),
-          ),
-        ),
-        state.quickJob.kind === 'studio3d_pipe'
-          ? h('textarea.st3-pipe-code', {
-              oninput: (e) => { state.quickJob.pipe = e.target.value; },
-            }, state.quickJob.pipe)
-          : h('input.st3-text', {
-              value: state.quickJob.command,
-              placeholder: 'Remote shell command to run via Computer Link…',
-              oninput: (e) => { state.quickJob.command = e.target.value; },
-            }),
-        h('div.st3-row-actions',
-          state.quickJob.kind === 'studio3d_pipe'
-            ? h('select.st3-select', { onchange: (e) => { state.quickJob.format = e.target.value; } },
-                ...['png', 'gif', 'glb', 'stl'].map((f) => h('option', { value: f, selected: state.quickJob.format === f }, `Output: .${f}`)),
-              )
-            : null,
-          h('button.btn.primary', {
-            type: 'button',
-            disabled: state.runningJob || !linkedPeers.length,
-            onclick: runQuickOffload,
-          }, state.runningJob ? 'Offloading…' : 'Offload Now'),
-        ),
-      ),
 
       h('div.st3-section',
         h('div.st3-section-label', `Recent Offload Jobs (${jobs.length})`),
@@ -343,14 +353,16 @@ export async function computeLinkView() {
               j.outputs?.length ? h('div.stc-outputs', j.outputs.map((o) =>
                 o.mimeType.startsWith('image/') && o.url
                   ? h('a', { href: o.url, target: '_blank', rel: 'noopener' }, h('img.stc-thumb', { src: o.url, alt: o.name }))
-                  : h('a.btn', { href: o.url, download: o.name }, icon('download'), `${o.name} (${bytes(o.bytes)})`),
+                  : h('a.btn.small', { href: o.url, download: o.name }, icon('download'), `${o.name} (${bytes(o.bytes)})`),
               )) : null,
             )))
           : h('p.muted.small', 'No offload jobs run in this session yet.'),
       ),
     );
 
-    fill(content, liveWrap, tailscaleCard, linkedCard);
+    fill(leftBody, tailscaleCard);
+    fill(centerCol, liveWrap, offloadRunnerCard);
+    fill(rightBody, linkedCard);
   }
 
   await refresh();

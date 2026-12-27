@@ -2,6 +2,7 @@
 // cards for Home. Tiles without a thumbnail get one drawn by this browser, one at a time, and sent to the server so
 // every device has it. The viewer is in model-viewer.js; the 3D drawing in model-3d.js, loaded only when needed.
 import { announce, api, byName, bytes, emptyState, fill, h, icon, longList, store, toast } from './lib.js';
+import { createColumnToggle } from './columns.js';
 import { hiddenNote, hideButton } from './hide.js';
 import { lockButton } from './lock.js';
 
@@ -804,19 +805,31 @@ export function modelsLibraryView(data) {
   // Inspector state & rendering
   const inspectorFilesCache = new Map();
   let inspectorSeq = 0;
+  let inspectorCollapsed = Boolean(store.get('col.models.right', false));
+
+  function setInspectorCollapsed(next) {
+    inspectorCollapsed = Boolean(next);
+    store.set('col.models.right', inspectorCollapsed);
+    workspace.classList.toggle('right-collapsed', inspectorCollapsed);
+    inspectorHost.classList.toggle('is-collapsed', inspectorCollapsed);
+    inspectorHost.dataset.collapsed = inspectorCollapsed ? 'true' : 'false';
+  }
 
   function renderInspector() {
     const entry = albumEntries.find((e) => e.a.id === inspectedId);
     for (const e of albumEntries) e.node?.classList.toggle('is-inspected', e.a.id === inspectedId);
     if (!entry) {
       inspectorHost.hidden = true;
-      workspace.classList.remove('has-inspector');
+      workspace.classList.remove('has-inspector', 'right-collapsed');
       inspectorHost.replaceChildren();
       return;
     }
     const a = entry.a;
     inspectorHost.hidden = false;
     workspace.classList.add('has-inspector');
+    workspace.classList.toggle('right-collapsed', inspectorCollapsed);
+    inspectorHost.classList.toggle('is-collapsed', inspectorCollapsed);
+    inspectorHost.dataset.collapsed = inspectorCollapsed ? 'true' : 'false';
     const seq = ++inspectorSeq;
 
     const preview = h('div.mi-preview', a.cover ? coverImage(a.cover, makeFallback('album', a.id, a.count)) : h('span.model-format', icon('cube')));
@@ -846,7 +859,26 @@ export function modelsLibraryView(data) {
     );
 
     const filesBox = h('div.mi-files', h('p.muted.small', 'Loading files…'));
-    inspectorHost.replaceChildren(
+    const toggle = createColumnToggle({
+      side: 'right',
+      label: 'folder inspector',
+      collapsed: inspectorCollapsed,
+      onToggle: () => {
+        setInspectorCollapsed(!inspectorCollapsed);
+        toggle.sync(inspectorCollapsed);
+      },
+    });
+    const railBtn = h('button.u-col-rail-btn', {
+      type: 'button',
+      'aria-label': 'Expand Folder Inspector',
+      title: 'Expand Folder Inspector',
+      onclick: () => {
+        setInspectorCollapsed(false);
+        toggle.sync(false);
+      },
+    }, icon('chevronsLeft'), h('span.u-col-rail-ico', icon('cube')), h('span.u-col-rail-label', 'Inspector'));
+
+    const bodyEl = h('div.u-col-body.mi-body',
       h('div.mi-head',
         h('div', h('h2', a.name), a.crumbs.length ? h('div.sub.crumbs', a.crumbs.join(' › ')) : null),
         h('button.btn.ghost.small', { type: 'button', 'aria-label': 'Close inspector', onclick: () => { inspectedId = null; renderInspector(); } }, icon('close')),
@@ -866,6 +898,12 @@ export function modelsLibraryView(data) {
         ),
         filesBox,
       ),
+    );
+
+    inspectorHost.replaceChildren(
+      h('div.u-col-head', toggle.el, h('span.u-col-title', icon('cube'), h('span', 'Inspector'))),
+      railBtn,
+      bodyEl,
     );
 
     const loadFiles = async () => {

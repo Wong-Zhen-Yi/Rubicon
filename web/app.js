@@ -1,4 +1,5 @@
 import { ApiError, announce, api, emptyState, fill, forgetListings, clock, episodeCode, h, icon, languageName, libraryIcon, prefs, resolutionLabel, runtime, bytes, store, toast } from './lib.js';
+import { createColumnToggle, makeCollapsibleColumn } from './columns.js';
 import { hiddenNote, hideButton, setLibraryHidden } from './hide.js';
 import { canGoBack, go, refreshLibraries, registerNavigation, state } from './nav.js';
 import { art, frameCard, gridSection, movieCard, seriesCard, shelf, spotlight, watchHref } from './cards.js';
@@ -61,8 +62,13 @@ let renderSeq = 0;
 let activePlayer = null;
 let miniPlayerSeq = 0;
 let liveDock = null;
+let shellRight = null;
+let railToggle = null;
 const compactNavigation = matchMedia('(max-width: 760px)');
-compactNavigation.addEventListener('change', renderRail);
+compactNavigation.addEventListener('change', () => {
+  renderRail();
+  syncShellLayout(currentRoute().path);
+});
 window.addEventListener('resize', syncPhoneChrome, { passive: true });
 
 /** What a page shows, by its address, to check whether it's still there after a folder locks. */
@@ -374,7 +380,9 @@ async function render() {
   const isPlayer = hit && hit[1] === playerView;
   const key = routeKey(path, query);
   ensureShell();
+  syncShellLayout(path);
   markRail(path);
+  renderShellRight(path);
   liveDock?.syncRoute();
   const main = document.querySelector('.main');
 
@@ -516,14 +524,83 @@ window.addEventListener('rubicon:signed-out', () => {
 });
 
 // ---------- Shell ----------
+const isStudioRoute = (path) => path.startsWith('/studio/');
+const isWorkspaceRoute = (path) => isStudioRoute(path) || path === '/settings' || path.startsWith('/settings/');
+
+function shellLeftKey(path) {
+  return isWorkspaceRoute(path) ? 'col.shell.leftWorkspace' : 'col.shell.left';
+}
+
+function isShellLeftCollapsed(path = currentRoute().path) {
+  if (compactNavigation.matches) return false;
+  return Boolean(store.get(shellLeftKey(path), isWorkspaceRoute(path)));
+}
+
+function setShellLeftCollapsed(collapsed, path = currentRoute().path) {
+  store.set(shellLeftKey(path), Boolean(collapsed));
+  syncShellLayout(path);
+  requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+}
+
+function syncShellLayout(path = currentRoute().path) {
+  const shell = document.querySelector('.shell');
+  const rail = document.querySelector('.rail');
+  if (!shell || !rail) return;
+  const studio = isStudioRoute(path);
+  const leftCollapsed = isShellLeftCollapsed(path);
+  shell.classList.toggle('is-studio-route', studio);
+  shell.classList.toggle('left-collapsed', leftCollapsed);
+  rail.classList.toggle('is-collapsed', leftCollapsed);
+  rail.dataset.collapsed = leftCollapsed ? 'true' : 'false';
+  railToggle?.sync(leftCollapsed);
+  if (shellRight) {
+    shellRight.el.hidden = studio;
+    shell.classList.toggle('right-collapsed', !studio && shellRight.isCollapsed());
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  if (e.key !== '[' && e.key !== ']') return;
+  if (document.querySelector('dialog[open], .photo-viewer, .model-viewer, .player:not(.mini)')) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable) return;
+  const side = e.key === '[' ? 'left' : 'right';
+  const studioToggle = document.querySelector(`.main .u-cols > .u-col-${side} > .u-col-head > .col-toggle`);
+  if (studioToggle) {
+    e.preventDefault();
+    studioToggle.click();
+    return;
+  }
+  if (side === 'left') {
+    e.preventDefault();
+    setShellLeftCollapsed(!isShellLeftCollapsed());
+  } else if (shellRight && !shellRight.el.hidden) {
+    e.preventDefault();
+    shellRight.toggle();
+  }
+});
+
 function ensureShell() {
   if (document.querySelector('.shell')) return;
+  shellRight = makeCollapsibleColumn({
+    side: 'right',
+    title: 'Overview',
+    iconName: 'panelRight',
+    storageKey: 'col.shell.right',
+    className: 'shell-right',
+    ariaLabel: 'Overview',
+    onChange: (collapsed) => {
+      document.querySelector('.shell')?.classList.toggle('right-collapsed', collapsed && !(shellRight?.el.hidden));
+    },
+  });
   fill(app,
     h('a.skip-link', { href: '#main', onclick: (e) => { e.preventDefault(); routeFocus(document.querySelector('.main')); } }, 'Skip to content'),
     h('div.loadbar', { 'aria-hidden': 'true' }),
     h('div.shell',
       h('nav.rail', { 'aria-label': 'Main' }),
       h('main.main', { id: 'main' }),
+      shellRight.el,
     ),
     h('div.player-host'),
   );
@@ -531,7 +608,130 @@ function ensureShell() {
     liveDock = mountLiveJobsDock(app, () => currentRoute().path);
   }
   renderRail();
+  syncShellLayout(currentRoute().path);
+  renderShellRight(currentRoute().path);
   syncPhoneChrome();
+}
+
+function routeLabel(path) {
+  if (path === '/') return 'Home';
+  if (path === '/search') return 'Search';
+  if (path === '/watchlist') return 'Watchlist';
+  if (path === '/activity') return 'Activity';
+  if (path.startsWith('/settings')) return 'Settings';
+  if (path.startsWith('/library/')) {
+    const id = Number(path.split('/')[2]);
+    return state.libraries.find((l) => l.id === id)?.name || 'Library';
+  }
+  if (path.startsWith('/series/')) return 'Series';
+  if (path.startsWith('/item/')) return 'Title';
+  if (path.startsWith('/album/') || path.startsWith('/photos/')) return 'Photos';
+  if (path.startsWith('/models/')) return '3D Models';
+  return 'Rubicon';
+}
+
+function renderShellRight(path = currentRoute().path) {
+  if (!shellRight || shellRight.el.hidden) return;
+  const visibleLibs = state.libraries.filter((l) => !l.hidden);
+  const { snapshot } = getLiveJobsState();
+  const liveCounts = activeLiveCounts(snapshot);
+  const currentTheme = store.get('theme', 'Dark');
+  const bothCollapsed = isShellLeftCollapsed(path) && shellRight.isCollapsed();
+
+  const studioShortcuts = [
+    ['#/studio/3d', 'cube', '3D'],
+    ['#/studio/photo', 'edit', 'Photo'],
+    ['#/studio/video', 'scissors', 'Video'],
+    ['#/studio/obs', 'broadcast', 'Broadcast'],
+    ...(state.me?.local ? [['#/studio/live', 'activity', 'Live']] : []),
+    ['#/studio/compute', 'link', 'Compute'],
+  ];
+
+  fill(shellRight.body,
+    h('section.sr-card',
+      h('div.sr-head',
+        h('span.sr-label', 'Workspace'),
+        h('span.sr-pill', routeLabel(path)),
+      ),
+      h('div.sr-actions',
+        h('a.btn.small', { href: '#/search' }, icon('search'), 'Search'),
+        h('a.btn.small', { href: '#/watchlist' }, icon('list'), 'Watchlist'),
+        h('button.btn.small', {
+          type: 'button',
+          title: 'Compress both left and right columns (Alt+[ / Alt+])',
+          onclick: () => {
+            setShellLeftCollapsed(!bothCollapsed, path);
+            shellRight.setCollapsed(!bothCollapsed);
+          },
+        }, icon('expand'), 'Focus Mode'),
+      ),
+    ),
+
+    state.me?.local
+      ? h('section.sr-card',
+          h('div.sr-head',
+            h('span.sr-label', 'Live Builds'),
+            h('span.sr-pill' + (liveCounts.running > 0 ? '.live' : ''),
+              liveCounts.running > 0
+                ? `${liveCounts.running} active`
+                : liveCounts.queued > 0
+                  ? `${liveCounts.queued} queued`
+                  : 'Idle',
+            ),
+          ),
+          h('p.muted.small', { style: { margin: '0' } },
+            liveCounts.total > 0
+              ? `${liveCounts.running} running, ${liveCounts.queued} queued across local and offloaded lanes.`
+              : '3D, photo, and offloaded builds appear here in real time.',
+          ),
+          h('a.btn.small', { href: '#/studio/live' }, icon('activity'), 'Open Live Builds'),
+        )
+      : null,
+
+    h('section.sr-card',
+      h('div.sr-head', h('span.sr-label', 'Studios')),
+      h('div.sr-studio-grid',
+        studioShortcuts.map(([href, glyph, label]) =>
+          h('a.sr-studio-btn', { href }, icon(glyph), h('span', label)),
+        ),
+      ),
+    ),
+
+    visibleLibs.length
+      ? h('section.sr-card',
+          h('div.sr-head',
+            h('span.sr-label', 'Libraries'),
+            h('span.muted.small', String(visibleLibs.length)),
+          ),
+          h('div.sr-lib-list',
+            visibleLibs.map((l) =>
+              h('a.sr-lib-row', { href: `#/library/${l.id}` },
+                icon(libraryIcon(l.type)),
+                h('span.sr-lib-name', l.name),
+                h('span.sr-lib-count', String(l.count)),
+              ),
+            ),
+          ),
+        )
+      : null,
+
+    h('section.sr-card',
+      h('div.sr-head', h('span.sr-label', 'Quick Theme')),
+      h('div.sr-theme-pills',
+        ...['Dark', 'OLED black', 'Light'].map((t) =>
+          h('button.st3-pill' + (currentTheme === t ? '.active' : ''), {
+            type: 'button',
+            onclick: () => {
+              store.set('theme', t);
+              applyAppearance();
+              renderShellRight(path);
+            },
+          }, t === 'OLED black' ? 'OLED' : t),
+        ),
+      ),
+      h('p.muted.small', { style: { margin: '0' } }, 'Tip: Alt+[ and Alt+] compress left and right columns.'),
+    ),
+  );
 }
 
 /** Keep the load bar under the sticky phone nav, and open rail menus under their tabs. */
@@ -567,6 +767,7 @@ function placeRailMenu(disclosure) {
 async function reloadLibraries(opts) {
   state.libraries = await api('/api/libraries', opts);
   renderRail();
+  renderShellRight();
 }
 
 registerNavigation({ go: navigate, canGoBack: hasBackHistory, redraw: redrawPage, refreshLibraries: reloadLibraries });
@@ -599,60 +800,77 @@ function syncRailLiveJobs() {
       pill.title = activeJob ? `${activeJob.label}${activeJob.progress ? ` — ${activeJob.progress}` : ''}` : 'View live build jobs';
     }
   }
+  renderShellRight();
 }
 
-subscribeLiveJobs(syncRailLiveJobs);
+subscribeLiveJobs(({ memoryOnly }) => {
+  if (!memoryOnly) syncRailLiveJobs();
+});
+
+function railLink(attrs, glyph, label, ...extra) {
+  return h('a', { title: label, ...attrs }, icon(glyph), h('span.rail-label', label), ...extra);
+}
 
 function renderRail() {
   const rail = document.querySelector('.rail');
   if (!rail) return;
   const primary = [
-    h('a', { href: '#/', 'data-path': '/' }, icon('home'), 'Home'),
-    h('a', { href: '#/search', 'data-path': '/search' }, icon('search'), 'Search'),
+    railLink({ href: '#/', 'data-path': '/' }, 'home', 'Home'),
+    railLink({ href: '#/search', 'data-path': '/search' }, 'search', 'Search'),
   ];
   const libraries = state.libraries.filter((l) => !l.hidden).map((l) => h('div.rail-library',
-    h('a', { href: `#/library/${l.id}`, 'data-path': `/library/${l.id}` }, icon(libraryIcon(l.type)), l.name, h('span.count', String(l.count))),
+    railLink({ href: `#/library/${l.id}`, 'data-path': `/library/${l.id}` }, libraryIcon(l.type), l.name, h('span.count', String(l.count))),
     h('button.rail-hide', { type: 'button', title: 'Hide on every device', 'aria-label': `Hide ${l.name}`, onclick: () => setLibraryHidden(l, true) }, icon('eyeOff')),
   ));
   const studios = [
-    h('a', { href: '#/studio/3d', 'data-path': '/studio/3d' }, icon('cube'), '3D Studio'),
-    h('a', { href: '#/studio/photo', 'data-path': '/studio/photo' }, icon('edit'), 'Photo Studio'),
-    h('a', { href: '#/studio/video', 'data-path': '/studio/video' }, icon('scissors'), 'Video Studio'),
-    h('a', { href: '#/studio/obs', 'data-path': '/studio/obs' }, icon('broadcast'), 'Broadcast Studio'),
+    railLink({ href: '#/studio/3d', 'data-path': '/studio/3d' }, 'cube', '3D Studio'),
+    railLink({ href: '#/studio/photo', 'data-path': '/studio/photo' }, 'edit', 'Photo Studio'),
+    railLink({ href: '#/studio/video', 'data-path': '/studio/video' }, 'scissors', 'Video Studio'),
+    railLink({ href: '#/studio/obs', 'data-path': '/studio/obs' }, 'broadcast', 'Broadcast Studio'),
     state.me?.local
-      ? h('a', { href: '#/studio/live', 'data-path': '/studio/live' }, icon('activity'), 'Live Builds', h('span.rail-live-badge', { 'data-live-jobs-badge': '', hidden: true }))
+      ? railLink({ href: '#/studio/live', 'data-path': '/studio/live' }, 'activity', 'Live Builds', h('span.rail-live-badge', { 'data-live-jobs-badge': '', hidden: true }))
       : null,
-    h('a', { href: '#/studio/compute', 'data-path': '/studio/compute' }, icon('link'), 'Compute & Link'),
+    railLink({ href: '#/studio/compute', 'data-path': '/studio/compute' }, 'link', 'Compute & Link'),
   ].filter(Boolean);
   const livePill = state.me?.local
     ? h('a.rail-live-jobs', { href: '#/studio/live', 'data-live-jobs-pill': '', hidden: true },
         h('span.lj-dot.pulse', { 'aria-hidden': 'true' }),
-        h('span', { 'data-live-jobs-text': '' }, 'Building'),
+        h('span.rail-label', { 'data-live-jobs-text': '' }, 'Building'),
         h('span.lj-rail-sub', { 'data-live-jobs-sub': '' }),
       )
     : null;
-  const activity = h('a', { href: '#/activity', 'data-path': '/activity' }, icon('activity'), 'Activity');
-  const saved = h('a', { href: '#/watchlist', 'data-path': '/watchlist' }, icon('list'), 'Watchlist');
-  const settings = h('a', { href: '#/settings', 'data-path': '/settings' }, icon('gear'), 'Settings');
+  const activity = railLink({ href: '#/activity', 'data-path': '/activity' }, 'activity', 'Activity');
+  const saved = railLink({ href: '#/watchlist', 'data-path': '/watchlist' }, 'list', 'Watchlist');
+  const settings = railLink({ href: '#/settings', 'data-path': '/settings' }, 'gear', 'Settings');
   // Locked folders are hidden until their PIN is entered on this device; while any is open, this locks them again.
   const unlocked = lockState.unlocked.length > 0;
-  const lockEntry = h('a', {
+  const lockEntry = railLink({
     href: '#', 'data-lock': unlocked ? 'open' : 'closed',
     onclick: (e) => { e.preventDefault(); if (unlocked) lockNow(); else openUnlock(); },
-  }, icon(unlocked ? 'lock' : 'unlock'), unlocked ? 'Lock now' : 'Unlock');
+  }, unlocked ? 'lock' : 'unlock', unlocked ? 'Lock now' : 'Unlock');
   // Only the computer running the server can let new devices in.
   const pair = state.me?.local
-    ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); openPairDialog(); } }, icon('qr'), 'Pair a device')
+    ? railLink({ href: '#', onclick: (e) => { e.preventDefault(); openPairDialog(); } }, 'qr', 'Pair a device')
     : null;
 
   if (compactNavigation.matches) {
+    railToggle = null;
     fill(rail, primary,
       railDisclosure('Libraries', 'film', libraries.length ? libraries : [h('a', { href: '#/settings/libraries' }, state.me?.canManage ? 'Manage libraries' : 'See libraries')]),
       railDisclosure('More', 'gear', [...studios, saved, activity, lockEntry, settings, pair]),
     );
   } else {
+    railToggle = createColumnToggle({
+      side: 'left',
+      label: 'navigation sidebar',
+      collapsed: isShellLeftCollapsed(),
+      onToggle: () => setShellLeftCollapsed(!isShellLeftCollapsed()),
+    });
     fill(rail,
-      h('a.brand', { href: '#/' }, h('img', { src: '/icon.svg', alt: '' }), 'Rubicon'),
+      h('div.rail-head',
+        h('a.brand', { href: '#/', title: 'Rubicon' }, h('img', { src: '/icon.svg', alt: '' }), h('span.brand-name', 'Rubicon')),
+        railToggle.el,
+      ),
       primary, saved,
       libraries.length ? h('div.rail-group', 'Libraries') : null,
       libraries,
@@ -663,6 +881,7 @@ function renderRail() {
     );
   }
   markRail(currentRoute().path);
+  syncShellLayout(currentRoute().path);
   syncRailLiveJobs();
   syncPhoneChrome();
 }
@@ -712,6 +931,8 @@ function showPairScreen(notice = '') {
   live.stop();
   liveDock?.destroy();
   liveDock = null;
+  shellRight = null;
+  railToggle = null;
   closeActivePlayer();
   dropView();
   const error = h('p.error-text', { id: 'pair-error', role: 'alert' }, notice);

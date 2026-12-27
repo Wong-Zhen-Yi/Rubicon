@@ -1,6 +1,7 @@
 // Live Build Jobs — real-time SSE subscriber, reusable Live Jobs board, and live 3D/image artifact previewer.
 // Zero-bundler ES module reusing Rubicon's bundled Three.js (web/vendor/three.js) lazily on demand.
 import { api, bytes, fill, h, icon, toast } from './lib.js';
+import { createThreeColumnLayout } from './columns.js';
 import { state } from './nav.js';
 
 const listeners = new Map(); // function → the state it was last given
@@ -849,8 +850,16 @@ export async function liveBuildsView() {
     },
   });
 
-  const listCol = h('div.lj-split-list', board.el);
-  const split = h('div.lj-split', listCol, stagePanel);
+  const cols = createThreeColumnLayout({
+    storagePrefix: 'studioLive',
+    className: 'lj-split',
+    left: { title: 'Builds Queue', iconName: 'activity', className: 'lj-split-list' },
+    center: stagePanel,
+    right: { title: 'Build Details', iconName: 'info', className: 'lj-inspector' },
+  });
+  cols.left.body.append(board.el);
+  const inspectorBody = cols.right.body;
+  const split = cols.el;
   const root = h('section.studio-page.lj-page', topBar, split);
 
   function pickDisplayedJob() {
@@ -1035,11 +1044,116 @@ export async function liveBuildsView() {
     }
   }
 
+  function renderInspector(job) {
+    const snap = latest.snapshot;
+    const mem = snap?.memory;
+    const act = snap?.active;
+    const lim = snap?.limits;
+
+    if (!job) {
+      fill(inspectorBody,
+        h('div.st3-section', { style: { paddingTop: '0', borderTop: '0' } },
+          h('div.st3-section-label', 'Selected Build'),
+          h('p.muted.small', { style: { margin: '0' } }, 'Select any running or recent build on the left to inspect its status, parts, and artifacts.'),
+        ),
+        mem && act && lim
+          ? h('div.st3-section',
+              h('div.st3-section-label', 'System Lanes'),
+              h('div.lj-lanes',
+                h('span.lj-lane-pill', `Heavy ${act.localHeavy}/${lim.maxLocalHeavy}`),
+                h('span.lj-lane-pill', `Light ${act.localLight}/${lim.maxLocalLight}`),
+                h('span.lj-lane-pill', `Offload ${act.offload}`),
+                h('span.lj-lane-pill', `Queued ${snap.queued}`),
+              ),
+            )
+          : null,
+      );
+      return;
+    }
+
+    const isRunning = job.status === 'running';
+    const statusCls = job.status === 'done' ? 'ok' : job.status === 'failed' ? 'err' : isRunning ? 'live' : 'warn';
+    const elapsed = liveElapsedMs(job);
+    const arts = (job.artifacts ?? []).filter((a) => a.url);
+
+    fill(inspectorBody,
+      h('div.st3-section', { style: { paddingTop: '0', borderTop: '0' } },
+        h('div.st3-section-label', 'Job Overview'),
+        h('div.st3-readonly',
+          h('strong', { style: { display: 'block', wordBreak: 'break-word' } }, job.label || job.kind),
+          h('div.stc-badges', { style: { marginTop: '6px' } },
+            h('span.st3-badge.' + statusCls, STATUS_LABELS[job.status] || job.status),
+            job.kind ? h('span.st3-badge', job.kind) : null,
+            elapsed !== null ? h('span.st3-badge', formatDuration(elapsed)) : null,
+          ),
+        ),
+        (job.summary || job.progress || job.waitReason)
+          ? h('p.muted.small', { style: { margin: '0' } }, job.waitReason || job.progress || job.summary)
+          : null,
+        job.error ? h('p.error-text.small', { style: { margin: '0' } }, job.error) : null,
+        (isRunning || job.status === 'queued') && job.cancellable
+          ? h('button.btn.small.danger', { type: 'button', onclick: () => void cancelLiveJob(job.id) }, 'Cancel Build')
+          : null,
+      ),
+
+      job.parts?.length
+        ? h('div.st3-section',
+            h('div.st3-section-label', `Parts (${job.parts.length})`),
+            h('div.lj-parts-grid', job.parts.map((part) => {
+              const partArt = part.artifactId ? job.artifacts?.find((a) => a.id === part.artifactId && a.url) : null;
+              const mark = part.status === 'built' ? '✓' : part.status === 'unchanged' ? '=' : part.status === 'failed' ? '✗' : '○';
+              const cls = part.status === 'failed' ? 'err' : part.status === 'built' ? 'ok' : 'muted';
+              return h(partArt ? 'button.lj-part-chip.' + cls : 'span.lj-part-chip.' + cls, {
+                ...(partArt ? {
+                  type: 'button',
+                  onclick: () => {
+                    autoFollow = false;
+                    selectedJobId = job.id;
+                    selectedArtId = partArt.id;
+                    renderToolbar();
+                    void renderStage({ resetCamera: true });
+                  },
+                } : {}),
+              }, `${mark} ${part.name}`);
+            })),
+          )
+        : null,
+
+      arts.length
+        ? h('div.st3-section',
+            h('div.st3-section-label', `Artifacts (${arts.length})`),
+            h('div.stc-list', arts.map((a) =>
+              h('div.stc-peer-row',
+                h('div.stc-peer-info',
+                  h('strong.small', a.name),
+                  h('span.muted.small', [a.kind, a.bytes ? bytes(a.bytes) : ''].filter(Boolean).join(' · ')),
+                ),
+                h('a.btn.small', { href: a.url, download: a.name }, icon('download')),
+              ),
+            )),
+          )
+        : null,
+
+      mem && act && lim
+        ? h('div.st3-section',
+            h('div.st3-section-label', 'System Lanes'),
+            h('div.lj-lanes',
+              h('span.lj-lane-pill', `Heavy ${act.localHeavy}/${lim.maxLocalHeavy}`),
+              h('span.lj-lane-pill', `Light ${act.localLight}/${lim.maxLocalLight}`),
+              h('span.lj-lane-pill', `Offload ${act.offload}`),
+              h('span.lj-lane-pill', `Queued ${snap.queued}`),
+            ),
+          )
+        : null,
+    );
+  }
+
   function syncSelectionAndStage(resetCamera = false) {
     const job = pickDisplayedJob();
     selectedJobId = job?.id ?? null;
     board.setSelectedJobId(selectedJobId);
     renderToolbar();
+    renderInspector(job);
     void renderStage({ resetCamera });
   }
 

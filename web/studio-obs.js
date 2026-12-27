@@ -3,6 +3,7 @@
 // direct canvas manipulation with magnetic snap guides, real-time Web Audio DSP mixer,
 // live Chroma Key & Color Grading, Replay Buffer, FFmpeg RTMP/HLS streaming, and Recordings Vault.
 import { api, bytes, clock, fill, h, icon, toast } from './lib.js';
+import { createThreeColumnLayout } from './columns.js';
 import { go } from './nav.js';
 import {
   computeSnappedBox,
@@ -192,12 +193,19 @@ export async function obsStudioView() {
     activeGuides: st.activeGuides,
   });
 
-  // DOM skeleton
+  // DOM skeleton — uniform compressible 3-column workspace
   const topBar = h('div.obs-header');
-  const leftDock = h('aside.obs-left');
   const centerStage = h('div.obs-center');
-  const rightDock = h('aside.obs-right');
-  const workspaceBody = h('div.obs-body', leftDock, centerStage, rightDock);
+  const cols = createThreeColumnLayout({
+    storagePrefix: 'studioObs',
+    className: 'obs-body',
+    left: { title: 'Scenes & Sources', iconName: 'list', className: 'obs-left' },
+    center: centerStage,
+    right: { title: 'Inspector', iconName: 'gear', className: 'obs-right' },
+  });
+  const leftDock = cols.left.body;
+  const rightDock = cols.right.body;
+  const workspaceBody = cols.el;
   const bottomDock = h('div.obs-bottom');
   const footerBar = h('div.obs-footer');
   const modalHost = h('div.obs-modal-host');
