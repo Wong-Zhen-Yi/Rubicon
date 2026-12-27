@@ -1,6 +1,7 @@
 // Rubicon Photo Studio — Interactive non-destructive photo editor for humans.
 // Live instant preview in browser + lossless/exact FFmpeg server export (download or save copy beside original).
 import { api, fill, h, icon, toast } from './lib.js';
+import { createThreeColumnLayout } from './columns.js';
 
 const PRESET_LIST = [
   ['none', 'Original'],
@@ -154,8 +155,16 @@ export async function photoStudioView(ctx) {
 
   const topBar = h('div.st3-toolbar');
   const stage = h('div.stp-stage');
-  const controls = h('aside.stp-controls');
-  const body = h('div.stp-body', stage, controls);
+  const cols = createThreeColumnLayout({
+    storagePrefix: 'studioPhoto',
+    className: 'stp-body',
+    left: { title: 'Presets & Crop', iconName: 'palette', className: 'stp-left' },
+    center: stage,
+    right: { title: 'Adjustments', iconName: 'gear', className: 'stp-controls' },
+  });
+  const leftPanel = cols.left.body;
+  const controls = cols.right.body;
+  const body = cols.el;
   const root = h('section.studio-page.stp-root', fileInput, topBar, body);
 
   function pushRecipe(patch) {
@@ -382,12 +391,21 @@ export async function photoStudioView(ctx) {
     return h('label.stp-slider', h('div.stp-slider-head', h('span', label), out), inp);
   }
 
-  function renderControls() {
+  function renderLeftPanel() {
     const r = state.recipe;
-    fill(controls,
-      h('div.st3-panel-head', 'Adjustments'),
+    fill(leftPanel,
+      h('div.st3-section', { style: { paddingTop: '0', borderTop: '0' } },
+        h('div.st3-section-label', 'Source'),
+        state.source
+          ? h('div.st3-readonly',
+              h('strong', { style: { display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, state.source.name),
+              h('span.muted.small', `${state.naturalW || state.source.width}×${state.naturalH || state.source.height} · ${state.source.kind === 'library' ? 'Library' : 'Local'}`),
+            )
+          : h('p.muted.small', { style: { margin: '0' } }, 'No photo loaded yet.'),
+        h('button.btn.small', { type: 'button', onclick: () => fileInput.click() }, icon('image'), 'Open Photo…'),
+      ),
       h('div.st3-section',
-        h('div.st3-section-label', 'Presets'),
+        h('div.st3-section-label', 'Color Presets'),
         h('div.stp-presets',
           ...PRESET_LIST.map(([id, label]) =>
             h('button.st3-pill' + (r.preset === id ? '.active' : ''), {
@@ -408,14 +426,20 @@ export async function photoStudioView(ctx) {
           ),
         ),
         h('div.st3-grid2', { style: { marginTop: '8px' } },
-          h('button.btn', { type: 'button', onclick: () => pushRecipe({ rotate: (r.rotate - 90 + 360) % 360 }) }, '↺ Rotate -90°'),
-          h('button.btn', { type: 'button', onclick: () => pushRecipe({ rotate: (r.rotate + 90) % 360 }) }, '↻ Rotate +90°'),
+          h('button.btn', { type: 'button', onclick: () => pushRecipe({ rotate: (r.rotate - 90 + 360) % 360 }) }, '↺ -90°'),
+          h('button.btn', { type: 'button', onclick: () => pushRecipe({ rotate: (r.rotate + 90) % 360 }) }, '↻ +90°'),
           h('button.btn', { type: 'button', 'aria-pressed': String(r.flipX), onclick: () => pushRecipe({ flipX: !r.flipX }) }, 'Flip H'),
           h('button.btn', { type: 'button', 'aria-pressed': String(r.flipY), onclick: () => pushRecipe({ flipY: !r.flipY }) }, 'Flip V'),
         ),
         slider('Straighten (°)', 'straighten', -45, 45, 1),
       ),
-      h('div.st3-section',
+    );
+  }
+
+  function renderControls() {
+    const r = state.recipe;
+    fill(controls,
+      h('div.st3-section', { style: { paddingTop: '0', borderTop: '0' } },
         h('div.st3-section-label', 'Light & Color'),
         slider('Exposure (EV)', 'exposure', -2, 2, 0.1),
         slider('Brightness', 'brightness', -100, 100, 1),
@@ -471,6 +495,7 @@ export async function photoStudioView(ctx) {
 
   function renderAll() {
     renderTopBar();
+    renderLeftPanel();
     renderStage();
     renderControls();
   }

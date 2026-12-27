@@ -1,6 +1,7 @@
 // Rubicon 3D Studio — Interactive Blender-inspired + Bob-Pipe hybrid 3D workspace.
 // Zero-bundler ES module reusing Rubicon's bundled Three.js (web/vendor/three.js).
 import { api, fill, h, icon, toast } from './lib.js';
+import { createThreeColumnLayout } from './columns.js';
 import { activeLiveCounts, createLiveJobsBoard, getLiveJobsState, subscribeLiveJobs } from './live-jobs.js';
 
 const PRESET_LABELS = {
@@ -262,9 +263,8 @@ export async function studio3dView() {
     renderTarget: 'local', // 'local' or peer.id
   };
 
-  // Layout containers
+  // Layout containers — uniform compressible 3-column studio workspace
   const topBar = h('div.st3-toolbar');
-  const outliner = h('aside.st3-outliner');
   const canvas = h('canvas.st3-canvas');
   const hud = h('div.st3-hud');
   const liveBoard = createLiveJobsBoard({ compact: true, showHeaderLink: true, title: 'Live Builds' });
@@ -273,8 +273,16 @@ export async function studio3dView() {
   const viewportWrap = h('div.st3-viewport', canvas, hud, liveDrawer, renderOverlay);
   const pipeDrawer = h('div.st3-pipe-drawer');
   const centerCol = h('div.st3-center', viewportWrap, pipeDrawer);
-  const inspector = h('aside.st3-inspector');
-  const body = h('div.st3-body', outliner, centerCol, inspector);
+  const cols = createThreeColumnLayout({
+    storagePrefix: 'studio3d',
+    className: 'st3-body',
+    left: { title: 'Outliner', iconName: 'list', className: 'st3-outliner' },
+    center: centerCol,
+    right: { title: 'Inspector', iconName: 'gear', className: 'st3-inspector' },
+  });
+  const outliner = cols.left.body;
+  const inspector = cols.right.body;
+  const body = cols.el;
   const root = h('section.studio-page.st3-root', topBar, body);
 
   const viewport = new StudioViewport(canvas);
@@ -651,7 +659,6 @@ export async function studio3dView() {
     }, label);
 
     fill(outliner,
-      h('div.st3-panel-head', 'Outliner'),
       h('div.st3-section-label', `Objects (${s.objects.length})`),
       h('div.st3-out-list', objRows.length ? objRows : h('p.muted.small', 'No objects yet. Use + Add Mesh.')),
       h('div.st3-section-label', `Lights (${s.lights.length})`),

@@ -1,12 +1,22 @@
 // Rubicon Video Studio — embeds OpenCutStudio inside Rubicon with lazy on-demand startup,
 // one-click MCP assistant config copy, and direct "Send from Library" video import.
 import { api, fill, h, icon, toast } from './lib.js';
+import { createThreeColumnLayout } from './columns.js';
 
 export async function videoStudioView(ctx) {
   const itemIdParam = Number(ctx?.query?.get('itemId') || 0);
   const topBar = h('div.st3-toolbar');
   const stage = h('div.stv-stage');
-  const root = h('section.studio-page.stv-root', topBar, stage);
+  const cols = createThreeColumnLayout({
+    storagePrefix: 'studioVideo',
+    className: 'stv-body',
+    left: { title: 'Engine & Session', iconName: 'scissors', className: 'stv-left' },
+    center: stage,
+    right: { title: 'Assistant & Tools', iconName: 'gear', className: 'stv-right' },
+  });
+  const leftPanel = cols.left.body;
+  const rightPanel = cols.right.body;
+  const root = h('section.studio-page.stv-root', topBar, cols.el);
 
   let status = null;
   let busy = false;
@@ -118,6 +128,60 @@ export async function videoStudioView(ctx) {
         s?.running
           ? h('button.btn', { type: 'button', disabled: busy, onclick: stopEngine }, 'Stop Engine')
           : h('button.btn.primary', { type: 'button', disabled: busy || !s?.installed || !s?.built, onclick: startEngine }, busy ? 'Starting…' : 'Start Video Studio'),
+      ),
+    );
+
+    fill(leftPanel,
+      h('div.st3-section', { style: { paddingTop: '0', borderTop: '0' } },
+        h('div.st3-section-label', 'Engine Status'),
+        h('div.st3-readonly',
+          h('strong', { style: { display: 'block' } }, s?.running ? 'Running' : busy ? 'Starting…' : s?.installed && s?.built ? 'Stopped (On Demand)' : s ? 'Not Built' : 'Checking…'),
+          h('span.muted.small', s?.running ? `127.0.0.1:${s.port}` : 'Uses zero RAM while idle'),
+        ),
+        s?.error ? h('p.error-text.small', { style: { margin: '0' } }, s.error) : null,
+      ),
+      h('div.st3-section',
+        h('div.st3-section-label', 'Controls'),
+        s?.running
+          ? h('button.btn.small', { type: 'button', disabled: busy, onclick: stopEngine }, 'Stop Engine')
+          : h('button.btn.small.primary', { type: 'button', disabled: busy || !s?.installed || !s?.built, onclick: startEngine }, busy ? 'Starting…' : 'Start Engine'),
+        h('button.btn.small', { type: 'button', disabled: busy, onclick: () => refresh({ autoStart: false }) }, icon('refresh'), 'Refresh Status'),
+      ),
+      h('div.st3-section',
+        h('div.st3-section-label', 'Workflow'),
+        h('p.muted.small', { style: { margin: '0' } }, 'Open any movie or episode page and choose Send to Video Studio to import directly into your timeline.'),
+        h('p.muted.small', { style: { margin: '0' } }, 'Compress left and right panels (Alt+[ / Alt+]) for full-width timeline editing.'),
+      ),
+    );
+
+    fill(rightPanel,
+      h('div.st3-section', { style: { paddingTop: '0', borderTop: '0' } },
+        h('div.st3-section-label', 'MCP Assistant'),
+        h('p.muted.small', { style: { margin: '0' } },
+          s?.running && s?.mcpUrl
+            ? 'Connect an AI assistant directly to this OpenCutStudio session via MCP.'
+            : 'Start Video Studio to enable the local MCP endpoint.',
+        ),
+        h('button.btn.small', {
+          type: 'button',
+          disabled: !(s?.running && s?.mcpUrl),
+          onclick: copyMcpConfig,
+        }, icon('copy'), 'Copy MCP JSON'),
+      ),
+      h('div.st3-section',
+        h('div.st3-section-label', 'External Window'),
+        s?.running && s?.url
+          ? h('a.btn.small', { href: s.url, target: '_blank', rel: 'noopener' }, icon('expand'), 'Open Editor in New Tab')
+          : h('span.muted.small', 'Available once the engine is running.'),
+      ),
+      h('div.st3-section',
+        h('div.st3-section-label', 'Capabilities'),
+        h('div.stc-badges',
+          h('span.st3-badge', 'Multi-track Timeline'),
+          h('span.st3-badge', 'NVENC / FFmpeg'),
+          h('span.st3-badge', 'Audio Leveling'),
+          h('span.st3-badge', 'MCP Bridge'),
+        ),
       ),
     );
 

@@ -1,4 +1,5 @@
 import { api, confirmDialog, emptyState, fill, h, icon, libraryCount, libraryIcon, store, toast, uid } from './lib.js';
+import { createColumnToggle } from './columns.js';
 import { go, refreshLibraries, state } from './nav.js';
 import { homeShortcutHelp, openPairDialog } from './pair.js';
 import { appearanceTab } from './preferences.js';
@@ -121,14 +122,50 @@ export async function settingsView({ params }) {
     )),
   );
   const search = settingsSearch(tab, nav);
+  let asideCollapsed = Boolean(store.get('col.settings.left', false));
+
+  const aside = h('aside.settings-aside');
+  const setAsideCollapsed = (next) => {
+    asideCollapsed = Boolean(next);
+    store.set('col.settings.left', asideCollapsed);
+    el.classList.toggle('left-collapsed', asideCollapsed);
+    aside.classList.toggle('is-collapsed', asideCollapsed);
+    aside.dataset.collapsed = asideCollapsed ? 'true' : 'false';
+    asideToggle.sync(asideCollapsed);
+  };
+  const asideToggle = createColumnToggle({
+    side: 'left',
+    label: 'settings sidebar',
+    collapsed: asideCollapsed,
+    onToggle: () => setAsideCollapsed(!asideCollapsed),
+  });
+  const asideHead = h('div.u-col-head.s-aside-head',
+    h('span.u-col-title', icon('gear'), h('span', 'Settings')),
+    asideToggle.el,
+  );
+  const asideRailBtn = h('button.u-col-rail-btn.s-aside-rail-btn', {
+    type: 'button',
+    'aria-label': 'Expand Settings',
+    title: 'Expand Settings',
+    onclick: () => setAsideCollapsed(false),
+  }, icon('chevronsRight'), h('span.u-col-rail-ico', icon('gear')), h('span.u-col-rail-label', 'Settings'));
+  aside.append(asideHead, asideRailBtn, h('div.s-aside-body', search.el, nav));
 
   const el = h('div.settings-shell',
-    h('aside.settings-aside', search.el, nav),
+    aside,
     h('div.settings-body',
       h('header.s-topbar', h('h1', h('span.s-crumb', 'Settings'), ' ', icon('chevron'), ' ', tabMeta(tab).label)),
       h('div.s-content', out.el),
     ),
   );
+  el.classList.toggle('left-collapsed', asideCollapsed);
+  aside.classList.toggle('is-collapsed', asideCollapsed);
+  aside.dataset.collapsed = asideCollapsed ? 'true' : 'false';
+
+  const onSearchSlash = (e) => {
+    if (e.key === '/' && asideCollapsed) setAsideCollapsed(false);
+  };
+  document.addEventListener('keydown', onSearchSlash, true);
 
   return {
     el,
@@ -140,6 +177,7 @@ export async function settingsView({ params }) {
       pendingTarget = null;
     },
     cleanup() {
+      document.removeEventListener('keydown', onSearchSlash, true);
       search.cleanup();
       out.cleanup?.();
     },
