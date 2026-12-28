@@ -8,7 +8,8 @@
   <title>Rubicon</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/desktop.css" media="(min-width: 761px)">
+  <link rel="stylesheet" href="/desktop.css" media="(min-width: 761px) and ((min-height: 501px) or (min-width: 961px) or (not (pointer: coarse)))">
+  <link rel="stylesheet" href="/mobile.css" media="(max-width: 760px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px)">
   <script type="module" src="/app.js"></script>
   <!-- Fetch app.js's core imports alongside it instead of after it has been parsed. -->
   <link rel="modulepreload" href="/lib.js">

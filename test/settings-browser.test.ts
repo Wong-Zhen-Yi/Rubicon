@@ -166,10 +166,10 @@ test('Settings on a phone: every section fits a 320px screen', { skip: !chrome &
     for (const tab of ${JSON.stringify(TABS)}) {
       await open(tab);
       await settle();
-      const nav = document.querySelector('.s-nav');
-      const current = nav.querySelector('[aria-current="page"]').getBoundingClientRect();
-      const box = nav.getBoundingClientRect();
-      if (current.left < box.left - 1 || current.right > box.right + 1) problems.push(tab + ': current section is out of view');
+      const nav = document.querySelector('.phone-settings-title select');
+      if (nav.value !== tab || !inView(nav) || nav.getBoundingClientRect().right > 321) {
+        problems.push(tab + ': section picker is missing or out of view');
+      }
       for (const el of document.querySelectorAll('.s-content *')) {
         const r = el.getBoundingClientRect();
         if (r.width && r.right > 321 && !el.closest('.visually-hidden')) { problems.push(tab + ': ' + el.className + ' reaches ' + Math.round(r.right)); break; }

@@ -118,6 +118,8 @@ class StudioViewport {
     const h = Math.max(100, this.canvas.parentElement.clientHeight);
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
+    // Preserve the field of view on the short axis when the canvas turns portrait.
+    this.camera.zoom = Math.min(1, this.camera.aspect);
     this.camera.updateProjectionMatrix();
     this.redraw();
   }

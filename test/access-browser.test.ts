@@ -5,15 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { startServer } from '../src/main.ts';
+import { cleanupStack } from './cleanup.ts';
 import { chrome, openChrome, PRELUDE } from './chrome.ts';
 
 test('a phone sees only what it may do', { skip: !chrome && 'needs Chrome' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-access-ui-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => fs.rmSync(root, { recursive: true, force: true }));
   const media = path.join(root, 'media');
   fs.mkdirSync(media);
   const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true, controlToken: 'tray' });
-  t.after(() => app.close());
+  cleanup.defer(() => app.close());
   const base = `http://127.0.0.1:${app.port}`;
   const post = async (url: string, method: string, body: unknown, headers = {}) => (await fetch(base + url, {
     method, headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'test', ...headers }, body: JSON.stringify(body),
@@ -25,7 +27,7 @@ test('a phone sees only what it may do', { skip: !chrome && 'needs Chrome' }, as
   await (await fetch(`${base}/api/settings`)).json(); // Its first answer waits for a GPU probe, which is slow on a busy computer.
   app.store.update({ trustLocal: false });
   const page = await openChrome(`${base}/#/pair/${code.replace('-', '')}`, '390,844', path.join(root, 'profile'));
-  t.after(() => page.close());
+  cleanup.defer(() => page.close());
 
   const LOOK = `${PRELUDE}
     const failed = [];
@@ -38,7 +40,9 @@ test('a phone sees only what it may do', { skip: !chrome && 'needs Chrome' }, as
     const open = async (hash, sel) => { location.hash = hash; return wait(() => document.querySelector(sel), hash); };
     const section = (id) => open('#/settings/' + id, '.s-nav-item[aria-current="page"][data-tab="' + id + '"]');
     await section('devices');
-    const tabs = [...document.querySelectorAll('.s-nav-item')].map((a) => a.dataset.tab);
+    const picker = document.querySelector('.phone-settings-title select');
+    if (!inView(picker)) throw new Error('Section picker is missing');
+    const tabs = [...picker.options].map(option => option.value);
     const deviceButtons = [...document.querySelectorAll('#set-paired button')].map((b) => b.textContent);
     await section('captions');
     const captions = !!document.getElementById('set-captions');

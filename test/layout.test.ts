@@ -27,7 +27,7 @@ async function runInShellFixture(script: string, width: number, height: number) 
     if (req.url?.startsWith('/result')) {
       complete(new URL(req.url, 'http://localhost').searchParams.get('error') ?? '');
       res.end();
-    } else if (req.url === '/styles.css' || req.url === '/desktop.css') {
+    } else if (req.url === '/styles.css' || req.url === '/desktop.css' || req.url === '/mobile.css') {
       res.writeHead(200, { 'Content-Type': 'text/css' }).end(await readFile(new URL('../web' + req.url, import.meta.url)));
     } else if (req.url === '/pair.js' || req.url === '/lib.js' || req.url === '/languages.js') {
       res.writeHead(200, { 'Content-Type': 'text/javascript' }).end(await readFile(new URL('../web' + req.url, import.meta.url)));
@@ -41,10 +41,11 @@ async function runInShellFixture(script: string, width: number, height: number) 
       res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html>
         <link rel="stylesheet" href="/styles.css">
         <link rel="stylesheet" href="/desktop.css" media="(min-width: 761px)">
+        <link rel="stylesheet" href="/mobile.css" media="(max-width: 760px)">
         <div id="app"><div class="shell">
           <nav class="rail" aria-label="Main">
             <a href="#/">Home</a><a href="#/search">Search</a>
-            <details><summary>Libraries</summary></details><details><summary>More</summary></details>
+            <details><summary>Libraries</summary></details><a href="#/watchlist">Watchlist</a><details><summary>More</summary></details>
           </nav>
           <main class="main" id="main"><h1>Short page</h1></main>
         </div></div>
@@ -93,6 +94,7 @@ test('the phone nav bar keeps its height on pages shorter than the screen', { sk
   await runInShellFixture(`
     const rail = document.querySelector('.rail');
     const short = rail.getBoundingClientRect().height;
+    if (short < 44 || rail.getBoundingClientRect().bottom !== innerHeight) throw new Error('Expected a bottom tab bar');
     const tall = document.createElement('div');
     tall.style.height = '3000px';
     document.querySelector('.main').append(tall);
@@ -421,4 +423,53 @@ test('desktop Home opens library setup and supports keyboard search and manual f
     return { types, titles, auto, fits: document.documentElement.scrollWidth <= innerWidth };
   `);
   assert.deepEqual(report, { types: 4, titles: ['First', 'Second', 'First', 'Second'], auto: false, fits: true });
+});
+
+test('phone navigation, settings picker and studio panels keep the canvas in view', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'rubicon-phone-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => rm(root, { recursive: true, force: true }));
+  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true });
+  cleanup.defer(() => app.close());
+  const page = await openChrome(`http://127.0.0.1:${app.port}/`, '500,800', path.join(root, 'chrome'), SOFTWARE_WEBGL);
+  cleanup.defer(() => page.close());
+
+  assert.deepEqual(await page.run(`${PRELUDE}
+    const problems = [];
+    const rail = document.querySelector('.rail');
+    if (rail.children.length !== 5 || !inView(rail)) problems.push('bottom bar');
+    for (const menu of rail.querySelectorAll('details')) {
+      menu.querySelector('summary').click();
+      if (!inView(menu.querySelector('.rail-menu'))) problems.push('sheet');
+      menu.querySelector('.sheet-head button').click();
+      if (menu.open || document.activeElement !== menu.querySelector('summary')) problems.push('dismiss');
+    }
+    rail.querySelector('a[href="#/watchlist"]').click();
+    await wait(() => document.querySelector('.watchlist'), 'watchlist');
+    location.hash = '#/settings/appearance';
+    const select = await wait(() => document.querySelector('.phone-settings-title select'), 'section picker');
+    select.value = 'playback';
+    select.dispatchEvent(new Event('change'));
+    await wait(() => document.querySelector('.phone-settings-title select')?.value === 'playback', 'playback');
+    for (const [route, root] of [['3d','.st3-root'],['photo','.stp-root'],['video','.stv-root'],['obs','.obs-root']]) {
+      location.hash = '#/studio/' + route;
+      const cols = await wait(() => document.querySelector(root + ' .u-cols'), route);
+      await settle();
+      const center = cols.querySelector('.u-col-main');
+      const expand = cols.querySelector('.canvas-expand');
+      const pick = side => cols.querySelector('[data-panel="' + side + '"]').click();
+      if (!inView(center) || !inView(expand) || !inView(cols.querySelector('.studio-panels'))) problems.push(route);
+      for (const side of ['left','right']) {
+        pick(side);
+        if (!inView(cols.querySelector('.u-col-' + side)) || !inView(center)) problems.push(route + ' ' + side);
+      }
+      expand.click();
+      if (!inView(expand) || inView(rail) || center.clientHeight < innerHeight * .9) problems.push(route + ' expand');
+      expand.click();
+      if (!inView(cols.querySelector('.u-col-right')) || !inView(rail)) problems.push(route + ' restore');
+      pick('center');
+      if (cols.querySelector('.u-col-main') !== center || inView(cols.querySelector('.u-col-right'))) problems.push(route + ' reset');
+    }
+    return problems;
+  `), []);
 });

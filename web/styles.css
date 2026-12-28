@@ -287,44 +287,6 @@ h3 { font-size: 17px; }
   .u-col-head .col-toggle { display: none; }
 }
 
-@media (max-width: 760px) {
-  html { scroll-padding-top: calc(68px + env(safe-area-inset-top)); }
-  .shell,
-  .shell:has(> .shell-right:not([hidden])) {
-    grid-template-columns: 1fr; grid-template-rows: auto 1fr;
-  }
-  .rail {
-    z-index: 5; width: auto; height: auto; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
-    align-items: stretch; overflow: visible;
-    padding: calc(4px + env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 4px max(8px, env(safe-area-inset-left));
-    border-right: 0; border-bottom: 1px solid var(--line);
-  }
-  .rail-head { display: none; }
-  .rail > a, .rail summary {
-    display: flex; flex-direction: column; align-items: center; justify-content: center;
-    gap: 2px; min-height: 48px; padding: 4px; border-radius: 8px; color: var(--dim);
-    font-size: .875rem; line-height: 1.2; text-align: center; overflow-wrap: anywhere;
-  }
-  .rail details { display: flex; min-width: 0; position: relative; }
-  .rail summary { width: 100%; cursor: pointer; list-style: none; }
-  .rail summary::-webkit-details-marker { display: none; }
-  .rail details[open] > summary, .rail details:has(a[aria-current="page"]) > summary {
-    background: var(--seat); color: var(--screen); box-shadow: inset 0 -2px 0 var(--lamp);
-  }
-  .rail-menu {
-    /* left/top/width are set in placeRailMenu so the panel sits under its tab and stays on screen. */
-    position: fixed; z-index: 6;
-    max-height: min(65dvh, 32rem); overflow: auto; padding: 6px;
-    background: var(--wall); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 12px 32px #0008;
-  }
-  .rail-menu a { min-height: 44px; overflow-wrap: anywhere; }
-  .rail a[aria-current="page"] { box-shadow: inset 0 -2px 0 var(--lamp); }
-  .main {
-    padding-top: 20px;
-    padding-bottom: max(64px, calc(24px + env(safe-area-inset-bottom)));
-  }
-}
-
 /* ---------- Controls ---------- */
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 8px;
@@ -1067,8 +1029,7 @@ body.has-mini-player .main { padding-bottom: 120px; }
 }
 .skip-link:focus { top: max(12px, env(safe-area-inset-top)); }
 @media (max-width: 760px) {
-  /* Sit just under the sticky phone nav instead of covering Home. */
-  .skip-link:focus { top: calc(56px + env(safe-area-inset-top)); }
+  .skip-link:focus { top: max(8px, env(safe-area-inset-top)); }
 }
 .main:focus, h1[tabindex="-1"]:focus { outline: none; }
 
@@ -1078,8 +1039,7 @@ body.has-mini-player .main { padding-bottom: 120px; }
 .loadbar::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 40%; background: var(--lamp); animation: loadbar 1.1s ease-in-out infinite; }
 @keyframes loadbar { from { translate: -100% 0; } to { translate: 260% 0; } }
 @media (max-width: 760px) {
-  /* After the base rule so this top wins; keeps the bar under the sticky phone nav. */
-  .loadbar { top: var(--phone-rail-bottom, 0px); }
+  .loadbar { top: env(safe-area-inset-top); }
 }
 
 /* ---------- Skeleton ---------- */
@@ -1295,7 +1255,7 @@ body.has-mini-player .main { padding-bottom: 120px; }
   .page-head h1 { overflow-wrap: anywhere; }
   .page-head .toolbar { max-width: 100%; }
   .page-head .toolbar select { max-width: 100%; }
-  .mobile-watchlist, .spotlight-art { display: none; }
+  .spotlight-art { display: none; }
   .welcome, .spotlight {
     border-radius: 18px; min-height: clamp(320px, 35cqi, 480px); padding: clamp(24px, 4cqi, 64px);
     margin: 0 0 32px; box-shadow: inset 0 0 0 1px #ffffff14;
@@ -3326,3 +3286,5 @@ body.has-mini-player .lj-dock { bottom: 116px; }
 .activity-page .list { margin-top: 12px; }
 .activity-page .status { overflow-wrap: anywhere; }
 .vs-drop-hint svg { width: 18px; height: 18px; }
+
+.phone-brand, .phone-settings-title, .btn.phone-sort, .studio-panels, .canvas-expand { display: none; }
