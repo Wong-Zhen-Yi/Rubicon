@@ -43,7 +43,7 @@ let resumeWake = null;
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 export function wantsAnimated() {
-  return store.get('previews', true) && !store.get('reduceMotion', false) && !reducedMotion.matches;
+  return store.get('modelTurntables', false) && !store.get('reduceMotion', false) && !reducedMotion.matches;
 }
 
 export function thumbUrl(src, animated) {

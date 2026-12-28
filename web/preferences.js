@@ -24,7 +24,7 @@ const ACCENTS = [
 
 const DENSITIES = ['Compact', 'Comfortable', 'Large posters'];
 
-const APPEARANCE_DEFAULTS = { theme: 'Dark', accent: 'Amber', density: 'Comfortable', badges: true, previews: true, reduceMotion: false };
+const APPEARANCE_DEFAULTS = { theme: 'Dark', accent: 'Amber', density: 'Comfortable', badges: true, previews: true, modelTurntables: false, reduceMotion: false };
 
 export function appearanceTab() {
   const get = (key) => store.get(key, APPEARANCE_DEFAULTS[key]);
@@ -120,6 +120,7 @@ export function appearanceTab() {
       settingCard({ title: 'Artwork and motion' },
         toggle('badges', 'Quality badges', 'Show 4K, HDR and subtitle tags on movie and episode artwork.'),
         toggle('previews', 'Animated previews', 'Play a short clip when you point at or focus a card.'),
+        toggle('modelTurntables', 'Spinning model thumbnails', 'Show a looping turntable on 3D model cards.'),
         toggle('reduceMotion', 'Reduce motion', 'Turn off page transitions, hover effects and animated previews.'),
       ),
     ),

@@ -149,6 +149,10 @@ test('the viewer opens big models light, switches textures and picks animations'
       document.querySelector('.model-tile').click();
       const el = await wait(() => document.querySelector('.model-viewer[data-loaded]'), 'the model', 40000);
       const full = document.querySelector('[aria-label="Full-size textures"]');
+      const play = el.querySelector('[aria-label="Play animation"]');
+      const startsPaused = Boolean(play && !play.hidden);
+      play?.click();
+      const playsOnRequest = Boolean(el.querySelector('[aria-label="Pause animation"]'));
       const clips = document.querySelector('.mv-clips select');
       const names = [...clips.options].map((o) => o.textContent);
       const before = { full: !full.hidden && full.getAttribute('aria-pressed'), shown: inView(clips) };
@@ -157,9 +161,12 @@ test('the viewer opens big models light, switches textures and picks animations'
       full.click();
       await wait(() => full.getAttribute('aria-pressed') === 'true' && !document.querySelector('.mv-status').textContent, 'full-size textures', 40000);
       const loads = performance.getEntriesByType('resource').map((e) => new URL(e.name).pathname.split('/').at(-1));
-      return { names, before, clip: clips.value, original: loads.includes('robot.glb'), light: loads.includes('view.glb') };
+      return { names, before, startsPaused, playsOnRequest, clip: clips.value, original: loads.includes('robot.glb'), light: loads.includes('view.glb') };
     `);
-    assert.deepEqual(out, { names: ['Walk', 'Run', 'Jump'], before: { full: 'false', shown: true }, clip: '2', original: true, light: true });
+    assert.deepEqual(out, {
+      names: ['Walk', 'Run', 'Jump'], before: { full: 'false', shown: true }, startsPaused: true, playsOnRequest: true,
+      clip: '2', original: true, light: true,
+    });
     if (process.env.RUBICON_SHOT) await page.screenshot(process.env.RUBICON_SHOT);
   } finally {
     await page.close();

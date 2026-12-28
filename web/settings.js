@@ -58,6 +58,7 @@ const SEARCH_INDEX = [
   { tab: 'appearance', target: 'set-density', title: 'Poster size', keywords: 'library layout density grid compact comfortable large' },
   { tab: 'appearance', target: 'set-badges', title: 'Quality badges', keywords: 'hdr 4k resolution subtitle tags' },
   { tab: 'appearance', target: 'set-previews', title: 'Animated previews', keywords: 'hover clip gif video' },
+  { tab: 'appearance', target: 'set-modelTurntables', title: 'Spinning model thumbnails', keywords: '3d turntable animation gif cover rotation' },
   { tab: 'appearance', target: 'set-reduceMotion', title: 'Reduce motion', keywords: 'animation transitions accessibility' },
   { tab: 'locks', title: 'Locked folders and PINs', keywords: 'pin hide private password forgot reset unlock lock now' },
   { tab: 'libraries', title: 'Media libraries', keywords: 'movies shows tv photos 3d models blender scan add folder lock hide hidden show' },

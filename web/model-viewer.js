@@ -24,7 +24,7 @@ function build() {
   const rigBtn = btn('Armature and rigging', 'Show armature and rigging (B)', 'rig', { 'aria-pressed': 'false', hidden: true });
   const wireBtn = btn('Wireframe', 'Wireframe (W)', 'wire', { 'aria-pressed': 'false' });
   const resetBtn = btn('Reset view', 'Reset view (R)', 'recenter');
-  const playBtn = btn('Pause animation', 'Play or pause (Space)', 'pause', { hidden: true });
+  const playBtn = btn('Play animation', 'Play or pause (Space)', 'play', { hidden: true });
   const fullBtn = btn('Full-size textures', 'Full-size textures (T)', 'image', { 'aria-pressed': 'false', hidden: true });
   const clips = h('select', { 'aria-label': 'Animation', onchange: () => pickClip(s, Number(clips.value)) });
   const clipBar = h('div.mv-clips', { hidden: true }, clips);
@@ -138,9 +138,9 @@ async function load(s, seq, from = null) {
     s.view.show(object, animations);
     if (from) {
       s.view.setClip(from.clip);
-      s.view.setPlaying(from.playing);
       s.view.lookFrom(from.viewpoint);
     }
+    s.view.setPlaying(from?.playing ?? false);
     if (s.wire) s.view.setWireframe(true);
     s.stats = s.three.modelStats(object);
     const hasRig = s.view.hasRig;
@@ -160,7 +160,7 @@ async function load(s, seq, from = null) {
     drawInfo(s);
     syncRig(s);
     s.el.dataset.loaded = String(model.id);
-    // This model has been drawn: keep its turntable GIF (and first-frame JPEG) so every device sees it.
+    // Share a still thumbnail by default, or a turntable when enabled in Appearance.
     const animated = wantsAnimated();
     let needsPoster = !model.hasThumb;
     if (!needsPoster && animated) {
@@ -173,10 +173,12 @@ async function load(s, seq, from = null) {
     }
     if (needsPoster && seq === s.seq && v === s) {
       try {
-        const blob = await s.view.turntable();
-        if (blob) {
+        const blob = animated ? await s.view.turntable() : await s.view.snapshot();
+        if (blob && seq === s.seq && v === s) {
           const res = await fetch(`/api/models/${model.id}/thumb`, {
-            method: 'PUT', body: blob, headers: { 'Content-Type': 'video/x-motion-jpeg', 'X-Requested-With': 'rubicon' }, credentials: 'same-origin',
+            method: 'PUT', body: blob,
+            headers: { 'Content-Type': animated ? 'video/x-motion-jpeg' : 'image/jpeg', 'X-Requested-With': 'rubicon' },
+            credentials: 'same-origin',
           });
           if (res.ok) {
             model.hasThumb = true;
