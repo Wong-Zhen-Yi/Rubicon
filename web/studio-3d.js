@@ -248,6 +248,8 @@ export async function studio3dView() {
     pipe: '',
     canUndo: false,
     canRedo: false,
+    workspace: 'modeling',
+    animationPanel: 'turntable',
     selected: { kind: 'object', id: null }, // 'object' | 'light' | 'world' | 'camera' | 'render'
     lastEval: null,
     wireframe: false,
@@ -260,6 +262,26 @@ export async function studio3dView() {
 
   // Layout containers — uniform compressible 3-column studio workspace
   const topBar = h('div.st3-toolbar');
+  const workspaceButtons = ['Modeling', 'Animation'].map((label) => {
+    const workspace = label.toLowerCase();
+    return h('button.st3-pill', {
+      type: 'button',
+      'data-workspace': workspace,
+      'aria-pressed': String(state.workspace === workspace),
+      'aria-controls': 'st3-workspace',
+      onclick() {
+        if (state.workspace === workspace) return;
+        state.workspace = workspace;
+        for (const button of workspaceButtons) button.setAttribute('aria-pressed', String(button.dataset.workspace === workspace));
+        pipeDrawer.hidden = workspace === 'animation';
+        renderTopBar();
+        renderOutliner();
+        renderInspector();
+        renderOverlayPanel();
+      },
+    }, label);
+  });
+  const workspaceBar = h('div.st3-workspaces', { role: 'group', 'aria-label': '3D Studio workspace' }, workspaceButtons);
   const canvas = h('canvas.st3-canvas');
   const hud = h('div.st3-hud');
   const renderOverlay = h('div.st3-render-overlay', { hidden: true });
@@ -269,14 +291,17 @@ export async function studio3dView() {
   const cols = createThreeColumnLayout({
     storagePrefix: 'studio3d',
     className: 'st3-body',
-    left: { title: 'Outliner', iconName: 'list', className: 'st3-outliner' },
+    left: { title: 'Scene', iconName: 'list', className: 'st3-outliner' },
     center: centerCol,
     right: { title: 'Inspector', iconName: 'gear', className: 'st3-inspector' },
   });
   const outliner = cols.left.body;
   const inspector = cols.right.body;
-  const body = cols.el;
-  const root = h('section.studio-page.st3-root', topBar, body);
+  cols.el.id = 'st3-workspace';
+  const root = h('section.studio-page.st3-root',
+    h('div.st3-toolbar', h('span.st3-title', icon('cube'), '3D Studio'), workspaceBar),
+    topBar, cols.el,
+  );
 
   const viewport = new StudioViewport(canvas);
   let sse = null;
@@ -289,6 +314,10 @@ export async function studio3dView() {
 
   async function loadProject(id, { resetCamera = true, build = true, preserveSelection = false, background = false } = {}) {
     const data = await api(`/api/studio/3d/projects/${encodeURIComponent(id)}`, { background });
+    if (state.scene?.id !== id) {
+      state.renderModal = null;
+      renderOverlayPanel();
+    }
     state.scene = data.scene;
     state.pipe = data.pipe;
     state.canUndo = Boolean(data.canUndo);
@@ -376,15 +405,17 @@ export async function studio3dView() {
 
   async function runPathTrace(format = 'png') {
     if (!state.scene || state.rendering) return;
+    const projectId = state.scene.id;
     state.rendering = true;
     renderTopBar();
     toast(format === 'gif' ? 'Rendering animated GIF with Bob…' : 'Path-tracing render with Bob…');
     try {
-      const res = await api(`/api/studio/3d/projects/${encodeURIComponent(state.scene.id)}/render`, {
+      const res = await api(`/api/studio/3d/projects/${encodeURIComponent(projectId)}/render`, {
         method: 'POST',
         body: { format },
       });
-      state.renderModal = res;
+      if (state.scene.id !== projectId) return;
+      state.renderModal = { result: res, format };
       renderOverlayPanel();
     } catch (err) {
       toast(err.message || 'Render failed', 'error');
@@ -395,23 +426,26 @@ export async function studio3dView() {
   }
 
   function renderOverlayPanel() {
-    if (!state.renderModal) {
+    const modal = state.renderModal;
+    const format = state.workspace === 'animation' ? 'gif' : 'png';
+    if (modal?.format !== format) {
       renderOverlay.hidden = true;
       fill(renderOverlay);
       return;
     }
-    const r = state.renderModal;
+    const r = modal.result;
+    const label = format === 'gif' ? 'Turntable GIF' : 'Path-Traced Render';
     renderOverlay.hidden = false;
     fill(renderOverlay,
       h('div.st3-render-card',
         h('div.st3-render-head',
-          h('strong', `Path-Traced Render (${r.elapsedMs} ms)`),
+          h('strong', `${label} (${r.elapsedMs} ms)`),
           h('div.st3-row-actions',
             h('a.btn.primary', { href: r.url, download: r.filename }, icon('download'), 'Download'),
             h('button.btn', { type: 'button', onclick: () => { state.renderModal = null; renderOverlayPanel(); } }, 'Close'),
           ),
         ),
-        h('img.st3-render-img', { src: r.url, alt: 'Path-traced render' }),
+        h('img.st3-render-img', { src: r.url, alt: label }),
       ),
     );
   }
@@ -419,6 +453,8 @@ export async function studio3dView() {
   function renderTopBar() {
     const s = state.scene;
     if (!s) return;
+    const modeling = state.workspace === 'modeling';
+    const format = modeling ? 'png' : 'gif';
 
     const projSelect = h('select.st3-select', {
       'aria-label': 'Project',
@@ -493,26 +529,25 @@ export async function studio3dView() {
 
     fill(topBar,
       h('div.st3-group',
-        h('span.st3-title', icon('cube'), '3D Studio'),
         projSelect,
-        newPresetSelect,
+        modeling ? newPresetSelect : null,
       ),
       h('div.st3-group',
-        addPrimSelect,
-        h('button.btn', {
+        modeling ? addPrimSelect : null,
+        modeling ? h('button.btn', {
           type: 'button',
           title: 'Add Area Light',
           onclick: () => applyOps([{ type: 'add_light', light: { kind: 'area', position: [2.5, -2.5, 3.5], lookAt: [0, 0, 0.4], power: 300, size: 2 } }]),
-        }, '+ Light'),
+        }, '+ Light') : null,
         h('button.btn', { type: 'button', disabled: !state.canUndo, title: 'Undo (Ctrl+Z)', onclick: () => doUndoRedo('undo') }, 'Undo'),
         h('button.btn', { type: 'button', disabled: !state.canRedo, title: 'Redo (Ctrl+Y)', onclick: () => doUndoRedo('redo') }, 'Redo'),
       ),
       h('div.st3-group',
-        h('button.btn', {
+        modeling ? h('button.btn', {
           type: 'button',
           'aria-pressed': String(s.mode === 'pipe'),
           onclick: () => applyOps([{ type: 'set_meta', mode: s.mode === 'pipe' ? 'scene' : 'pipe' }]),
-        }, s.mode === 'pipe' ? 'Mode: Bob-Pipe' : 'Mode: Visual'),
+        }, s.mode === 'pipe' ? 'Mode: Bob-Pipe' : 'Mode: Visual') : null,
         h('button.btn', {
           type: 'button',
           'aria-pressed': String(state.wireframe),
@@ -531,9 +566,10 @@ export async function studio3dView() {
       ),
       h('div.st3-group',
         statusInfo.bobAvailable
-          ? h('button.btn.primary', { type: 'button', disabled: state.rendering, onclick: () => runPathTrace('png') }, state.rendering ? 'Rendering…' : 'Path-Trace')
+          ? h('button.btn.primary', { type: 'button', disabled: state.rendering, onclick: () => runPathTrace(format) },
+              state.rendering ? 'Rendering…' : modeling ? 'Path-Trace' : 'Render Turntable GIF')
           : null,
-        exportSelect,
+        modeling ? exportSelect : null,
       ),
     );
   }
@@ -541,6 +577,30 @@ export async function studio3dView() {
   function renderOutliner() {
     const s = state.scene;
     if (!s) return;
+    const animating = state.workspace === 'animation';
+    const sceneTab = (kind, label) => {
+      const active = kind === (animating ? state.animationPanel : state.selected.kind);
+      return h('button.st3-out-tab' + (active ? '.active' : ''), {
+        type: 'button',
+        'aria-pressed': String(active),
+        onclick: () => {
+          if (animating) state.animationPanel = kind;
+          else state.selected = { kind, id: null };
+          renderOutliner();
+          renderInspector();
+          outliner.querySelector('.st3-out-tab.active')?.focus();
+        },
+      }, label);
+    };
+
+    if (animating) {
+      fill(outliner, h('div.st3-scene-tabs',
+        sceneTab('turntable', 'Turntable'),
+        sceneTab('camera', 'Camera'),
+        sceneTab('render', 'Render Settings'),
+      ));
+      return;
+    }
 
     const objRows = s.objects.map((o) => {
       const active = state.selected.kind === 'object' && state.selected.id === o.id;
@@ -582,11 +642,6 @@ export async function studio3dView() {
       );
     });
 
-    const sceneTab = (kind, label) => h('button.st3-out-tab' + (state.selected.kind === kind ? '.active' : ''), {
-      type: 'button',
-      onclick: () => { state.selected = { kind, id: null }; renderOutliner(); renderInspector(); },
-    }, label);
-
     fill(outliner,
       h('div.st3-section-label', `Objects (${s.objects.length})`),
       h('div.st3-out-list', objRows.length ? objRows : h('p.muted.small', 'No objects yet. Use + Add Mesh.')),
@@ -596,7 +651,7 @@ export async function studio3dView() {
       h('div.st3-scene-tabs',
         sceneTab('world', 'World & Floor'),
         sceneTab('camera', 'Camera'),
-        sceneTab('render', 'Render & Anim'),
+        sceneTab('render', 'Render Settings'),
       ),
     );
   }
@@ -637,11 +692,12 @@ export async function studio3dView() {
   function renderInspector() {
     const s = state.scene;
     if (!s) return;
+    const { kind, id } = state.workspace === 'animation' ? { kind: state.animationPanel } : state.selected;
 
-    if (state.selected.kind === 'object') {
-      const obj = s.objects.find((o) => o.id === state.selected.id);
+    if (kind === 'object') {
+      const obj = s.objects.find((o) => o.id === id);
       if (!obj) {
-        fill(inspector, h('div.st3-panel-head', 'Inspector'), h('p.muted.small', 'Select an object or scene tab in the outliner.'));
+        fill(inspector, h('div.st3-panel-head', 'Inspector'), h('p.muted.small', 'Select an object or scene setting.'));
         return;
       }
 
@@ -815,8 +871,8 @@ export async function studio3dView() {
       return;
     }
 
-    if (state.selected.kind === 'light') {
-      const light = s.lights.find((l) => l.id === state.selected.id);
+    if (kind === 'light') {
+      const light = s.lights.find((l) => l.id === id);
       if (!light) {
         fill(inspector, h('div.st3-panel-head', 'Light'), h('p.muted.small', 'Light removed.'));
         return;
@@ -841,7 +897,7 @@ export async function studio3dView() {
       return;
     }
 
-    if (state.selected.kind === 'world') {
+    if (kind === 'world') {
       const w = s.world;
       const setWorld = (world) => applyOps([{ type: 'set_world', world }]);
       fill(inspector,
@@ -861,7 +917,7 @@ export async function studio3dView() {
       return;
     }
 
-    if (state.selected.kind === 'camera') {
+    if (kind === 'camera') {
       const c = s.camera;
       const setCam = (camera) => applyOps([{ type: 'set_camera', camera }]);
       fill(inspector,
@@ -873,13 +929,31 @@ export async function studio3dView() {
       return;
     }
 
-    // Render & Animation
+    if (kind === 'turntable') {
+      const a = s.animation;
+      const setAnim = (animation) => applyOps([{ type: 'set_animation', animation }]);
+      fill(inspector,
+        h('div.st3-panel-head', 'Turntable'),
+        h('div.st3-grid2',
+          numInput('Frames', a.frames, 12, (frames) => setAnim({ frames })),
+          numInput('FPS', a.fps, 6, (fps) => setAnim({ fps })),
+        ),
+        h('label.st3-check',
+          h('input', { type: 'checkbox', checked: Boolean(a.orbitCamera), onchange: (e) => {
+            const orbitCamera = e.target.checked;
+            // A still scene starts with one frame. Give an explicitly enabled orbit a full turn.
+            setAnim(orbitCamera && a.frames === 1 ? { orbitCamera, frames: 24 } : { orbitCamera });
+          } }),
+          '360° Orbit Camera',
+        ),
+      );
+      return;
+    }
+
     const r = s.render;
-    const a = s.animation;
     const setRender = (render) => applyOps([{ type: 'set_render', render }]);
-    const setAnim = (animation) => applyOps([{ type: 'set_animation', animation }]);
     fill(inspector,
-      h('div.st3-panel-head', 'Render & Animation'),
+      h('div.st3-panel-head', 'Render Settings'),
       h('div.st3-grid2',
         numInput('Width', r.width, 64, (width) => setRender({ width })),
         numInput('Height', r.height, 64, (height) => setRender({ height })),
@@ -889,20 +963,6 @@ export async function studio3dView() {
       h('label.st3-field', h('span', 'Tonemap'), h('select.st3-select.full', {
         onchange: (e) => setRender({ tonemap: e.target.value }),
       }, ...['agx', 'aces', 'filmic', 'none'].map((t) => h('option', { value: t, selected: r.tonemap === t }, t)))),
-      h('div.st3-section',
-        h('div.st3-section-label', 'Animation'),
-        h('div.st3-grid2',
-          numInput('Frames', a.frames, 12, (frames) => setAnim({ frames })),
-          numInput('FPS', a.fps, 6, (fps) => setAnim({ fps })),
-        ),
-        h('label.st3-check',
-          h('input', { type: 'checkbox', checked: Boolean(a.orbitCamera), onchange: (e) => setAnim({ orbitCamera: e.target.checked }) }),
-          '360° Orbit Camera',
-        ),
-        statusInfo.bobAvailable
-          ? h('button.btn.primary', { type: 'button', style: { marginTop: '8px', width: '100%' }, disabled: state.rendering, onclick: () => runPathTrace('gif') }, 'Render Turntable GIF')
-          : null,
-      ),
     );
   }
 

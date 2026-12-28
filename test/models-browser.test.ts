@@ -87,9 +87,11 @@ test('3D model pages, thumbnails and the viewer work on a desktop and a phone', 
         await wait(() => [...document.querySelectorAll('.shelf h2')].some((x) => x.textContent.includes('Models')), 'the Home models shelf');
         location.hash = '#/library/${lib.id}';
         await wait(() => document.querySelectorAll('.album-card').length === 4, 'folder cards');
-        // Folder cards auto-render their cover posters too (GIFs for renderable models, static fallback for synthetic .blend).
+        // Folder cards draw static cover posters by default, including the embedded Blender preview.
         await wait(() => document.querySelectorAll('.album-card img.loaded').length === 4, 'folder cover posters', 60000);
         const albums = [...document.querySelectorAll('.album-card .card-title')].map((x) => x.textContent);
+        const animated = (selector) => [...document.querySelectorAll(selector)].some((img) => new URL(img.src).searchParams.has('animated'));
+        const animatedCovers = animated('.album-card img.loaded');
 
         // All Models: every model gets a thumbnail, drawn here for those without one of their own.
         location.hash = '#/models/${lib.id}';
@@ -97,12 +99,15 @@ test('3D model pages, thumbnails and the viewer work on a desktop and a phone', 
         await wait(() => document.querySelectorAll('.model-tile img.loaded').length === ${total}, 'every thumbnail', 90000);
         const tile = document.querySelector('.model-thumb');
         return {
-          albums, square: Math.abs(tile.offsetWidth - tile.offsetHeight) <= 1,
+          albums, animatedCovers, animatedTiles: animated('.model-tile img.loaded'),
+          square: Math.abs(tile.offsetWidth - tile.offsetHeight) <= 1,
           noSideScroll: document.documentElement.scrollWidth <= innerWidth,
           names: [...document.querySelectorAll('.model-name')].map((x) => x.textContent),
         };
       `);
       assert.deepEqual(grid.albums, ['All Models', 'Models', 'Prints', 'Ships']);
+      assert.equal(grid.animatedCovers, false, 'folder covers are still by default');
+      assert.equal(grid.animatedTiles, false, 'model thumbnails are still by default');
       assert.ok(grid.square, 'square thumbnails');
       assert.ok(grid.noSideScroll, 'nothing wider than the screen');
       assert.equal(grid.names.length, total);
@@ -160,16 +165,31 @@ test('3D model pages, thumbnails and the viewer work on a desktop and a phone', 
       assert.equal(stepped.status, '', 'the glTF with a separate buffer and texture loads');
       assert.equal(stepped.draco, '', 'Draco-compressed meshes decode');
       assert.equal(stepped.tiles, hasBlender ? 3 : 2, 'back on the folder');
+
+      if (!phone) {
+        const optIn = await page.run(`${PRELUDE}
+          location.hash = '#/settings/appearance';
+          const toggle = await wait(() => document.querySelector('#set-modelTurntables input'), 'the turntable preference');
+          const offByDefault = !toggle.checked;
+          toggle.click();
+          location.hash = '#/album/${ships}';
+          await wait(() => {
+            const img = document.querySelector('[data-model="${id('boat.glb')}"] img.loaded');
+            return img && new URL(img.src).searchParams.get('animated') === '1';
+          }, 'the opted-in turntable thumbnail', 60000);
+          return offByDefault;
+        `);
+        assert.equal(optIn, true);
+      }
     } finally {
       await page.close();
     }
   }
 
-  // The animated turntable GIFs (and static JPEGs) drawn in the browser were kept by the server, and show the model.
+  // The server keeps still thumbnails by default and makes a GIF when a browser requests one.
   const cache = path.join(root, 'data', 'cache', 'models');
   const cached = fs.readdirSync(cache);
   for (const name of ['boat.glb', 'raft.gltf', 'bracket.stl', 'square.obj', 'clip.3mf']) {
-    assert.ok(cached.some((f) => f.startsWith(`${id(name)}-`) && f.endsWith('.gif')), `${name} has an animated GIF poster`);
     assert.ok(cached.some((f) => f.startsWith(`${id(name)}-`) && f.endsWith('.jpg')), `${name} has a static thumbnail`);
   }
   assert.ok(cached.some((f) => f.startsWith(`${id('scene.blend')}-`) && f.endsWith('.jpg')), 'scene.blend falls back to its embedded preview');

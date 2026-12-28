@@ -67,4 +67,38 @@ test('3D previews rest while nothing changes, and draw again when it does', { sk
   assert.ok(studio.turn >= 5, `turning glides over several frames (${studio.turn})`);
   assert.equal(studio.resize >= 1, true, 'a new size is drawn');
   assert.equal(studio.restedAgain, true);
+
+  const workspaces = await page.run(`${PRELUDE}
+    const workspace = (name) => document.querySelector('.st3-workspaces [data-workspace="' + name + '"]');
+    const project = () => document.querySelector('.st3-toolbar [aria-label="Project"]').value;
+    const inspector = () => document.querySelector('.st3-inspector .st3-panel-head').textContent;
+    const modelTools = () => Boolean(document.querySelector('[aria-label="Add primitive"]'))
+      && Boolean(document.querySelector('[aria-label="Export 3D"]'))
+      && !document.querySelector('.st3-pipe-drawer').hidden;
+    const orbit = () => document.querySelector('.st3-inspector input[type="checkbox"]');
+    const frames = () => document.querySelector('.st3-inspector input[type="number"]').value;
+    const originalProject = project();
+    const canvas = document.querySelector('.st3-canvas');
+    const startedInModeling = workspace('modeling').getAttribute('aria-pressed') === 'true' && modelTools() && !orbit();
+    workspace('animation').click();
+    const animationOpened = workspace('animation').getAttribute('aria-pressed') === 'true' && inspector() === 'Turntable';
+    const modelingToolsHidden = !document.querySelector('[aria-label="Add primitive"], [aria-label="Export 3D"], .st3-out-row')
+      && document.querySelector('.st3-pipe-drawer').hidden;
+    const orbitOff = !orbit().checked && frames() === '1';
+    orbit().click();
+    await wait(() => orbit().checked && frames() === '24', 'the enabled turntable');
+    workspace('modeling').click();
+    const modelingRestored = modelTools() && inspector() === 'Object Inspector';
+    workspace('animation').click();
+    return {
+      startedInModeling, animationOpened, modelingToolsHidden, orbitOff, modelingRestored,
+      sameProject: project() === originalProject,
+      sameViewport: document.querySelector('.st3-canvas') === canvas,
+      animationRetained: orbit().checked && frames() === '24',
+    };
+  `);
+  assert.deepEqual(workspaces, {
+    startedInModeling: true, animationOpened: true, modelingToolsHidden: true, orbitOff: true, modelingRestored: true,
+    sameProject: true, sameViewport: true, animationRetained: true,
+  });
 });
