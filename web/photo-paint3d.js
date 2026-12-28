@@ -9,6 +9,8 @@
 import * as THREE from './vendor/three.js';
 
 export const PAINT3D_BRUSHES = [
+  { id: 'ballpoint', label: 'Ballpoint Pen', defaultSize: 5 },
+  { id: 'highlighter', label: 'Highlighter', defaultSize: 24 },
   { id: 'marker', label: 'Marker', defaultSize: 12 },
   { id: 'calligraphy', label: 'Calligraphy Pen', defaultSize: 16 },
   { id: 'oil', label: 'Oil Brush', defaultSize: 22 },
@@ -329,7 +331,25 @@ export function paintBrushSegment(ctx, brushId, from, to, opts) {
   ctx.fillStyle = color;
   ctx.strokeStyle = color;
 
-  if (brushId === 'marker') {
+  if (brushId === 'ballpoint') {
+    ctx.lineWidth = Math.max(1, size * 0.7);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(from.x, from.y);
+    ctx.lineTo(to.x, to.y);
+    ctx.stroke();
+  } else if (brushId === 'highlighter') {
+    ctx.globalAlpha = Math.min(opacity, 0.34);
+    ctx.globalCompositeOperation = 'multiply';
+    ctx.lineWidth = size;
+    ctx.lineCap = 'butt';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(from.x, from.y);
+    ctx.lineTo(to.x, to.y);
+    ctx.stroke();
+  } else if (brushId === 'marker') {
     ctx.lineWidth = size;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';

@@ -2574,28 +2574,60 @@ body.has-mini-player .lj-dock { bottom: 116px; }
   .obs-source-picker-grid { grid-template-columns: 1fr; }
 }
 
-/* ---------- Photo Studio · Paint 3D ---------- */
+/* ---------- Photo Studio · Paint 3D + Paint + Snipping Tool ---------- */
 .p3d-tabbar {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  align-items: center;
+  gap: 5px;
+}
+.p3d-tabbar .st3-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  font-size: 12.5px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.p3d-tabbar .st3-pill svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
 }
 .p3d-stage {
-  display: grid;
-  place-items: center;
-  padding: 16px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 40%, rgba(255, 255, 255, 0.04), transparent 72%);
+}
+.p3d-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
   overflow: auto;
-  background: radial-gradient(circle at 50% 40%, rgba(255, 255, 255, 0.04), transparent 70%);
 }
 .p3d-canvas-wrap {
   position: relative;
-  width: min(100%, 1040px);
-  max-height: calc(100vh - 150px);
+  flex: none;
+  width: min(100%, calc((100vh - 250px) * var(--p3d-ar, 1.7778)), 1040px);
+  aspect-ratio: var(--p3d-ar, 1.7778);
   border-radius: 10px;
   overflow: hidden;
   border: 1px solid var(--line);
   box-shadow: 0 18px 46px rgba(0, 0, 0, 0.45);
   background: #ffffff;
+  transform-origin: center center;
+  transition: transform 0.08s ease-out;
 }
 .p3d-canvas-wrap.checker {
   background-color: #d6dbe6;
@@ -2617,6 +2649,62 @@ body.has-mini-player .lj-dock { bottom: 116px; }
 }
 .p3d-overlay {
   cursor: crosshair;
+}
+.p3d-hud {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 14px;
+  border-top: 1px solid var(--line);
+  background: rgba(14, 17, 25, 0.84);
+  backdrop-filter: blur(8px);
+  font-size: 12px;
+  color: var(--dim);
+}
+.p3d-hud-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.p3d-hud-chip {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+  color: var(--screen);
+}
+.p3d-layer-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  cursor: pointer;
+  font-size: 12.5px;
+}
+.p3d-layer-row.active {
+  border-color: var(--accent);
+  background: rgba(242, 181, 68, 0.14);
+}
+.p3d-layer-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.p3d-color-pair {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
 }
 .p3d-swatches {
   display: grid;

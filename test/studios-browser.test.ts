@@ -64,7 +64,7 @@ test('live browser E2E across 3D Studio, Paint 3D Photo Studio, Native Video Stu
   assert.equal(s3d.hasLiveNav, false, 'Live Builds nav must be removed');
   assert.equal(s3d.hasComputeNav, false, 'Compute & Link nav must be removed');
 
-  // 2. Live test Photo Studio · Paint 3D (#/studio/photo?photoId=1)
+  // 2. Live test Photo Studio · Paint / Snipping Tool / Photos / Paint 3D (#/studio/photo?photoId=1)
   const photoRes = await page.run(`
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     location.hash = '#/studio/photo?photoId=1';
@@ -75,7 +75,32 @@ test('live browser E2E across 3D Studio, Paint 3D Photo Studio, Native Video Stu
     }
     const c = document.querySelector('.p3d-paint');
     const tabLabels = [...document.querySelectorAll('.p3d-tabbar button')].map((b) => b.textContent);
-    // Switch to 3D shapes tab and add a 3D Cube + toggle 3D View!
+    const startW = c?.width || 0;
+    const startH = c?.height || 0;
+
+    // Test interactive Crop (opens on Crop tab for loaded photo): pick 1:1 Square and Apply Crop
+    const sqBtn = [...document.querySelectorAll('.stp-presets button')].find((b) => b.textContent === '1:1 Square');
+    sqBtn?.click();
+    await wait(60);
+    const applyCropBtn = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Apply Crop');
+    applyCropBtn?.click();
+    await wait(80);
+    const croppedW = c?.width || 0;
+    const croppedH = c?.height || 0;
+
+    // Test 2D Layers (+ Layer)
+    const addLayerBtn = [...document.querySelectorAll('button')].find((b) => b.textContent === '+ Layer');
+    addLayerBtn?.click();
+    await wait(60);
+    const hasTwoLayers = document.body.textContent?.includes('Layers (2)');
+
+    // Test Snipping Tool Ruler toggle in bottom HUD
+    const rulerBtn = [...document.querySelectorAll('.p3d-hud button')].find((b) => b.textContent?.includes('Ruler'));
+    rulerBtn?.click();
+    await wait(60);
+    const rulerOn = document.body.textContent?.includes('Ruler: On');
+
+    // Switch to 3D shapes tab and add a 3D Cube!
     const tab3d = [...document.querySelectorAll('.p3d-tabbar button')].find((b) => b.textContent?.includes('3D shapes'));
     tab3d?.click();
     await wait(100);
@@ -83,16 +108,24 @@ test('live browser E2E across 3D Studio, Paint 3D Photo Studio, Native Video Stu
     cubeBtn?.click();
     await wait(100);
     return {
-      width: c?.width || 0,
-      height: c?.height || 0,
+      width: startW,
+      height: startH,
+      croppedW,
+      croppedH,
       tabCount: tabLabels.length,
+      hasTwoLayers,
+      rulerOn,
       hasMagicSelect: document.body.textContent?.includes('Magic Select'),
       hasCubeInList: document.body.textContent?.includes('3D Objects (1)'),
     };
   `);
   assert.equal(photoRes.width, 320);
   assert.equal(photoRes.height, 200);
-  assert.ok(photoRes.tabCount >= 8, 'all Paint 3D tool tabs rendered');
+  assert.equal(photoRes.croppedW, 200, '1:1 interactive crop should crop 320x200 to 200x200');
+  assert.equal(photoRes.croppedH, 200);
+  assert.ok(photoRes.tabCount >= 9, 'all Photo Studio tool tabs rendered');
+  assert.equal(photoRes.hasTwoLayers, true);
+  assert.equal(photoRes.rulerOn, true);
   assert.equal(photoRes.hasMagicSelect, true);
   assert.equal(photoRes.hasCubeInList, true);
 
@@ -143,11 +176,11 @@ test('live browser E2E across 3D Studio, Paint 3D Photo Studio, Native Video Stu
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     location.hash = '#/settings/tailscale';
     for (let i = 0; i < 50; i++) {
-      if (document.body.textContent?.includes('Sync drives from all connected systems')) break;
+      if (document.body.textContent?.includes('Sync drives over Tailscale')) break;
       await wait(150);
     }
     return {
-      hasTailscaleSync: document.body.textContent?.includes('Sync drives from all connected systems'),
+      hasTailscaleSync: document.body.textContent?.includes('Sync drives over Tailscale'),
     };
   `);
   assert.equal(tsRes.hasTailscaleSync, true);
