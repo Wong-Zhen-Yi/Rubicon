@@ -254,7 +254,8 @@ export async function studio3dView() {
     lastEval: null,
     wireframe: false,
     grid: true,
-    showPipe: true,
+    showPipe: false,
+    showEditor: true,
     building: false,
     rendering: false,
     renderModal: null,
@@ -298,8 +299,9 @@ export async function studio3dView() {
   const outliner = cols.left.body;
   const inspector = cols.right.body;
   cols.el.id = 'st3-workspace';
+  const projectTools = h('div.st3-group');
   const root = h('section.studio-page.st3-root',
-    h('div.st3-toolbar', h('span.st3-title', icon('cube'), '3D Studio'), workspaceBar),
+    h('div.st3-toolbar', h('div.st3-group', h('h1.st3-title', icon('cube'), '3D Studio'), cols.focusButton, workspaceBar), projectTools),
     topBar, cols.el,
   );
 
@@ -527,11 +529,8 @@ export async function studio3dView() {
       h('option', { value: 'terrain' }, 'Terrain'),
     );
 
+    fill(projectTools, projSelect, modeling ? newPresetSelect : null);
     fill(topBar,
-      h('div.st3-group',
-        projSelect,
-        modeling ? newPresetSelect : null,
-      ),
       h('div.st3-group',
         modeling ? addPrimSelect : null,
         modeling ? h('button.btn', {
@@ -994,6 +993,8 @@ export async function studio3dView() {
     const s = state.scene;
     if (!s) return;
     const isPipeMode = s.mode === 'pipe';
+    const visibility = isPipeMode ? 'showEditor' : 'showPipe';
+    const expanded = state[visibility];
     const editor = h('textarea.st3-pipe-code', {
       spellcheck: 'false',
       readOnly: !isPipeMode,
@@ -1006,7 +1007,7 @@ export async function studio3dView() {
     }, isPipeMode ? (s.customPipe ?? state.pipe) : state.pipe);
     fill(pipeDrawer,
       h('div.st3-pipe-head',
-        h('span', isPipeMode ? 'Bob-Pipe Live Script (Ctrl+Enter to build)' : 'Compiled Bob-Pipe Preview (read-only in Visual Mode)'),
+        h('span', isPipeMode ? 'Bob-Pipe Live Script (Ctrl+Enter to build)' : 'Bob-Pipe preview'),
         h('div.st3-row-actions',
           !isPipeMode
             ? h('button.btn', {
@@ -1024,8 +1025,13 @@ export async function studio3dView() {
                 if (navigator.clipboard?.writeText) {
                   await navigator.clipboard.writeText(editor.value);
                 } else {
+                  if (!editor.isConnected) pipeDrawer.append(editor);
                   editor.select();
-                  document.execCommand('copy');
+                  try {
+                    if (!document.execCommand('copy')) throw new Error('Clipboard unavailable');
+                  } finally {
+                    if (!expanded) editor.remove();
+                  }
                 }
                 toast('Copied Bob-Pipe script');
               } catch {
@@ -1034,12 +1040,12 @@ export async function studio3dView() {
             },
           }, 'Copy'),
           h('button.btn', {
-            type: 'button',
-            onclick: () => { state.showPipe = !state.showPipe; renderPipeDrawer(); },
-          }, state.showPipe ? 'Hide' : 'Show'),
+            type: 'button', 'aria-expanded': String(expanded),
+            onclick: () => { state[visibility] = !expanded; renderPipeDrawer(); },
+          }, expanded ? 'Hide' : 'Show'),
         ),
       ),
-      state.showPipe ? editor : null,
+      expanded ? editor : null,
     );
   }
 

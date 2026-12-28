@@ -15,9 +15,13 @@ export function libraryTools(lib, entries, grid, refresh) {
     group.append(button);
     buttons.set(name, button);
   }
+  const filters = h('div.library-filters');
+  const filterLabel = h('span');
   const expand = h('button.btn.expand-filters', { type: 'button', 'aria-expanded': 'false', onclick() {
-    expand.setAttribute('aria-expanded', String(tools.classList.toggle('expanded')));
-  } });
+    filters.hidden = !filters.hidden;
+    expand.setAttribute('aria-expanded', String(!filters.hidden));
+  } }, icon('quality'), filterLabel);
+  filters.hidden = true;
   tools.append(group, expand);
   function select(id, label, options) {
     const control = h('select', { 'aria-label': label, onchange: () => change(id, control.value) },
@@ -27,7 +31,7 @@ export function libraryTools(lib, entries, grid, refresh) {
     if (control.selectedIndex < 0) control.selectedIndex = 0;
     values[id] = control.value;
     controls.set(id, control);
-    tools.append(control);
+    (id === 'layout' ? tools : filters).append(control);
   }
   select('year', 'Year', unique(x => x.year).sort((a,b) => b-a));
   if (!series) {
@@ -40,13 +44,13 @@ export function libraryTools(lib, entries, grid, refresh) {
   const index = h('div.letter-index', { role: 'group', 'aria-label': 'Title initials' });
   for (const letter of letters) index.append(h('button', { type: 'button', onclick: () => change('initial', values.initial === letter ? '' : letter) }, letter));
   const reset = h('button.btn', { type: 'button', onclick: () => { clear(); refresh(); } }, 'Reset filters');
-  tools.append(reset);
+  tools.append(reset, filters);
   function sync() {
     for (const [name, button] of buttons) button.setAttribute('aria-pressed', String(name === (values.status || 'All')));
     for (const button of index.children) button.setAttribute('aria-pressed', String(button.textContent === values.initial));
     grid.dataset.layout = values.layout || '';
     const count = [...controls].filter(([id, c]) => id !== 'layout' && c.value).length;
-    expand.textContent = count ? 'Filters (' + count + ') & view' : 'Filters & view';
+    filterLabel.textContent = count ? 'Filters (' + count + ')' : 'Filters';
     reset.hidden = !(values.initial || values.status && values.status !== 'All' || count);
     store.set(key, values);
   }

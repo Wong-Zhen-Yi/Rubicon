@@ -27,8 +27,8 @@ async function runInShellFixture(script: string, width: number, height: number) 
     if (req.url?.startsWith('/result')) {
       complete(new URL(req.url, 'http://localhost').searchParams.get('error') ?? '');
       res.end();
-    } else if (req.url === '/styles.css') {
-      res.writeHead(200, { 'Content-Type': 'text/css' }).end(await readFile(new URL('../web/styles.css', import.meta.url)));
+    } else if (req.url === '/styles.css' || req.url === '/desktop.css') {
+      res.writeHead(200, { 'Content-Type': 'text/css' }).end(await readFile(new URL('../web' + req.url, import.meta.url)));
     } else if (req.url === '/pair.js' || req.url === '/lib.js' || req.url === '/languages.js') {
       res.writeHead(200, { 'Content-Type': 'text/javascript' }).end(await readFile(new URL('../web' + req.url, import.meta.url)));
     } else if (req.url === '/api/pair') {
@@ -40,6 +40,7 @@ async function runInShellFixture(script: string, width: number, height: number) 
     } else if (req.url === '/fixture') {
       res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html>
         <link rel="stylesheet" href="/styles.css">
+        <link rel="stylesheet" href="/desktop.css" media="(min-width: 761px)">
         <div id="app"><div class="shell">
           <nav class="rail" aria-label="Main">
             <a href="#/">Home</a><a href="#/search">Search</a>
@@ -203,6 +204,9 @@ test('uniform compressible 3-column layout works across shell, studios, and sett
     const waitWidth = (sel, target) => wait(() => Math.abs(widthOf(sel) - target) <= 2, sel + ' width ' + target);
     await wait(() => document.querySelector('.shell') && document.querySelector('.shell-right'), '3-column shell');
     await waitWidth('.rail', 244);
+    // First launch gives the library room. Users can still pin Overview open.
+    await waitWidth('.shell-right', 44);
+    document.querySelector('.shell-right .u-col-rail-btn').click();
     await waitWidth('.shell-right', 288);
 
     // 1. Global app shell: left column (~244px), large middle column, right column (~288px)
@@ -286,6 +290,14 @@ test('uniform compressible 3-column layout works across shell, studios, and sett
         overflow: document.documentElement.scrollWidth > window.innerWidth,
       };
       document.querySelector(rootSel + ' .u-cols > .u-col-left .col-toggle').click();
+      // Focus is temporary and must preserve a deliberately asymmetric layout.
+      const focus = document.querySelector(rootSel + ' .studio-focus');
+      focus.click();
+      await waitWidth(rootSel + ' .u-cols > .u-col-right', 44);
+      if (focus.getAttribute('aria-pressed') !== 'true') throw new Error(hash + ' focus state missing');
+      focus.click();
+      await waitWidth(rootSel + ' .u-cols > .u-col-right', 288);
+      await waitWidth(rootSel + ' .u-cols > .u-col-left', 44);
       document.querySelector(rootSel + ' .u-cols > .u-col-right .col-toggle').click();
       await waitWidth(rootSel + ' .u-cols > .u-col-left', 44);
       await waitWidth(rootSel + ' .u-cols > .u-col-right', 44);
@@ -304,6 +316,11 @@ test('uniform compressible 3-column layout works across shell, studios, and sett
         mid: widthOf(rootSel + ' .u-cols > .u-col-main'),
         right: widthOf(rootSel + ' .u-cols > .u-col-right'),
       };
+      const panel = document.querySelector(rootSel + ' .u-col-left .u-col-body');
+      for (const button of panel.querySelectorAll('.obs-quick-add button, .st3-grid2 button')) {
+        if (button.getBoundingClientRect().right > panel.getBoundingClientRect().right)
+          throw new Error(hash + ' clipped control ' + button.textContent);
+      }
       studios.push({ before, collapsed, restored });
     }
 
@@ -347,4 +364,61 @@ test('uniform compressible 3-column layout works across shell, studios, and sett
     assert.ok(Math.abs(s.restored.left - 244) <= 2, `${s.before.hash} restored left=${s.restored.left}`);
     assert.ok(Math.abs(s.restored.right - 288) <= 2, `${s.before.hash} restored right=${s.restored.right}`);
   }
+});
+
+test('desktop Home opens library setup and supports keyboard search and manual featured navigation', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'rubicon-home-'));
+  const cleanup = cleanupStack(t);
+  cleanup.defer(() => rm(root, { recursive: true, force: true }));
+  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true });
+  cleanup.defer(() => app.close());
+  const page = await openChrome(`http://127.0.0.1:${app.port}/`, '1280,800', path.join(root, 'chrome'));
+  cleanup.defer(() => page.close());
+  const report = await page.run(`${PRELUDE}
+    (await wait(() => document.querySelector('.welcome button'), 'first library')).click();
+    const dialog = await wait(() => document.querySelector('dialog[open]'), 'add library');
+    const types = dialog.querySelectorAll('.s-type-card').length;
+    const search = () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true }));
+    if (!search()) throw new Error('Search shortcut active inside Add library');
+    dialog.close();
+    search();
+    await wait(() => document.activeElement?.matches('.main input[type="search"]'), 'search focus');
+
+    // Exercise the ordinary Home renderer without scanning files or waiting for the rotation timer.
+    const library = { id: 1, type: 'movies', name: 'Films', count: 2 };
+    const items = ['First', 'Second'].map((title, i) => ({ id: i + 1, kind: 'movie', title, image: '/icon.svg' }));
+    const original = window.fetch;
+    window.fetch = (path, init) => {
+      if (path === '/api/libraries') return Promise.resolve(Response.json([library]));
+      if (String(path).startsWith('/api/saved?')) return Promise.resolve(Response.json(items));
+      if (path === '/api/home') return Promise.resolve(Response.json({ recent: [{ library, items }], continueWatching: [], nextUp: [] }));
+      return original(path, init);
+    };
+    const { store } = await import('/lib.js');
+    store.set('reduceMotion', true);
+    location.hash = '#/';
+    const next = await wait(() => document.querySelector('[aria-label="Next featured title"]'), 'manual browsing');
+    const title = () => document.querySelector('.spotlight-title').textContent;
+    const titles = [title()];
+    next.click();
+    titles.push(title());
+    next.click();
+    titles.push(title());
+    document.querySelector('[aria-label="Previous featured title"]').click();
+    titles.push(title());
+    const auto = !!document.querySelector('[aria-label="Pause rotation"]');
+    store.set('watchlist', ['i1', 'i2']);
+    location.hash = '#/watchlist';
+    const filter = await wait(() => document.querySelector('.watchlist input'), 'saved title filter');
+    filter.value = 'second';
+    filter.dispatchEvent(new Event('input'));
+    if (document.querySelectorAll('.watchlist .card').length !== 1) throw new Error('Saved title filter failed');
+    const kind = document.querySelector('.watchlist select');
+    kind.value = 'shows';
+    kind.dispatchEvent(new Event('change'));
+    document.querySelector('.watchlist .empty button').click();
+    if (document.querySelectorAll('.watchlist .card').length !== 2) throw new Error('Reset filters failed');
+    return { types, titles, auto, fits: document.documentElement.scrollWidth <= innerWidth };
+  `);
+  assert.deepEqual(report, { types: 4, titles: ['First', 'Second', 'First', 'Second'], auto: false, fits: true });
 });

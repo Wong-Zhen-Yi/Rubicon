@@ -122,6 +122,28 @@ export function createThreeColumnLayout({
 }) {
   const container = h('div.u-cols' + (className ? '.' + className.trim().split(/\s+/).join('.') : ''));
 
+  // Temporarily clear space for the canvas without overwriting saved panel widths.
+  let restore;
+  const focusButton = h('button.studio-focus', {
+    type: 'button', 'aria-label': 'Focus canvas', title: 'Focus canvas',
+    onclick() {
+      if (leftCol.isCollapsed() && rightCol.isCollapsed()) {
+        leftCol.setCollapsed(restore?.left ?? false, { persist: !restore });
+        rightCol.setCollapsed(restore?.right ?? false, { persist: !restore });
+        restore = null;
+      } else {
+        restore = { left: leftCol.isCollapsed(), right: rightCol.isCollapsed() };
+        leftCol.setCollapsed(true, { persist: false });
+        rightCol.setCollapsed(true, { persist: false });
+      }
+    },
+  }, icon('expand'));
+  const syncFocus = () => {
+    const focused = container.matches('.left-collapsed.right-collapsed');
+    focusButton.setAttribute('aria-pressed', String(focused));
+    focusButton.title = focused ? 'Restore panels' : 'Focus canvas';
+  };
+
   const syncGridClasses = () => {
     container.classList.toggle('left-collapsed', leftCol.isCollapsed());
     container.classList.toggle('right-collapsed', rightCol.isCollapsed());
@@ -137,6 +159,7 @@ export function createThreeColumnLayout({
     ariaLabel: left.ariaLabel,
     onChange: (isCollapsed) => {
       container.classList.toggle('left-collapsed', isCollapsed);
+      syncFocus();
       left.onChange?.(isCollapsed);
     },
   });
@@ -151,6 +174,7 @@ export function createThreeColumnLayout({
     ariaLabel: right.ariaLabel,
     onChange: (isCollapsed) => {
       container.classList.toggle('right-collapsed', isCollapsed);
+      syncFocus();
       right.onChange?.(isCollapsed);
     },
   });
@@ -161,6 +185,7 @@ export function createThreeColumnLayout({
 
   return {
     el: container,
+    focusButton,
     left: leftCol,
     center,
     right: rightCol,

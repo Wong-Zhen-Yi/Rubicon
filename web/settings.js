@@ -158,7 +158,7 @@ export async function settingsView({ params }) {
   const el = h('div.settings-shell',
     aside,
     h('div.settings-body',
-      h('header.s-topbar', h('h1', h('span.s-crumb', 'Settings'), ' ', icon('chevron'), ' ', tabMeta(tab).label)),
+      h('header.s-topbar', h('span.s-section-icon', icon(tabMeta(tab).icon)), h('h1', h('span.s-crumb', 'Settings'), ' ', icon('chevron'), ' ', tabMeta(tab).label)),
       h('div.s-content', out.el),
     ),
   );
@@ -549,7 +549,7 @@ function shortScanError(line) {
   return `${base}: ${msg}`;
 }
 
-function editLibrary(lib, onSaved) {
+export function editLibrary(lib, onSaved) {
   const name = h('input', { type: 'text', value: lib?.name ?? '', required: true, placeholder: 'Movies' });
   let selectedType = lib?.type ?? 'movies';
   const typeGroupName = uid('lib-type');

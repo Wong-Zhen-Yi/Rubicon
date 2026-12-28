@@ -24,6 +24,8 @@ function build() {
   const rigBtn = btn('Armature and rigging', 'Show armature and rigging (B)', 'rig', { 'aria-pressed': 'false', hidden: true });
   const wireBtn = btn('Wireframe', 'Wireframe (W)', 'wire', { 'aria-pressed': 'false' });
   const resetBtn = btn('Reset view', 'Reset view (R)', 'recenter');
+  wireBtn.append(h('span.mv-label', 'Wireframe'));
+  resetBtn.append(h('span.mv-label', 'Reset view'));
   const playBtn = btn('Play animation', 'Play or pause (Space)', 'play', { hidden: true });
   const fullBtn = btn('Full-size textures', 'Full-size textures (T)', 'image', { 'aria-pressed': 'false', hidden: true });
   const clips = h('select', { 'aria-label': 'Animation', onchange: () => pickClip(s, Number(clips.value)) });

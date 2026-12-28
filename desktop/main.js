@@ -140,7 +140,7 @@ function createWindow() {
     minHeight: 360,
     title: 'Rubicon',
     icon: windowIcon(),
-    backgroundColor: '#141823',
+    backgroundColor: '#101115',
     show: false,
     webPreferences: {
       preload: path.join(here, 'preload.cjs'),
@@ -244,10 +244,11 @@ function showUnreachable() {
 <style>
   :root { color-scheme: dark; }
   body { margin: 0; height: 100vh; display: grid; place-content: center; text-align: center;
-         background: #141823; color: #e8e6e3; font: 15px/1.5 system-ui, sans-serif; }
-  main { max-width: 28rem; padding: 24px; }
-  h1 { font-size: 20px; font-weight: 600; margin: 0 0 6px; }
-  p { margin: 0; color: #9aa0ab; }
+         background: #101115; color: #e8e6e3; font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 26rem; padding: 40px; border-radius: 18px; background: #17181e; border: 1px solid #32343e; }
+  main::before { content: "Rubicon"; color: #ffbd59; font-size: 16px; font-weight: 700; }
+  h1 { font-size: 24px; letter-spacing: -.03em; margin: 16px 0 8px; }
+  p { margin: 0; color: #b5b6bf; text-wrap: balance; overflow-wrap: anywhere; }
 </style>
 <main>
   <h1>Waiting for the Rubicon server</h1>

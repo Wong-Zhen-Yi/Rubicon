@@ -632,7 +632,7 @@ export async function obsStudioView() {
     const scenes = st.collection?.scenes || [];
     fill(topBar,
       h('div.st3-group',
-        h('span.st3-title', icon('broadcast'), 'Broadcast Studio'),
+        h('h1.st3-title', icon('broadcast'), 'Broadcast Studio'), cols.focusButton,
         scenes.length > 1
           ? h('div.obs-mode-pills',
               ...scenes.map((scn) =>
@@ -683,10 +683,10 @@ export async function obsStudioView() {
           ...scenes.map((s) => {
             const isLive = s.id === st.collection.activeSceneId;
             const isPreview = st.studioMode && s.id === st.collection.previewSceneId;
-            return h('div.obs-row' + (isLive ? '.active' : isPreview ? '.preview' : ''), {
-              onclick: () => switchScene(s.id),
-            },
-              h('span.obs-row-name', s.name),
+            return h('div.obs-row' + (isLive ? '.active' : isPreview ? '.preview' : ''),
+              h('button.obs-row-name', {
+                type: 'button', 'aria-pressed': String(st.studioMode ? isPreview : isLive), onclick: () => switchScene(s.id),
+              }, s.name),
               isLive ? h('span.obs-tag.live', 'LIVE') : isPreview ? h('span.obs-tag', 'PVW') : null,
               scenes.length > 1
                 ? h('button.st3-mini-btn', {
@@ -716,10 +716,11 @@ export async function obsStudioView() {
           ...(scn?.sources || []).slice().reverse().map((src) => {
             const active = src.id === st.selectedSourceId;
             const live = compositor.hasLiveStream(src.id);
-            return h('div.obs-row' + (active ? '.active' : ''), {
-              onclick: () => { st.selectedSourceId = src.id; st.rightTab = 'source'; renderLeft(); renderRight(); },
-            },
-              h('span.obs-row-name', src.name, live ? h('span.obs-tag.ok', 'ON') : null),
+            return h('div.obs-row' + (active ? '.active' : ''),
+              h('button.obs-row-name', {
+                type: 'button', 'aria-pressed': String(active),
+                onclick: () => { st.selectedSourceId = src.id; st.rightTab = 'source'; renderLeft(); renderRight(); },
+              }, src.name, live ? h('span.obs-tag.ok', 'ON') : null),
               h('button.st3-mini-btn', {
                 type: 'button',
                 title: src.visible ? 'Hide' : 'Show',
