@@ -83,7 +83,7 @@ export const mount = object({ id: number, path: string });
 export const mountRequest = body({ path: string });
 export const mounts = array(mount);
 export const locations = object({ platform: string, roots: array(location), mounts });
-export const folder = object({ path: string, parent: nullable(string), dirs: array(location), files: optional(array(location)) });
+export const folder = object({ path: string, parent: nullable(string), dirs: array(location), files: optional(array(location)), skipped: optional(boolean) });
 export const fileMatches = object({
   matches: array(object({ name: string, path: string, parent: string, relative: string, kind: oneOf('file', 'folder') })),
   limited: boolean,

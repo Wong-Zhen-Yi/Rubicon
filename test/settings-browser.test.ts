@@ -155,14 +155,57 @@ test('Settings on a computer: search, and controls that save as they change', { 
   `), 4);
 });
 
+test('Add library reports an unavailable drop and accepts a folder the scanner can read', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const { root, base } = await scratch(t);
+  const folder = path.join(root, 'Test Folder');
+  const unavailable = path.join(folder, 'Unavailable Entry');
+  fs.mkdirSync(path.join(folder, 'Visible Entry'), { recursive: true });
+  fs.mkdirSync(unavailable);
+  const error = Object.assign(new Error('Entry metadata is unavailable'), { code: 'EACCES', syscall: 'lstat' });
+  const { opendir, readdir, lstat } = fs.promises;
+  t.mock.method(fs.promises, 'opendir', (candidate: fs.PathLike) => candidate === folder ? Promise.reject(error) : opendir(candidate));
+  t.mock.method(fs.promises, 'readdir', (candidate: fs.PathLike, options?: { withFileTypes: true }) =>
+    candidate === folder && options?.withFileTypes ? Promise.reject(error) : options ? readdir(candidate, options) : readdir(candidate));
+  t.mock.method(fs.promises, 'lstat', (entry: fs.PathLike) => entry === unavailable ? Promise.reject(error) : lstat(entry));
+  const page = await openChrome(base, '1280,820', path.join(root, 'profile'));
+  t.after(() => page.close());
+
+  assert.equal(await page.run(`${HELPERS}
+    window.rubiconFolderDrop = true;
+    await open('libraries');
+    (await wait(() => document.querySelector('.empty button'), 'Add library')).click();
+    const dialog = await wait(() => document.querySelector('dialog[open]'), 'library dialog');
+    const drop = (folder) => dialog.querySelector('[data-library-folder-drop]').dispatchEvent(
+      new CustomEvent('library-folder-drop', { detail: [folder] }),
+    );
+    dialog.querySelector('input[required]').value = 'Test library';
+    drop(${JSON.stringify(path.join(root, 'Unavailable Folder'))});
+    const submit = dialog.querySelector('button[type="submit"]');
+    submit.click();
+    const error = await wait(() => dialog.querySelector('.error-text')?.textContent, 'folder validation');
+    if (error.includes(${JSON.stringify(root)})) throw new Error('The error included the folder path');
+    dialog.querySelector('input[aria-label="Folder path"]').value = '';
+    drop(${JSON.stringify(folder)});
+    const browse = [...dialog.querySelectorAll('button')].find((b) => b.textContent === 'Browse');
+    browse.click();
+    const picker = await wait(() => document.querySelector('dialog[open].storage-dialog'), 'folder picker');
+    await wait(() => picker.querySelector('.picker-list button')?.textContent === 'Visible Entry', 'the readable entry');
+    if (picker.querySelector('.storage-status').textContent !== 'Some entries could not be read.') throw new Error('The partial listing needs a warning');
+    picker.querySelector('.dialog-actions button.primary').click();
+    await wait(() => !picker.open, 'the chosen folder');
+    submit.click();
+    await wait(() => !dialog.open, 'the corrected folder is saved');
+    return error;
+  `), 'Rubicon cannot open that folder. Check that the drive is connected and the folder exists on the computer running Rubicon.');
+});
+
 test('Settings on a phone: every section fits a 320px screen', { skip: !chrome && 'needs Chrome' }, async (t) => {
   const { root, base } = await scratch(t);
   const page = await openChrome(base, '320,740', path.join(root, 'profile'));
   t.after(() => page.close());
+  await page.phoneViewport(320, 740);
   assert.deepEqual(await page.run(`${HELPERS}
     const problems = [];
-    // Headless Chrome does not go below 500px wide, so narrow the page itself.
-    document.body.style.width = '320px';
     for (const tab of ${JSON.stringify(TABS)}) {
       await open(tab);
       await settle();

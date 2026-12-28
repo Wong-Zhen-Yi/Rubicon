@@ -1,7 +1,7 @@
 import { HW_ACCELS, type Config } from '../config.ts';
 import type { ResponseOf } from '../contracts/index.ts';
 import { HttpError, type Ctx, type Router } from '../http.ts';
-import { checkFolder, listFolder, resolveRealPath, searchFolder, storageKey, storagePath, systemLocations } from '../storage.ts';
+import { checkFolder, folderOpenError, listFolder, resolveRealPath, searchFolder, storageKey, storagePath, systemLocations } from '../storage.ts';
 import { isLocalModelUrl, listLocalModels } from '../translate.ts';
 import { installedCommit } from '../update.ts';
 import { requireManager } from './access.ts';
@@ -206,20 +206,19 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
     const keep = await Promise.all(entries.map(isEntryVisible));
     return entries.filter((_, i) => keep[i]);
   };
-  const cannotOpen = () => new HttpError(400, 'Rubicon cannot open that folder. Check that it is connected and accessible to the server.');
-
   route(r, 'GET /api/fs', async (ctx) => {
     requireManager(ctx);
     const folder = ctx.query.get('path') || (process.platform === 'win32' ? '' : '/');
     if (!folder) return { path: '', parent: null, dirs: await filterVisible(await roots()) };
     const abs = storagePath(folder);
     const real = await resolveRealPath(abs);
-    if (locks.hidden(abs) || (real !== abs && locks.hidden(real))) throw cannotOpen();
-    const out = await listFolder(abs, ctx.query.get('files') === '1');
+    if (locks.hidden(abs) || (real !== abs && locks.hidden(real))) throw folderOpenError();
+    const { skipped, ...out } = await listFolder(abs, ctx.query.get('files') === '1', (entry) => !locks.hidden(entry));
     return {
       ...out,
       dirs: await filterVisible(out.dirs),
       ...(out.files ? { files: await filterVisible(out.files) } : {}),
+      ...(skipped && !locks.any ? { skipped } : {}),
     };
   });
 
@@ -240,7 +239,7 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
     const abs = storagePath((await body()).path);
     const real = await resolveRealPath(abs);
     if (locks.hidden(abs) || (real !== abs && locks.hidden(real))) {
-      throw new HttpError(400, 'Folder not found.');
+      throw folderOpenError();
     }
     await checkFolder(abs);
     return catalog.addMount(abs, storageKey(abs));
@@ -272,6 +271,7 @@ export function registerSettingsRoutes(r: Router, d: Deps) {
         ctx.query.get('kind') ?? 'all',
         controller.signal,
         (dir) => !locks.hidden(dir),
+        () => !locks.any,
       );
       return { ...out, matches: await filterVisible(out.matches) };
     } finally {

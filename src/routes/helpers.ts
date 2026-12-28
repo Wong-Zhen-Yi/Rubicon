@@ -10,7 +10,7 @@ import type { Locks } from '../lock.ts';
 import type { MediaService } from '../media.ts';
 import type { Pairing } from '../pairing.ts';
 import type { Scanner } from '../scanner.ts';
-import { checkFolder, resolveRealPath, storageKey, storagePath } from '../storage.ts';
+import { checkFolder, folderOpenError, resolveRealPath, storageKey, storagePath } from '../storage.ts';
 import type { TitleTranslator } from '../translate.ts';
 import type { Updater } from '../update.ts';
 
@@ -114,7 +114,7 @@ export async function validateLibrary(
       if (locks) {
         const real = await resolveRealPath(abs);
         if (locks.hidden(abs) || (real !== abs && locks.hidden(real))) {
-          throw new HttpError(400, 'Rubicon cannot open that folder. Check that it is connected and accessible to the server.');
+          throw folderOpenError();
         }
       }
       await checkFolder(abs);

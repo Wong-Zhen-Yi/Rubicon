@@ -262,7 +262,7 @@ button, a, summary { touch-action: manipulation; }
 .settings-aside .s-aside-body { padding: 14px var(--inset) 16px; gap: 12px; }
 .phone-settings-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .phone-settings-title span { font-size: 25px; letter-spacing: -.045em; font-weight: 700; }
-.settings-shell .phone-settings-title select { width: auto; max-width: 56%; font-weight: 550; border-radius: 11px; }
+.settings-shell .phone-settings-title select { width: auto; max-width: 56%; min-height: 44px; font-weight: 550; border-radius: 11px; }
 .settings-shell .s-nav { display: none; }
 .s-search-box { padding-inline: 12px; border: 1px solid var(--line); background: var(--booth); border-radius: 12px; }
 .s-search-box:focus-within { border-color: var(--lamp); }
@@ -279,7 +279,7 @@ button, a, summary { touch-action: manipulation; }
 .s-row-desc,.s-card-desc { font-size: 13px; }
 .s-segment { min-height: 44px; }
 .s-row-control { max-width: 100%; }
-.s-card .s-item-actions .btn { min-height: 44px; }
+.s-card .s-item-actions .btn, .s-card-action > .btn, .s-head-actions > .btn { min-height: 44px; }
 .s-head-actions .toolbar { width: 100%; }
 .s-head-actions .toolbar .btn { flex: 1 1 120px; min-height: 44px; }
 .storage-page .picker { padding: 14px; border: 1px solid var(--line); border-radius: 16px; background: var(--wall); }
