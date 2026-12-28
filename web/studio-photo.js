@@ -1558,7 +1558,7 @@ export async function photoStudioView(ctx) {
           },
         }, icon('cube'), st.is3DView ? '3D: On' : '3D View'),
         h('button.btn.small', { type: 'button', title: 'Replay edit history', disabled: st.history.length < 2 || st.replaying, onclick: replayHistory }, 'Replay'),
-        h('button.btn.small', { type: 'button', onclick: () => fileInput.click() }, 'Open'),
+        h('button.btn.small.open-image', { type: 'button', onclick: () => fileInput.click() }, 'Open'),
         st.source?.kind === 'library'
           ? h('button.btn.small', { type: 'button', disabled: st.exporting, onclick: () => exportImage({ saveBesideOriginal: true }) }, 'Save Copy')
           : null,
@@ -1570,6 +1570,12 @@ export async function photoStudioView(ctx) {
         ),
       ),
     );
+    // The tab strip is replaced after edits. Keep its active tool in view on narrow screens.
+    const tabs = topBar.querySelector('.p3d-tabbar');
+    const active = tabs.querySelector('.active');
+    if (active && tabs.scrollWidth > tabs.clientWidth) {
+      tabs.scrollLeft = active.offsetLeft - (tabs.clientWidth - active.offsetWidth) / 2;
+    }
   }
 
   function renderHud() {
@@ -1846,7 +1852,6 @@ export async function photoStudioView(ctx) {
     }
 
     stageWrapEl = h('div.p3d-canvas-wrap' + (st.transparentCanvas ? '.checker' : ''), {
-      style: { '--p3d-ar': String(st.canvasW / Math.max(1, st.canvasH)) },
       ondragover: (e) => e.preventDefault(),
       ondrop: (e) => {
         e.preventDefault();
@@ -1864,6 +1869,7 @@ export async function photoStudioView(ctx) {
       st.comparing ? h('span.stp-before-pill', 'ORIGINAL (Before)') : null,
       st.is3DView ? h('span.stp-before-pill', '3D VIEW · Drag to orbit · Scroll to zoom · Shift+Drag to move object') : null,
     );
+    stageWrapEl.style.setProperty('--p3d-ar', String(st.canvasW / Math.max(1, st.canvasH)));
     updateStageTransform();
 
     fill(viewport, stageWrapEl);

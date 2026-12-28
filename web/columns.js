@@ -180,7 +180,34 @@ export function createThreeColumnLayout({
   });
 
   if (center) center.classList.add('u-col-main');
-  container.append(leftCol.el, center, rightCol.el);
+  // On phones the editor stays mounted while one tool panel at a time shares its space.
+  const panels = h('div.studio-panels', { role: 'group', 'aria-label': 'Studio panels' });
+  const selectPanel = (side) => {
+    container.dataset.activePanel = side;
+    for (const button of panels.children) {
+      button.setAttribute('aria-pressed', String(button.dataset.panel === side));
+    }
+  };
+  for (const [side, label, glyph] of [
+    ['left', left.title, left.iconName], ['center', 'Canvas', 'expand'], ['right', right.title, right.iconName],
+  ]) {
+    panels.append(h('button', {
+      type: 'button', 'data-panel': side,
+      onclick: () => selectPanel(container.dataset.activePanel === side ? 'center' : side),
+    }, icon(glyph), label));
+  }
+  selectPanel('center');
+  // Expanding the editor doesn't change which panel the user returns to.
+  const expand = h('button.canvas-expand', {
+    type: 'button', 'aria-label': 'Expand canvas', 'aria-expanded': 'false',
+    onclick() {
+      const full = container.classList.toggle('full-canvas');
+      expand.setAttribute('aria-label', full ? 'Restore workspace' : 'Expand canvas');
+      expand.setAttribute('aria-expanded', String(full));
+      fill(expand, icon(full ? 'exitfull' : 'full'));
+    },
+  }, icon('full'));
+  container.append(leftCol.el, center, rightCol.el, panels, expand);
   syncGridClasses();
 
   return {

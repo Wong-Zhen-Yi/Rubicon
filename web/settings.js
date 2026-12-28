@@ -153,7 +153,14 @@ export async function settingsView({ params }) {
     title: 'Expand Settings',
     onclick: () => setAsideCollapsed(false),
   }, icon('chevronsRight'), h('span.u-col-rail-ico', icon('gear')), h('span.u-col-rail-label', 'Settings'));
-  aside.append(asideHead, asideRailBtn, h('div.s-aside-body', search.el, nav));
+  aside.append(asideHead, asideRailBtn, h('div.s-aside-body',
+    h('div.phone-settings-title', h('span', 'Settings'),
+      h('select', {
+        'aria-label': 'Jump to section',
+        onchange: (e) => go('/settings/' + e.target.value),
+      }, TABS.filter(item => tabShown(item.id)).map(item =>
+        h('option', { value: item.id, selected: tab === item.id }, item.label)))),
+    search.el, nav));
 
   const el = h('div.settings-shell',
     aside,
@@ -174,7 +181,7 @@ export async function settingsView({ params }) {
   return {
     el,
     onShown() {
-      // On a phone the sections are a strip; bring the current one into view.
+      // On small tablets, center the current section in the scrolling strip.
       const current = nav.querySelector('[aria-current="page"]');
       nav.scrollLeft = current.offsetLeft - (nav.clientWidth - current.offsetWidth) / 2;
       if (pendingTarget) reveal(pendingTarget);

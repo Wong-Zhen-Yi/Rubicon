@@ -59,12 +59,11 @@ let activePlayer = null;
 let miniPlayerSeq = 0;
 let shellRight = null;
 let railToggle = null;
-const compactNavigation = matchMedia('(max-width: 760px)');
+const compactNavigation = matchMedia(document.querySelector('link[href="/mobile.css"]').media);
 compactNavigation.addEventListener('change', () => {
   renderRail();
   syncShellLayout(currentRoute().path);
 });
-window.addEventListener('resize', syncPhoneChrome, { passive: true });
 
 /** What a page shows, by its address, to check whether it's still there after a folder locks. */
 const RESOURCES = [
@@ -628,7 +627,6 @@ function ensureShell() {
   renderRail();
   syncShellLayout(currentRoute().path);
   renderShellRight(currentRoute().path);
-  syncPhoneChrome();
 }
 
 function routeLabel(path) {
@@ -714,36 +712,6 @@ function renderShellRight(path = currentRoute().path) {
   );
 }
 
-/** Keep the load bar under the sticky phone nav, and open rail menus under their tabs. */
-function syncPhoneChrome() {
-  const rail = document.querySelector('.rail');
-  if (!rail) return;
-  document.documentElement.style.setProperty(
-    '--phone-rail-bottom',
-    compactNavigation.matches ? `${Math.round(rail.getBoundingClientRect().height)}px` : '0px',
-  );
-  for (const menu of document.querySelectorAll('.rail details[open]')) placeRailMenu(menu);
-}
-
-function placeRailMenu(disclosure) {
-  const menu = disclosure.querySelector('.rail-menu');
-  if (!menu || !compactNavigation.matches) return;
-  const tab = disclosure.getBoundingClientRect();
-  const safeL = 8;
-  const safeR = 8;
-  // Narrow enough to sit under a tab; still roomy for library names.
-  const width = Math.min(16 * 16, window.innerWidth - safeL - safeR);
-  menu.style.width = `${width}px`;
-  menu.style.maxWidth = `${width}px`;
-  menu.style.top = `${Math.round(tab.bottom + 4)}px`;
-  let left = tab.left + tab.width / 2 - width / 2;
-  // The rightmost tab (More) right-aligns so the panel stays attached to it.
-  if (disclosure === disclosure.parentElement?.lastElementChild) left = tab.right - width;
-  left = Math.min(Math.max(left, safeL), window.innerWidth - safeR - width);
-  menu.style.left = `${Math.round(left)}px`;
-  menu.style.right = 'auto';
-}
-
 async function reloadLibraries(opts) {
   state.libraries = await api('/api/libraries', opts);
   renderRail();
@@ -791,8 +759,10 @@ function renderRail() {
   if (compactNavigation.matches) {
     railToggle = null;
     fill(rail, primary,
-      railDisclosure('Libraries', 'film', libraries.length ? libraries : [h('a', { href: '#/settings/libraries' }, state.me?.canManage ? 'Manage libraries' : 'See libraries')]),
-      railDisclosure('More', 'gear', [...studioLinks, saved, activity, lockEntry, settings, pair]),
+      railDisclosure('Libraries', 'folder', [...libraries,
+        railLink({ href: '#/settings/libraries' }, 'gear', state.me?.canManage ? 'Manage libraries' : 'See libraries')]),
+      saved,
+      railDisclosure('More', 'grid', [activity, settings, pair, lockEntry, h('div.menu-label', 'Studios'), ...studioLinks]),
     );
   } else {
     railToggle = createColumnToggle({
@@ -823,7 +793,6 @@ function renderRail() {
   }
   markRail(currentRoute().path);
   syncShellLayout(currentRoute().path);
-  syncPhoneChrome();
 }
 
 function railDisclosure(label, glyph, links) {
@@ -833,12 +802,11 @@ function railDisclosure(label, glyph, links) {
       if (!e.target.closest('a') || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
       closeDisclosure(disclosure);
     },
-  }, links);
+  }, h('div.sheet-head', h('strong', label),
+    h('button.icon-btn', { type: 'button', 'aria-label': 'Close ' + label, onclick: () => closeDisclosure(disclosure) }, icon('close'))),
+    links);
   const disclosure = h('details', {
-    onkeydown: dismissDisclosureOnEscape,
-    ontoggle() {
-      if (disclosure.open) placeRailMenu(disclosure);
-    },
+    name: 'navigation', onkeydown: dismissDisclosureOnEscape,
   }, trigger, panel);
   return disclosure;
 }
@@ -1190,6 +1158,18 @@ function featuredTitles(choices, cleanups) {
     }, 12000);
     cleanups.push(() => clearInterval(timer));
   }
+  // Leave vertical page scrolling and pinch zoom to the browser.
+  let touch;
+  stage.addEventListener('touchstart', (event) => {
+    touch = event.touches.length === 1 && !event.target.closest('a,button') ? event.touches[0] : null;
+  }, { passive: true });
+  stage.addEventListener('touchend', (event) => {
+    if (!touch) return;
+    const dx = event.changedTouches[0].clientX - touch.clientX;
+    const dy = event.changedTouches[0].clientY - touch.clientY;
+    touch = null;
+    if (Math.abs(dx) > Math.max(50, 2 * Math.abs(dy))) change(dx < 0 ? 1 : -1);
+  }, { passive: true });
   stage.append(controls);
   return stage;
 }
@@ -1200,7 +1180,6 @@ function drawHome(el, data) {
 
   const choices = data.recent.flatMap(r => r.items || r.series || []);
   const tools = h('div.home-tools',
-    choices.length ? h('a.btn.mobile-watchlist', { href: '#/watchlist' }, icon('list'), 'Watchlist') : null,
     choices.length ? h('button.btn', { type: 'button', onclick: async () => {
       try {
         const pick = await api('/api/surprise');
@@ -1209,7 +1188,10 @@ function drawHome(el, data) {
     } }, icon('shuffle'), 'Surprise me') : null,
     h('a.btn.manage-libraries', { href: '#/settings/libraries' }, icon('folder'), state.me?.canManage ? 'Manage libraries' : 'Libraries'),
   );
-  el.append(h('header.home-head', h('h1', 'Home'), tools));
+  el.append(h('header.home-head',
+    h('h1', 'Home'),
+    h('div.phone-brand', { 'aria-hidden': 'true' }, h('img', { src: '/icon.svg', alt: '', width: 28, height: 28 }), 'Rubicon'),
+    tools));
 
   // `recent` has an entry for every library, so this doesn't need to wait for the library list.
   if (!data.recent.length && state.libraries.some((l) => l.hidden)) {
@@ -1580,12 +1562,18 @@ async function libraryView({ params, query }) {
     updateEntry({}, `#/library/${lib.id}?sort=${encodeURIComponent(spec.key)}&seed=${seed}`);
   }
 
-  const el = h('div',
+  const sortToggle = h('button.btn.phone-sort', {
+    type: 'button', 'aria-expanded': 'false', 'aria-label': 'Sorting and library options',
+    onclick() {
+      sortToggle.setAttribute('aria-expanded', String(sortToggle.getAttribute('aria-expanded') !== 'true'));
+    },
+  }, icon('sort'), 'Sort');
+  const el = h('div.video-library',
     hiddenNote(lib),
     h('div.page-head',
       h('div', h('h1', lib.name), count),
       h('div.toolbar',
-        h('label.search-field.compact', icon('search'), filter), sortBy, order, reshuffle, hideButton(lib),
+        h('label.search-field.compact', icon('search'), filter), sortToggle, sortBy, order, reshuffle, hideButton(lib),
       ),
     ),
     entries.length

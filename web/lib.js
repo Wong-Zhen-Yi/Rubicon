@@ -144,6 +144,7 @@ const ICONS = {
   full: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
   exitfull: 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5',
   mini: 'M3 5h18v14H3zM12 11h7v6h-7z',
+  sort: 'M7 4v16M3 8l4-4 4 4M17 20V4m-4 12 4 4 4-4',
   expand: 'M15 4h5v5M20 4l-6 6M9 20H4v-5M4 20l6-6',
   plus: 'M12 5v14M5 12h14',
   refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7',
