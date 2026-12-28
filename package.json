@@ -22,9 +22,6 @@
     "studio3d": "node src/studio3d/cli.ts",
     "rig": "node src/rig-cli.ts",
     "photo": "node src/photo-edit-cli.ts",
-    "compute": "node src/compute-cli.ts",
-    "bench:efficacy": "node scripts/bench-efficacy.ts",
-    "setup:video-studio": "npm --prefix studio/video ci && npm --prefix studio/video run build",
     "mcp": "node src/mcp-start.js",
     "mcp:config": "node scripts/mcp-config.ts"
   }

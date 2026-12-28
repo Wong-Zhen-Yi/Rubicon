@@ -1,4 +1,4 @@
-import { array, body, boolean, nullable, number, object, oneOf, optional, string, type Infer } from './schema.ts';
+import { anything, array, body, boolean, nullable, number, object, oneOf, optional, string, type Infer } from './schema.ts';
 
 const hwAccel = oneOf('none', 'nvenc', 'qsv', 'vaapi', 'amf', 'videotoolbox');
 const upscalePreset = oneOf('balanced', 'sharp', 'cinematic', 'anime');
@@ -92,6 +92,24 @@ export const fileMatches = object({
 
 export const localModels = object({ models: array(string) });
 export type LocalModelsResponse = Infer<typeof localModels>;
+
+export const tailscaleStatus = object({
+  installed: boolean,
+  running: boolean,
+  tailnetName: nullable(string),
+  selfName: string,
+  selfDnsName: nullable(string),
+  selfIps: array(string),
+  trustTailnet: boolean,
+  trustTailnetSaved: boolean,
+  trustTailnetEnv: boolean,
+  syncDrives: boolean,
+  peerPort: number,
+  lastSyncedAt: nullable(string),
+  peers: array(anything),
+  syncedDrives: array(anything),
+});
+export const tailscaleDrives = object({ drives: array(anything) });
 
 export type SettingsResponse = Infer<typeof settingsResponse>;
 export type UpscaleStatusResponse = Infer<typeof upscaleStatus>;

@@ -1,8 +1,12 @@
-const { contextBridge, webUtils } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
-// Only hand local folder paths to the desktop window for a local server.
+// Only hand local folder paths and desktop capture picker to the desktop window for a local server.
 if (process.isMainFrame && ['127.0.0.1', '[::1]'].includes(location.hostname)) {
   contextBridge.exposeInMainWorld('rubiconFolderDrop', true);
+  contextBridge.exposeInMainWorld('rubiconDesktop', {
+    listCaptureSources: () => ipcRenderer.invoke('rubicon:list-capture-sources'),
+    selectCaptureSource: (id, audio = false) => ipcRenderer.invoke('rubicon:select-capture-source', { id, audio }),
+  });
 
   window.addEventListener('drop', (event) => {
     if (!event.isTrusted || !event.dataTransfer?.types.includes('Files')) return;

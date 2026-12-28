@@ -2,7 +2,6 @@
 // Zero-bundler ES module reusing Rubicon's bundled Three.js (web/vendor/three.js).
 import { api, fill, h, icon, toast } from './lib.js';
 import { createThreeColumnLayout } from './columns.js';
-import { activeLiveCounts, createLiveJobsBoard, getLiveJobsState, subscribeLiveJobs } from './live-jobs.js';
 
 const PRESET_LABELS = {
   studio_pedestal: 'Studio Pedestal',
@@ -229,10 +228,9 @@ class StudioViewport {
 }
 
 export async function studio3dView() {
-  const [statusInfo, listResp, computeInfo] = await Promise.all([
+  const [statusInfo, listResp] = await Promise.all([
     api('/api/studio/3d/status'),
     api('/api/studio/3d/projects'),
-    api('/api/compute/status').catch(() => ({ peers: [], defaultOffloadPeerId: null })),
   ]);
   let projects = listResp.projects ?? [];
 
@@ -258,19 +256,14 @@ export async function studio3dView() {
     building: false,
     rendering: false,
     renderModal: null,
-    showLiveJobs: false,
-    computePeers: computeInfo?.peers ?? [],
-    renderTarget: 'local', // 'local' or peer.id
   };
 
   // Layout containers — uniform compressible 3-column studio workspace
   const topBar = h('div.st3-toolbar');
   const canvas = h('canvas.st3-canvas');
   const hud = h('div.st3-hud');
-  const liveBoard = createLiveJobsBoard({ compact: true, showHeaderLink: true, title: 'Live Builds' });
-  const liveDrawer = h('div.st3-live-drawer', { hidden: true }, liveBoard.el);
   const renderOverlay = h('div.st3-render-overlay', { hidden: true });
-  const viewportWrap = h('div.st3-viewport', canvas, hud, liveDrawer, renderOverlay);
+  const viewportWrap = h('div.st3-viewport', canvas, hud, renderOverlay);
   const pipeDrawer = h('div.st3-pipe-drawer');
   const centerCol = h('div.st3-center', viewportWrap, pipeDrawer);
   const cols = createThreeColumnLayout({
@@ -288,27 +281,6 @@ export async function studio3dView() {
   const viewport = new StudioViewport(canvas);
   let sse = null;
   let buildSeq = 0;
-  let liveBtn = null;
-
-  function syncLiveJobsButton() {
-    if (!liveBtn) return;
-    const { snapshot } = getLiveJobsState();
-    const { running, total } = activeLiveCounts(snapshot);
-    const totalJobs = snapshot?.jobs?.length ?? 0;
-    liveBtn.classList.toggle('primary', running > 0 || state.showLiveJobs);
-    liveBtn.setAttribute('aria-pressed', String(state.showLiveJobs));
-    fill(liveBtn,
-      running > 0 ? h('span.lj-dot.pulse', { 'aria-hidden': 'true' }) : icon('activity'),
-      running > 0
-        ? `${running} Live Build${running === 1 ? '' : 's'}`
-        : total > 0
-          ? `${total} Queued`
-          : totalJobs > 0
-            ? `Live Builds (${totalJobs})`
-            : 'Live Builds',
-    );
-  }
-  const unsubLiveJobs = subscribeLiveJobs(syncLiveJobsButton);
 
   async function refreshProjectList(opts) {
     const r = await api('/api/studio/3d/projects', opts);
@@ -406,38 +378,13 @@ export async function studio3dView() {
     if (!state.scene || state.rendering) return;
     state.rendering = true;
     renderTopBar();
-    const peer = state.renderTarget !== 'local'
-      ? state.computePeers.find((p) => p.id === state.renderTarget)
-      : null;
-    toast(peer
-      ? `Offloading ${format.toUpperCase()} render to ${peer.name}…`
-      : (format === 'gif' ? 'Rendering animated GIF with Bob…' : 'Path-tracing render with Bob…'));
+    toast(format === 'gif' ? 'Rendering animated GIF with Bob…' : 'Path-tracing render with Bob…');
     try {
-      if (peer) {
-        const res = await api('/api/compute/jobs', {
-          method: 'POST',
-          body: {
-            peerId: peer.id,
-            kind: 'studio3d_project',
-            projectId: state.scene.id,
-            format,
-            width: state.scene.render.width,
-            height: state.scene.render.height,
-            spp: state.scene.render.spp,
-          },
-        });
-        if (res.job?.status !== 'done' || !res.job?.outputs?.[0]?.url) {
-          throw new Error(res.job?.error || `Remote render on ${peer.name} failed.`);
-        }
-        const out = res.job.outputs[0];
-        state.renderModal = { url: out.url, filename: out.name, elapsedMs: res.job.elapsedMs ?? 0 };
-      } else {
-        const res = await api(`/api/studio/3d/projects/${encodeURIComponent(state.scene.id)}/render`, {
-          method: 'POST',
-          body: { format },
-        });
-        state.renderModal = res;
-      }
+      const res = await api(`/api/studio/3d/projects/${encodeURIComponent(state.scene.id)}/render`, {
+        method: 'POST',
+        body: { format },
+      });
+      state.renderModal = res;
       renderOverlayPanel();
     } catch (err) {
       toast(err.message || 'Render failed', 'error');
@@ -583,30 +530,12 @@ export async function studio3dView() {
         ),
       ),
       h('div.st3-group',
-        state.computePeers.length
-          ? h('select.st3-select', {
-              'aria-label': 'Render worker',
-              onchange: (e) => { state.renderTarget = e.target.value; renderTopBar(); },
-            },
-              h('option', { value: 'local', selected: state.renderTarget === 'local' }, 'Run: Local'),
-              ...state.computePeers.map((p) => h('option', { value: p.id, selected: state.renderTarget === p.id }, `Offload: ${p.name}`)),
-            )
+        statusInfo.bobAvailable
+          ? h('button.btn.primary', { type: 'button', disabled: state.rendering, onclick: () => runPathTrace('png') }, state.rendering ? 'Rendering…' : 'Path-Trace')
           : null,
-        (statusInfo.bobAvailable || state.renderTarget !== 'local')
-          ? h('button.btn.primary', { type: 'button', disabled: state.rendering, onclick: () => runPathTrace('png') }, state.rendering ? 'Rendering…' : (state.renderTarget === 'local' ? 'Path-Trace' : 'Offload Render'))
-          : null,
-        (liveBtn = h('button.btn', {
-          type: 'button',
-          onclick: () => {
-            state.showLiveJobs = !state.showLiveJobs;
-            liveDrawer.hidden = !state.showLiveJobs;
-            syncLiveJobsButton();
-          },
-        })),
         exportSelect,
       ),
     );
-    syncLiveJobsButton();
   }
 
   function renderOutliner() {
@@ -1110,8 +1039,6 @@ export async function studio3dView() {
     },
     cleanup() {
       window.removeEventListener('keydown', onKeyDown);
-      unsubLiveJobs();
-      liveBoard.destroy();
       sse?.close();
       viewport.dispose();
     },

@@ -172,6 +172,53 @@ export function registerPhotoStudioRoutes(r: Router, d: Deps) {
     }
   });
 
+  /** Save a flattened Paint 3D / Photo Studio composite image (optionally beside a library photo). */
+  r.add('POST', '/api/studio/photo/save-composite', async (ctx) => {
+    const rawName = (ctx.query.get('name') || 'paint3d-export.png').replace(/[^a-zA-Z0-9._-]+/g, '_');
+    const photoId = Number(ctx.query.get('photoId') || 0);
+    const saveBesideOriginal = ctx.query.get('saveBesideOriginal') === '1';
+    const ext = path.extname(rawName).toLowerCase() || '.png';
+    if (!/^\.(png|jpg|jpeg|webp|avif)$/.test(ext)) {
+      throw new HttpError(400, 'Unsupported export format.');
+    }
+    const buf = await readBody(ctx.req, MAX_UPLOAD_BYTES);
+    if (!buf.length) throw new HttpError(400, 'Empty image payload.');
+
+    const safeBase = path.basename(rawName, ext).slice(0, 60) || 'paint3d';
+    const outName = `${safeBase}-${Date.now().toString(36)}${ext}`;
+    const studioPath = path.join(studioDir(), outName);
+    fs.writeFileSync(studioPath, buf);
+
+    let savedBeside: string | null = null;
+    if (saveBesideOriginal && Number.isInteger(photoId) && photoId > 0) {
+      requireLocal(ctx, 'Saving beside the original file is only allowed from this computer.');
+      const photo = d.catalog.findPhoto(photoId);
+      if (!photo) throw new HttpError(404, 'Photo not found.');
+      const dir = path.dirname(photo.path);
+      const realDir = await resolveRealPath(dir);
+      if (d.locks.hidden(dir) || d.locks.hidden(realDir)) {
+        throw new HttpError(404, 'Target folder is not accessible.');
+      }
+      const origBase = path.basename(photo.name, path.extname(photo.name));
+      let candidate = path.join(dir, `${origBase} (edited)${ext}`);
+      let n = 2;
+      while (fs.existsSync(candidate)) {
+        candidate = path.join(dir, `${origBase} (edited ${n++})${ext}`);
+      }
+      fs.writeFileSync(candidate, buf);
+      savedBeside = candidate;
+    }
+
+    return {
+      ok: true,
+      url: `/api/studio/photo/file/${encodeURIComponent(outName)}`,
+      downloadUrl: `/api/studio/photo/file/${encodeURIComponent(outName)}?download=1`,
+      filename: `${safeBase}${ext}`,
+      savedPath: ctx.local ? savedBeside : null,
+      bytes: buf.length,
+    };
+  });
+
   /** Quick metadata check for a library photo opened in Photo Studio. */
   route(r, 'GET /api/studio/photo/library/:id', async (ctx) => {
     const photo = d.catalog.findPhoto(intParam(ctx, 'id'));

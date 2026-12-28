@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { heavyTurn, type HeavyTurnOptions } from '../src/heavy-turn.ts';
-import type { SystemMemorySnapshot } from '../src/job-queue.ts';
+import type { SystemMemorySnapshot } from '../src/system-memory.ts';
 import { createMcpHandler } from '../src/mcp.ts';
 import type { ModelRenderSession } from '../src/model-render.ts';
 
@@ -54,7 +54,7 @@ test('work waits for memory, and is refused only when it would not fit at all', 
   assert.match(waits[0], /waiting for memory/);
 
   (await heavyTurn(...RENDER, { ...opts, memorySampler: memory(1000), memoryWaitMs: 20 }))();
-  await assert.rejects(heavyTurn(...RENDER, { ...opts, memorySampler: memory(300), memoryWaitMs: 20 }), /Not enough free memory.*job_submit/);
+  await assert.rejects(heavyTurn(...RENDER, { ...opts, memorySampler: memory(300), memoryWaitMs: 20 }), /Not enough free memory/);
   // Free memory means something else on other systems, and the job queue has checked already.
   (await heavyTurn(...RENDER, { ...opts, memorySampler: memory(300, 'os') }))();
   (await heavyTurn(...RENDER, { ...opts, memorySampler: memory(300), memoryChecked: true }))();

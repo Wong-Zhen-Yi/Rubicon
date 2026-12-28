@@ -1,5 +1,4 @@
 import { api, fill, h, icon, store, toast } from './lib.js';
-import { createLiveJobsBoard } from './live-jobs.js';
 import { sectionHeader, segmented, settingCard, settingRow, switchRow } from './settings-ui.js';
 
 export function applyAppearance() {
@@ -133,10 +132,7 @@ export async function activityView() {
   const note = h('p.muted.small');
   const toggle = h('button.btn', { type: 'button', onclick: () => change(paused ? 'resume' : 'pause') });
   const retry = h('button.btn', { type: 'button', onclick: () => change('retry') }, 'Retry failed jobs');
-  const liveBoard = createLiveJobsBoard({ showHeaderLink: true, title: 'Live build & compute jobs' });
-  const liveWrap = h('div', { hidden: true, style: { marginBottom: '18px' } }, liveBoard.el);
   const el = h('div', h('div.page-head', h('h1', 'Activity')),
-    liveWrap,
     h('div.panel', h('h2', 'Playback sessions'), sessions,
       h('h2', 'Background work'), jobs, h('div', h('div.actions', toggle, retry), note)));
   let timer, paused, disposed = false, version = 0;
@@ -193,7 +189,6 @@ export async function activityView() {
         task('Photo thumbnails', photos ? photos + ' being made' : 'Idle', photos > 0),
         task('3D model thumbnails and Blender files', modelThumbText, Boolean(modelThumbs?.running || models > 0), modelThumbs?.checked, modelThumbs?.total),
         translation && task('English titles', translation.failed ? 'Translation failed' : translation.running ? 'Translating' : 'Idle', translation.running, translation.done, translation.total));
-      liveWrap.hidden = !data.canManage;
       toggle.hidden = !data.canManage;
       toggle.textContent = paused ? 'Resume background work' : 'Pause background work';
       retry.hidden = !data.canManage || paused || !(scan.errors || captions.failed || captions.problem || translation?.failed || modelThumbs?.failed);
@@ -209,7 +204,6 @@ export async function activityView() {
     cleanup() {
       disposed = true;
       clearTimeout(timer);
-      liveBoard.destroy();
       document.removeEventListener('visibilitychange', onVisibility);
     },
   };

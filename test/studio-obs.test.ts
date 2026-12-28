@@ -341,7 +341,7 @@ test('OBS Broadcast Studio web UI renders canvas, modes, source picker, filters,
     obsLink.click();
 
     await wait(() => document.querySelector('.obs-root .obs-canvas'), 'OBS canvas');
-    await wait(() => document.querySelectorAll('.obs-scene-row').length >= 5, 'starter scenes');
+    await wait(() => document.querySelectorAll('.obs-row').length >= 1, 'starter scenes');
 
     // Verify Program canvas actually rendered non-zero pixels
     await new Promise((r) => setTimeout(r, 250));
@@ -349,47 +349,29 @@ test('OBS Broadcast Studio web UI renders canvas, modes, source picker, filters,
     const px = canvas.getContext('2d').getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data;
     const hasPixels = px[3] > 0 && (px[0] + px[1] + px[2]) > 0;
 
-    // Switch to Studio Mode and verify dual Preview + Program + T-Bar
-    const btn = (text) => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === text);
+    // Toggle Studio Mode and verify dual Preview + Program canvases
+    const btn = (text) => [...document.querySelectorAll('button')].find((b) => b.textContent.trim().includes(text));
     btn('Studio Mode').click();
-    await wait(() => document.querySelector('.obs-studio-split') && document.querySelector('.obs-tbar'), 'Studio Mode split');
-    const studioCanvases = document.querySelectorAll('.obs-studio-split canvas').length;
+    await wait(() => document.querySelectorAll('.obs-dual-stage canvas').length === 2, 'Studio Mode dual canvases');
+    const studioCanvases = document.querySelectorAll('.obs-dual-stage canvas').length;
 
-    // Switch to Multiview and verify scene grid tiles
-    btn('Multiview').click();
-    await wait(() => document.querySelectorAll('.obs-mv-tile').length >= 5, 'Multiview grid');
-    const mvTiles = document.querySelectorAll('.obs-mv-tile').length;
-
-    // Switch to Stream Deck and verify pads
-    btn('Stream Deck').click();
-    await wait(() => document.querySelectorAll('.obs-deck-pad').length >= 8, 'Stream Deck pads');
-    const deckPads = document.querySelectorAll('.obs-deck-pad').length;
-
-    // Switch back to Single, add a Text source, add a Color LUT filter, open Settings
-    btn('Single').click();
+    // Toggle back to Single, add a Text Overlay source, verify simple audio mixer, and open Settings
+    btn('Studio Mode: On').click();
     await wait(() => document.querySelector('.obs-single-stage canvas'), 'Single stage');
-    btn('+ Source').click();
-    await wait(() => document.querySelector('.obs-source-picker-grid'), 'Source picker');
-    [...document.querySelectorAll('.obs-source-tile')].find((el) => el.textContent.includes('Text / Lower Third')).click();
-    await wait(() => !document.querySelector('.obs-source-picker-grid'), 'Source picker close');
+    btn('Text Overlay').click();
+    await wait(() => document.body.textContent.includes('Headline'), 'Text source inspector');
 
-    btn('Filters').click();
-    await wait(() => document.querySelector('.obs-filter-chips'), 'Filters tab');
-    btn('+ Color LUT').click();
-    await wait(() => document.querySelector('.st3-mod-card'), 'Added LUT filter');
+    btn('Settings').click();
+    await wait(() => document.querySelector('.obs-modal'), 'Settings modal');
+    const hasSettings = Boolean(document.querySelector('.obs-modal'));
+    const hasSimpleMixer = Boolean(document.querySelector('.obs-simple-mixer'));
 
-    // Open Broadcast Settings modal
-    document.querySelector('button[title*="Broadcast Settings"]').click();
-    await wait(() => document.querySelector('.obs-settings-body'), 'Settings modal');
-    const hasSettings = Boolean(document.querySelector('.obs-settings-body'));
-
-    return { hasPixels, studioCanvases, mvTiles, deckPads, hasSettings, errors };
+    return { hasPixels, studioCanvases, hasSettings, hasSimpleMixer, errors };
   `);
 
   assert.deepEqual(report.errors, []);
   assert.equal(report.hasPixels, true);
   assert.equal(report.studioCanvases, 2);
-  assert.ok(report.mvTiles >= 5);
-  assert.ok(report.deckPads >= 8);
   assert.equal(report.hasSettings, true);
+  assert.equal(report.hasSimpleMixer, true);
 });

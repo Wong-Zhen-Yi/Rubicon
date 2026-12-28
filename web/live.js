@@ -4,10 +4,8 @@
 /**
  * Listens while the page is on screen: a hidden tab or a phone in a pocket holds no connection, and catches up
  * when it is looked at again. `onChange` gets a list of { itemId, position, resume, watched, updatedAt }.
- * `jobs` (pageStream in live-jobs.js) gets the build jobs that come on the same stream, and hears when it opens
- * and drops.
  */
-export function watchLive(onChange, jobs) {
+export function watchLive(onChange) {
   let source = null;
   let wanted = false;
   // Server time of the last event, to ask for what was missed. Null when just starting: the page is about to
@@ -30,23 +28,18 @@ export function watchLive(onChange, jobs) {
       since = e.lastEventId || since;
       fn(data);
     });
-    on('ready', (data) => jobs.opened(data.jobs === true));
     on('watch', (data) => onChange(data.items));
-    on('jobs', (data) => jobs.received(data));
     // After a dropped connection the browser reconnects by itself. After a refusal it gives up, and this
     // waits for the page to be looked at again.
     es.onerror = () => {
       if (source !== es) return;
-      const refused = es.readyState === EventSource.CLOSED;
-      if (refused) source = null;
-      jobs.dropped(refused);
+      if (es.readyState === EventSource.CLOSED) source = null;
     };
   }
 
   function close() {
     source?.close();
     source = null;
-    jobs.dropped(false);
   }
 
   document.addEventListener('visibilitychange', () => (document.hidden ? close() : open()));

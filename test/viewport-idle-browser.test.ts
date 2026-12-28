@@ -65,23 +65,6 @@ test('3D previews rest while nothing changes, and draw again when it does', { sk
   assert.ok(studio.view >= 1, 'another view is drawn');
   assert.ok(studio.zoom >= 1, 'zooming is drawn');
   assert.ok(studio.turn >= 5, `turning glides over several frames (${studio.turn})`);
-  assert.ok(studio.resize >= 1, 'a new size is drawn');
+  assert.equal(studio.resize >= 1, true, 'a new size is drawn');
   assert.equal(studio.restedAgain, true);
-
-  const glb = Buffer.from(glbTriangle()).toString('base64');
-  const preview = await page.run(`
-    ${COUNT_FRAMES}
-    const { openLiveArtifactModal } = await import('./live-jobs.js');
-    const url = URL.createObjectURL(new Blob([Uint8Array.from(atob('${glb}'), (c) => c.charCodeAt(0))], { type: 'model/gltf-binary' }));
-    location.hash = '#/';
-    for (let i = 0; i < 100 && document.querySelector('.st3-canvas'); i++) await nextFrame();
-    window.__drawn = 0;
-    const art = { id: 'a', kind: 'model', name: 'test.glb', url: url + '#' };
-    openLiveArtifactModal({ id: 'j', label: 'Test', status: 'done', artifacts: [art] }, art);
-    const end = Date.now() + 15000;
-    while (!window.__drawn && Date.now() < end) await nextFrame();
-    return { drawn: window.__drawn, rested: await still() };
-  `);
-  assert.ok(preview.drawn >= 1, 'the preview of a build is drawn');
-  assert.equal(preview.rested, true, 'the preview of a build stops drawing');
 });

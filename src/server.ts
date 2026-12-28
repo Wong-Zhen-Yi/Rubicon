@@ -21,7 +21,7 @@ const PUBLIC_ROUTES = new Set(['POST /api/pair/redeem']);
 /** What the pairing screens ask for: the start page's QR code, "Pair a device" and the tray's pairing window. */
 const PAIRING_ROUTE = /^\/api\/(?:control\/)?pair(?:\/|$)/;
 /** Reads that open pages repeat by themselves: status polling, live updates and what those bring in. */
-const AUTOMATIC_READ = /^\/api\/(?:activity|captions\/setup|events|jobs(?:\/.*)?|lock|pair\/[^/]+|scan|studio\/(?:3d|obs)\/events|translate|updates)$/;
+const AUTOMATIC_READ = /^\/api\/(?:activity|captions\/setup|events|lock|pair\/[^/]+|scan|studio\/(?:3d|obs|video)\/events|translate|updates)$/;
 /** Pages send this with any other request that nobody asked for, such as loading a list again after a live update. */
 const BACKGROUND_HEADER = 'x-rubicon-background';
 /** Opening a title: the graphics card is checked right away, since it may be needed in a moment. */
@@ -76,7 +76,7 @@ async function loadLibrary(core: {
   ] = await Promise.all([
     import('./api.ts'), import('./catalog.ts'), import('./ffmpeg.ts'), import('./idle.ts'),
     import('./media.ts'), import('./scanner.ts'), import('./translate.ts'),
-    import('./photo-roots.ts'), import('./job-queue.ts'),
+    import('./photo-roots.ts'), import('./system-memory.ts'),
   ]);
   const { db, store, auth, pairing, host } = core;
   const ff = new FFmpeg(() => store.config);
@@ -280,7 +280,7 @@ export async function startServer(opts: StartOptions = {}) {
     if (nowMs - tailnetCache.checkedAt < 1000) return tailnetCache.enabled;
     let enabled = false;
     try {
-      const raw = fs.readFileSync(store.path('compute-links.json'), 'utf8');
+      const raw = fs.readFileSync(store.path('tailscale.json'), 'utf8');
       enabled = (JSON.parse(raw) as { trustTailnet?: unknown }).trustTailnet === true;
     } catch {}
     tailnetCache = { checkedAt: nowMs, enabled };
@@ -363,7 +363,7 @@ export async function startServer(opts: StartOptions = {}) {
       // No accounts: this computer is trusted, and other devices are trusted once paired.
       const local = !prewarm && isLocalRequest(req, store.config.trustLocal);
       const device = local || prewarm ? null : auth.deviceForToken(token);
-      // Tailscale network linking: either RUBICON_TRUST_TAILNET=1 or opt-in trustTailnet in Compute & Link settings.
+      // Tailscale network linking: either RUBICON_TRUST_TAILNET=1 or opt-in trustTailnet in Tailscale settings.
       // Gives other devices on the same Tailscale network the household profile without manual pairing codes,
       // while keeping host-only powers (`local`) and locked folders strictly protected.
       const tailnet = !local && !device && !prewarm && tailnetTrustEnabled() && isTailnetRequest(req);

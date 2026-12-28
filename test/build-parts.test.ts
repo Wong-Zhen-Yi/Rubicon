@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { joinGlbs, readGlbParts } from '../src/glb-join.ts';
 import { buildGlb } from '../src/glb-write.ts';
-import { sampleSystemMemory } from '../src/job-queue.ts';
+import { sampleSystemMemory } from '../src/system-memory.ts';
 import { bobHasPartLimits, findBobBinary } from '../src/studio3d/engine.ts';
 import { buildParts, PARTS_MANIFEST, shortPartsResult } from '../src/studio3d/parts.ts';
 import { cleanupStack } from './cleanup.ts';

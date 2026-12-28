@@ -14,7 +14,7 @@ import { resolveBinary, run } from './ffmpeg.ts';
 import { markExternalToolActive } from './idle.ts';
 import { makeWorkDir } from './work-dir.ts';
 import { BLENDER_MODEL_FORMATS, blenderToGlbScript, BROWSER_MODEL_FORMATS, MODEL_RESOURCE_EXTENSIONS, modelFormat } from './model-meta.ts';
-import { sampleSystemMemory } from './job-queue.ts';
+import { sampleSystemMemory } from './system-memory.ts';
 import { evalBobPipe } from './studio3d/engine.ts';
 import { colorToRgb } from './studio3d/scene.ts';
 import { heavyTurn } from './heavy-turn.ts';

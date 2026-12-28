@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { joinGlbs } from '../glb-join.ts';
-import { sampleSystemMemory, type SystemMemorySnapshot } from '../job-queue.ts';
+import { sampleSystemMemory, type SystemMemorySnapshot } from '../system-memory.ts';
 import { bobHasPartLimits, evalBobPipe, findBobBinary, preprocessBobPipe, type BobPartCheck, type Eval3DResult } from './engine.ts';
 import { bundlePipeFiles } from './pipe-files.ts';
 

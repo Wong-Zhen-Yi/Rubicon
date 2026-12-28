@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { sampleSystemMemory } from './job-queue.ts';
+import { sampleSystemMemory } from './system-memory.ts';
 
 /** Background programs running at once. The hidden browser needs one while Blender and ffmpeg work for it. */
 export const MAX_HELPERS = 4;

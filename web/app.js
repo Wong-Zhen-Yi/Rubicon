@@ -4,7 +4,6 @@ import { hiddenNote, hideButton, setLibraryHidden } from './hide.js';
 import { canGoBack, go, refreshLibraries, registerNavigation, state } from './nav.js';
 import { art, frameCard, gridSection, movieCard, seriesCard, shelf, spotlight, watchHref } from './cards.js';
 import { applyChange, keepFocus, liveCard, onStateChange, redrawCards, watchLive } from './live.js';
-import { activeLiveCounts, getLiveJobsState, liveBuildsView, mountLiveJobsDock, pageStream, startLiveJobs, stopLiveJobs, subscribeLiveJobs } from './live-jobs.js';
 import { homeShortcutHelp, loadPairingQr, openPairDialog } from './pair.js';
 import { playerView } from './player.js';
 import { settingsView } from './settings.js';
@@ -21,7 +20,6 @@ import { studio3dView } from './studio-3d.js';
 import { photoStudioView } from './studio-photo.js';
 import { videoStudioView } from './studio-video.js';
 import { obsStudioView } from './studio-obs.js';
-import { computeLinkView } from './studio-compute.js';
 
 export { canGoBack, emptyState, frameCard, go, movieCard, refreshLibraries, seriesCard, state };
 
@@ -46,8 +44,6 @@ const routes = [
   [/^\/studio\/photo$/, photoStudioView],
   [/^\/studio\/video$/, videoStudioView],
   [/^\/studio\/obs$/, obsStudioView],
-  [/^\/studio\/live$/, liveBuildsView],
-  [/^\/studio\/compute$/, computeLinkView],
   [/^\/search$/, searchView],
   [/^\/settings(?:\/(\w+))?$/, async (ctx) => {
     await librariesReady.catch(() => {});
@@ -61,7 +57,6 @@ let onWatch = null;
 let renderSeq = 0;
 let activePlayer = null;
 let miniPlayerSeq = 0;
-let liveDock = null;
 let shellRight = null;
 let railToggle = null;
 const compactNavigation = matchMedia('(max-width: 760px)');
@@ -116,7 +111,7 @@ function redrawPage() {
 const live = watchLive((changes) => {
   redrawCards(changes);
   onWatch?.(changes);
-}, pageStream);
+});
 
 /** Forget the page in `.main`, before it is replaced. */
 function dropView() {
@@ -383,7 +378,6 @@ async function render() {
   syncShellLayout(path);
   markRail(path);
   renderShellRight(path);
-  liveDock?.syncRoute();
   const main = document.querySelector('.main');
 
   if (hit && hit[1] === photoView) {
@@ -604,9 +598,6 @@ function ensureShell() {
     ),
     h('div.player-host'),
   );
-  if (state.me?.local && !liveDock) {
-    liveDock = mountLiveJobsDock(app, () => currentRoute().path);
-  }
   renderRail();
   syncShellLayout(currentRoute().path);
   renderShellRight(currentRoute().path);
@@ -633,8 +624,6 @@ function routeLabel(path) {
 function renderShellRight(path = currentRoute().path) {
   if (!shellRight || shellRight.el.hidden) return;
   const visibleLibs = state.libraries.filter((l) => !l.hidden);
-  const { snapshot } = getLiveJobsState();
-  const liveCounts = activeLiveCounts(snapshot);
   const currentTheme = store.get('theme', 'Dark');
   const bothCollapsed = isShellLeftCollapsed(path) && shellRight.isCollapsed();
 
@@ -643,8 +632,6 @@ function renderShellRight(path = currentRoute().path) {
     ['#/studio/photo', 'edit', 'Photo'],
     ['#/studio/video', 'scissors', 'Video'],
     ['#/studio/obs', 'broadcast', 'Broadcast'],
-    ...(state.me?.local ? [['#/studio/live', 'activity', 'Live']] : []),
-    ['#/studio/compute', 'link', 'Compute'],
   ];
 
   fill(shellRight.body,
@@ -666,27 +653,6 @@ function renderShellRight(path = currentRoute().path) {
         }, icon('expand'), 'Focus Mode'),
       ),
     ),
-
-    state.me?.local
-      ? h('section.sr-card',
-          h('div.sr-head',
-            h('span.sr-label', 'Live Builds'),
-            h('span.sr-pill' + (liveCounts.running > 0 ? '.live' : ''),
-              liveCounts.running > 0
-                ? `${liveCounts.running} active`
-                : liveCounts.queued > 0
-                  ? `${liveCounts.queued} queued`
-                  : 'Idle',
-            ),
-          ),
-          h('p.muted.small', { style: { margin: '0' } },
-            liveCounts.total > 0
-              ? `${liveCounts.running} running, ${liveCounts.queued} queued across local and offloaded lanes.`
-              : '3D, photo, and offloaded builds appear here in real time.',
-          ),
-          h('a.btn.small', { href: '#/studio/live' }, icon('activity'), 'Open Live Builds'),
-        )
-      : null,
 
     h('section.sr-card',
       h('div.sr-head', h('span.sr-label', 'Studios')),
@@ -772,41 +738,6 @@ async function reloadLibraries(opts) {
 
 registerNavigation({ go: navigate, canGoBack: hasBackHistory, redraw: redrawPage, refreshLibraries: reloadLibraries });
 
-function syncRailLiveJobs() {
-  const { snapshot } = getLiveJobsState();
-  const { running, queued, total } = activeLiveCounts(snapshot);
-  const badge = document.querySelector('.rail [data-live-jobs-badge]');
-  if (badge) {
-    badge.hidden = total === 0;
-    badge.textContent = total > 0 ? String(total) : '';
-  }
-  const pill = document.querySelector('.rail [data-live-jobs-pill]');
-  if (pill) {
-    pill.hidden = total === 0;
-    if (total > 0) {
-      const activeJob = snapshot?.jobs?.find((j) => j.status === 'running') || snapshot?.jobs?.find((j) => j.status === 'queued');
-      const textEl = pill.querySelector('[data-live-jobs-text]');
-      const subEl = pill.querySelector('[data-live-jobs-sub]');
-      if (textEl) {
-        textEl.textContent = running > 0
-          ? `Building ${running} job${running === 1 ? '' : 's'}`
-          : `${queued} queued`;
-      }
-      if (subEl) {
-        subEl.textContent = activeJob?.progressTotal
-          ? `${activeJob.progressDone ?? 0}/${activeJob.progressTotal}`
-          : (queued > 0 && running > 0 ? `+${queued} q` : 'Live');
-      }
-      pill.title = activeJob ? `${activeJob.label}${activeJob.progress ? ` — ${activeJob.progress}` : ''}` : 'View live build jobs';
-    }
-  }
-  renderShellRight();
-}
-
-subscribeLiveJobs(({ memoryOnly }) => {
-  if (!memoryOnly) syncRailLiveJobs();
-});
-
 function railLink(attrs, glyph, label, ...extra) {
   return h('a', { title: label, ...attrs }, icon(glyph), h('span.rail-label', label), ...extra);
 }
@@ -827,18 +758,7 @@ function renderRail() {
     railLink({ href: '#/studio/photo', 'data-path': '/studio/photo' }, 'edit', 'Photo Studio'),
     railLink({ href: '#/studio/video', 'data-path': '/studio/video' }, 'scissors', 'Video Studio'),
     railLink({ href: '#/studio/obs', 'data-path': '/studio/obs' }, 'broadcast', 'Broadcast Studio'),
-    state.me?.local
-      ? railLink({ href: '#/studio/live', 'data-path': '/studio/live' }, 'activity', 'Live Builds', h('span.rail-live-badge', { 'data-live-jobs-badge': '', hidden: true }))
-      : null,
-    railLink({ href: '#/studio/compute', 'data-path': '/studio/compute' }, 'link', 'Compute & Link'),
-  ].filter(Boolean);
-  const livePill = state.me?.local
-    ? h('a.rail-live-jobs', { href: '#/studio/live', 'data-live-jobs-pill': '', hidden: true },
-        h('span.lj-dot.pulse', { 'aria-hidden': 'true' }),
-        h('span.rail-label', { 'data-live-jobs-text': '' }, 'Building'),
-        h('span.lj-rail-sub', { 'data-live-jobs-sub': '' }),
-      )
-    : null;
+  ];
   const activity = railLink({ href: '#/activity', 'data-path': '/activity' }, 'activity', 'Activity');
   const saved = railLink({ href: '#/watchlist', 'data-path': '/watchlist' }, 'list', 'Watchlist');
   const settings = railLink({ href: '#/settings', 'data-path': '/settings' }, 'gear', 'Settings');
@@ -876,13 +796,11 @@ function renderRail() {
       libraries,
       h('div.rail-group', 'Studio'),
       studios,
-      livePill,
       h('div.spacer'), activity, lockEntry, pair, settings,
     );
   }
   markRail(currentRoute().path);
   syncShellLayout(currentRoute().path);
-  syncRailLiveJobs();
   syncPhoneChrome();
 }
 
@@ -927,10 +845,7 @@ function markRail(path) {
 // ---------- Pairing this device ----------
 // There are no accounts. The computer running the server is trusted; other browsers pair with its link or code.
 function showPairScreen(notice = '') {
-  stopLiveJobs(); // First, or it would look for the jobs elsewhere when the page's stream stops.
   live.stop();
-  liveDock?.destroy();
-  liveDock = null;
   shellRight = null;
   railToggle = null;
   closeActivePlayer();
@@ -1052,7 +967,6 @@ async function start(me, home = null) {
   state.me = { ...me, canManage: me.canManage ?? me.local };
   fill(app);
   live.start();
-  if (me?.local) startLiveJobs();
   // Load the library list and the first page at the same time rather than one after the other.
   librariesReady = refreshLibraries();
   refreshLock().then(renderRail, () => {});

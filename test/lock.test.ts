@@ -346,9 +346,10 @@ test('locked folders are hidden from every route until a device enters the PIN',
     `/api/fs?path=${encodeURIComponent(path.join(media, 'Movies'))}&files=1`,
     `/api/fs/search?path=${encodeURIComponent(media)}&q=a`,
     '/api/fs/locations', '/api/fs/mounts', '/api/lock',
-    '/api/studio/3d/status', '/api/studio/3d/projects', '/api/studio/photo/status', '/api/studio/video/status',
+    '/api/studio/3d/status', '/api/studio/3d/projects', '/api/studio/photo/status', '/api/studio/video/status', '/api/studio/video/projects',
     '/api/studio/obs/status', '/api/studio/obs/collections', '/api/studio/obs/profiles', '/api/studio/obs/recordings', '/api/studio/obs/assets',
-    '/api/compute/status', '/api/jobs',
+    '/api/tailscale/status', '/api/tailscale/drives', '/api/tailscale/share',
+    `/api/tailscale/share/fs?path=${encodeURIComponent(path.join(media, 'Movies'))}&files=1`,
   ];
   /** Routes that take the id of something locked, with the name of what it is. */
   const itemRoutes = (id: number) => [
@@ -386,9 +387,8 @@ test('locked folders are hidden from every route until a device enters the PIN',
   const notSwept = registeredGets.filter(
     (r) => !covered.has(r)
       && !/^\/api\/(me|pair|devices|control|play|hls|events|upscale|settings|captions|translate|updates)\b/.test(r)
-      && !/^\/api\/studio\/(3d\/(projects\/:id|events)|photo\/file\/:name|obs\/(collections\/:id(\/export-obs)?|recordings\/:id\/(file|thumb)|assets\/:name|live\/\*|encoders|events))/.test(r)
-      && !/^\/api\/compute\/(discover|jobs)/.test(r)
-      && !/^\/api\/jobs\/(:id(\/artifacts\/:artifactId)?|events)$/.test(r),
+      && !/^\/api\/studio\/(3d\/(projects\/:id|events)|photo\/file\/:name|video\/(projects\/:id|events)|obs\/(collections\/:id(\/export-obs)?|recordings\/:id\/(file|thumb)|assets\/:name|live\/\*|encoders|events))/.test(r)
+      && !/^\/api\/tailscale\/peers\/:peerId\/fs$/.test(r),
   );
   assert.deepEqual(notSwept, [], 'every registered GET route that can show library contents is swept');
 
@@ -1044,13 +1044,11 @@ test('agents cannot unlock, reset, or read locked folders even with a valid unlo
   assert.equal(deleteLockBlocked.status, 403);
   assert.equal(deleteLockBlocked.json.code, 'AGENT_FORBIDDEN');
 
-  // Agent requests cannot exfiltrate locked files via POST /api/compute/jobs inputFiles.
-  const computeLockedInput = await request(base, '/api/compute/jobs', {
-    method: 'POST',
-    body: { kind: 'command', command: 'echo ok', inputFiles: [path.join(lockedDir, 'Locked Movie (2002).mp4')] },
+  // Agent requests cannot exfiltrate locked files via Tailscale share endpoints.
+  const tailscaleLockedDir = await request(base, `/api/tailscale/share/fs?path=${encodeURIComponent(lockedDir)}&files=1`, {
     headers: { 'X-Rubicon-Agent': '1', 'X-Rubicon-Unlock': unlockTokenValue },
   });
-  assert.equal(computeLockedInput.status, 404);
+  assert.equal(tailscaleLockedDir.status, 400);
 
   // 2. Active playback session serves with Cache-Control: no-store while unlocked, then immediately returns 404 after POST /api/lock/lock.
   const session = await request(base, `/api/items/${lockedMovie}/play`, {
@@ -1179,13 +1177,10 @@ test('only what a person does keeps a folder unlocked, not what an open page ask
   const background = { 'X-Rubicon-Background': '1' };
   const cases: { ask: Ask; url: string; method?: string; body?: unknown; headers?: Record<string, string>; status?: number; renews: boolean }[] = [
     // What open pages repeat by themselves.
-    ...['/api/scan', '/api/translate', '/api/captions/setup', '/api/updates', '/api/activity', '/api/lock', '/api/events', '/api/studio/3d/events', '/api/studio/obs/events']
+    ...['/api/scan', '/api/translate', '/api/captions/setup', '/api/updates', '/api/activity', '/api/lock', '/api/events', '/api/studio/3d/events', '/api/studio/obs/events', '/api/studio/video/events']
       .map((url) => ({ ask: desktop, url, renews: false })),
-    { ask: desktop, url: '/api/jobs/events', renews: false },
-    { ask: desktop, url: '/api/jobs?limit=80', renews: false },
     { ask: desktop, url: `/api/pair/${code}`, renews: false },
     { ask: phone, url: '/api/scan', renews: false },
-    { ask: phone, url: '/api/jobs/events', status: 403, renews: false },
     { ask: desktop, url: '/api/home', headers: background, renews: false },
     { ask: desktop, url: `/api/items/${item}`, headers: background, renews: false },
     // What a person does: browsing, changing something, watching.
@@ -1221,7 +1216,6 @@ test('only what a person does keeps a folder unlocked, not what an open page ask
   for (let i = 0; i < 15; i++) {
     t.mock.timers.tick(60_000);
     await desktop('/api/scan');
-    await desktop('/api/jobs/events');
   }
   assert.equal(await secondsLeft(desktop), null);
   assert.equal((await desktop(`/api/items/${item}`)).status, 404, 'the movie is hidden again');

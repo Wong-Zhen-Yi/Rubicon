@@ -268,8 +268,6 @@ test('uniform compressible 3-column layout works across shell, studios, and sett
       ['#/studio/photo', '.stp-root'],
       ['#/studio/video', '.stv-root'],
       ['#/studio/obs', '.obs-root'],
-      ['#/studio/live', '.lj-page'],
-      ['#/studio/compute', '.stc-root'],
     ];
     const studios = [];
     for (const [hash, rootSel] of studioRoutes) {

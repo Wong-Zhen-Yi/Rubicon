@@ -6,7 +6,7 @@ import { intParam, pageParams, route, scanStatusFor, validateLibrary, type Deps 
 /** The order 3D models were asked for: `sort` is name, changed or size; `order` is asc or desc. */
 const modelSort = (ctx: Ctx) => ({ sort: ctx.query.get('sort'), order: ctx.query.get('order') });
 
-export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents, addJobs: (ctx: Ctx) => void) {
+export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents) {
   const { catalog, scanner, media, locks } = d;
 
   // ---- Browsing ---------------------------------------------------------------------------
@@ -171,7 +171,7 @@ export function registerCatalogRoutes(r: Router, d: Deps, events: WatchEvents, a
     const last = ctx.req.headers['last-event-id'] ?? ctx.query.get('since');
     const since = typeof last === 'string' && /^\d{1,12}$/.test(last) ? Number(last) : null;
     const missed = since === null ? [] : catalog.watchStateSince(ctx.user!.id, since);
-    events.open(ctx, catalog.watchCursor(ctx.user!.id), missed, ctx.local ? addJobs : undefined);
+    events.open(ctx, catalog.watchCursor(ctx.user!.id), missed);
   });
 
   // ---- Library administration & scans -----------------------------------------------------

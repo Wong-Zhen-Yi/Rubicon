@@ -22,31 +22,7 @@ import {
   type OutlineOverlaySpec,
   type ViewSpec,
 } from './model-render.ts';
-import {
-  classifyWorkload,
-  discoverPeers,
-  offloadBobPipe,
-  offloadViaComputerLink,
-  type ExecutionTarget,
-  type RouteVia,
-} from './compute-link.ts';
-import { defaultDataDir } from './config.ts';
 import { heavyTurn, type HeavyTurnOptions } from './heavy-turn.ts';
-import {
-  estimateWorkloadProfile,
-  JobQueue,
-  type JobPriority,
-  type JobQueueOptions,
-  type JobRecord,
-  type JobStatus,
-} from './job-queue.ts';
-import {
-  LiveJobReporter,
-  liveJobsDirFor,
-  makeFileArtifact,
-  type LiveJobArtifact,
-  type LiveJobPart,
-} from './live-jobs.ts';
 import { drawingOptions, drawingTool } from './drawing-compare.ts';
 import { writeModelGalleryHtml, writePhotoCompareHtml } from './mcp-html.ts';
 import {
@@ -61,7 +37,8 @@ import {
   type PhotoPreset,
 } from './photo-edit.ts';
 import { rigGlbFile, type RigSpec } from './glb-rig.ts';
-import { VideoStudioManager } from './studio-video.ts';
+import { VideoStudioEngine } from './video-studio/engine.ts';
+import type { VideoExportOptions, VideoOperation } from './video-studio/model.ts';
 import {
   buildStudio3DScene,
   evalBobPipe,
@@ -71,7 +48,6 @@ import {
   preprocessBobPipe,
 } from './studio3d/engine.ts';
 import { buildParts, shortPartsResult } from './studio3d/parts.ts';
-import { bundlePipeFiles } from './studio3d/pipe-files.ts';
 import {
   applyStudio3DOp,
   compileSceneToPipe,
@@ -86,19 +62,14 @@ import {
 const PROTOCOL_VERSION = '2024-11-05';
 
 export const MCP_INSTRUCTIONS = [
-  'Rubicon provides fast local 3D modeling/rendering, 3D model photography, non-destructive photo editing, embedded Video Studio control, a memory-aware async job queue, and Tailscale/Computer Link compute offloading.',
-  'Async queue & memory safety: when running multiple 3D, animation, render, photo, or offload jobs so agents can keep working in parallel without OOM-crashing the machine, use job_submit / job_submit_batch (returns immediately), then check progress with job_list / job_status / job_wait / job_cancel. The queue automatically enforces RAM reserves (extra conservative on swapless hosts) and per-lane concurrency caps while allowing offload/light jobs to proceed without head-of-line blocking.',
-  'Routing: prefer local Rubicon for small jobs—studio3d_pipe builds solids in ~3–20 ms, quick previews (<=1024x768, spp<=32, 1 frame) and photo_edit run in <2s with zero transfer overhead. Offload heavy renders (>1024x768, spp>32, multi-frame) or large photo batches (>5 files) via execution="auto" (uses RUBICON_OFFLOAD_DEVICE when set) or compute_offload_3d.',
+  'Rubicon provides fast local 3D modeling/rendering, 3D model photography, non-destructive photo editing, and native Video Studio control.',
   'One-call shortcuts: pass preview=true (or "bob"/"three") to studio3d_pipe, studio3d_create, or studio3d_edit to build and visually verify in one call; pass compare=true to photo_edit for an instant before/after preview; pass html=true to photo_compare or render_3d_model for an interactive HTML viewer ready for T3 Code html_preview.',
   'T3 Code output: visual tools return absolute file paths and a ready-to-paste `markdown` image tag (`![...](/abs/path.png)`)—embed those directly in replies.',
   'Privacy: this MCP server never touches Rubicon\'s private media library DB, config, or port 8420. Never access PIN-locked folders.',
 ].join('\n');
 
 const ANNOT_READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
-const ANNOT_READ_NET = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true } as const;
 const ANNOT_LOCAL_WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } as const;
-const ANNOT_HYBRID_WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true } as const;
-const ANNOT_REMOTE_EXEC = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } as const;
 
 function readVersion(): string {
   try {
@@ -186,7 +157,7 @@ const PHOTO_RECIPE_PROPERTIES = {
   quality: { type: 'integer', minimum: 1, maximum: 100, description: 'Lossy encoding quality (1..100, default 92).' },
 } as const;
 
-export const QUEUEABLE_MCP_TOOLS = [
+const HEAVY_TURN_TOOLS = new Set<string>([
   'studio3d_pipe',
   'studio3d_build_parts',
   'studio3d_render',
@@ -197,28 +168,7 @@ export const QUEUEABLE_MCP_TOOLS = [
   'photo_edit',
   'photo_batch',
   'photo_compare',
-  'compute_offload_3d',
-  'compute_run',
-] as const;
-
-const QUEUEABLE_TOOL_SET = new Set<string>(QUEUEABLE_MCP_TOOLS);
-
-const JOB_SPEC_SCHEMA = {
-  type: 'object',
-  properties: {
-    tool: {
-      type: 'string',
-      enum: [...QUEUEABLE_MCP_TOOLS],
-      description: `Tool to run asynchronously in the memory-aware queue: ${QUEUEABLE_MCP_TOOLS.join(', ')}.`,
-    },
-    args: { type: 'object', description: 'Arguments object passed to the queued tool.' },
-    label: { type: 'string', description: 'Optional human-readable label for queue listings.' },
-    priority: { type: 'string', enum: ['high', 'normal', 'low'], default: 'normal' },
-    timeout_ms: { type: 'integer', minimum: 1000, maximum: 3600000, description: 'Optional per-job execution timeout in milliseconds.' },
-    estimated_mem_mb: { type: 'integer', minimum: 32, maximum: 65536, description: 'Optional RAM footprint override (MiB) used by the memory guard.' },
-  },
-  required: ['tool'],
-} as const;
+]);
 
 const ATTACHMENT_SCHEMA = {
   type: 'array',
@@ -725,9 +675,9 @@ export const MCP_TOOLS = [
   },
   {
     name: 'studio3d_pipe',
-    annotations: ANNOT_HYBRID_WRITE,
+    annotations: ANNOT_LOCAL_WRITE,
     description:
-      'PREFERRED FOR SMALL 3D JOBS: Ultra-fast local Rubicon/Bob modeling & rendering (~3-20ms for solid builds, <2s for quick previews). Evaluates a Bob-Pipe script with --solid watertight checks, exports .glb/.stl/.obj/.blend, and renders PNG/GIF (or pass preview=true to auto-save a temp PNG preview). Supports execution="auto" (uses offload_device or RUBICON_OFFLOAD_DEVICE for heavy renders).',
+      'Ultra-fast local Rubicon/Bob modeling & rendering (~3-20ms for solid builds, <2s for quick previews). Evaluates a Bob-Pipe script with --solid watertight checks, exports .glb/.stl/.obj/.blend, and renders PNG/GIF (or pass preview=true to auto-save a temp PNG preview).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -747,8 +697,6 @@ export const MCP_TOOLS = [
         spp: { type: 'integer', minimum: 1, maximum: 512, default: 24 },
         frames: { type: 'integer', minimum: 1, maximum: 240 },
         fps: { type: 'integer', minimum: 1, maximum: 60 },
-        execution: { type: 'string', enum: ['auto', 'local', 'offload'], default: 'auto', description: '"auto" (default) runs small builds/previews locally and offloads heavy renders when offload_device or RUBICON_OFFLOAD_DEVICE is set.' },
-        offload_device: { type: 'string', description: 'Optional Computer Link / Tailscale device name (defaults to RUBICON_OFFLOAD_DEVICE env var).' },
         return_image: { type: 'boolean', description: 'Return inline MCP image preview when render_path or preview=true is used (default: true).', default: true },
         include_pipe: { type: 'boolean', description: 'Echo the input pipe string in the JSON response (default: false to save tokens).', default: false },
       },
@@ -798,9 +746,9 @@ export const MCP_TOOLS = [
   },
   {
     name: 'studio3d_render',
-    annotations: ANNOT_HYBRID_WRITE,
+    annotations: ANNOT_LOCAL_WRITE,
     description:
-      'Render a Rubicon 3D Studio scene (.r3d.json) or .pipe script using either Bob\'s photoreal path tracer (engine: "bob") or Rubicon\'s fast Three.js multi-view studio contact sheet (engine: "three"). Supports execution="auto" offloading for heavy Bob renders when offload_device or RUBICON_OFFLOAD_DEVICE is set. Returns saved file paths, Markdown tag, and inline image previews.',
+      'Render a Rubicon 3D Studio scene (.r3d.json) or .pipe script using either Bob\'s photoreal path tracer (engine: "bob") or Rubicon\'s fast Three.js multi-view studio contact sheet (engine: "three"). Returns saved file paths, Markdown tag, and inline image previews.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -812,8 +760,6 @@ export const MCP_TOOLS = [
         spp: { type: 'integer', minimum: 1, maximum: 512, default: 24, description: 'Samples per pixel for Bob path tracer.' },
         views: { type: 'array', items: { type: 'string' }, description: 'Camera views when engine is "three" (e.g. ["iso","front","right","top"]).' },
         contact_sheet: { type: 'boolean', description: 'Composite views into one contact sheet when engine is "three".', default: true },
-        execution: { type: 'string', enum: ['auto', 'local', 'offload'], default: 'auto', description: 'For engine="bob": "auto" runs quick previews locally and offloads heavy renders when offload_device or RUBICON_OFFLOAD_DEVICE is set.' },
-        offload_device: { type: 'string', description: 'Optional Computer Link / Tailscale device name (defaults to RUBICON_OFFLOAD_DEVICE env var).' },
         return_images: { type: 'boolean', default: true },
       },
       required: ['path'],
@@ -903,184 +849,41 @@ export const MCP_TOOLS = [
     },
   },
 
-  // ---------- Rubicon Video Studio (Embedded OpenCutStudio) ----------
+  // ---------- Rubicon Video Studio (Native NLE) ----------
   {
     name: 'studio_video_status',
     annotations: ANNOT_READ_ONLY,
-    description: 'Check whether Rubicon\'s embedded Video Studio (OpenCutStudio) is installed, built, and running, returning its local URL and MCP endpoint when running.',
+    description: 'Check Rubicon\'s native Video Studio status, FFmpeg availability, export presets, and saved video editing projects.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
-    name: 'studio_video_start',
-    annotations: ANNOT_HYBRID_WRITE,
-    description: 'Lazily start Rubicon\'s embedded Video Studio (OpenCutStudio) on 127.0.0.1 and return its web URL, authenticated `/mcp` endpoint, bearer token, and ready-to-use T3 Code MCP server config.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'studio_video_stop',
+    name: 'studio_video_edit',
     annotations: ANNOT_LOCAL_WRITE,
-    description: 'Stop the embedded Video Studio (OpenCutStudio) process started by this MCP server.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-
-  // ---------- Computer Link & Tailscale Job Offloading ----------
-  {
-    name: 'compute_route',
-    annotations: ANNOT_READ_ONLY,
-    description:
-      'Classify a 3D, photo, or video workload as a small local Rubicon job vs. a heavy Computer Link / Tailscale offload job, returning the recommended target ("local" or "offload"), tier, reason, and estimated local latency.',
+    description: 'Create or edit a native Rubicon Video Studio project timeline (addClip, addText, updateClip, splitClip, setClipSpeed, deleteClip, rippleDelete, duplicateClip, detachAudio, addTrack, setAspectRatio, addMarker, rename, etc.).',
     inputSchema: {
       type: 'object',
       properties: {
-        kind: { type: 'string', enum: ['studio3d_build', 'studio3d_render', 'photo_edit', 'photo_batch', 'video_export', 'command'] },
-        width: { type: 'integer' },
-        height: { type: 'integer' },
-        spp: { type: 'integer' },
-        frames: { type: 'integer' },
-        file_count: { type: 'integer' },
-        has_offload_peer: { type: 'boolean', default: false },
-        preference: { type: 'string', enum: ['auto', 'local', 'offload'], default: 'auto' },
-      },
-      required: ['kind'],
-    },
-  },
-  {
-    name: 'compute_discover',
-    annotations: ANNOT_READ_NET,
-    description:
-      'Discover peers on the same Tailscale network and check which computers are hosting Computer Link (`cl`) or running Rubicon so you can offload heavy 3D/photo/command jobs. Results are cached for 30s unless refresh=true.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        probe_rubicon: { type: 'boolean', description: 'Probe online Tailscale peers for a running Rubicon server (default: true).', default: true },
-        rubicon_port: { type: 'integer', default: 8420, description: 'Port to probe for peer Rubicon instances.' },
-        refresh: { type: 'boolean', description: 'Bypass the 30s discovery cache and re-probe peers.', default: false },
+        project_id: { type: 'string', description: 'Project ID (omit to create or use default project).' },
+        create_name: { type: 'string', description: 'Optional name to create a brand-new project.' },
+        import_path: { type: 'string', description: 'Optional local video/audio/image path to import into the project.' },
+        op: { type: 'object', description: 'Timeline operation object ({ type, ... }).' },
       },
     },
   },
   {
-    name: 'compute_offload_3d',
-    annotations: ANNOT_HYBRID_WRITE,
-    description:
-      'Offload a heavy 3D Bob-Pipe or .r3d.json build/path-trace render to a Computer Link pool worker (Windows or Unix) through `cl pool`, so it uses that computer\'s shared GPU lock and memory guard and shows in `pool_jobs`. Picture files the script names (texture=, rough_tex=, bump_tex=, hdri=; looked up from the script\'s folder) are sent along, and a missing one is reported before anything is sent. Retrieves outputs locally and returns an inline preview. If the worker can\'t be reached, a small job runs on this computer and a heavy one fails with a clear error.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        device: { type: 'string', description: 'Target Computer Link / Tailscale device name or IP.' },
-        path: { type: 'string', description: 'Local .r3d.json scene or .pipe script path.' },
-        pipe: { type: 'string', description: 'Alternative: inline Bob-Pipe script source.' },
-        output_path: { type: 'string', description: 'Local output path (.png, .gif, .glb, .stl, or .obj).' },
-        width: { type: 'integer', default: 1024 },
-        height: { type: 'integer', default: 768 },
-        spp: { type: 'integer', default: 32 },
-        solid: { type: 'boolean', default: false },
-        via: { type: 'string', enum: ['auto', 'tailscale', 'lan'], default: 'auto' },
-        ssh_user: { type: 'string', description: 'No longer used; pool jobs run as the Computer Link user.' },
-        timeout_seconds: { type: 'integer', description: 'Time limit for the job (default 600). The worker ends the whole process tree when it passes.' },
-        return_image: { type: 'boolean', default: true },
-      },
-      required: ['device'],
-    },
-  },
-  {
-    name: 'compute_run',
-    annotations: ANNOT_REMOTE_EXEC,
-    description:
-      'Run a shell command on a Computer Link pool worker through `cl pool` (shared locks, memory guard, visible in `pool_jobs`). The command runs with `sh` on Unix workers and `cmd` on Windows workers, inside a fresh folder holding `input_files`; `expected_outputs` are pulled back from that folder. An unreachable worker is an error unless `local_fallback` is true.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        device: { type: 'string', description: 'Target Computer Link / Tailscale device name or IP.' },
-        command: { type: 'string', description: 'Shell command to run inside the folder holding the input files. Write it for the worker\'s own shell (cmd on Windows).' },
-        timeout_seconds: { type: 'integer', description: 'Time limit for the command (default 600). The worker ends the whole process tree when it passes.' },
-        kind: { type: 'string', description: 'Pool workload kind: compute (default), render, bake, unreal, encode, build or test.' },
-        local_fallback: { type: 'boolean', default: false, description: 'Run on this computer (through the pool\'s memory guard) when the worker can\'t be reached. Only for light commands.' },
-        input_files: { type: 'array', items: { type: 'string' }, description: 'Optional local files to send before running.' },
-        expected_outputs: { type: 'array', items: { type: 'string' }, description: 'Optional output filenames in the remote staging dir to pull back.' },
-        output_dir: { type: 'string', description: 'Local directory for retrieved output files (defaults to temp dir).' },
-        via: { type: 'string', enum: ['auto', 'tailscale', 'lan'], default: 'auto' },
-        ssh_user: { type: 'string', description: 'No longer used.' },
-      },
-      required: ['device', 'command'],
-    },
-  },
-  // ---------- Memory-Aware Async Job Queue (3D, Animation, Photo & Offload) ----------
-  {
-    name: 'job_submit',
-    annotations: ANNOT_HYBRID_WRITE,
-    description:
-      'Submit a 3D modeling/render/animation, turntable, photo, or remote offload job to Rubicon\'s memory-aware async queue and return immediately with a job_id so the agent can keep working. Automatically paces heavy local jobs against live free RAM + reserve headroom while letting offload or lighter jobs run without head-of-line blocking.',
-    inputSchema: JOB_SPEC_SCHEMA,
-  },
-  {
-    name: 'job_submit_batch',
-    annotations: ANNOT_HYBRID_WRITE,
-    description:
-      'Submit multiple 3D, animation, photo, or offload jobs to Rubicon\'s memory-aware queue in a single non-blocking call. Returns immediately with all queued job IDs and live memory/concurrency status.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        jobs: {
-          type: 'array',
-          minItems: 1,
-          maxItems: 32,
-          items: JOB_SPEC_SCHEMA,
-          description: 'List of jobs to enqueue (up to 32 per call).',
-        },
-      },
-      required: ['jobs'],
-    },
-  },
-  {
-    name: 'job_status',
-    annotations: ANNOT_READ_ONLY,
-    description: 'Check the status, wait reason, timing, and result of a queued/running/finished job by job_id. Returns inline image previews when the job produced images and return_image is true.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        job_id: { type: 'string', description: 'Job ID returned by job_submit or job_submit_batch.' },
-        return_image: { type: 'boolean', default: true, description: 'Include inline MCP image previews from completed render/photo jobs.' },
-      },
-      required: ['job_id'],
-    },
-  },
-  {
-    name: 'job_list',
-    annotations: ANNOT_READ_ONLY,
-    description: 'Inspect Rubicon\'s live memory headroom, queue limits, active/queued job counts, memory-pressure state, and recent jobs.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        status: { type: 'string', enum: ['queued', 'running', 'done', 'failed', 'cancelled'], description: 'Optional status filter.' },
-        limit: { type: 'integer', minimum: 1, maximum: 100, default: 30 },
-      },
-    },
-  },
-  {
-    name: 'job_wait',
-    annotations: ANNOT_READ_ONLY,
-    description: 'Wait up to timeout_ms (default 30s, max 120s) for one or more queued jobs to finish (mode: "all" or "any"). Returns cleanly with timedOut=true if still running so agents can poll or keep working.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        job_id: { type: 'string', description: 'Single job ID to wait on.' },
-        job_ids: { type: 'array', items: { type: 'string' }, description: 'Multiple job IDs to wait on.' },
-        mode: { type: 'string', enum: ['all', 'any'], default: 'all', description: 'Wait for "all" listed jobs or "any" single job to settle.' },
-        timeout_ms: { type: 'integer', minimum: 50, maximum: 120000, default: 30000 },
-        return_images: { type: 'boolean', default: true, description: 'Include inline MCP image previews for newly completed jobs.' },
-      },
-    },
-  },
-  {
-    name: 'job_cancel',
+    name: 'studio_video_export',
     annotations: ANNOT_LOCAL_WRITE,
-    description: 'Cancel a queued or running job by job_id, cleanly terminating any active local or offload child process.',
+    description: 'Start a native FFmpeg export job (MP4 H.264, HEVC, WebM, MOV ProRes, or WAV) for a Rubicon Video Studio project.',
     inputSchema: {
       type: 'object',
       properties: {
-        job_id: { type: 'string', description: 'Job ID to cancel.' },
+        project_id: { type: 'string', description: 'Video Studio project ID.' },
+        preset: { type: 'string', enum: ['mp4', 'hevc', 'webm', 'mov', 'wav'], default: 'mp4' },
+        resolution: { type: 'string', enum: ['project', '2160', '1080', '720', '480'], default: 'project' },
+        fps: { type: 'string', enum: ['24', '25', '30', '60'], default: '60' },
+        quality: { type: 'string', enum: ['high', 'balanced', 'small'], default: 'high' },
       },
-      required: ['job_id'],
+      required: ['project_id'],
     },
   },
 ] as const;
@@ -1111,99 +914,9 @@ interface QueuedToolResult {
 }
 
 interface McpRuntime {
-  videoStudio: () => VideoStudioManager;
-  stopVideoStudio: () => Promise<void>;
-  discoverCache: Map<string, { at: number; value: Awaited<ReturnType<typeof discoverPeers>> }>;
-  jobQueue: JobQueue;
-  liveReporter: LiveJobReporter | null;
+  videoStudio: () => VideoStudioEngine;
   heavyTurns?: HeavyTurnOptions;
 }
-
-interface LiveProgressSink {
-  onStartParts?: (total: number, names: string[]) => void;
-  onPart?: (done: number, total: number, part: LiveJobPart) => void;
-  setProgress?: (note: string) => void;
-  addArtifact?: (filePath: string, customName?: string) => void;
-}
-
-const LIVE_TRACKED_MCP_TOOLS = new Set([
-  'studio3d_build_parts',
-  'studio3d_pipe',
-  'studio3d_render',
-  'studio3d_create',
-  'studio3d_edit',
-  'studio3d_export',
-  'render_3d_model',
-  'render_3d_turntable',
-  'compare_3d_models',
-  'compare_3d_to_drawing',
-  'fit_3d_plate',
-  'wrap_3d_plate',
-  'rig_3d_model',
-  'compute_offload_3d',
-  'compute_run',
-  'photo_edit',
-  'photo_batch',
-  'photo_compare',
-]);
-
-function makeLiveToolLabel(name: string, args: Record<string, any>): string {
-  const base = (p: unknown) => (typeof p === 'string' && p.trim() ? path.basename(p.trim()) : '');
-  if (name === 'studio3d_build_parts') {
-    const folder = base(args.folder);
-    const out = base(args.combined) || base(args.out_dir);
-    if (folder) return `Build parts: ${folder}`;
-    if (Array.isArray(args.parts)) return `Build ${args.parts.length} part${args.parts.length === 1 ? '' : 's'}${out ? ` → ${out}` : ''}`;
-    return 'Build 3D parts';
-  }
-  if (name === 'studio3d_pipe') {
-    const target = base(args.path) || base(args.out_glb) || base(args.out_stl) || base(args.render_path);
-    const frames = typeof args.frames === 'number' && args.frames > 1 ? ` (${args.frames}f)` : '';
-    return target ? `3D Pipe: ${target}${frames}` : `3D Pipe build${frames}`;
-  }
-  if (name === 'studio3d_render') return `3D Render: ${base(args.path) || 'scene'}`;
-  if (name === 'compute_offload_3d') return `Offload 3D → ${String(args.device || 'peer')}`;
-  if (name === 'compute_run') return `Compute Run → ${String(args.device || 'peer')}`;
-  if (name === 'photo_batch') return `Photo batch (${Array.isArray(args.files) ? args.files.length : 0} files)`;
-  const target = base(args.output_path) || base(args.path) || base(args.before_path);
-  return target ? `${name}: ${target}` : name;
-}
-
-function collectToolArtifacts(parsed: unknown): LiveJobArtifact[] {
-  if (!parsed || typeof parsed !== 'object') return [];
-  const obj = parsed as Record<string, any>;
-  const seen = new Set<string>();
-  const out: LiveJobArtifact[] = [];
-  const pushFile = (raw: unknown, customName?: string) => {
-    if (typeof raw !== 'string' || !raw.trim()) return;
-    const abs = path.resolve(raw.trim());
-    if (seen.has(abs)) return;
-    const art = makeFileArtifact(abs, customName);
-    if (art) {
-      seen.add(abs);
-      out.push(art);
-    }
-  };
-  if (Array.isArray(obj.written)) for (const f of obj.written) pushFile(f);
-  if (Array.isArray(obj.outputs)) for (const f of obj.outputs) pushFile(f);
-  pushFile(obj.renderPath);
-  pushFile(obj.previewPath);
-  pushFile(obj.preview);
-  pushFile(obj.outputPath);
-  pushFile(obj.comparePath);
-  pushFile(obj.output);
-  pushFile(obj.combined?.file);
-  pushFile(obj.sheet?.path);
-  if (Array.isArray(obj.images)) {
-    for (const img of obj.images) pushFile(img?.path);
-  }
-  if (Array.isArray(obj.parts)) {
-    for (const p of obj.parts) pushFile(p?.file, p?.name ? `${p.name}${path.extname(String(p.file || ''))}` : undefined);
-  }
-  return out;
-}
-
-const DISCOVER_CACHE_TTL_MS = 30_000;
 
 function toJson(value: unknown): string {
   return JSON.stringify(value);
@@ -1216,15 +929,6 @@ function mdImage(alt: string, filePath: string): string {
 function compactEval(res: Awaited<ReturnType<typeof evalBobPipe>>, includePipe = false) {
   const { pipe, ...rest } = res;
   return includePipe ? { ...rest, pipe } : rest;
-}
-
-function stripJobImages(job: JobRecord<QueuedToolResult>): JobRecord<unknown> {
-  if (!job.result || typeof job.result !== 'object') return job;
-  const r = job.result as QueuedToolResult;
-  return {
-    ...job,
-    result: r.summary !== undefined ? r.summary : r.text !== undefined ? { text: r.text } : undefined,
-  };
 }
 
 /** The answer of fit_3d_plate and wrap_3d_plate: their numbers and a picture of the plate on the body. */
@@ -1280,44 +984,23 @@ export function createMcpHandler(
   session: ModelRenderSession,
   opts: {
     onCleanup?: (fn: () => Promise<void>) => void;
-    queueOptions?: JobQueueOptions;
-    liveJobsDir?: string;
     /** Set to let heavy work take turns with every other agent on this computer. */
     heavyTurns?: HeavyTurnOptions;
   } = {},
 ) {
   const serverInfo = { name: 'rubicon', version: readVersion() };
-  let videoMgr: VideoStudioManager | null = null;
-  const liveReporter = opts.liveJobsDir ? new LiveJobReporter({ dir: opts.liveJobsDir, source: 'mcp' }) : null;
-  const userOnChange = opts.queueOptions?.onChange;
-  const jobQueue = new JobQueue({
-    ...opts.queueOptions,
-    onChange: () => {
-      userOnChange?.();
-      liveReporter?.syncQueue(jobQueue.list({ limit: 40 }));
-    },
-  });
+  let videoMgr: VideoStudioEngine | null = null;
   const runtime: McpRuntime = {
     videoStudio: () => {
       if (!videoMgr) {
         const dir = process.env.RUBICON_VIDEO_STUDIO_DIR?.trim() || path.join(os.tmpdir(), 'rubicon-mcp-video-studio');
-        videoMgr = new VideoStudioManager(dir, () => '', () => '');
+        videoMgr = new VideoStudioEngine(dir);
       }
       return videoMgr;
     },
-    stopVideoStudio: async () => {
-      if (videoMgr) await videoMgr.stop();
-    },
-    discoverCache: new Map(),
-    jobQueue,
-    liveReporter,
     heavyTurns: opts.heavyTurns,
   };
-  opts.onCleanup?.(async () => {
-    jobQueue.close();
-    liveReporter?.close();
-    await runtime.stopVideoStudio();
-  });
+  opts.onCleanup?.(async () => {});
 
   return async function handleMessage(msg: JsonRpcRequest): Promise<JsonRpcResponse | null> {
     const hasId = msg.id !== undefined && msg.id !== null;
@@ -1350,52 +1033,6 @@ export function createMcpHandler(
       if (method === 'tools/call') {
         const name = typeof msg.params?.name === 'string' ? msg.params.name : '';
         const args = (msg.params?.arguments && typeof msg.params.arguments === 'object') ? msg.params.arguments : {};
-        if (runtime.liveReporter && LIVE_TRACKED_MCP_TOOLS.has(name)) {
-          const defaultOffloadDevice = process.env.RUBICON_OFFLOAD_DEVICE?.trim() || undefined;
-          const profile = estimateWorkloadProfile(name, args, defaultOffloadDevice);
-          const started = runtime.liveReporter.startJob({
-            kind: name,
-            label: makeLiveToolLabel(name, args),
-            lane: profile.lane,
-            device: profile.device,
-            estimatedMemMb: profile.estimatedMemMb,
-          });
-          const sink: LiveProgressSink = {
-            onStartParts: (total) => {
-              runtime.liveReporter?.updateJob(started.id, {
-                progressDone: 0,
-                progressTotal: total,
-                progress: `Building 0/${total} parts`,
-              });
-            },
-            onPart: (done, total, part) => {
-              runtime.liveReporter?.addPart(started.id, part, done, total);
-            },
-            setProgress: (note) => {
-              runtime.liveReporter?.updateJob(started.id, { progress: note });
-            },
-            addArtifact: (filePath, customName) => {
-              runtime.liveReporter?.addArtifact(started.id, filePath, customName);
-            },
-          };
-          const t0 = performance.now();
-          const result = await callToolInTurn(session, runtime, name, args, undefined, sink);
-          const elapsedMs = performance.now() - t0;
-          const textBlock = (result.content ?? []).find((c): c is { type: 'text'; text: string } => c.type === 'text');
-          let parsed: unknown;
-          try { parsed = textBlock?.text ? JSON.parse(textBlock.text) : undefined; } catch {}
-          const artifacts = collectToolArtifacts(parsed);
-          runtime.liveReporter.finishJob(
-            started.id,
-            result.isError ? 'failed' : 'done',
-            {
-              elapsedMs,
-              ...(result.isError ? { error: textBlock?.text?.slice(0, 600) || `${name} failed.` } : {}),
-              artifacts,
-            },
-          );
-          return { jsonrpc: '2.0', id, result };
-        }
         const result = await callToolInTurn(session, runtime, name, args);
         return { jsonrpc: '2.0', id, result };
       }
@@ -1605,21 +1242,17 @@ async function callToolInTurn(
   name: string,
   args: Record<string, any>,
   signal?: AbortSignal,
-  sink?: LiveProgressSink,
-  queued = false,
 ): Promise<{ isError?: boolean; content: ({ type: string; text?: string; data?: string; mimeType?: string })[] }> {
   let done = () => {};
-  if (runtime.heavyTurns && QUEUEABLE_TOOL_SET.has(name)) {
+  if (runtime.heavyTurns && HEAVY_TURN_TOOLS.has(name)) {
     try {
-      done = await heavyTurn(name, args, {
-        ...runtime.heavyTurns, signal, memoryChecked: queued, onWait: (reason) => sink?.setProgress?.(reason),
-      });
+      done = await heavyTurn(name, args, { ...runtime.heavyTurns, signal });
     } catch (err) {
       return { isError: true, content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }] };
     }
   }
   try {
-    return await callTool(session, runtime, name, args, signal, sink);
+    return await callTool(session, runtime, name, args, signal);
   } finally {
     done();
   }
@@ -1631,7 +1264,6 @@ async function callTool(
   name: string,
   args: Record<string, any>,
   signal?: AbortSignal,
-  sink?: LiveProgressSink,
 ) {
   try {
     // ---------- Existing Three.js model render/inspect tools ----------
@@ -2088,90 +1720,6 @@ async function callTool(
       const spp = Math.max(1, Math.min(512, Math.round(typeof args.spp === 'number' && Number.isFinite(args.spp) ? args.spp : 24)));
       const frames = Math.max(1, Math.min(240, Math.round(typeof args.frames === 'number' && Number.isFinite(args.frames) ? args.frames : 1)));
       const fps = typeof args.fps === 'number' && Number.isFinite(args.fps) ? Math.max(1, Math.min(60, Math.round(args.fps))) : undefined;
-      const offloadDevice = (typeof args.offload_device === 'string' && args.offload_device.trim() ? args.offload_device.trim() : '')
-        || process.env.RUBICON_OFFLOAD_DEVICE?.trim()
-        || undefined;
-      const preference: ExecutionTarget = args.execution === 'local' || args.execution === 'offload' ? args.execution : 'auto';
-      const routing = classifyWorkload({
-        kind: renderPath ? 'studio3d_render' : 'studio3d_build',
-        width,
-        height,
-        spp,
-        frames,
-        hasOffloadPeer: Boolean(offloadDevice),
-        preference,
-      });
-
-      if (routing.target === 'offload' && offloadDevice) {
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-auto-offload-'));
-        const pullDir = path.join(tmpDir, 'out');
-        try {
-          const pipeFile = path.join(tmpDir, 'scene.pipe');
-          const bundle = bundlePipeFiles(pipe, { cwd, stageDir: tmpDir });
-          fs.writeFileSync(pipeFile, bundle.pipe, 'utf8');
-          const remoteTargets: { remoteName: string; localPath: string; flag: '--out' | '--render' }[] = [];
-          if (outGlb) remoteTargets.push({ remoteName: 'output.glb', localPath: outGlb, flag: '--out' });
-          if (outStl) remoteTargets.push({ remoteName: 'output.stl', localPath: outStl, flag: '--out' });
-          if (outObj) remoteTargets.push({ remoteName: 'output.obj', localPath: outObj, flag: '--out' });
-          if (renderPath) {
-            const renderExt = path.extname(renderPath).toLowerCase() === '.gif' ? '.gif' : '.png';
-            remoteTargets.push({ remoteName: `render${renderExt}`, localPath: renderPath, flag: '--render' });
-          }
-          const cmdParts = ['bob codex', args.solid !== false ? '--solid' : ''];
-          for (const t of remoteTargets) {
-            if (t.flag === '--out') cmdParts.push(`--out ${t.remoteName}`);
-            else cmdParts.push(`--render ${t.remoteName} --size ${width}x${height} --spp ${spp}`);
-          }
-          if (renderPath && frames > 1) cmdParts.push(`--frames ${frames}`);
-          if (renderPath && fps !== undefined) cmdParts.push(`--fps ${fps}`);
-          cmdParts.push('scene.pipe');
-          const off = await offloadViaComputerLink({
-            device: offloadDevice,
-            via: 'auto',
-            localInputFiles: [pipeFile, ...bundle.files],
-            remoteCommand: cmdParts.filter(Boolean).join(' '),
-            kind: renderPath ? 'render' : 'build',
-            expectedOutputNames: remoteTargets.map((t) => t.remoteName),
-            localOutputDir: pullDir,
-            signal,
-          });
-          const written: string[] = [];
-          for (const t of remoteTargets) {
-            const fetched = path.join(pullDir, t.remoteName);
-            if (fs.existsSync(fetched)) {
-              fs.mkdirSync(path.dirname(t.localPath), { recursive: true });
-              fs.copyFileSync(fetched, t.localPath);
-              written.push(t.localPath);
-            }
-          }
-          let blendInfo: { path: string; engine: string } | undefined;
-          if (typeof args.out_blend === 'string' && args.out_blend.trim()) {
-            blendInfo = await exportSceneToBlend(pipeFile, path.resolve(args.out_blend));
-            written.push(blendInfo.path);
-          }
-          const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
-            {
-              type: 'text',
-              text: toJson({
-                ok: true,
-                routing,
-                device: offloadDevice,
-                written,
-                ...(renderPath && fs.existsSync(renderPath) ? { renderPath, markdown: mdImage('3D render', renderPath) } : {}),
-                stdout: off.stdout.trim(),
-                ...(blendInfo ? { blend: blendInfo } : {}),
-              }),
-            },
-          ];
-          if (args.return_image !== false && renderPath && fs.existsSync(renderPath)) {
-            const img = await inlineImageFromFile(renderPath);
-            if (img) content.push(img);
-          }
-          return { content };
-        } finally {
-          fs.rmSync(tmpDir, { recursive: true, force: true });
-        }
-      }
 
       const res = await evalBobPipe({
         pipe,
@@ -2204,7 +1752,6 @@ async function callTool(
           type: 'text',
           text: toJson({
             ...compact,
-            routing,
             ...(res.ok && renderPath && fs.existsSync(renderPath) ? { renderPath, markdown: mdImage('3D render', renderPath) } : {}),
             ...(blendInfo ? { blend: blendInfo } : {}),
           }),
@@ -2248,26 +1795,7 @@ async function callTool(
         memoryMb: positive(args.memory_mb, 'memory_mb'),
         workers: positive(args.workers, 'workers'),
         signal,
-        onStart: (total, partNames) => {
-          sink?.onStartParts?.(total, partNames);
-        },
-        onProgress: (done, total, partName, part) => {
-          if (part) {
-            sink?.onPart?.(done, total, {
-              name: part.name,
-              status: part.status,
-              triangles: part.triangles,
-              closed: part.closed,
-              ms: part.ms,
-              error: part.error,
-              file: part.file,
-            });
-          } else {
-            sink?.setProgress?.(`${done}/${total} parts · ${partName}`);
-          }
-        },
       });
-      if (res.combined?.file) sink?.addArtifact?.(res.combined.file);
       return { isError: !res.ok, content: [{ type: 'text', text: toJson(args.full === true ? res : shortPartsResult(res)) }] };
     }
 
@@ -2286,68 +1814,6 @@ async function callTool(
         const outPath = typeof args.output_path === 'string' && args.output_path.trim()
           ? path.resolve(args.output_path)
           : path.join(os.tmpdir(), `rubicon-studio3d-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
-        const offloadDevice = (typeof args.offload_device === 'string' && args.offload_device.trim() ? args.offload_device.trim() : '')
-          || process.env.RUBICON_OFFLOAD_DEVICE?.trim()
-          || undefined;
-        const preference: ExecutionTarget = args.execution === 'local' || args.execution === 'offload' ? args.execution : 'auto';
-        const routing = classifyWorkload({
-          kind: 'studio3d_render',
-          width,
-          height,
-          spp,
-          frames: 1,
-          hasOffloadPeer: Boolean(offloadDevice),
-          preference,
-        });
-
-        if (routing.target === 'offload' && offloadDevice) {
-          const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-render-offload-'));
-          const pullDir = path.join(tmpDir, 'out');
-          try {
-            const pipeFile = path.join(tmpDir, 'scene.pipe');
-            const bundle = bundlePipeFiles(pipe, { cwd: path.dirname(file), stageDir: tmpDir });
-            fs.writeFileSync(pipeFile, bundle.pipe, 'utf8');
-            const remoteName = path.extname(outPath).toLowerCase() === '.gif' ? 'render.gif' : 'render.png';
-            const off = await offloadViaComputerLink({
-              device: offloadDevice,
-              via: 'auto',
-              localInputFiles: [pipeFile, ...bundle.files],
-              remoteCommand: `bob codex --render ${remoteName} --size ${width}x${height} --spp ${spp} scene.pipe`,
-              kind: 'render',
-              expectedOutputNames: [remoteName],
-              localOutputDir: pullDir,
-              signal,
-            });
-            const fetched = path.join(pullDir, remoteName);
-            const written: string[] = [];
-            if (fs.existsSync(fetched)) {
-              fs.mkdirSync(path.dirname(outPath), { recursive: true });
-              fs.copyFileSync(fetched, outPath);
-              written.push(outPath);
-            }
-            const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
-              {
-                type: 'text',
-                text: toJson({
-                  ok: written.length > 0,
-                  engine: 'bob',
-                  routing,
-                  device: offloadDevice,
-                  written,
-                  ...(written.length ? { renderPath: outPath, markdown: mdImage(path.basename(file), outPath) } : {}),
-                  stdout: off.stdout.trim(),
-                }),
-              },
-            ];
-            if (written.length && returnImages) {
-              const img = await inlineImageFromFile(outPath);
-              if (img) content.push(img);
-            }
-            return { isError: written.length === 0, content };
-          } finally {
-            fs.rmSync(tmpDir, { recursive: true, force: true });
-          }
-        }
 
         const res = await evalBobPipe({
           pipe,
@@ -2362,7 +1828,6 @@ async function callTool(
             type: 'text',
             text: toJson({
               ...compactEval(res),
-              routing,
               ...(res.ok && fs.existsSync(outPath) ? { renderPath: outPath, markdown: mdImage(path.basename(file), outPath) } : {}),
             }),
           },
@@ -2549,335 +2014,43 @@ async function callTool(
       return { isError: !res.ok, content: [{ type: 'text', text: toJson(res) }] };
     }
 
-    // ---------- Rubicon Video Studio tools ----------
+    // ---------- Rubicon Video Studio (Native) tools ----------
     if (name === 'studio_video_status') {
-      const st = runtime.videoStudio().status(true);
-      return { content: [{ type: 'text', text: toJson(st) }] };
+      const eng = runtime.videoStudio();
+      return { content: [{ type: 'text', text: toJson({ ...eng.status(), projects: eng.listProjects() }) }] };
     }
 
-    if (name === 'studio_video_start') {
-      const st = await runtime.videoStudio().start(true);
-      const t3McpConfig = st.running && st.mcpUrl && st.mcpToken
-        ? { name: 'rubicon-video', url: st.mcpUrl, headers: { Authorization: `Bearer ${st.mcpToken}` } }
-        : null;
-      return {
-        isError: !st.running,
-        content: [{ type: 'text', text: toJson({ ...st, ...(t3McpConfig ? { t3McpConfig } : {}) }) }],
-      };
+    if (name === 'studio_video_edit') {
+      const eng = runtime.videoStudio();
+      let proj = typeof args.create_name === 'string' && args.create_name.trim()
+        ? eng.createProject(args.create_name.trim())
+        : typeof args.project_id === 'string' && args.project_id.trim()
+          ? eng.getProject(args.project_id.trim())
+          : eng.ensureDefaultProject();
+      if (!proj) throw new Error(`Video Studio project not found: ${String(args.project_id)}`);
+      let importedMedia;
+      if (typeof args.import_path === 'string' && args.import_path.trim()) {
+        const imp = await eng.importLocalFile(proj.id, args.import_path.trim());
+        proj = imp.project;
+        importedMedia = imp.media;
+      }
+      if (args.op && typeof args.op === 'object') {
+        const res = eng.apply(proj.id, args.op as VideoOperation);
+        proj = res.project;
+      }
+      return { content: [{ type: 'text', text: toJson({ ok: true, project: proj, ...(importedMedia ? { importedMedia } : {}) }) }] };
     }
 
-    if (name === 'studio_video_stop') {
-      await runtime.stopVideoStudio();
-      return { content: [{ type: 'text', text: toJson(runtime.videoStudio().status(false)) }] };
-    }
-
-    // ---------- Computer Link & Tailscale offload tools ----------
-    if (name === 'compute_route') {
-      const kind = asString(args.kind, 'kind') as 'studio3d_build' | 'studio3d_render' | 'photo_edit' | 'photo_batch' | 'video_export' | 'command';
-      const decision = classifyWorkload({
-        kind,
-        width: typeof args.width === 'number' ? args.width : undefined,
-        height: typeof args.height === 'number' ? args.height : undefined,
-        spp: typeof args.spp === 'number' ? args.spp : undefined,
-        frames: typeof args.frames === 'number' ? args.frames : undefined,
-        fileCount: typeof args.file_count === 'number' ? args.file_count : undefined,
-        hasOffloadPeer: Boolean(args.has_offload_peer),
-        preference: args.preference === 'local' || args.preference === 'offload' ? args.preference : 'auto',
+    if (name === 'studio_video_export') {
+      const eng = runtime.videoStudio();
+      const projectId = asString(args.project_id, 'project_id');
+      const job = eng.startExport(projectId, {
+        preset: args.preset as VideoExportOptions['preset'],
+        resolution: args.resolution as VideoExportOptions['resolution'],
+        fps: args.fps as VideoExportOptions['fps'],
+        quality: args.quality as VideoExportOptions['quality'],
       });
-      return { content: [{ type: 'text', text: toJson(decision) }] };
-    }
-
-    if (name === 'compute_discover') {
-      const probeRubicon = args.probe_rubicon !== false;
-      const rubiconPort = typeof args.rubicon_port === 'number' ? args.rubicon_port : 8420;
-      const cacheKey = `${probeRubicon}:${rubiconPort}`;
-      const cached = !args.refresh ? runtime.discoverCache.get(cacheKey) : undefined;
-      if (cached && Date.now() - cached.at < DISCOVER_CACHE_TTL_MS) {
-        return { content: [{ type: 'text', text: toJson({ ...cached.value, cached: true }) }] };
-      }
-      const res = await discoverPeers({ probeRubicon, rubiconPort });
-      runtime.discoverCache.set(cacheKey, { at: Date.now(), value: res });
-      return { content: [{ type: 'text', text: toJson({ ...res, cached: false }) }] };
-    }
-
-    if (name === 'compute_offload_3d') {
-      const device = asString(args.device, 'device');
-      const pipe = typeof args.pipe === 'string' && args.pipe.trim()
-        ? args.pipe
-        : typeof args.path === 'string' && args.path.trim()
-          ? (path.resolve(args.path).endsWith('.pipe')
-              ? fs.readFileSync(path.resolve(args.path), 'utf8')
-              : compileSceneToPipe(JSON.parse(fs.readFileSync(path.resolve(args.path), 'utf8')) as Studio3DScene).pipe)
-          : '';
-      if (!pipe) throw new Error('Provide either "path" (.r3d.json/.pipe) or inline "pipe".');
-      const outPath = typeof args.output_path === 'string' && args.output_path.trim()
-        ? path.resolve(args.output_path)
-        : path.join(os.tmpdir(), `rubicon-offload-${Date.now()}.png`);
-      const ext = path.extname(outPath).slice(1).toLowerCase() || 'png';
-      const isRender = ext === 'png' || ext === 'gif';
-      const w = Math.max(128, Math.min(4096, Math.round(typeof args.width === 'number' && Number.isFinite(args.width) ? args.width : 1024)));
-      const h = Math.max(128, Math.min(4096, Math.round(typeof args.height === 'number' && Number.isFinite(args.height) ? args.height : 768)));
-      const spp = Math.max(1, Math.min(512, Math.round(typeof args.spp === 'number' && Number.isFinite(args.spp) ? args.spp : 32)));
-      const via: RouteVia = args.via === 'tailscale' || args.via === 'lan' ? args.via : 'auto';
-      const res = await offloadBobPipe({
-        device,
-        via,
-        pipe,
-        cwd: typeof args.path === 'string' && args.path.trim() ? path.dirname(path.resolve(args.path)) : undefined,
-        outPath,
-        width: w,
-        height: h,
-        spp,
-        solid: Boolean(args.solid),
-        timeoutMs: typeof args.timeout_seconds === 'number' && args.timeout_seconds > 0 ? args.timeout_seconds * 1000 : undefined,
-        signal,
-      });
-      const firstOut = res.outputs[0];
-      const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
-        {
-          type: 'text',
-          text: toJson({
-            ok: true,
-            device,
-            via,
-            ran_on: res.ranOn,
-            ...(res.runId ? { run_id: res.runId } : {}),
-            ...(res.fallbackReason ? { fallback_reason: res.fallbackReason } : {}),
-            outputs: res.outputs,
-            ...(isRender && firstOut ? { markdown: mdImage('3D render', firstOut) } : {}),
-            stdout: res.stdout.trim(),
-          }),
-        },
-      ];
-      if (args.return_image !== false && firstOut) {
-        const img = await inlineImageFromFile(firstOut);
-        if (img) content.push(img);
-      }
-      return { content };
-    }
-
-    if (name === 'compute_run') {
-      const device = asString(args.device, 'device');
-      const command = asString(args.command, 'command');
-      const via: RouteVia = args.via === 'tailscale' || args.via === 'lan' ? args.via : 'auto';
-      const outputDir = typeof args.output_dir === 'string' && args.output_dir.trim()
-        ? path.resolve(args.output_dir)
-        : fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-mcp-run-'));
-      const res = await offloadViaComputerLink({
-        device,
-        via,
-        kind: typeof args.kind === 'string' && args.kind.trim() ? args.kind.trim() : undefined,
-        timeoutMs: typeof args.timeout_seconds === 'number' && args.timeout_seconds > 0 ? args.timeout_seconds * 1000 : undefined,
-        localFallback: args.local_fallback === true,
-        localInputFiles: Array.isArray(args.input_files) ? args.input_files.map((f: unknown) => asString(f, 'input_files[]')) : [],
-        remoteCommand: command,
-        expectedOutputNames: Array.isArray(args.expected_outputs) ? args.expected_outputs.map((f: unknown) => asString(f, 'expected_outputs[]')) : [],
-        localOutputDir: outputDir,
-        signal,
-      });
-      return { content: [{ type: 'text', text: toJson({ ok: true, device, via, ran_on: res.target, run_id: res.runId, outputDir, outputs: res.outputs, stdout: res.stdout.trim(), stderr: res.stderr.trim() }) }] };
-    }
-
-    // ---------- Memory-Aware Async Job Queue tools ----------
-    const enqueueOne = (spec: Record<string, any>) => {
-      const toolName = asString(spec.tool, 'tool');
-      if (!QUEUEABLE_TOOL_SET.has(toolName)) {
-        throw new Error(`Tool "${toolName}" is not queueable. Supported: ${QUEUEABLE_MCP_TOOLS.join(', ')}.`);
-      }
-      const toolArgs = (spec.args && typeof spec.args === 'object' && !Array.isArray(spec.args))
-        ? (spec.args as Record<string, any>)
-        : {};
-      const defaultOffloadDevice = process.env.RUBICON_OFFLOAD_DEVICE?.trim() || undefined;
-      const profile = estimateWorkloadProfile(toolName, toolArgs, defaultOffloadDevice);
-      const priority: JobPriority = spec.priority === 'high' || spec.priority === 'low' ? spec.priority : 'normal';
-      const label = typeof spec.label === 'string' && spec.label.trim()
-        ? spec.label.trim()
-        : (typeof toolArgs.frames === 'number' && toolArgs.frames > 1 ? `${toolName} (${toolArgs.frames}f)` : toolName);
-      const estimatedMemMb = typeof spec.estimated_mem_mb === 'number' && Number.isFinite(spec.estimated_mem_mb)
-        ? spec.estimated_mem_mb
-        : profile.estimatedMemMb;
-      const timeoutMs = typeof spec.timeout_ms === 'number' && Number.isFinite(spec.timeout_ms)
-        ? spec.timeout_ms
-        : profile.timeoutMs;
-      return runtime.jobQueue.submit<QueuedToolResult>({
-        kind: toolName,
-        label,
-        lane: profile.lane,
-        device: profile.device,
-        priority,
-        estimatedMemMb,
-        timeoutMs,
-        meta: { tool: toolName },
-      }, async (jobSignal, jobCtx) => {
-        const partsList: LiveJobPart[] = [];
-        const artifactsList: LiveJobArtifact[] = [];
-        const addArt = (filePath: string, customName?: string): LiveJobArtifact | null => {
-          const art = makeFileArtifact(filePath, customName);
-          if (!art) return null;
-          const idx = artifactsList.findIndex((a) => a.path === art.path);
-          if (idx >= 0) artifactsList[idx] = art;
-          else artifactsList.push(art);
-          return art;
-        };
-        const sink: LiveProgressSink = {
-          onStartParts: (total) => {
-            jobCtx.setProgress(`Building 0/${total} parts`);
-            jobCtx.updateMeta({ progressDone: 0, progressTotal: total });
-          },
-          onPart: (done, total, part) => {
-            let artifactId: string | undefined;
-            if (part.file) {
-              const art = addArt(part.file, `${part.name}${path.extname(part.file)}`);
-              if (art) artifactId = art.id;
-            }
-            const entry: LiveJobPart = { ...part, ...(artifactId ? { artifactId } : {}) };
-            const idx = partsList.findIndex((p) => p.name === part.name);
-            if (idx >= 0) partsList[idx] = entry;
-            else partsList.push(entry);
-            jobCtx.setProgress(`${done}/${total} parts · ${part.name}`);
-            jobCtx.updateMeta({
-              progressDone: done,
-              progressTotal: total,
-              currentStep: part.name,
-              parts: partsList.map((p) => ({ ...p })),
-              artifacts: artifactsList.map((a) => ({ ...a })),
-            });
-          },
-          setProgress: (note) => jobCtx.setProgress(note),
-          addArtifact: (filePath, customName) => {
-            if (addArt(filePath, customName)) {
-              jobCtx.updateMeta({ artifacts: artifactsList.map((a) => ({ ...a })) });
-            }
-          },
-        };
-        const res = await callToolInTurn(session, runtime, toolName, toolArgs, jobSignal, sink, true);
-        const textBlocks = (res.content ?? []).filter((c): c is { type: 'text'; text: string } => c.type === 'text');
-        const imgBlocks = (res.content ?? []).filter((c): c is { type: 'image'; data: string; mimeType: string } => c.type === 'image').slice(0, 2);
-        const rawText = textBlocks.map((b) => b.text).join('\n');
-        if (res.isError) {
-          throw new Error(rawText || `${toolName} failed.`);
-        }
-        let parsed: unknown;
-        try {
-          parsed = rawText ? JSON.parse(rawText) : undefined;
-        } catch {
-          parsed = undefined;
-        }
-        for (const art of collectToolArtifacts(parsed)) {
-          if (art.path) addArt(art.path, art.name);
-        }
-        if (artifactsList.length) {
-          jobCtx.updateMeta({ artifacts: artifactsList.map((a) => ({ ...a })) });
-        }
-        return {
-          ...(parsed !== undefined ? { summary: parsed } : { text: rawText }),
-          ...(imgBlocks.length ? { images: imgBlocks.map((i) => ({ data: i.data, mimeType: i.mimeType })) } : {}),
-        };
-      });
-    };
-
-    if (name === 'job_submit') {
-      const job = enqueueOne(args);
-      const queue = runtime.jobQueue.status({ limit: 0 });
-      return { content: [{ type: 'text', text: toJson({ ok: true, job, queue }) }] };
-    }
-
-    if (name === 'job_submit_batch') {
-      if (!Array.isArray(args.jobs) || !args.jobs.length) {
-        throw new Error('Provide a non-empty "jobs" array.');
-      }
-      if (args.jobs.length > 32) {
-        throw new Error('At most 32 jobs can be submitted per batch.');
-      }
-      const jobs = args.jobs.map((item: unknown) => {
-        if (!item || typeof item !== 'object') throw new Error('Each batch entry must be an object with "tool".');
-        return enqueueOne(item as Record<string, any>);
-      });
-      const queue = runtime.jobQueue.status({ limit: 0 });
-      return { content: [{ type: 'text', text: toJson({ ok: true, count: jobs.length, jobs, queue }) }] };
-    }
-
-    if (name === 'job_status') {
-      const jobId = asString(args.job_id, 'job_id');
-      const job = runtime.jobQueue.get<QueuedToolResult>(jobId);
-      if (!job) throw new Error(`Job not found: ${jobId}`);
-      const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
-        { type: 'text', text: toJson({ ok: true, job: stripJobImages(job) }) },
-      ];
-      if (args.return_image !== false && job.status === 'done' && job.result?.images?.length) {
-        for (const img of job.result.images) {
-          content.push({ type: 'image', data: img.data, mimeType: img.mimeType });
-        }
-      }
-      return { content };
-    }
-
-    if (name === 'job_list') {
-      const allowed: JobStatus[] = ['queued', 'running', 'done', 'failed', 'cancelled'];
-      const status = typeof args.status === 'string' && allowed.includes(args.status as JobStatus)
-        ? (args.status as JobStatus)
-        : undefined;
-      const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
-        ? Math.max(1, Math.min(100, Math.round(args.limit)))
-        : 30;
-      const snap = runtime.jobQueue.status({ status, limit });
-      return {
-        content: [{
-          type: 'text',
-          text: toJson({
-            ...snap,
-            jobs: snap.jobs.map((j) => stripJobImages(j as JobRecord<QueuedToolResult>)),
-          }),
-        }],
-      };
-    }
-
-    if (name === 'job_wait') {
-      const ids: string[] = [];
-      if (typeof args.job_id === 'string' && args.job_id.trim()) ids.push(args.job_id.trim());
-      if (Array.isArray(args.job_ids)) {
-        for (const raw of args.job_ids) {
-          if (typeof raw === 'string' && raw.trim() && !ids.includes(raw.trim())) ids.push(raw.trim());
-        }
-      }
-      if (!ids.length) throw new Error('Provide "job_id" or non-empty "job_ids".');
-      const mode = args.mode === 'any' ? 'any' : 'all';
-      const timeoutMs = typeof args.timeout_ms === 'number' && Number.isFinite(args.timeout_ms)
-        ? Math.max(50, Math.min(120_000, Math.round(args.timeout_ms)))
-        : 30_000;
-      const waited = await runtime.jobQueue.wait(ids, { mode, timeoutMs });
-      const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
-        {
-          type: 'text',
-          text: toJson({
-            ok: true,
-            completed: waited.completed,
-            timedOut: waited.timedOut,
-            jobs: waited.jobs.map((j) => stripJobImages(j as JobRecord<QueuedToolResult>)),
-          }),
-        },
-      ];
-      if (args.return_images !== false) {
-        let attached = 0;
-        for (const j of waited.jobs as JobRecord<QueuedToolResult>[]) {
-          if (j.status === 'done' && j.result?.images?.length) {
-            for (const img of j.result.images) {
-              if (attached >= 4) break;
-              content.push({ type: 'image', data: img.data, mimeType: img.mimeType });
-              attached++;
-            }
-          }
-        }
-      }
-      return { content };
-    }
-
-    if (name === 'job_cancel') {
-      const jobId = asString(args.job_id, 'job_id');
-      const cancelled = runtime.jobQueue.cancel(jobId);
-      const job = runtime.jobQueue.get<QueuedToolResult>(jobId);
-      if (!job) throw new Error(`Job not found: ${jobId}`);
-      return { content: [{ type: 'text', text: toJson({ ok: true, cancelled, job: stripJobImages(job) }) }] };
+      return { content: [{ type: 'text', text: toJson({ ok: true, job }) }] };
     }
 
     return {
@@ -2895,8 +2068,7 @@ async function callTool(
 async function runStdioServer() {
   const session = new ModelRenderSession();
   const cleanups: (() => Promise<void>)[] = [];
-  const liveJobsDir = process.env.RUBICON_LIVE_JOBS === '0' ? undefined : liveJobsDirFor(defaultDataDir());
-  const handle = createMcpHandler(session, { onCleanup: (fn) => cleanups.push(fn), liveJobsDir, heavyTurns: {} });
+  const handle = createMcpHandler(session, { onCleanup: (fn) => cleanups.push(fn), heavyTurns: {} });
   let shuttingDown = false;
   const closeAll = () => Promise.allSettled([session.close(), ...cleanups.map((fn) => fn())]);
   const shutdown = (code = 0) => {

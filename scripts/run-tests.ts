@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { sampleSystemMemory } from '../src/job-queue.ts';
+import { sampleSystemMemory } from '../src/system-memory.ts';
 import { isRunning, takeSlot } from '../src/machine-slots.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

@@ -1,9 +1,7 @@
 import { WatchEvents } from './events.ts';
-import type { Ctx, Router } from './http.ts';
-import { LiveJobReporter } from './live-jobs.ts';
+import type { Router } from './http.ts';
 import { isAgentRequest, lockOwner, unlockToken } from './lock.ts';
 import { registerCatalogRoutes } from './routes/catalog.ts';
-import { registerComputeRoutes } from './routes/compute.ts';
 import type { Deps } from './routes/helpers.ts';
 import { registerLockRoutes } from './routes/lock.ts';
 import { registerPairingRoutes } from './routes/pairing.ts';
@@ -12,6 +10,7 @@ import { registerPlaybackRoutes } from './routes/playback.ts';
 import { registerSettingsRoutes } from './routes/settings.ts';
 import { registerObsStudioRoutes } from './routes/studio-obs.ts';
 import { registerStudio3DRoutes } from './routes/studio3d.ts';
+import { registerTailscaleRoutes } from './routes/tailscale.ts';
 import { registerVideoStudioRoutes } from './routes/video-studio.ts';
 
 export type { Deps } from './routes/helpers.ts';
@@ -41,25 +40,14 @@ export function registerRoutes(r: Router, d: Deps) {
     return media.revokeOwner(token);
   }
 
-  let onStudioLiveChange: (() => void) | null = null;
-  const studioLive = new LiveJobReporter({
-    source: 'studio3d',
-    onChange: () => { onStudioLiveChange?.(); },
-  });
-  let addJobs: ((ctx: Ctx) => void) | null = null;
-
   registerPairingRoutes(r, d, revoke);
-  registerCatalogRoutes(r, d, events, (ctx) => addJobs?.(ctx));
+  registerCatalogRoutes(r, d, events);
   registerPlaybackRoutes(r, d);
   registerLockRoutes(r, d);
   registerSettingsRoutes(r, d);
-  registerStudio3DRoutes(r, d, studioLive);
+  registerTailscaleRoutes(r, d);
+  registerStudio3DRoutes(r, d);
   registerPhotoStudioRoutes(r, d);
   registerVideoStudioRoutes(r, d);
   registerObsStudioRoutes(r, d);
-  registerComputeRoutes(r, d, {
-    studioLive,
-    setStudioLiveListener: (fn) => { onStudioLiveChange = fn; },
-    setJobsStream: (fn) => { addJobs = fn; },
-  });
 }

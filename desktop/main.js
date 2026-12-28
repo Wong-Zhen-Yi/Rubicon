@@ -5,7 +5,7 @@
 //
 // With no address it uses RUBICON_PORT, or 8420, on this computer. Opening it while a window is already up
 // closes that window and opens a new one, so a launch never leaves a page from an older version on screen.
-import { app, BrowserWindow, Menu, screen, shell } from 'electron';
+import { app, BrowserWindow, desktopCapturer, ipcMain, Menu, screen, shell } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -65,6 +65,33 @@ function serverUrl(argv) {
 let win = null;
 const target = serverUrl(process.argv);
 let retryTimer = null;
+let pendingCapture = null; // { id: string, audio: boolean, at: number } | null
+
+ipcMain.handle('rubicon:list-capture-sources', async (event) => {
+  if (!sameOrigin(event.senderFrame?.url || event.sender.getURL())) return [];
+  const sources = await desktopCapturer.getSources({
+    types: ['screen', 'window'],
+    thumbnailSize: { width: 320, height: 180 },
+    fetchWindowIcons: true,
+  });
+  return sources.map((s) => ({
+    id: s.id,
+    name: s.name,
+    kind: s.id.startsWith('screen:') ? 'screen' : 'window',
+    thumbnail: s.thumbnail?.isEmpty() ? '' : s.thumbnail.toDataURL(),
+    appIcon: s.appIcon && !s.appIcon.isEmpty() ? s.appIcon.toDataURL() : '',
+  }));
+});
+
+ipcMain.handle('rubicon:select-capture-source', (event, payload) => {
+  if (!sameOrigin(event.senderFrame?.url || event.sender.getURL())) return false;
+  if (payload && typeof payload.id === 'string' && payload.id) {
+    pendingCapture = { id: payload.id, audio: Boolean(payload.audio), at: Date.now() };
+    return true;
+  }
+  pendingCapture = null;
+  return false;
+});
 const notifyLauncher = (message) => {
   if (process.argv.includes('--notify-launcher')) process.stdout.write(`${message}\n`);
 };
@@ -146,8 +173,49 @@ function createWindow() {
       openOutside(url);
     }
   });
-  contents.session.setPermissionRequestHandler((_wc, permission, callback) => {
-    callback(permission === 'fullscreen' || permission === 'clipboard-sanitized-write');
+  const ALLOWED_PERMISSIONS = new Set([
+    'fullscreen',
+    'clipboard-sanitized-write',
+    'clipboard-read',
+    'media',
+    'display-capture',
+    'audioCapture',
+    'videoCapture',
+  ]);
+  contents.session.setPermissionRequestHandler((wc, permission, callback, details) => {
+    const reqUrl = details?.requestingUrl || wc.getURL();
+    callback(sameOrigin(reqUrl) && ALLOWED_PERMISSIONS.has(permission));
+  });
+  contents.session.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
+    if (requestingOrigin && requestingOrigin !== target.origin) return false;
+    return ALLOWED_PERMISSIONS.has(permission);
+  });
+  contents.session.setDisplayMediaRequestHandler(async (request, callback) => {
+    try {
+      const reqUrl = request.frame?.url || contents.getURL();
+      if (!sameOrigin(reqUrl)) {
+        callback({});
+        return;
+      }
+      const pending = pendingCapture && Date.now() - pendingCapture.at < 30_000 ? pendingCapture : null;
+      pendingCapture = null;
+      const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
+      const chosen = (pending && sources.find((s) => s.id === pending.id))
+        || sources.find((s) => s.id.startsWith('screen:'))
+        || sources[0];
+      if (!chosen) {
+        callback({});
+        return;
+      }
+      const wantAudio = Boolean(request.audioRequested && (pending ? pending.audio : true));
+      const grant = { video: chosen };
+      if (wantAudio && process.platform === 'win32') {
+        grant.audio = 'loopback';
+      }
+      callback(grant);
+    } catch {
+      callback({});
+    }
   });
   contents.on('did-fail-load', (_event, code, _description, url, isMainFrame) => {
     if (!isMainFrame || code === -3) return; // -3: replaced by another navigation.

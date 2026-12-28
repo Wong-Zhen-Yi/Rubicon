@@ -432,7 +432,7 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     await expect(OK, 'DELETE /api/studio/3d/projects/:id', { id: created.json.scene.id });
     await expect({ available: 'boolean', presets: ['string'], formats: ['string'] }, 'GET /api/studio/photo/status');
     await expect(
-      { present: 'boolean', installed: 'boolean', built: 'boolean', running: 'boolean', port: 'null', url: 'null', mcpUrl: 'null', mcpToken: 'null', error: 'null' },
+      { native: 'boolean', available: 'boolean', ffmpegAvailable: 'boolean', projectCount: 'number', exportPresets: ['string'] },
       'GET /api/studio/video/status',
     );
     const obsStatus = await call('GET /api/studio/obs/status');
@@ -452,16 +452,9 @@ test('every playback and pairing route answers in the shape clients rely on', { 
     await call('DELETE /api/studio/obs/recordings/:id', { id: 'rec_missing' }, { status: 404 });
     seen.add('DELETE /api/studio/obs/recordings/:id');
     await expect({ assets: [] }, 'GET /api/studio/obs/assets');
-    const computeStatus = await call('GET /api/compute/status');
-    assert.equal(typeof computeStatus.json.trustTailnet, 'boolean');
-    const updatedCompute = await call('PUT /api/compute/settings', {}, { body: { trustTailnet: false } });
-    assert.equal(updatedCompute.json.trustTailnetSaved, false);
-    await expect({ jobs: [] }, 'GET /api/compute/jobs');
-    const jobsSnap = await call('GET /api/jobs');
-    assert.equal(typeof jobsSnap.json.memory.availableMb, 'number');
-    assert.equal(typeof jobsSnap.json.limits.maxLocalHeavy, 'number');
-    assert.equal(typeof jobsSnap.json.underMemoryPressure, 'boolean');
-    assert.ok(Array.isArray(jobsSnap.json.jobs));
+    const tsStatus = await call('GET /api/tailscale/status');
+    assert.equal(typeof tsStatus.json.trustTailnet, 'boolean');
+    await expect({ drives: [] }, 'GET /api/tailscale/drives');
   });
 
   assert.deepEqual(Object.keys(api).filter((key) => !seen.has(key)), [], 'every route in the contract is tried above');

@@ -5,8 +5,6 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { parseFlags as parseComputeFlags } from '../src/compute-cli.ts';
-import { shellQuote } from '../src/compute-link.ts';
 import { startServer } from '../src/main.ts';
 import { createMcpHandler, MCP_INSTRUCTIONS, MCP_TOOLS } from '../src/mcp.ts';
 import type { ModelRenderSession } from '../src/model-render.ts';
@@ -27,16 +25,6 @@ test('CLI parseFlags does not swallow positional arguments after boolean flags',
   assert.equal(photo.flags['auto-levels'], true);
   assert.equal(photo.flags['flip-x'], true);
   assert.equal(photo.flags.out, '/tmp/out.jpg');
-
-  const compute = parseComputeFlags(['--has-peer', 'studio3d_render', '--width', '2048']);
-  assert.deepEqual(compute.positional, ['studio3d_render']);
-  assert.equal(compute.flags['has-peer'], true);
-  assert.equal(compute.flags.width, '2048');
-});
-
-test('shellQuote safely escapes spaces and metacharacters', () => {
-  assert.equal(shellQuote('render $(id).png'), "'render $(id).png'");
-  assert.equal(shellQuote("it's.png"), "'it'\\''s.png'");
 });
 
 test('MCP stdio server handles early stdout close (EPIPE) without crashing', async () => {
@@ -124,13 +112,12 @@ test('MCP initialize returns instructions, all tools have annotations, and mcp:c
 
   const videoSt = await handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'studio_video_status', arguments: {} } });
   const st = JSON.parse((videoSt?.result as any).content[0].text);
-  assert.equal(typeof st.present, 'boolean');
-  assert.equal(typeof st.running, 'boolean');
+  assert.equal(st.native, true);
+  assert.equal(st.available, true);
 
-  const cfgOut = execFileSync(process.execPath, ['scripts/mcp-config.ts', '--t3', '--offload-device', 'room-pc'], { encoding: 'utf8' });
+  const cfgOut = execFileSync(process.execPath, ['scripts/mcp-config.ts', '--t3'], { encoding: 'utf8' });
   const cfg = JSON.parse(cfgOut);
   assert.equal(cfg.name, 'rubicon');
-  assert.equal(cfg.env.RUBICON_OFFLOAD_DEVICE, 'room-pc');
   assert.ok(cfg.args[0].endsWith(path.join('src', 'mcp-start.js')));
 });
 

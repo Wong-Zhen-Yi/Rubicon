@@ -595,14 +595,37 @@ export class ObsCompositor {
 
   // ---------- Live Capture Sources ----------
 
-  async captureScreen(sourceId, opts = { audio: true }) {
+  async captureScreen(sourceId, opts = { audio: false }) {
     if (!navigator.mediaDevices?.getDisplayMedia) {
-      throw new Error('Screen capture is not supported in this browser context (requires localhost or HTTPS).');
+      throw new Error('Screen capture requires Rubicon Desktop or a browser on localhost/HTTPS.');
     }
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { frameRate: { ideal: this.fps }, cursor: 'always' },
-      audio: opts.audio !== false,
-    });
+    const wantAudio = opts.audio === true;
+    if (opts.desktopSourceId && window.rubiconDesktop?.selectCaptureSource) {
+      await window.rubiconDesktop.selectCaptureSource(opts.desktopSourceId, wantAudio);
+    }
+    const videoConstraints = { frameRate: { ideal: this.fps }, cursor: 'always' };
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: videoConstraints,
+        audio: wantAudio,
+      });
+    } catch (err) {
+      // Many browsers/OSes deny window capture if system audio is requested; retry video-only.
+      if (wantAudio && err && (err.name === 'NotSupportedError' || err.name === 'AbortError' || err.name === 'OverconstrainedError')) {
+        if (opts.desktopSourceId && window.rubiconDesktop?.selectCaptureSource) {
+          await window.rubiconDesktop.selectCaptureSource(opts.desktopSourceId, false);
+        }
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: videoConstraints, audio: false });
+      } else if (err?.name === 'NotAllowedError') {
+        const hint = /system/i.test(err.message || '')
+          ? 'Screen capture was blocked by your OS privacy settings. Grant Screen Recording permission to Rubicon/your browser and try again.'
+          : 'Window/screen capture was cancelled or denied. Try picking a window again without system audio.';
+        throw new Error(hint);
+      } else {
+        throw err;
+      }
+    }
     return this._bindStream(sourceId, stream, 'screen');
   }
 

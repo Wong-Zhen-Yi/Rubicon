@@ -94,7 +94,10 @@ export const api = {
   'GET /api/fs/mounts': { response: settings.mounts },
   'POST /api/fs/mounts': { request: settings.mountRequest, response: settings.mount },
   'DELETE /api/fs/mounts/:id': { response: pairing.ok },
-  // Studios and Compute Link
+  // Tailscale & synced drives
+  'GET /api/tailscale/status': { response: settings.tailscaleStatus },
+  'GET /api/tailscale/drives': { response: settings.tailscaleDrives },
+  // Studios
   'GET /api/studio/3d/status': { response: studios.studio3dStatus },
   'GET /api/studio/3d/projects': { response: studios.studio3dProjects },
   'POST /api/studio/3d/projects': { request: studios.studio3dCreateRequest, response: studios.studio3dProjectDetail },
@@ -113,10 +116,6 @@ export const api = {
   'GET /api/studio/obs/recordings': { response: studios.obsStudioRecordings },
   'DELETE /api/studio/obs/recordings/:id': { response: pairing.ok },
   'GET /api/studio/obs/assets': { response: studios.obsStudioAssets },
-  'GET /api/compute/status': { response: studios.computeStatus },
-  'PUT /api/compute/settings': { request: studios.computeSettingsRequest, response: studios.computeSettings },
-  'GET /api/compute/jobs': { response: studios.computeJobs },
-  'GET /api/jobs': { response: studios.jobQueueStatus },
 } satisfies Record<string, Contract>;
 
 export type RouteKey = keyof typeof api;

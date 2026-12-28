@@ -65,19 +65,48 @@ export function storageBrowser({ libraries = [], startPath = '', selecting = fal
     where.textContent = 'Server locations';
     fill(list);
     if (focus) where.focus({ preventScroll: true });
-    return load('/api/fs/locations', 'Loading locations…', (data) => {
+    return load('/api/fs/locations', 'Loading locations…', async (data) => {
       pathBox.placeholder = data.platform === 'win32' ? 'D:\\Media or \\\\NAS\\Media' : '/mnt/media';
       const mountedPaths = new Set(data.mounts.map((mount) => mount.path));
       const libraryRows = libraries.flatMap((lib) => lib.paths.filter((p) => !mountedPaths.has(p))
         .map((p) => entry(lib.name, p, 'folder', () => open(p, true))));
+      let remoteRows = [];
+      if (!selecting) {
+        const tsResp = await api('/api/tailscale/drives').catch(() => ({ drives: [] }));
+        remoteRows = (tsResp?.drives ?? []).filter((d) => d.online).map((d) =>
+          entry(`${d.peerName} · ${d.name}`, `Tailscale (${d.peerIp}) · ${d.path}`, 'drive', () => openRemote(d, d.path, true)),
+        );
+      }
       fill(list,
         data.mounts.map(({ path }) => entry(path, 'Mounted drive', 'drive', () => open(path, true))),
         libraryRows,
         data.roots.filter((root) => !mountedPaths.has(root.path))
           .map((root) => entry(root.name, '', 'drive', () => open(root.path, true))),
-        !data.mounts.length && !libraryRows.length && !data.roots.length ? message('Enter a server folder path to open it.') : null,
+        remoteRows,
+        !data.mounts.length && !libraryRows.length && !data.roots.length && !remoteRows.length ? message('Enter a server folder path to open it.') : null,
       );
     });
+  }
+
+  function openRemote(drive, folder, focus = false) {
+    current = '';
+    onFolder('');
+    search.hidden = back.hidden = true;
+    where.textContent = `${drive.peerName} (${drive.peerIp}) · ${folder}`;
+    fill(list);
+    if (focus) where.focus({ preventScroll: true });
+    return load(
+      `/api/tailscale/peers/${encodeURIComponent(drive.peerId)}/fs?${new URLSearchParams({ path: folder, files: '1' })}`,
+      `Opening ${drive.peerName}…`,
+      (data) => {
+        where.textContent = `${drive.peerName} · ${data.path || folder}`;
+        up.hidden = data.parent === null || data.parent === undefined;
+        up.onclick = () => openRemote(drive, data.parent, true);
+        const folders = (data.dirs || []).map((item) => entry(item.name, '', 'folder', () => openRemote(drive, item.path, true)));
+        const files = (data.files || []).map((item) => entry(item.name, '', 'file'));
+        fill(list, folders, files, !folders.length && !files.length ? message('This folder is empty.') : null);
+      },
+    );
   }
 
   function open(folder, focus = false) {
