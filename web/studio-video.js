@@ -624,7 +624,7 @@ export async function videoStudioView(ctx) {
     const p = st.project;
     fill(topBar,
       h('div.st3-group',
-        h('span.st3-title', icon('scissors'), 'Video Studio'),
+        h('h1.st3-title', icon('scissors'), 'Video Studio'), cols.focusButton,
         p
           ? h('select.st3-select', {
               'aria-label': 'Project',
@@ -713,13 +713,14 @@ export async function videoStudioView(ctx) {
                 ),
               )),
             )
-          : h('div.vs-drop-hint', {
+          : h('button.vs-drop-hint', {
+              type: 'button', onclick: () => uploadInput.click(),
               ondragover: (e) => e.preventDefault(),
               ondrop: (e) => {
                 e.preventDefault();
                 for (const f of e.dataTransfer?.files || []) void uploadMediaFile(f);
               },
-            }, 'Drop videos, images, or audio here, or click Import Files.'),
+            }, icon('plus'), 'Drop or choose video, images or audio'),
       ),
       h('div.st3-section',
         h('div.st3-section-label', 'Add Title'),
@@ -750,10 +751,10 @@ export async function videoStudioView(ctx) {
     const fps = Number(st.project?.settings?.fps || 30);
     fill(transportBar,
       h('div.st3-group',
-        h('button.btn.small', { type: 'button', onclick: () => seekTo(0) }, '⏮'),
-        h('button.btn.small', { type: 'button', onclick: () => seekTo(st.playhead - 1 / fps) }, '◀'),
+        h('button.btn.small', { type: 'button', 'aria-label': 'Jump to start', onclick: () => seekTo(0) }, '⏮'),
+        h('button.btn.small', { type: 'button', 'aria-label': 'Previous frame', onclick: () => seekTo(st.playhead - 1 / fps) }, '◀'),
         h('button.btn.small.primary', { type: 'button', onclick: () => (st.playing ? pause() : play()) }, st.playing ? 'Pause' : 'Play'),
-        h('button.btn.small', { type: 'button', onclick: () => seekTo(st.playhead + 1 / fps) }, '▶'),
+        h('button.btn.small', { type: 'button', 'aria-label': 'Next frame', onclick: () => seekTo(st.playhead + 1 / fps) }, '▶'),
         timecodeEl,
       ),
       h('div.vs-meter-box',

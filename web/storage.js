@@ -153,8 +153,8 @@ export function storageBrowser({ libraries = [], startPath = '', selecting = fal
 
   const el = h('div.picker',
     h('form.storage-form', { onsubmit(event) { event.preventDefault(); open(pathBox.value.trim(), true); } },
-      pathBox, h('button.btn', { type: 'submit' }, 'Open path')),
-    h('div.storage-nav', h('button.btn', { type: 'button', autofocus: selecting, onclick: () => locations(true) }, 'Locations'), up, back),
+      pathBox, h('button.btn', { type: 'submit' }, icon('folder'), 'Open path')),
+    h('div.storage-nav', h('button.btn', { type: 'button', autofocus: selecting, onclick: () => locations(true) }, icon('server'), 'Locations'), up, back),
     where, search, status, error, list,
   );
   void open(startPath.trim());

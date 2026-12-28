@@ -37,7 +37,7 @@ async function runPlayer(script: string, width?: number) {
         res.writeHead(404).end();
       }
     } else {
-      res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html>${width ? '<link rel="stylesheet" href="/styles.css">' : ''}<div id="app"></div>
+      res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><meta charset="utf-8">${width ? '<link rel="stylesheet" href="/styles.css">' : ''}<div id="app"></div>
         <script type="module">
           const network = window.fetch.bind(window);
           const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
@@ -660,6 +660,12 @@ test('mini player toggles cleanly on desktop, ignores browsing keys, and is disa
     });
     const video = view.el.querySelector('video');
     await until(() => video.src.endsWith('/mini/master.m3u8'));
+
+    const clockButton = view.el.querySelector('.p-controls button.time');
+    clockButton.click();
+    if (!clockButton.textContent.startsWith('−')) throw new Error('Remaining time missing');
+    clockButton.click();
+    if (!clockButton.textContent.includes(' / ')) throw new Error('Duration missing');
 
     // Enter mini mode via desktop button.
     const miniBtn = view.el.querySelector('.p-controls button[aria-label="Mini player"]');

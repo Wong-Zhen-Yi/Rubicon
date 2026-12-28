@@ -23,13 +23,18 @@ function build() {
   const next = h('button.pv-btn.pv-side.pv-next', { type: 'button', 'aria-label': 'Next photo', title: 'Next (→)' }, icon('right'));
   const info = h('aside.pv-info', { hidden: true, 'aria-label': 'Photo details' });
   const status = h('div.pv-status', { role: 'status' });
+  const fit = h('button', { type: 'button', 'aria-label': 'Fit to window', title: 'Fit to window (0)', onclick: () => resetZoom(s) }, 'Fit');
+  const zoom = h('div.pv-zoom', { role: 'group', 'aria-label': 'Zoom' },
+    h('button', { type: 'button', 'aria-label': 'Zoom out', onclick: () => zoomAt(s, s.zoom / 1.5) }, '−'),
+    fit,
+    h('button', { type: 'button', 'aria-label': 'Zoom in', onclick: () => zoomAt(s, s.zoom * 1.5) }, '+'));
   const el = h('div.photo-viewer', { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Photo viewer', tabIndex: -1 },
     stage,
     h('div.pv-top', close, h('div.pv-title', name, position), h('div.pv-actions', infoBtn, editBtn, download)),
-    prev, next, info, status,
+    prev, next, zoom, info, status,
   );
   const s = {
-    el, stage, img, name, position, close, editBtn, infoBtn, download, prev, next, info, status,
+    el, stage, img, fit, name, position, close, editBtn, infoBtn, download, prev, next, info, status,
     photo: null, scope: 'album', seq: 0, returnFocus: null, idleTimer: 0,
     zoom: 1, x: 0, y: 0, pointers: new Map(), gesture: null,
   };
@@ -180,7 +185,7 @@ function onKey(s, e) {
     resetZoom(s);
   } else if (e.key === 'Tab') {
     // Keep focus inside the viewer while it is open.
-    const items = [...s.el.querySelectorAll('button:not([hidden]), a[href]')].filter((x) => !x.closest('[hidden]'));
+    const items = [...s.el.querySelectorAll('button:not([hidden]), a[href]')].filter((x) => x.getClientRects().length);
     if (!items.length) return;
     const i = items.indexOf(document.activeElement);
     if (e.shiftKey && i <= 0) {
@@ -204,6 +209,7 @@ function wake(s) {
 // ---- Zoom and pan ------------------------------------------------------------------------------
 
 function apply(s) {
+  s.fit.textContent = s.zoom === 1 ? 'Fit' : Math.round(s.zoom * 100) + '%';
   s.img.style.transform = s.zoom === 1 ? '' : `translate(${s.x}px, ${s.y}px) scale(${s.zoom})`;
   s.el.classList.toggle('pv-zoomed', s.zoom > 1);
 }

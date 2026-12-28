@@ -10,13 +10,13 @@ export function applyAppearance() {
 }
 
 const THEMES = [
-  { id: 'Dark', booth: '#141823', wall: '#1b2030', line: '#333a50', ink: '#ebe6da' },
-  { id: 'OLED black', booth: '#000000', wall: '#0d0d10', line: '#383840', ink: '#ebe6da' },
+  { id: 'Dark', booth: '#101115', wall: '#17181e', line: '#32343e', ink: '#f6f6f7' },
+  { id: 'OLED black', booth: '#000000', wall: '#0d0d10', line: '#383840', ink: '#f6f6f7' },
   { id: 'Light', booth: '#f6f7fa', wall: '#ffffff', line: '#cdd4df', ink: '#162238' },
 ];
 
 const ACCENTS = [
-  { id: 'Amber', dark: '#f2b544', light: '#915500' },
+  { id: 'Amber', dark: '#ffbd59', light: '#915500' },
   { id: 'Sky', dark: '#79cbff', light: '#00669d' },
   { id: 'Mint', dark: '#7de2bc', light: '#006b51' },
   { id: 'Rose', dark: '#ffa6bc', light: '#aa2957' },
@@ -133,9 +133,10 @@ export async function activityView() {
   const note = h('p.muted.small');
   const toggle = h('button.btn', { type: 'button', onclick: () => change(paused ? 'resume' : 'pause') });
   const retry = h('button.btn', { type: 'button', onclick: () => change('retry') }, 'Retry failed jobs');
-  const el = h('div', h('div.page-head', h('h1', 'Activity')),
-    h('div.panel', h('h2', 'Playback sessions'), sessions,
-      h('h2', 'Background work'), jobs, h('div', h('div.actions', toggle, retry), note)));
+  const el = h('div.activity-page', h('div.page-head', h('h1', 'Activity')),
+    h('section', h('h2', icon('tv'), 'Playback sessions'), sessions),
+    h('section', h('div.activity-head', h('h2', icon('activity'), 'Background work'),
+      h('div.actions', toggle, retry)), jobs, note));
   let timer, paused, disposed = false, version = 0;
   function schedule() {
     clearTimeout(timer);
@@ -148,7 +149,7 @@ export async function activityView() {
   };
   document.addEventListener('visibilitychange', onVisibility);
   function task(name, text, active, done, total) {
-    return h('div.status', h('strong', name), h('span.muted', text),
+    return h('div.status', { 'data-active': String(Boolean(active)) }, h('strong', name), h('span.muted', text),
       active ? h('progress', { 'aria-label': name, max: total || 1, value: total ? done : undefined }) : null);
   }
   async function change(action) {
@@ -194,7 +195,7 @@ export async function activityView() {
       toggle.textContent = paused ? 'Resume background work' : 'Pause background work';
       retry.hidden = !data.canManage || paused || !(scan.errors || captions.failed || captions.problem || translation?.failed || modelThumbs?.failed);
       note.textContent = (paused ? 'Paused after current jobs finish. ' : '') + (data.canManage
-        ? 'Playback continues during a pause. Retrying runs a new scan and checks missing captions and translations.'
+        ? 'Playback continues during a pause.' + (retry.hidden ? '' : ' Retrying runs a new scan and checks missing captions and translations.')
         : 'Manage background work on the server computer.');
     } catch (error) { note.textContent = error.message; }
     finally { if (!disposed && id === version) schedule(); }

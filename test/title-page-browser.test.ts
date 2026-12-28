@@ -107,6 +107,16 @@ test('title pages do not wait for the graphics card check', { skip: (!chrome && 
       asked.at(-1).reject(new TypeError('Failed to fetch'));
       await settle();
       out.failed = seen();
+      if (innerWidth >= 761) {
+        const filter = document.querySelector('.episode-head input');
+        filter.click();
+        document.querySelector('.episode > button[title="Mark watched"]').click();
+        await wait(() => document.querySelector('.episodes .empty'), 'completed season');
+        if (document.querySelector('.episode-head .sub').textContent !== '1 of 1 watched') throw new Error('Stale season count');
+        filter.click();
+        document.querySelector('.episode > button[title="Mark unwatched"]').click();
+        await wait(() => document.querySelector('.episode-head .sub').textContent === '0 of 1 watched', 'season progress reset');
+      }
       // It can after all, for instance with another ffmpeg.
       await open('${item}');
       await answer({ available: true, target: 2160 });

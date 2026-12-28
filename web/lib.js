@@ -179,6 +179,8 @@ const ICONS = {
   edit: 'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z',
   scissors: 'M6 6a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM6 12a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12',
   link: 'M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71',
+  video: 'M3 6h12v12H3zM15 10l6-4v12l-6-4',
+  mic: 'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11v1a7 7 0 0 0 14 0v-1M12 19v3M9 22h6',
   broadcast: 'M12 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M16.24 7.76a6 6 0 0 1 0 8.48M7.76 16.24a6 6 0 0 1 0-8.48M19.07 4.93a10 10 0 0 1 0 14.14M4.93 19.07a10 10 0 0 1 0-14.14',
   panelLeft: 'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM9 3v18',
   panelRight: 'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM15 3v18',
@@ -423,7 +425,21 @@ export const prefs = {
 };
 
 export function emptyState(title, text, ...actions) {
-  return h('div.empty', h('h2', title), text ? h('p', { style: { margin: 0 } }, text) : null, ...actions);
+  return h('div.empty', h('span.empty-symbol', icon('info')), h('h2', title), text ? h('p', { style: { margin: 0 } }, text) : null, ...actions);
+}
+
+export function tileSizePicker(page, key) {
+  const picker = h('select.tile-size', { 'aria-label': 'Thumbnail size', title: 'Thumbnail size' },
+    h('option', { value: 'small' }, 'Small tiles'),
+    h('option', { value: 'medium' }, 'Medium tiles'),
+    h('option', { value: 'large' }, 'Large tiles'));
+  picker.value = store.get(key, 'medium');
+  page.dataset.tiles = picker.value;
+  picker.addEventListener('change', () => {
+    page.dataset.tiles = picker.value;
+    store.set(key, picker.value);
+  });
+  return picker;
 }
 
 const storeCache = new Map();

@@ -49,6 +49,15 @@ test('photo pages and the viewer work on a desktop and a phone', { skip: (!chrom
       await wait(() => location.hash.startsWith('#/album/') && document.querySelectorAll('.photo-tile').length === 200, 'album tiles');
       await wait(() => document.querySelectorAll('.photo-tile img.loaded').length >= 4, 'thumbnails');
       const tile = document.querySelector('.photo-tile');
+      if (!${phone}) {
+        const size = document.querySelector('.photo-page .tile-size');
+        const width = tile.offsetWidth;
+        size.value = 'large';
+        size.dispatchEvent(new Event('change'));
+        if (!size.offsetWidth || tile.offsetWidth <= width) throw new Error('Thumbnail size did not change');
+        size.value = 'medium';
+        size.dispatchEvent(new Event('change'));
+      }
       const square = Math.abs(tile.offsetWidth - tile.offsetHeight) <= 1;
       const noSideScroll = document.documentElement.scrollWidth <= innerWidth;
       document.querySelector('.photo-grid').dataset.keep = 'yes';
@@ -66,6 +75,13 @@ test('photo pages and the viewer work on a desktop and a phone', { skip: (!chrom
       const img = document.querySelector('.pv-img');
       const fills = Math.abs(viewer.offsetWidth - innerWidth) <= 1 && Math.abs(viewer.offsetHeight - innerHeight) <= 1;
       const contained = inView(img);
+      if (!${phone}) {
+        const zoom = viewer.querySelector('.pv-zoom');
+        zoom.querySelector('[aria-label="Zoom in"]').click();
+        if (!zoom.offsetWidth || !zoom.textContent.includes('150%')) throw new Error('Zoom controls did not update');
+        zoom.querySelector('button:nth-child(2)').click();
+        if (viewer.classList.contains('pv-zoomed') || img.style.transform) throw new Error('Fit did not restore the photo');
+      }
       const firstPosition = document.querySelector('.pv-position').textContent;
       document.querySelector('.pv-actions button').click();
       const info = document.querySelector('.pv-info');

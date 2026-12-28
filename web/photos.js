@@ -1,6 +1,6 @@
 // Photos libraries: the album list (All Photos first), an album's or the whole library's photo grid, and photo cards
 // for Home. The full-screen viewer is in photo-viewer.js.
-import { api, byName, bytes, emptyState, fill, h, icon, longList, store } from './lib.js';
+import { api, byName, bytes, emptyState, fill, h, icon, longList, store, tileSizePicker } from './lib.js';
 import { hiddenNote, hideButton } from './hide.js';
 import { lockButton } from './lock.js';
 import { albumQuery, modelGridView } from './models.js';
@@ -138,7 +138,8 @@ export async function photoGridView({ params }, scope) {
       h('h1', title),
       crumbs,
       h('div.sub', [photoCount(first.total), dates].filter(Boolean).join(' · '))),
-    scope === 'album' ? h('div.toolbar', lockButton({ album: id }, 'album')) : null,
+    h('div.toolbar', first.total ? tileSizePicker(el, 'photoTiles') : null,
+      scope === 'album' ? lockButton({ album: id }, 'album') : null),
   ));
   if (!first.total) {
     el.append(emptyState('No photos here', 'The pictures in this folder may have been moved or deleted.'));

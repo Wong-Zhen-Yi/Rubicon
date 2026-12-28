@@ -6,7 +6,7 @@ import { art, frameCard, gridSection, movieCard, seriesCard, shelf, spotlight, w
 import { applyChange, keepFocus, liveCard, onStateChange, redrawCards, watchLive } from './live.js';
 import { homeShortcutHelp, loadPairingQr, openPairDialog } from './pair.js';
 import { playerView } from './player.js';
-import { settingsView } from './settings.js';
+import { editLibrary, settingsView } from './settings.js';
 import { storageBrowser } from './storage.js';
 
 import { activityView, applyAppearance } from './preferences.js';
@@ -518,6 +518,13 @@ window.addEventListener('rubicon:signed-out', () => {
 });
 
 // ---------- Shell ----------
+const studios = [
+  ['3d', 'cube', '3D Studio'],
+  ['photo', 'edit', 'Photo Studio'],
+  ['video', 'scissors', 'Video Studio'],
+  ['obs', 'broadcast', 'Broadcast Studio'],
+];
+
 const isStudioRoute = (path) => path.startsWith('/studio/');
 const isWorkspaceRoute = (path) => isStudioRoute(path) || path === '/settings' || path.startsWith('/settings/');
 
@@ -543,6 +550,13 @@ function syncShellLayout(path = currentRoute().path) {
   const studio = isStudioRoute(path);
   const leftCollapsed = isShellLeftCollapsed(path);
   shell.classList.toggle('is-studio-route', studio);
+  const search = rail.querySelector('a[data-path="/search"]');
+  const hint = search?.querySelector('kbd');
+  if (hint) {
+    hint.hidden = isWorkspaceRoute(path);
+    if (hint.hidden) search.removeAttribute('aria-keyshortcuts');
+    else search.setAttribute('aria-keyshortcuts', 'Control+k Meta+k');
+  }
   shell.classList.toggle('left-collapsed', leftCollapsed);
   rail.classList.toggle('is-collapsed', leftCollapsed);
   rail.dataset.collapsed = leftCollapsed ? 'true' : 'false';
@@ -554,6 +568,18 @@ function syncShellLayout(path = currentRoute().path) {
 }
 
 document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+    const { path, query } = currentRoute();
+    if (e.defaultPrevented || !document.querySelector('.shell') || isWorkspaceRoute(path) || compactNavigation.matches
+      || document.querySelector('dialog[open], .photo-viewer, .model-viewer, .player:not(.mini)')) return;
+    e.preventDefault();
+    const input = document.querySelector('.main .search-field input');
+    if (path === '/search' && query.get('mode') !== 'files' && input) {
+      input.focus();
+      input.select();
+    } else go('/search');
+    return;
+  }
   if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
   if (e.key !== '[' && e.key !== ']') return;
   if (document.querySelector('dialog[open], .photo-viewer, .model-viewer, .player:not(.mini)')) return;
@@ -582,6 +608,7 @@ function ensureShell() {
     title: 'Overview',
     iconName: 'panelRight',
     storageKey: 'col.shell.right',
+    defaultCollapsed: true,
     className: 'shell-right',
     ariaLabel: 'Overview',
     onChange: (collapsed) => {
@@ -625,40 +652,23 @@ function renderShellRight(path = currentRoute().path) {
   if (!shellRight || shellRight.el.hidden) return;
   const visibleLibs = state.libraries.filter((l) => !l.hidden);
   const currentTheme = store.get('theme', 'Dark');
-  const bothCollapsed = isShellLeftCollapsed(path) && shellRight.isCollapsed();
-
-  const studioShortcuts = [
-    ['#/studio/3d', 'cube', '3D'],
-    ['#/studio/photo', 'edit', 'Photo'],
-    ['#/studio/video', 'scissors', 'Video'],
-    ['#/studio/obs', 'broadcast', 'Broadcast'],
-  ];
-
   fill(shellRight.body,
     h('section.sr-card',
-      h('div.sr-head',
-        h('span.sr-label', 'Workspace'),
-        h('span.sr-pill', routeLabel(path)),
-      ),
-      h('div.sr-actions',
-        h('a.btn.small', { href: '#/search' }, icon('search'), 'Search'),
-        h('a.btn.small', { href: '#/watchlist' }, icon('list'), 'Watchlist'),
-        h('button.btn.small', {
-          type: 'button',
-          title: 'Compress both left and right columns (Alt+[ / Alt+])',
-          onclick: () => {
-            setShellLeftCollapsed(!bothCollapsed, path);
-            shellRight.setCollapsed(!bothCollapsed);
-          },
-        }, icon('expand'), 'Focus Mode'),
-      ),
+      h('div.sr-head', h('span.sr-label', 'Workspace'), h('span.sr-pill', routeLabel(path))),
+      h('button.btn.small', {
+        type: 'button',
+        onclick: () => {
+          setShellLeftCollapsed(true, path);
+          shellRight.setCollapsed(true);
+          railToggle.el.focus();
+        },
+      }, icon('expand'), 'Focus mode'),
     ),
-
     h('section.sr-card',
       h('div.sr-head', h('span.sr-label', 'Studios')),
       h('div.sr-studio-grid',
-        studioShortcuts.map(([href, glyph, label]) =>
-          h('a.sr-studio-btn', { href }, icon(glyph), h('span', label)),
+        studios.map(([id, glyph, label]) =>
+          h('a.sr-studio-btn', { href: '#/studio/' + id }, icon(glyph), h('span', label.replace(' Studio', ''))),
         ),
       ),
     ),
@@ -682,20 +692,24 @@ function renderShellRight(path = currentRoute().path) {
       : null,
 
     h('section.sr-card',
-      h('div.sr-head', h('span.sr-label', 'Quick Theme')),
+      h('div.sr-head', h('span.sr-label', 'Theme')),
       h('div.sr-theme-pills',
         ...['Dark', 'OLED black', 'Light'].map((t) =>
           h('button.st3-pill' + (currentTheme === t ? '.active' : ''), {
-            type: 'button',
+            type: 'button', 'aria-pressed': String(currentTheme === t),
             onclick: () => {
               store.set('theme', t);
               applyAppearance();
-              renderShellRight(path);
+              keepFocus(shellRight.body, () => renderShellRight(path));
             },
           }, t === 'OLED black' ? 'OLED' : t),
         ),
       ),
-      h('p.muted.small', { style: { margin: '0' } }, 'Tip: Alt+[ and Alt+] compress left and right columns.'),
+    ),
+    h('section.sr-card',
+      h('div.sr-head', h('span.sr-label', 'Keyboard shortcuts')),
+      h('div.sr-head', 'Toggle navigation', h('kbd', 'Alt + [')),
+      h('div.sr-head', 'Toggle overview', h('kbd', 'Alt + ]')),
     ),
   );
 }
@@ -742,23 +756,24 @@ function railLink(attrs, glyph, label, ...extra) {
   return h('a', { title: label, ...attrs }, icon(glyph), h('span.rail-label', label), ...extra);
 }
 
+function addLibrary() {
+  editLibrary(null, () => {
+    if (currentRoute().path === '/settings/libraries') redrawPage();
+    else go('/settings/libraries');
+  });
+}
+
 function renderRail() {
   const rail = document.querySelector('.rail');
   if (!rail) return;
-  const primary = [
-    railLink({ href: '#/', 'data-path': '/' }, 'home', 'Home'),
-    railLink({ href: '#/search', 'data-path': '/search' }, 'search', 'Search'),
-  ];
+  const search = railLink({ href: '#/search', 'data-path': '/search' }, 'search', 'Search');
+  const primary = [railLink({ href: '#/', 'data-path': '/' }, 'home', 'Home'), search];
   const libraries = state.libraries.filter((l) => !l.hidden).map((l) => h('div.rail-library',
     railLink({ href: `#/library/${l.id}`, 'data-path': `/library/${l.id}` }, libraryIcon(l.type), l.name, h('span.count', String(l.count))),
     h('button.rail-hide', { type: 'button', title: 'Hide on every device', 'aria-label': `Hide ${l.name}`, onclick: () => setLibraryHidden(l, true) }, icon('eyeOff')),
   ));
-  const studios = [
-    railLink({ href: '#/studio/3d', 'data-path': '/studio/3d' }, 'cube', '3D Studio'),
-    railLink({ href: '#/studio/photo', 'data-path': '/studio/photo' }, 'edit', 'Photo Studio'),
-    railLink({ href: '#/studio/video', 'data-path': '/studio/video' }, 'scissors', 'Video Studio'),
-    railLink({ href: '#/studio/obs', 'data-path': '/studio/obs' }, 'broadcast', 'Broadcast Studio'),
-  ];
+  const studioLinks = studios.map(([id, glyph, label]) =>
+    railLink({ href: '#/studio/' + id, 'data-path': '/studio/' + id }, glyph, label));
   const activity = railLink({ href: '#/activity', 'data-path': '/activity' }, 'activity', 'Activity');
   const saved = railLink({ href: '#/watchlist', 'data-path': '/watchlist' }, 'list', 'Watchlist');
   const settings = railLink({ href: '#/settings', 'data-path': '/settings' }, 'gear', 'Settings');
@@ -777,7 +792,7 @@ function renderRail() {
     railToggle = null;
     fill(rail, primary,
       railDisclosure('Libraries', 'film', libraries.length ? libraries : [h('a', { href: '#/settings/libraries' }, state.me?.canManage ? 'Manage libraries' : 'See libraries')]),
-      railDisclosure('More', 'gear', [...studios, saved, activity, lockEntry, settings, pair]),
+      railDisclosure('More', 'gear', [...studioLinks, saved, activity, lockEntry, settings, pair]),
     );
   } else {
     railToggle = createColumnToggle({
@@ -786,17 +801,24 @@ function renderRail() {
       collapsed: isShellLeftCollapsed(),
       onToggle: () => setShellLeftCollapsed(!isShellLeftCollapsed()),
     });
+    search.append(h('kbd', { 'aria-hidden': 'true' }, /Mac/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'));
+
     fill(rail,
       h('div.rail-head',
         h('a.brand', { href: '#/', title: 'Rubicon' }, h('img', { src: '/icon.svg', alt: '' }), h('span.brand-name', 'Rubicon')),
         railToggle.el,
       ),
-      primary, saved,
-      libraries.length ? h('div.rail-group', 'Libraries') : null,
-      libraries,
-      h('div.rail-group', 'Studio'),
-      studios,
-      h('div.spacer'), activity, lockEntry, pair, settings,
+      primary, saved, activity,
+      (libraries.length || state.me?.canManage) ? h('div.rail-group', 'Libraries',
+        libraries.length && state.me?.canManage ? h('button.col-toggle', {
+          type: 'button', title: 'Add library', 'aria-label': 'Add library', onclick: addLibrary,
+        }, icon('plus')) : null) : null,
+      libraries.length ? libraries : state.me?.canManage ? h('button.rail-add', {
+        type: 'button', title: 'Add library', onclick: addLibrary,
+      }, icon('plus'), h('span.rail-label', 'Add library')) : null,
+      h('div.rail-group', 'Studios'),
+      studioLinks,
+      h('div.spacer'), lockEntry, pair, settings,
     );
   }
   markRail(currentRoute().path);
@@ -927,7 +949,7 @@ async function finishPairing(me) {
     h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }),
     title,
     h('p', 'Open Rubicon at this address or reuse your permanent pairing link in this browser next time.'),
-    h('button.btn.primary.large', { type: 'button', onclick: () => start(me) }, 'Open library'),
+    h('button.btn.primary.large', { type: 'button', onclick: () => start(me) }, 'Open library', icon('right')),
     homeShortcutHelp({ atHome: true }),
   )));
   store.set('mobileSplashSeen', true);
@@ -1013,7 +1035,7 @@ async function boot() {
  */
 function showSplash(me) {
   document.title = 'Rubicon';
-  const enter = h('button.btn.primary.large', { type: 'button', onclick: () => start(me) }, 'Open library');
+  const enter = h('button.btn.primary.large', { type: 'button', onclick: () => start(me) }, 'Open library', icon('right'));
   const pair = me.local
     ? h('div.splash-pair', { hidden: true },
       h('div.qr-frame'),
@@ -1023,10 +1045,10 @@ function showSplash(me) {
   fill(app,
     h('div.auth.splash',
       h('div.splash-card',
-        h('img', { src: '/icon.svg', alt: '', width: 72, height: 72 }),
-        h('h1', 'Rubicon'),
-        pair,
+        h('h1', h('img', { src: '/icon.svg', alt: '', width: 72, height: 72 }), 'Rubicon'),
+        h('p.splash-caption', 'Your personal media library'),
         enter,
+        pair,
       ),
     ),
   );
@@ -1052,11 +1074,34 @@ function modelView() {}
 
 // ---------- Home ----------
 async function watchlistView() {
-  const el = h('div');
   let titles = await savedTitles();
-  const draw = () => fill(el, h('div.page-head', h('h1', 'Watchlist')),
-    titles.length ? h('div.grid', titles.map(x => x.kind ? movieCard(x) : seriesCard(x)))
-      : emptyState('Save something for later', 'Open the ••• menu on a title to add it to this device’s watchlist.', h('a.btn', { href: '#/' }, 'Browse Home')));
+  const count = h('div.sub');
+  const results = h('div');
+  const filter = h('input', { type: 'search', placeholder: 'Filter saved titles', 'aria-label': 'Filter saved titles' });
+  const kind = h('select', { 'aria-label': 'Watchlist type' },
+    h('option', { value: 'all' }, 'All titles'), h('option', { value: 'movies' }, 'Movies'), h('option', { value: 'shows' }, 'Shows'));
+  const tools = h('div.toolbar', h('label.search-field.compact', icon('search'), filter), kind);
+  const el = h('div.watchlist', h('div.page-head', h('div', h('h1', 'Watchlist'), count), tools), results);
+  const draw = () => {
+    const term = filter.value.trim().toLowerCase();
+    const shown = titles.filter(x => (kind.value === 'all' || (kind.value === 'movies') === Boolean(x.kind))
+      && x.title.toLowerCase().includes(term));
+    tools.hidden = !titles.length;
+    count.textContent = (shown.length === titles.length ? '' : shown.length + ' of ') +
+      titles.length + (titles.length === 1 ? ' title' : ' titles') + ' saved on this device';
+    if (!titles.length) {
+      fill(results, emptyState('Save something for later', 'Open the ••• menu on a title to add it to this device’s watchlist.',
+        h('a.btn.primary', { href: '#/' }, 'Browse Home')));
+    } else if (!shown.length) {
+      fill(results, emptyState('No matching titles', 'Try another title or type.', h('button.btn', {
+        type: 'button', onclick() { filter.value = ''; kind.value = 'all'; draw(); filter.focus(); },
+      }, 'Clear filters')));
+    } else {
+      fill(results, h('div.grid', shown.map(x => x.kind ? movieCard(x) : seriesCard(x))));
+    }
+  };
+  filter.addEventListener('input', draw);
+  kind.addEventListener('change', draw);
   draw();
   const refresh = async (opts) => {
     try {
@@ -1074,7 +1119,7 @@ async function watchlistView() {
 }
 
 async function homeView() {
-  const el = h('div');
+  const el = h('div.home');
   const data = await earlyHome ?? await api('/api/home');
   // Another device may have hidden or shown a library since the side bar was drawn: make it match these shelves.
   const listed = librariesReady.then(() => {
@@ -1107,69 +1152,95 @@ async function homeView() {
   };
 }
 
+function featuredTitles(choices, cleanups) {
+  let index = 0;
+  const stage = h('div.featured-stage', spotlight(choices[0], 'Featured'));
+  if (choices.length === 1) return stage;
+
+  const counter = h('span', '1 / ' + choices.length);
+  const change = (step) => {
+    index = (index + step + choices.length) % choices.length;
+    const hero = spotlight(choices[index], 'Featured');
+    stage.firstElementChild.replaceWith(hero);
+    counter.textContent = (index + 1) + ' / ' + choices.length;
+    if (stage.matches(':focus-within')) announce(hero.querySelector('h2').textContent);
+  };
+  const controls = h('div.featured-controls',
+    counter,
+    h('button.icon-btn', { type: 'button', 'aria-label': 'Previous featured title', onclick: () => change(-1) }, icon('left')),
+    h('button.icon-btn', { type: 'button', 'aria-label': 'Next featured title', onclick: () => change(1) }, icon('right')),
+  );
+  if (!reducedMotion.matches && !store.get('reduceMotion', false)) {
+    let paused = false;
+    const pause = h('button.icon-btn', { type: 'button', onclick() {
+      paused = !paused;
+      sync();
+    } });
+    function sync() {
+      pause.title = paused ? 'Resume rotation' : 'Pause rotation';
+      pause.setAttribute('aria-label', pause.title);
+      fill(pause, icon(paused ? 'play' : 'pause'));
+    }
+    sync();
+    controls.append(pause);
+    const timer = setInterval(() => {
+      if (paused || document.hidden || document.documentElement.classList.contains('pairing-open')
+        || stage.matches(':focus-within, :hover') || !stage.isConnected) return;
+      change(1);
+    }, 12000);
+    cleanups.push(() => clearInterval(timer));
+  }
+  stage.append(controls);
+  return stage;
+}
+
 /** Fills `el` with the Home page. Returns what to call before it is removed or drawn again. */
 function drawHome(el, data) {
   const cleanups = [];
 
-  // Phone nav already says Home; keep an h1 for assistive tech. Desktop keeps a visible title when there is no spotlight.
-  const homeTitle = (featured) => (compactNavigation.matches || featured
-    ? h('h1.visually-hidden', 'Home')
-    : h('div.page-head', h('h1', 'Home')));
+  const choices = data.recent.flatMap(r => r.items || r.series || []);
+  const tools = h('div.home-tools',
+    choices.length ? h('a.btn.mobile-watchlist', { href: '#/watchlist' }, icon('list'), 'Watchlist') : null,
+    choices.length ? h('button.btn', { type: 'button', onclick: async () => {
+      try {
+        const pick = await api('/api/surprise');
+        if (pick && el.isConnected) location.hash = watchHref(pick);
+      } catch (error) { toast(error.message); }
+    } }, icon('shuffle'), 'Surprise me') : null,
+    h('a.btn.manage-libraries', { href: '#/settings/libraries' }, icon('folder'), state.me?.canManage ? 'Manage libraries' : 'Libraries'),
+  );
+  el.append(h('header.home-head', h('h1', 'Home'), tools));
 
   // `recent` has an entry for every library, so this doesn't need to wait for the library list.
   if (!data.recent.length && state.libraries.some((l) => l.hidden)) {
     el.append(
-      homeTitle(false),
       emptyState('Every library is hidden', 'Your files haven’t moved. Choose what to show in Settings.', h('a.btn.primary', { href: '#/settings/libraries' }, icon('eye'), 'Choose libraries')),
     );
     return cleanups;
   }
   if (!data.recent.length && !state.me?.canManage) {
-    el.append(homeTitle(false), emptyState('Nothing to watch yet', 'Libraries are added on the computer running Rubicon.'));
+    el.append(emptyState('Nothing to watch yet', 'Libraries are added on the computer running Rubicon.'));
     return cleanups;
   }
   if (!data.recent.length) {
     el.append(
-      homeTitle(false),
-      emptyState('Add your first library', 'Point the server at a folder of movies, TV shows, photos or 3D models and it will index them.', h('a.btn.primary', { href: '#/settings/libraries' }, icon('plus'), 'Add a library')),
+      h('section.welcome',
+        h('div.eyebrow', 'Get started'),
+        h('h2', 'Add your first library'),
+        h('p', 'Choose a folder of movies, TV shows, photos or 3D models to browse here.'),
+        h('button.btn.primary.large', { type: 'button', onclick: addLibrary }, icon('plus'), 'Add a library'),
+      ),
+      h('section.studio-launcher', h('h2', 'Studios'),
+        h('div.studio-links', studios.map(([id, glyph, label]) =>
+          h('a.studio-link', { href: '#/studio/' + id, 'data-studio': id },
+            icon(glyph), h('span', label), icon('right'))))),
     );
     return cleanups;
   }
 
   const featured = data.continueWatching[0] ? [data.continueWatching[0], 'Continue watching'] : data.nextUp[0] ? [data.nextUp[0], 'Next up'] : null;
-  // Photos and 3D model libraries have their own shelf but never fill the spotlight, which plays things.
-  const choices = data.recent.flatMap(r => r.items || r.series || []);
-  el.append(homeTitle(featured || choices.length));
   if (featured) el.append(spotlight(...featured));
-  else if (choices.length) {
-    let index = 0;
-    let hero = spotlight(choices[index], 'Featured');
-    el.append(hero);
-    if (choices.length > 1 && !reducedMotion.matches && !store.get('reduceMotion', false)) {
-      let paused = false;
-      const pause = h('button.btn.rotate', { type: 'button', onclick() {
-        paused = !paused;
-        pause.textContent = paused ? 'Resume rotation' : 'Pause rotation';
-      } }, 'Pause rotation');
-      el.append(pause);
-      const timer = setInterval(() => {
-        if (paused || document.hidden || document.documentElement.classList.contains('pairing-open') || hero.matches(':focus-within, :hover') || !hero.isConnected) return;
-        index = (index + 1) % choices.length;
-        const next = spotlight(choices[index], 'Featured');
-        hero.replaceWith(next);
-        hero = next;
-      }, 12000);
-      cleanups.push(() => clearInterval(timer));
-    }
-  }
-  if (choices.length) el.append(h('div.home-tools',
-    h('a.btn', { href: '#/watchlist' }, icon('list'), 'Watchlist'),
-    h('button.btn', { type: 'button', onclick: async () => {
-      try {
-        const pick = await api('/api/surprise');
-        if (pick && el.isConnected) location.hash = watchHref(pick);
-      } catch (error) { toast(error.message); }
-    } }, icon('shuffle'), 'Surprise me')));
+  else if (choices.length) el.append(featuredTitles(choices, cleanups));
   const shelves = new Map();
 
   // The featured item is already on screen in the spotlight, so leave it out of its shelf.
@@ -1574,9 +1645,11 @@ async function seriesView({ params, query }) {
   if (!seasons.includes(current)) current = seasons[0];
 
   const list = h('div.episodes');
+  const progress = h('span.sub', { role: 'status' });
+  const unwatched = h('input', { type: 'checkbox', onchange: () => drawSeason() });
   const tabs = h('div.seasons', { role: 'group', 'aria-label': 'Seasons' });
   const drawSeason = () => {
-    fill(tabs, 
+    fill(tabs,
       ...seasons.map((n) =>
         h('button', {
           type: 'button',
@@ -1585,13 +1658,19 @@ async function seriesView({ params, query }) {
             if (n === current) return;
             current = n;
             drawSeason();
+            tabs.querySelector('[aria-pressed="true"]').focus({ preventScroll: true });
             updateEntry({}, `#/series/${s.id}?season=${encodeURIComponent(n)}`);
             announce(seasonName(n));
           },
         }, seasonName(n)),
       ),
     );
-    fill(list, ...data.episodes.filter((e) => e.season === current).map((e) => episodeRow(e, () => refresh())));
+    const season = data.episodes.filter(e => e.season === current);
+    const remaining = season.filter(e => !e.watched);
+    progress.textContent = `${season.length - remaining.length} of ${season.length} watched`;
+    const shown = unwatched.checked ? remaining : season;
+    fill(list, ...shown.map(e => episodeRow(e, () => refresh())));
+    if (!shown.length) list.append(emptyState('Season complete', 'Turn off “Unwatched only” to see every episode.'));
   };
   const refresh = async (opts) => {
     const fresh = await api(`/api/series/${s.id}`, opts);
@@ -1630,8 +1709,7 @@ async function seriesView({ params, query }) {
   drawSeason();
   drawActions();
 
-  const watchedCount = data.episodes.filter((e) => e.watched).length;
-  const el = h('div',
+  const el = h('div.title-view',
     h('section.title-page',
       h('div.backdrop', h('img', { src: s.image, alt: '' })),
       backButton(`/library/${s.libraryId}`),
@@ -1644,13 +1722,13 @@ async function seriesView({ params, query }) {
           h('div.facts',
             s.year ? h('span', String(s.year)) : null,
             h('span', `${seasons.length} season${seasons.length === 1 ? '' : 's'}`),
-            h('span', `${data.episodes.length} episodes`),
-            watchedCount ? h('span', `${watchedCount} watched`) : null,
+            h('span', `${data.episodes.length} episode${data.episodes.length === 1 ? '' : 's'}`),
           ),
           actions,
         ),
       ),
     ),
+    h('div.episode-head', h('h2', 'Episodes'), progress, h('label.check', unwatched, 'Unwatched only')),
     seasons.length > 1 ? tabs : null,
     list,
   );
@@ -1862,7 +1940,7 @@ async function itemView({ params }) {
 
   const audio = m.audio.map((a) => [languageName(a.language), a.title, a.codec?.toUpperCase(), a.channels ? channels(a.channels) : null].filter(Boolean).join(', '));
   const subs = m.subtitles.map((s) => [languageName(s.language) ?? 'Unknown', s.title, s.forced ? 'forced' : null, s.external ? 'file' : null, s.kind === 'bitmap' ? 'picture' : null].filter(Boolean).join(', '));
-  const el = h('div',
+  const el = h('div.title-view',
     h('section.title-page',
       h('div.backdrop', h('img', { src: it.image, alt: '' })),
       backButton(isEp && it.seriesId ? `/series/${it.seriesId}` : `/library/${it.libraryId}`),
@@ -1927,13 +2005,13 @@ async function searchView({ query }) {
   const files = canBrowse && query.get('mode') === 'files';
   const heading = h('div.page-head', h('h1', 'Search'));
   const tabs = !canBrowse ? null : h('nav.tabs', { 'aria-label': 'Search type' },
-    h('a', { href: '#/search', 'aria-current': files ? undefined : 'page' }, 'Titles'),
-    h('a', { href: '#/search?mode=files', 'aria-current': files ? 'page' : undefined }, 'Files & folders'),
+    h('a', { href: '#/search', 'aria-current': files ? undefined : 'page' }, icon('film'), 'Titles'),
+    h('a', { href: '#/search?mode=files', 'aria-current': files ? 'page' : undefined }, icon('folder'), 'Files & folders'),
   );
   if (files) {
     await librariesReady.catch(() => {});
     const browser = storageBrowser({ libraries: state.libraries });
-    return { el: h('div.storage-page', heading, tabs, browser.el), cleanup: browser.cleanup };
+    return { el: h('div.search-page.storage-page', heading, tabs, browser.el), cleanup: browser.cleanup };
   }
   const q = query.get('q') ?? '';
   // Autofocus opens the keyboard on phones and covers the first results; let the viewer tap when ready.
@@ -1942,7 +2020,10 @@ async function searchView({ query }) {
     autofocus: touchDevice.matches ? undefined : true, enterKeyHint: 'search',
   });
   const results = h('div');
-  const hint = () => h('p.muted.search-hint', 'Search by title across every library.');
+  const hint = () => h('div.search-hint',
+    h('h2', 'Search across libraries'),
+    h('p.muted', 'Enter part of a movie, show or episode title.'),
+    h('a.btn', { href: '#/watchlist' }, icon('list'), 'View watchlist'));
   let timer;
   const run = async () => {
     const term = input.value.trim();
@@ -1963,6 +2044,7 @@ async function searchView({ query }) {
     if (data.series.length) parts.push(gridSection('Shows', data.series.map((series) => seriesCard(series))));
     if (data.episodes.length) parts.push(gridSection('Episodes', data.episodes.map((e) => frameCard(e, { play: false })), true));
     const total = data.movies.length + data.series.length + data.episodes.length;
+    if (total) parts.unshift(h('p.muted', `${total} result${total === 1 ? '' : 's'}`));
     fill(results, ...(parts.length ? parts : [emptyState(
       `Nothing matches “${term}”`,
       'Check the spelling, or try part of the title.',
@@ -1981,7 +2063,7 @@ async function searchView({ query }) {
     clearTimeout(timer);
     timer = setTimeout(run, 200);
   });
-  const el = h('div',
+  const el = h('div.search-page',
     heading, tabs,
     h('label.search-field', icon('search'), input),
     results,

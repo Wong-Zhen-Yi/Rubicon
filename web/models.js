@@ -1,7 +1,7 @@
 // 3D model libraries: the album list (All Models first), an album's or the whole library's model grid, and model
 // cards for Home. Tiles without a thumbnail get one drawn by this browser, one at a time, and sent to the server so
 // every device has it. The viewer is in model-viewer.js; the 3D drawing in model-3d.js, loaded only when needed.
-import { announce, api, byName, bytes, emptyState, fill, h, icon, longList, store, toast } from './lib.js';
+import { announce, api, byName, bytes, emptyState, fill, h, icon, longList, store, tileSizePicker, toast } from './lib.js';
 import { createColumnToggle } from './columns.js';
 import { hiddenNote, hideButton } from './hide.js';
 import { lockButton } from './lock.js';
@@ -1201,7 +1201,7 @@ export async function modelGridView({ params }, scope, first = null) {
       h('h1', title),
       crumbs,
       h('div.sub', modelCount(first.total))),
-    h('div.toolbar', first.total ? [sortBy, order] : null, ...albumActions),
+    h('div.toolbar', first.total ? [sortBy, order, tileSizePicker(el, 'modelTiles')] : null, ...albumActions),
   ));
   if (!first.total) {
     el.append(emptyState('No models here', 'The files in this folder may have been moved or deleted.'));

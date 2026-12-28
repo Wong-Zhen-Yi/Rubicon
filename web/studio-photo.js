@@ -1523,11 +1523,12 @@ export async function photoStudioView(ctx) {
   function renderTopBar() {
     fill(topBar,
       h('div.st3-group',
-        h('span.st3-title', icon('palette'), 'Photo Studio'),
+        h('h1.st3-title', icon('palette'), 'Photo Studio'), cols.focusButton,
         h('div.p3d-tabbar',
           ...TOOL_TABS.map((t) =>
             h('button.st3-pill' + (st.tab === t.id ? '.active' : ''), {
               type: 'button',
+              'aria-pressed': String(st.tab === t.id),
               onclick: () => selectTab(t.id),
             }, icon(t.icon), t.label),
           ),

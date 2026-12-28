@@ -215,9 +215,18 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     'aria-valuenow': '0',
     'aria-valuetext': `0:00 of ${clock(duration)}`,
   }, h('div.track', buf, fillBar), knob, hoverTime);
-  const timeLabel = h('span.time', '0:00 / ' + clock(duration));
+  let remaining = false;
+  const timeLabel = h('button.time', {
+    type: 'button', title: 'Show time remaining', 'aria-pressed': 'false',
+    onclick() {
+      remaining = !remaining;
+      timeLabel.title = remaining ? 'Show total duration' : 'Show time remaining';
+      timeLabel.setAttribute('aria-pressed', String(remaining));
+      syncUi(true);
+    },
+  }, '0:00 / ' + clock(duration));
   const modeLabel = h('span.p-mode');
-  const playBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Play', title: 'Play (k)', onclick: togglePlay }, icon('play'));
+  const playBtn = h('button.icon-btn.p-play', { type: 'button', 'aria-label': 'Play', title: 'Play (k)', onclick: togglePlay }, icon('play'));
   const prevBtn = h('button.icon-btn', {
     type: 'button',
     'aria-label': it.previous ? `Previous video: ${it.previous.title}` : 'Previous video',
@@ -290,7 +299,8 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
     : null;
   const miniExpandBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Expand player', title: 'Expand player (i)', onclick: requestExpand }, icon('expand'));
   const miniCloseBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Close mini player', title: 'Close mini player', onclick: requestClose }, icon('close'));
-  const miniBar = h('div.p-mini-bar', miniTitleBtn, miniPlayBtn, miniNextBtn, miniExpandBtn, miniCloseBtn);
+  const miniTime = h('span.p-mini-time');
+  const miniBar = h('div.p-mini-bar', miniTitleBtn, miniTime, miniPlayBtn, miniNextBtn, miniExpandBtn, miniCloseBtn);
 
   const stage = h('div.p-stage', video, subs, center, errorBox);
   const enhancer = canEnhance ? createVideoEnhancer(video, stage) : null;
@@ -811,7 +821,8 @@ export async function playerView({ params, query, stallMs = STALL_MS, mini: init
         lastSec = sec;
         const formatted = clock(t);
         const total = clock(duration);
-        timeLabel.textContent = `${formatted} / ${total}`;
+        timeLabel.textContent = remaining ? '−' + clock(Math.max(0, duration - t)) : `${formatted} / ${total}`;
+        miniTime.textContent = formatted;
         seek.setAttribute('aria-valuenow', String(sec));
         seek.setAttribute('aria-valuetext', `${formatted} of ${total}`);
       }
