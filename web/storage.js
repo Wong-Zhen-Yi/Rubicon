@@ -99,6 +99,7 @@ export function storageBrowser({ libraries = [], startPath = '', selecting = fal
       `/api/tailscale/peers/${encodeURIComponent(drive.peerId)}/fs?${new URLSearchParams({ path: folder, files: '1' })}`,
       `Opening ${drive.peerName}…`,
       (data) => {
+        if (data.skipped) status.textContent = 'Some entries could not be read.';
         where.textContent = `${drive.peerName} · ${data.path || folder}`;
         up.hidden = data.parent === null || data.parent === undefined;
         up.onclick = () => openRemote(drive, data.parent, true);
@@ -119,6 +120,7 @@ export function storageBrowser({ libraries = [], startPath = '', selecting = fal
     fill(list);
     if (focus) where.focus({ preventScroll: true });
     return load(`/api/fs?${new URLSearchParams({ path: folder, files: selecting ? '0' : '1' })}`, 'Opening folder…', (data) => {
+      if (data.skipped) status.textContent = 'Some entries could not be read.';
       current = data.path;
       where.textContent = current;
       pathBox.value = current;
@@ -143,7 +145,7 @@ export function storageBrowser({ libraries = [], startPath = '', selecting = fal
       status.textContent = [
         count === 1 ? '1 match.' : `${count} matches.`,
         data.limited ? 'Search limit reached. Try a smaller folder or a more specific name.' : '',
-        data.skipped ? 'Some folders were inaccessible.' : '',
+        data.skipped ? 'Some entries could not be read.' : '',
       ].filter(Boolean).join(' ');
       fill(list, data.matches.map((result) => entry(result.name, result.relative,
         result.kind === 'folder' ? 'folder' : 'file', () => open(result.kind === 'folder' ? result.path : result.parent, true),

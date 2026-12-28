@@ -13,6 +13,8 @@ export const SOFTWARE_WEBGL = ['--use-angle=swiftshader', '--enable-unsafe-swift
 export interface ChromePage {
   /** Runs `script`, the body of an async function, in the page and returns its result. */
   run(script: string): Promise<any>;
+  /** Sets a phone viewport, including sizes below Chrome's minimum window width. */
+  phoneViewport(width: number, height: number): Promise<void>;
   /** Saves a PNG of what the page shows. */
   screenshot(file: string): Promise<void>;
   close(): Promise<void>;
@@ -76,6 +78,10 @@ export async function openChrome(url: string, size: string, profile: string, ext
       ws.send(JSON.stringify({ id, method, params }));
     });
     return {
+      async phoneViewport(width, height) {
+        const res = await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: true });
+        if (res.error) throw new Error(res.error.message);
+      },
       async run(script: string) {
         for (let attempt = 0; ; attempt++) {
           const res = await send('Runtime.evaluate', { expression: `(async () => { ${script} })()`, awaitPromise: true, returnByValue: true });

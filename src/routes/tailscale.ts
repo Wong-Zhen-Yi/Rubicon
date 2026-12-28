@@ -2,7 +2,7 @@
 // Strictly enforces PIN-locked folder boundaries: locked folders are never listed, shared, or browsable.
 import os from 'node:os';
 import { HttpError, type Router } from '../http.ts';
-import { listFolder, resolveRealPath, storagePath, systemLocations } from '../storage.ts';
+import { folderOpenError, listFolder, resolveRealPath, storagePath, systemLocations } from '../storage.ts';
 import { TailscaleManager, type SharedSystemPayload } from '../tailscale.ts';
 import { requireManager } from './access.ts';
 import { requireLocal, route, type Deps } from './helpers.ts';
@@ -116,13 +116,14 @@ export function registerTailscaleRoutes(r: Router, d: Deps, sharedManager?: Tail
     const abs = storagePath(folder);
     const real = await resolveRealPath(abs);
     if (locks.hidden(abs) || (real !== abs && locks.hidden(real))) {
-      throw new HttpError(400, 'Rubicon cannot open that folder.');
+      throw folderOpenError();
     }
-    const out = await listFolder(abs, ctx.query.get('files') === '1');
+    const { skipped, ...out } = await listFolder(abs, ctx.query.get('files') === '1', (entry) => !locks.hidden(entry));
     return {
       ...out,
       dirs: await filterVisible(out.dirs),
       ...(out.files ? { files: await filterVisible(out.files) } : {}),
+      ...(skipped && !locks.any ? { skipped } : {}),
     };
   });
 

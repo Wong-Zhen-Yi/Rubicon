@@ -51,6 +51,33 @@ function setup(name: string) {
   return { dir, db, user, catalog, scanner, scan };
 }
 
+test('a scan keeps indexing readable entries when one directory entry cannot be classified', async (t) => {
+  const { dir, user, catalog, scan } = setup('partial-directory');
+  const root = path.join(dir, 'Movies');
+  const blocked = path.join(root, 'Unavailable');
+  touch(blocked, 'Existing Film (2020).mkv');
+  const lib = catalog.createLibrary('Test Movies', 'movies', [root]);
+  await scan(lib.id);
+  const existing = catalog.browseLibrary(user, lib.id)!.items![0];
+  touch(root, 'New Film', 'New Film (2021).mkv');
+
+  const { readdir, lstat } = fs.promises;
+  const error = Object.assign(new Error('Entry metadata is unavailable'), { code: 'EACCES', syscall: 'lstat' });
+  t.mock.method(fs.promises, 'readdir', (folder: fs.PathLike, options?: { withFileTypes: true }) =>
+    folder === root && options?.withFileTypes ? Promise.reject(error) : options ? readdir(folder, options) : readdir(folder));
+  t.mock.method(fs.promises, 'lstat', (entry: fs.PathLike) => entry === blocked ? Promise.reject(error) : lstat(entry));
+
+  const status = await scan(lib.id);
+  assert.equal(status.added, 1);
+  assert.equal(status.removed, 0);
+  assert.deepEqual(status.errors, ['Some entries in a library folder could not be read.']);
+  assert.equal(status.roots[0]?.state, 'partial');
+  assert.equal(status.roots[0]?.retained, 1);
+  const items = catalog.browseLibrary(user, lib.id)!.items!;
+  assert.deepEqual(items.map((item) => item.title), ['Existing Film', 'New Film']);
+  assert.equal(items[0]?.id, existing.id);
+});
+
 test('episodes, next up and series artwork use one episode order', async (t) => {
   const { dir, user, catalog, scan } = setup('order');
   const show = path.join(dir, 'Shows', 'Test Show (2001)');
@@ -290,10 +317,15 @@ test('a rescan keeps items in an unreadable folder and removes missing items els
   const original = catalog.listLibraryFiles(lib.id).get(offline);
   assert.ok(original);
 
-  const readdir = fs.promises.readdir;
-  const mock = t.mock.method(fs.promises, 'readdir', async (directory: string, options: { withFileTypes: true }) => {
-    if (directory === folder) throw new Error('Cannot read folder');
+  const { readdir, opendir } = fs.promises;
+  const denied = Object.assign(new Error('Cannot read folder'), { code: 'EACCES' });
+  const readMock = t.mock.method(fs.promises, 'readdir', async (directory: string, options: { withFileTypes: true }) => {
+    if (directory === folder) throw denied;
     return readdir(directory, options);
+  });
+  const openMock = t.mock.method(fs.promises, 'opendir', async (directory: fs.PathLike) => {
+    if (directory === folder) throw denied;
+    return opendir(directory);
   });
   fs.rmSync(gone);
   const status = await scan(lib.id);
@@ -301,7 +333,8 @@ test('a rescan keeps items in an unreadable folder and removes missing items els
   assert.equal(status.removed, 1);
   assert.deepEqual([...catalog.listLibraryFiles(lib.id)], [[offline, original]]);
 
-  mock.mock.restore();
+  readMock.mock.restore();
+  openMock.mock.restore();
   fs.rmSync(offline);
   assert.equal((await scan(lib.id)).removed, 1);
 });

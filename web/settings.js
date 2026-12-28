@@ -45,7 +45,7 @@ const NAV_GROUPS = [
 const TABS = NAV_GROUPS.flatMap((g) => g.items);
 
 /** Sections made only of server settings, which a device that can watch but not manage has no use for. */
-const MANAGER_TABS = new Set(['drives', 'playback', 'language', 'tailscale', 'server']);
+const MANAGER_TABS = new Set(['playback', 'language', 'tailscale', 'server']);
 const tabShown = (id) => Boolean(state.me?.canManage) || !MANAGER_TABS.has(id);
 
 /** What the Settings search finds. `target` is the id of the row or section it scrolls to. */
@@ -62,12 +62,13 @@ const SEARCH_INDEX = [
   { tab: 'appearance', target: 'set-reduceMotion', title: 'Reduce motion', keywords: 'animation transitions accessibility' },
   { tab: 'locks', title: 'Locked folders and PINs', keywords: 'pin hide private password forgot reset unlock lock now' },
   { tab: 'libraries', title: 'Media libraries', keywords: 'movies shows tv photos 3d models blender scan add folder lock hide hidden show' },
-  { tab: 'drives', title: 'Mounted & synced drives', keywords: 'storage disk mount unmount nas network folder path tailscale sync' },
+  { tab: 'drives', target: 'set-mount-drive', title: 'Mount drive', keywords: 'mounted disk unmount external nas network share folder path' },
+  { tab: 'drives', target: 'set-synced-drives', title: 'Synced drives', keywords: 'drive sync tailscale remote network systems', manager: true },
   { tab: 'tailscale', title: 'Tailscale & drive sync', keywords: 'tailscale tailnet vpn sync drives systems peers remote network mesh' },
   { tab: 'playback', target: 'set-encoder', title: 'Hardware conversion', keywords: 'transcode transcoding gpu nvenc nvidia intel qsv quick sync vaapi amd amf videotoolbox cpu processor encoder' },
   { tab: 'playback', target: 'set-transcodes', title: 'Streams converting at once', keywords: 'concurrent max transcodes limit simultaneous' },
   { tab: 'playback', target: 'set-upscale', title: 'Upscale low-resolution video', keywords: 'upscaling 1080p 1440p 4k 2160p preset target super resolution gpu quality anime cinematic sharp' },
-  { tab: 'captions', target: 'set-captions', title: 'Automatic movie captions', keywords: 'whisper auto speech text model ggml' },
+  { tab: 'captions', target: 'set-captions', title: 'Automatic movie captions', keywords: 'whisper auto speech text model ggml', manager: true },
   { tab: 'captions', target: 'set-subtitles', title: 'Subtitle appearance', keywords: 'cc font size opacity background raise lift position style' },
   { tab: 'language', target: 'set-english', title: 'Show titles in English', keywords: 'translate japanese chinese korean cyrillic language' },
   { tab: 'language', target: 'set-model', title: 'Local model', keywords: 'local model llama llama.cpp hermes llm endpoint openai translate translation' },
@@ -243,7 +244,7 @@ function settingsSearch(tab, nav) {
   function draw() {
     const terms = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
     hits = terms.length ? SEARCH_INDEX.filter((item) => {
-      if (!tabShown(item.tab) || (item.target === 'set-captions' && !state.me?.canManage)) return false;
+      if (!tabShown(item.tab) || (item.manager && !state.me?.canManage)) return false;
       const text = `${item.title} ${item.keywords} ${tabMeta(item.tab).label}`.toLowerCase();
       return terms.every((t) => text.includes(t));
     }) : [];
@@ -712,7 +713,7 @@ function browseRemoteDrive(drive) {
     fill(list);
     try {
       const data = await api(`/api/tailscale/peers/${encodeURIComponent(drive.peerId)}/fs?${new URLSearchParams({ path: folder, files: '1' })}`);
-      status.textContent = '';
+      status.textContent = data.skipped ? 'Some entries could not be read.' : '';
       where.textContent = `${drive.peerName} · ${data.path || drive.path}`;
       parentPath = data.parent ?? null;
       up.hidden = parentPath === null;
@@ -747,6 +748,17 @@ function browseRemoteDrive(drive) {
 // ---------- Storage ----------
 async function drivesTab() {
   const panel = h('div.panel');
+  if (!state.me?.canManage) {
+    panel.append(settingCard({ id: 'set-mount-drive', title: 'Mount drive', badge: statusPill('muted', 'Watch only') },
+      settingRow({
+        title: 'Server management required',
+        description: h('span', 'On the computer running Rubicon, open ', h('strong', 'Settings → Devices'),
+          ', find this device, and choose ', h('strong', 'Let it manage'), '. Then reload Rubicon here.'),
+      }).row,
+    ));
+    return { el: panel };
+  }
+
   const openMount = async () => {
     const mounted = await chooseStorage({
       title: 'Mount a drive', button: 'Mount drive', libraries: state.libraries,
@@ -795,12 +807,13 @@ async function drivesTab() {
     fill(panel,
       sectionHeader({
         title: 'Storage',
-        subtitle: 'Drives on this computer plus synced drives from every system connected over Tailscale.',
         scope: 'server',
       }),
       settingCard({
-        title: 'Mounted drives (this computer)',
-        action: mounts.length ? h('button.btn.small', { type: 'button', onclick: openMount }, icon('plus'), 'Mount drive') : null,
+        id: 'set-mount-drive',
+        title: 'Mounted drives',
+        description: 'Save a drive, network share or folder on the server as a location for file browsing and library setup.',
+        action: h('button.btn.primary', { type: 'button', onclick: openMount }, icon('plus'), 'Mount drive'),
       },
         mounts.length
           ? mounts.map((mount) => h('div.list-item',
@@ -809,13 +822,10 @@ async function drivesTab() {
               h('div.s-item-actions',
                 h('button.btn.small', { type: 'button', 'aria-label': `Unmount ${mount.path}`, onclick: () => unmount(mount) }, 'Unmount')),
             ))
-          : emptyState(
-              'No drives mounted yet',
-              'Mount an external drive, network share or folder to find it quickly.',
-              h('button.btn.primary', { type: 'button', onclick: openMount }, icon('plus'), 'Mount drive'),
-            ),
+          : emptyState('No drives mounted yet'),
       ),
       settingCard({
+        id: 'set-synced-drives',
         title: 'Synced drives from connected systems',
         description: 'Drives discovered from other computers running Rubicon on your Tailscale network. PIN-locked folders are never shared.',
         action: h('div.s-item-actions',
@@ -1023,6 +1033,7 @@ async function devicesTab() {
         subtitle: local
           ? 'Phones, tablets and computers that can watch on this server. They stay paired until you remove them. Let a device manage the server only if you trust whoever uses it.'
           : 'Devices that can watch on this server. Pair new ones from the computer running Rubicon.',
+        actions: h('a.btn', { href: '#/settings/drives' }, icon('drive'), 'Open Storage'),
       }),
       settingCard({
         id: 'set-paired',
@@ -1033,7 +1044,8 @@ async function devicesTab() {
           ? devices.map((d) => h('div.list-item',
               h('div.s-icon-tile', icon(/iPhone|iPad|Android/.test(d.name) ? 'phone' : 'laptop')),
               h('div.grow.s-item-body',
-                h('div.s-item-title', d.name, d.current ? statusPill('ok', 'This device') : null, d.canManage ? statusPill('accent', 'Can manage') : null),
+                h('div.s-item-title', d.name, d.current ? statusPill('ok', 'This device') : null,
+                  d.canManage ? statusPill('accent', 'Can manage') : statusPill('muted', 'Watch only')),
                 h('div.s-row-desc', `Paired ${new Date(d.pairedAt * 1000).toLocaleDateString()} · Last used ${ago(d.lastSeen)}`),
               ),
               h('div.s-item-actions',
@@ -1083,7 +1095,7 @@ async function devicesTab() {
     const canManage = !d.canManage;
     if (canManage && !(await confirmDialog({
       title: `Let ${d.name} manage the server?`,
-      text: 'It will be able to look through this computer’s folders, add and remove libraries with their watch history, change settings and remove other devices.',
+      text: 'It will be able to mount drives, browse this computer’s folders, add and remove libraries with their watch history, change settings and remove other devices.',
       confirm: 'Let it manage',
     }))) return;
     try {

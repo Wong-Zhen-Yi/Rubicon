@@ -10,6 +10,7 @@ import {
   type RootScanState,
 } from './catalog.ts';
 import { now, type LibraryType } from './db.ts';
+import { canRetryDirectoryRead, readDirectory } from './directory.ts';
 import type { FFmpeg, ProbeResult } from './ffmpeg.ts';
 import type { Locks } from './lock.ts';
 import { looksLikeModel, MODEL_EXTENSIONS, modelFormat } from './model-meta.ts';
@@ -958,6 +959,16 @@ function blankStatus(): ScanStatus {
   return { running: false, waitingForIdle: false, libraryId: null, libraryName: null, found: 0, processed: 0, added: 0, removed: 0, errors: [], roots: [], startedAt: null, finishedAt: null };
 }
 
+function retainUnreadableEntries(dir: string, unreadable: string[], errors: string[], unreadableDirs: string[], seen: Set<string>) {
+  if (unreadable.length) errors.push('Some entries in a library folder could not be read.');
+  for (const name of unreadable) {
+    const full = path.join(dir, name);
+    // An entry with unavailable metadata could be a file or an entire folder.
+    seen.add(full);
+    unreadableDirs.push(full);
+  }
+}
+
 async function walk(
   root: string, dir: string, out: FoundFile[], errors: string[], unreadableDirs: string[], seen: Set<string>,
   seriesPoster: string | null | undefined,
@@ -968,14 +979,16 @@ async function walk(
   const gate = control?.gate();
   if (gate) await gate;
   if (control?.stopped()) return -1;
-  let entries: fs.Dirent[];
+  let listing;
   try {
-    entries = await io.run(() => fs.promises.readdir(dir, { withFileTypes: true }));
+    listing = await io.run(() => readDirectory(dir, () => !control?.stopped()));
   } catch {
     if (root !== dir) errors.push('A library subfolder could not be read.');
     unreadableDirs.push(dir);
     return -1;
   }
+  const { entries, unreadable } = listing;
+  retainUnreadableEntries(dir, unreadable, errors, unreadableDirs, seen);
   const names = entries.map((e) => e.name);
   const images = listImages(names);
   // In a shows library, the first folder below the root supplies the poster for all its episodes.
@@ -1017,7 +1030,7 @@ async function walk(
   })));
   if (subtitlesByVideo.size) assignSubtitles(dir, names, subtitlesByVideo);
   await Promise.all(subDirs.map((full) => walk(root, full, out, errors, unreadableDirs, seen, seriesPoster, io, control)));
-  return entries.length;
+  return entries.length + unreadable.length;
 }
 
 /**
@@ -1042,16 +1055,18 @@ async function walkGallery(
     if (gate) await gate;
     if (opts.stopped?.()) return -1;
     await opts.pace();
-    let entries: fs.Dirent[];
+    let listing;
     try {
-      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      listing = await readDirectory(dir, () => !opts.stopped?.());
     } catch {
       if (dir === root) return -1;
       errors.push('A library subfolder could not be read.');
       unreadableDirs.push(dir);
       continue;
     }
-    if (dir === root) rootEntries = entries.length;
+    const { entries, unreadable } = listing;
+    retainUnreadableEntries(dir, unreadable, errors, unreadableDirs, seen);
+    if (dir === root) rootEntries = entries.length + unreadable.length;
     // Sorted so albums and photos are added in a stable order.
     entries.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
     for (const e of entries) {
@@ -1213,8 +1228,9 @@ async function hasEntries(root: string) {
     } finally {
       await dir.close();
     }
-  } catch {
-    return false;
+  } catch (error) {
+    if (!canRetryDirectoryRead(error)) return false;
+    return readDirectory(root).then(({ entries, unreadable }) => entries.length + unreadable.length > 0, () => false);
   }
 }
 
