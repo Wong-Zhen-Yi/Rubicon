@@ -9,7 +9,10 @@ import { requireLocal, route, type Deps } from './helpers.ts';
 
 export function registerTailscaleRoutes(r: Router, d: Deps, sharedManager?: TailscaleManager) {
   let tsInstance: TailscaleManager | null = sharedManager ?? null;
-  const ts = () => (tsInstance ??= new TailscaleManager(d.store.dataDir));
+  const ts = () => (tsInstance ??= new TailscaleManager(d.store.dataDir, {
+    host: d.host || d.store.config.host,
+    port: d.store.config.port,
+  }));
   const { catalog, locks } = d;
 
   const isVisible = async (entry: { path: string }) => {
@@ -25,21 +28,27 @@ export function registerTailscaleRoutes(r: Router, d: Deps, sharedManager?: Tail
 
   route(r, 'GET /api/tailscale/status', async (ctx) => {
     requireManager(ctx);
-    return ts().status(ctx.query.get('refresh') === '1');
+    if (ctx.query.get('refresh') === '1') return ts().syncAllDrives();
+    if (ctx.query.get('auto') === '1') return ts().ensureFresh(60_000);
+    return ts().status(false);
   });
 
   r.add('PUT', '/api/tailscale/settings', async (ctx) => {
     requireManager(ctx);
-    const body = (await ctx.body()) as { trustTailnet?: boolean; syncDrives?: boolean; peerPort?: number } | null;
+    const body = (await ctx.body()) as { enabled?: boolean; trustTailnet?: boolean; syncDrives?: boolean; peerPort?: number } | null;
     if (!body || typeof body !== 'object') throw new HttpError(400, 'Invalid Tailscale settings payload.');
-    if ('trustTailnet' in body) {
-      requireLocal(ctx, 'Trusting your Tailscale network can only be changed on the computer running Rubicon.');
+    if ('trustTailnet' in body || 'enabled' in body) {
+      requireLocal(ctx, 'Tailscale sync can only be turned on or off from the computer running Rubicon.');
     }
     ts().updateSettings({
+      ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
       ...(typeof body.trustTailnet === 'boolean' ? { trustTailnet: body.trustTailnet } : {}),
       ...(typeof body.syncDrives === 'boolean' ? { syncDrives: body.syncDrives } : {}),
       ...(typeof body.peerPort === 'number' ? { peerPort: body.peerPort } : {}),
     });
+    if (body.enabled === true || (body.trustTailnet === true && body.syncDrives !== false)) {
+      return ts().syncAllDrives();
+    }
     return ts().status(false);
   });
 
@@ -48,8 +57,9 @@ export function registerTailscaleRoutes(r: Router, d: Deps, sharedManager?: Tail
     return ts().syncAllDrives();
   });
 
-  route(r, 'GET /api/tailscale/drives', (ctx) => {
+  route(r, 'GET /api/tailscale/drives', async (ctx) => {
     requireManager(ctx);
+    if (ctx.query.get('auto') === '1') await ts().ensureFresh(60_000);
     return { drives: ts().getSyncedDrives() };
   });
 

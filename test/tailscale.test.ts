@@ -74,14 +74,28 @@ test('Tailscale drive sync discovers mounts from connected peer systems and hide
   );
   assert.equal(directLocked.status, 502);
 
-  // Settings update works
+  // One-switch enabled toggle turns on both Tailnet trust and drive sync & triggers sync
   const setRes = await fetch(`${mainBase}/api/tailscale/settings`, {
     method: 'PUT',
     headers: hdrs,
-    body: JSON.stringify({ trustTailnet: true, syncDrives: true }),
+    body: JSON.stringify({ enabled: true }),
   });
   assert.equal(setRes.status, 200);
   const updated = await setRes.json() as any;
+  assert.equal(updated.enabled, true);
   assert.equal(updated.trustTailnetSaved, true);
   assert.equal(updated.syncDrives, true);
+  assert.equal(updated.localOnly, true);
+
+  // Turning the single switch off pauses sync and disables Tailnet trust
+  const offRes = await fetch(`${mainBase}/api/tailscale/settings`, {
+    method: 'PUT',
+    headers: hdrs,
+    body: JSON.stringify({ enabled: false }),
+  });
+  assert.equal(offRes.status, 200);
+  const disabled = await offRes.json() as any;
+  assert.equal(disabled.enabled, false);
+  assert.equal(disabled.trustTailnetSaved, false);
+  assert.equal(disabled.syncDrives, false);
 });

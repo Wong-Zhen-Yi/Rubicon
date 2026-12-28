@@ -59,6 +59,8 @@ export interface TailscaleConfigFile {
 export interface TailscaleStatusSnapshot {
   installed: boolean;
   running: boolean;
+  enabled: boolean;
+  localOnly: boolean;
   tailnetName: string | null;
   selfName: string;
   selfDnsName: string | null;
@@ -216,9 +218,14 @@ export class TailscaleManager {
   private cfg: TailscaleConfigFile;
   private syncing: Promise<TailscaleStatusSnapshot> | null = null;
   private daemonCache: { at: number; data: any | null; installed: boolean } = { at: 0, data: null, installed: false };
+  private readonly ownPort: number;
+  private readonly localOnly: boolean;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, opts: { host?: string; port?: number } = {}) {
     this.file = path.join(dataDir, 'tailscale.json');
+    this.ownPort = typeof opts.port === 'number' && opts.port > 0 ? opts.port : DEFAULT_PEER_PORT;
+    const host = (opts.host ?? '').trim().toLowerCase();
+    this.localOnly = host === '127.0.0.1' || host === '::1' || host === 'localhost';
     this.cfg = this.load();
   }
 
@@ -363,15 +370,19 @@ export class TailscaleManager {
     const { installed, data } = await this.queryDaemon(forceDaemon);
     const info = this.collectPeers(data);
     const trustEnv = process.env.RUBICON_TRUST_TAILNET === '1';
-    const syncedDrives = info.peers.flatMap((p) => p.drives);
+    const trustTailnet = trustEnv || this.cfg.trustTailnet;
+    const enabled = trustTailnet && this.cfg.syncDrives;
+    const syncedDrives = this.cfg.syncDrives ? info.peers.flatMap((p) => p.drives) : [];
     return {
       installed,
       running: info.running,
+      enabled,
+      localOnly: this.localOnly,
       tailnetName: info.tailnetName,
       selfName: info.selfName,
       selfDnsName: info.selfDnsName,
       selfIps: info.selfIps,
-      trustTailnet: trustEnv || this.cfg.trustTailnet,
+      trustTailnet,
       trustTailnetSaved: this.cfg.trustTailnet,
       trustTailnetEnv: trustEnv,
       syncDrives: this.cfg.syncDrives,
@@ -382,7 +393,21 @@ export class TailscaleManager {
     };
   }
 
-  updateSettings(patch: { trustTailnet?: boolean; syncDrives?: boolean; peerPort?: number }): TailscaleConfigFile {
+  /** Automatically refresh synced drives if enabled and the cache is stale (> 60s). */
+  async ensureFresh(maxAgeMs = 60_000): Promise<TailscaleStatusSnapshot> {
+    if (!this.cfg.syncDrives) return this.status(false);
+    const last = this.cfg.lastSyncedAt ? Date.parse(this.cfg.lastSyncedAt) : 0;
+    if (!last || Number.isNaN(last) || Date.now() - last > maxAgeMs) {
+      return this.syncAllDrives();
+    }
+    return this.status(false);
+  }
+
+  updateSettings(patch: { enabled?: boolean; trustTailnet?: boolean; syncDrives?: boolean; peerPort?: number }): TailscaleConfigFile {
+    if (typeof patch.enabled === 'boolean') {
+      this.cfg.trustTailnet = patch.enabled;
+      this.cfg.syncDrives = patch.enabled;
+    }
     if (typeof patch.trustTailnet === 'boolean') this.cfg.trustTailnet = patch.trustTailnet;
     if (typeof patch.syncDrives === 'boolean') this.cfg.syncDrives = patch.syncDrives;
     if (typeof patch.peerPort === 'number' && Number.isFinite(patch.peerPort)) {
@@ -452,8 +477,19 @@ export class TailscaleManager {
             drives: peer.drives.map((d) => ({ ...d, online: false })),
           };
         }
-        const port = peer.rubiconPort || this.cfg.peerPort;
-        const payload = await httpGetJson<SharedSystemPayload>(`http://${peer.ip}:${port}/api/tailscale/share`, 2500);
+        const candidatePorts = peer.manual
+          ? [peer.rubiconPort || this.cfg.peerPort]
+          : [...new Set([peer.rubiconPort, this.cfg.peerPort, DEFAULT_PEER_PORT, this.ownPort, 18420].filter((p) => p >= 1 && p <= 65535))];
+        let port = candidatePorts[0] ?? DEFAULT_PEER_PORT;
+        let payload: SharedSystemPayload | null = null;
+        for (const candidate of candidatePorts) {
+          const hit = await httpGetJson<SharedSystemPayload>(`http://${peer.ip}:${candidate}/api/tailscale/share`, 1800);
+          if (hit && Array.isArray(hit.drives)) {
+            payload = hit;
+            port = candidate;
+            break;
+          }
+        }
         if (!payload || !Array.isArray(payload.drives)) {
           return {
             ...peer,

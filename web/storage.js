@@ -72,7 +72,7 @@ export function storageBrowser({ libraries = [], startPath = '', selecting = fal
         .map((p) => entry(lib.name, p, 'folder', () => open(p, true))));
       let remoteRows = [];
       if (!selecting) {
-        const tsResp = await api('/api/tailscale/drives').catch(() => ({ drives: [] }));
+        const tsResp = await api('/api/tailscale/drives?auto=1').catch(() => ({ drives: [] }));
         remoteRows = (tsResp?.drives ?? []).filter((d) => d.online).map((d) =>
           entry(`${d.peerName} · ${d.name}`, `Tailscale (${d.peerIp}) · ${d.path}`, 'drive', () => openRemote(d, d.path, true)),
         );

@@ -96,6 +96,8 @@ export type LocalModelsResponse = Infer<typeof localModels>;
 export const tailscaleStatus = object({
   installed: boolean,
   running: boolean,
+  enabled: boolean,
+  localOnly: boolean,
   tailnetName: nullable(string),
   selfName: string,
   selfDnsName: nullable(string),

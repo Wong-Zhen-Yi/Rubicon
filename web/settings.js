@@ -688,6 +688,54 @@ function editLibrary(lib, onSaved) {
   name.focus();
 }
 
+function browseRemoteDrive(drive) {
+  const titleId = uid('remote-drive');
+  const dialog = h('dialog.storage-dialog', { 'aria-labelledby': titleId });
+  const where = h('div.picker-path', `${drive.peerName} (${drive.peerIp}) · ${drive.path}`);
+  const status = h('p.storage-status.muted.small', { role: 'status' });
+  const error = h('p.error-text', { role: 'alert', hidden: true });
+  const list = h('div.picker-list');
+  let parentPath = null;
+  const up = h('button.btn', { type: 'button', hidden: true, onclick: () => { if (parentPath !== null) void openFolder(parentPath); } }, icon('up'), 'Up');
+
+  async function openFolder(folder) {
+    error.hidden = true;
+    status.textContent = 'Opening folder over Tailscale…';
+    fill(list);
+    try {
+      const data = await api(`/api/tailscale/peers/${encodeURIComponent(drive.peerId)}/fs?${new URLSearchParams({ path: folder, files: '1' })}`);
+      status.textContent = '';
+      where.textContent = `${drive.peerName} · ${data.path || drive.path}`;
+      parentPath = data.parent ?? null;
+      up.hidden = parentPath === null;
+      const dirs = (data.dirs || []).map((d) =>
+        h('button', { type: 'button', onclick: () => openFolder(d.path) }, icon('folder'), h('span.storage-entry-name', d.name)),
+      );
+      const files = (data.files || []).map((f) =>
+        h('div.storage-file', icon('file'), h('span.storage-entry-name', f.name)),
+      );
+      fill(list, dirs, files, !dirs.length && !files.length ? h('p.picker-empty.muted.small', 'This folder is empty.') : null);
+    } catch (err) {
+      status.textContent = '';
+      error.textContent = err.message || 'Could not browse remote folder.';
+      error.hidden = false;
+    }
+  }
+
+  dialog.append(
+    h('div.picker',
+      h('h1', { id: titleId }, `Synced drive on ${drive.peerName}`),
+      h('div.storage-nav', up, h('button.btn', { type: 'button', onclick: () => openFolder(drive.path) }, 'Drive root')),
+      where, status, error, list,
+      h('div.dialog-actions', h('button.btn.primary', { type: 'button', onclick: () => dialog.close() }, 'Close')),
+    ),
+  );
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
+  void openFolder(drive.path);
+}
+
 // ---------- Storage ----------
 async function drivesTab() {
   const panel = h('div.panel');
@@ -730,58 +778,10 @@ async function drivesTab() {
     }
   };
 
-  const browseRemoteDrive = (drive) => {
-    const titleId = uid('remote-drive');
-    const dialog = h('dialog.storage-dialog', { 'aria-labelledby': titleId });
-    const where = h('div.picker-path', `${drive.peerName} (${drive.peerIp}) · ${drive.path}`);
-    const status = h('p.storage-status.muted.small', { role: 'status' });
-    const error = h('p.error-text', { role: 'alert', hidden: true });
-    const list = h('div.picker-list');
-    let parentPath = null;
-    const up = h('button.btn', { type: 'button', hidden: true, onclick: () => { if (parentPath !== null) void openFolder(parentPath); } }, icon('up'), 'Up');
-
-    async function openFolder(folder) {
-      error.hidden = true;
-      status.textContent = 'Opening folder over Tailscale…';
-      fill(list);
-      try {
-        const data = await api(`/api/tailscale/peers/${encodeURIComponent(drive.peerId)}/fs?${new URLSearchParams({ path: folder, files: '1' })}`);
-        status.textContent = '';
-        where.textContent = `${drive.peerName} · ${data.path || drive.path}`;
-        parentPath = data.parent ?? null;
-        up.hidden = parentPath === null;
-        const dirs = (data.dirs || []).map((d) =>
-          h('button', { type: 'button', onclick: () => openFolder(d.path) }, icon('folder'), h('span.storage-entry-name', d.name)),
-        );
-        const files = (data.files || []).map((f) =>
-          h('div.storage-file', icon('file'), h('span.storage-entry-name', f.name)),
-        );
-        fill(list, dirs, files, !dirs.length && !files.length ? h('p.picker-empty.muted.small', 'This folder is empty.') : null);
-      } catch (err) {
-        status.textContent = '';
-        error.textContent = err.message || 'Could not browse remote folder.';
-        error.hidden = false;
-      }
-    }
-
-    dialog.append(
-      h('div.picker',
-        h('h1', { id: titleId }, `Synced drive on ${drive.peerName}`),
-        h('div.storage-nav', up, h('button.btn', { type: 'button', onclick: () => openFolder(drive.path) }, 'Drive root')),
-        where, status, error, list,
-        h('div.dialog-actions', h('button.btn.primary', { type: 'button', onclick: () => dialog.close() }, 'Close')),
-      ),
-    );
-    dialog.addEventListener('close', () => dialog.remove(), { once: true });
-    document.body.append(dialog);
-    dialog.showModal();
-    void openFolder(drive.path);
-  };
-
   const draw = async () => {
     const [mounts, tsDrivesResp] = await Promise.all([
       api('/api/fs/mounts'),
-      api('/api/tailscale/drives').catch(() => ({ drives: [] })),
+      api('/api/tailscale/drives?auto=1').catch(() => ({ drives: [] })),
     ]);
     const syncedDrives = tsDrivesResp?.drives ?? [];
     fill(panel,
@@ -844,46 +844,35 @@ async function tailscaleTab() {
   const panel = h('div.panel');
   let busy = false;
 
-  async function draw(refresh = false) {
-    const st = await api(`/api/tailscale/status${refresh ? '?refresh=1' : ''}`);
-    const trustRow = switchRow({
-      id: 'set-ts-trust',
-      label: 'Trust devices on my Tailscale network',
-      description: st.trustTailnetEnv
-        ? 'Enabled by RUBICON_TRUST_TAILNET=1 in this server’s environment.'
-        : 'Allow browsers and Rubicon instances on your same Tailnet to connect and sync drives without manual pairing codes. Host-only settings and PIN-locked folders stay protected.',
-      checked: st.trustTailnet,
-      disabled: !state.me?.local || st.trustTailnetEnv,
-      onchange: async (e) => {
-        try {
-          await api('/api/tailscale/settings', { method: 'PUT', body: { trustTailnet: e.target.checked } });
-          toast(e.target.checked ? 'Tailscale network trusted' : 'Tailscale auto-trust turned off');
-          await draw();
-        } catch (err) {
-          toast(err.message, 'error');
-          await draw();
-        }
-      },
-    });
-    const syncRow = switchRow({
-      id: 'set-ts-sync',
-      label: 'Sync drives from all connected systems',
-      description: 'Automatically discover and list non-locked drives from every connected computer running Rubicon on your Tailnet.',
-      checked: st.syncDrives,
-      onchange: async (e) => {
-        try {
-          await api('/api/tailscale/settings', { method: 'PUT', body: { syncDrives: e.target.checked } });
-          toast(e.target.checked ? 'Drive sync enabled' : 'Drive sync paused');
-          await draw();
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      },
-    });
+  async function draw(mode = 'auto') {
+    const query = mode === 'refresh' ? '?refresh=1' : mode === 'auto' ? '?auto=1' : '';
+    const st = await api(`/api/tailscale/status${query}`);
+    const enabled = Boolean(st.enabled ?? (st.trustTailnet && st.syncDrives));
 
-    const peerAddr = h('input', { type: 'text', placeholder: '100.x.y.z or hostname.ts.net', required: true });
-    const peerName = h('input', { type: 'text', placeholder: 'System name (optional)' });
-    const peerPort = h('input', { type: 'number', value: String(st.peerPort || 8420), min: '1', max: '65535', style: { width: '96px' } });
+    const toggleRow = switchRow({
+      id: 'set-ts-enabled',
+      label: 'Sync drives over Tailscale',
+      description: st.trustTailnetEnv
+        ? 'Tailscale trust is enabled via RUBICON_TRUST_TAILNET=1. Drives from your other Rubicon computers sync automatically.'
+        : 'One switch: automatically connect to your other computers running Rubicon on Tailscale and share their non-locked drives. PIN-locked folders stay hidden.',
+      checked: enabled,
+      disabled: !state.me?.local && !st.trustTailnetEnv,
+      onchange: async (e) => {
+        const next = e.target.checked;
+        try {
+          const body = st.trustTailnetEnv ? { syncDrives: next } : { enabled: next };
+          const res = await api('/api/tailscale/settings', { method: 'PUT', body });
+          const count = res.syncedDrives?.length ?? 0;
+          toast(next
+            ? (count ? `Tailscale sync on — ${count} drive${count === 1 ? '' : 's'} ready` : 'Tailscale sync turned on')
+            : 'Tailscale sync turned off');
+          await draw('cache');
+        } catch (err) {
+          toast(err.message, 'error');
+          await draw('cache');
+        }
+      },
+    });
 
     const doSync = async () => {
       if (busy) return;
@@ -891,84 +880,105 @@ async function tailscaleTab() {
       try {
         const res = await api('/api/tailscale/sync', { method: 'POST' });
         const count = res.syncedDrives?.length ?? 0;
-        toast(count ? `Synced ${count} drive${count === 1 ? '' : 's'} across connected systems` : 'Sync finished — no peer Rubicon drives found yet');
-        await draw();
+        toast(count ? `Synced ${count} drive${count === 1 ? '' : 's'}` : 'Refresh complete — no other Rubicon computers found yet');
+        await draw('cache');
       } catch (err) {
-        toast(err.message || 'Drive sync failed', 'error');
+        toast(err.message || 'Refresh failed', 'error');
       } finally {
         busy = false;
       }
     };
 
+    const peerAddr = h('input', { type: 'text', placeholder: '100.x.y.z or hostname.ts.net', required: true });
+    const peerName = h('input', { type: 'text', placeholder: 'Name (optional)' });
+    const peerPort = h('input', { type: 'number', value: String(st.peerPort || 8420), min: '1', max: '65535', style: { width: '92px' } });
+
+    const peerRows = st.peers.map((p) => {
+      const driveChips = p.drives.length
+        ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '8px' } },
+            p.drives.map((d) =>
+              h('button.btn.small', {
+                type: 'button',
+                disabled: !d.online,
+                onclick: () => browseRemoteDrive(d),
+              }, icon('drive'), d.name),
+            ),
+          )
+        : h('div.s-row-desc', p.online
+            ? 'Open Rubicon and turn on Tailscale sync on this computer to share its drives.'
+            : 'Offline on Tailscale.');
+
+      return h('div.list-item',
+        h('div.s-icon-tile', icon('laptop')),
+        h('div.grow.s-item-body',
+          h('div.s-item-title',
+            p.name,
+            statusPill(p.rubiconReachable ? 'ok' : p.online ? 'accent' : 'muted',
+              p.rubiconReachable ? `${p.drives.length} drive${p.drives.length === 1 ? '' : 's'}` : p.online ? 'Online' : 'Offline'),
+          ),
+          h('div.s-row-desc.s-mono', `${p.ip} · ${p.os}`),
+          driveChips,
+        ),
+        p.manual
+          ? h('div.s-item-actions',
+              h('button.btn.small.danger', {
+                type: 'button',
+                onclick: async () => {
+                  await api(`/api/tailscale/peers/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+                  toast(`Removed ${p.name}`);
+                  await draw('cache');
+                },
+              }, 'Remove'),
+            )
+          : null,
+      );
+    });
+
     fill(panel,
       sectionHeader({
         title: 'Tailscale',
-        subtitle: 'Connect all your systems over Tailscale and sync their drives into Rubicon Storage.',
+        subtitle: 'Turn this on once per computer to browse drives across all your devices.',
         scope: 'server',
-        actions: h('button.btn.small.primary', { type: 'button', onclick: doSync }, icon('refresh'), 'Sync drives now'),
+        actions: h('button.btn.small', { type: 'button', onclick: doSync }, icon('refresh'), 'Refresh'),
       }),
-      settingCard({ title: 'This system' },
+      settingCard({ title: 'Tailscale sync' },
         h('div.s-row',
           h('div.grow',
             h('div.s-item-title',
               st.selfName,
-              statusPill(st.running ? 'ok' : st.installed ? 'warn' : 'muted', st.running ? 'Connected' : st.installed ? 'Offline' : 'Not detected'),
+              statusPill(st.running ? 'ok' : st.installed ? 'warn' : 'muted', st.running ? 'Connected' : st.installed ? 'Tailscale off' : 'Not installed'),
               st.tailnetName ? statusPill('accent', st.tailnetName) : null,
             ),
             h('div.s-row-desc.s-mono',
               st.selfIps.length
-                ? `${st.selfIps.join(', ')}${st.selfDnsName ? ` · ${st.selfDnsName}` : ''}`
-                : 'No Tailscale 100.x IPv4 address detected on this computer yet.',
+                ? st.selfIps[0]
+                : 'Install and sign in to Tailscale on this computer to connect automatically.',
             ),
+            st.localOnly
+              ? h('div.s-row-desc', { style: { color: 'var(--warn, #e5a93c)', marginTop: '4px' } },
+                  'Note: this server is bound to local-only (127.0.0.1), so it can browse other computers, but others cannot reach it.')
+              : null,
           ),
-          st.lastSyncedAt ? h('span.muted.small', `Last synced ${new Date(st.lastSyncedAt).toLocaleTimeString()}`) : null,
+          st.lastSyncedAt ? h('span.muted.small', `Updated ${new Date(st.lastSyncedAt).toLocaleTimeString()}`) : null,
         ),
-        trustRow.row,
-        syncRow.row,
+        toggleRow.row,
       ),
       settingCard({
-        title: `Connected systems (${st.peers.length})`,
-        description: 'Systems found on your Tailnet (plus any manually added Tailscale peers).',
+        title: `Your computers (${st.peers.length})`,
+        description: 'Click any drive below to browse its folders right here.',
       },
-        st.peers.length
-          ? st.peers.map((p) => h('div.list-item',
-              h('div.s-icon-tile', icon('laptop')),
-              h('div.grow.s-item-body',
-                h('div.s-item-title',
-                  p.name,
-                  statusPill(p.online ? 'ok' : 'muted', p.online ? 'Online' : 'Offline'),
-                  p.rubiconReachable ? statusPill('accent', `Rubicon · ${p.drives.length} drive${p.drives.length === 1 ? '' : 's'}`) : null,
-                ),
-                h('div.s-row-desc.s-mono', `${p.ip}:${p.rubiconPort} · ${p.os}${p.dnsName ? ` · ${p.dnsName}` : ''}`),
-                p.drives.length
-                  ? h('div.s-row-desc', `Drives: ${p.drives.map((d) => d.path).join(', ')}`)
-                  : null,
-              ),
-              p.manual
-                ? h('div.s-item-actions',
-                    h('button.btn.small.danger', {
-                      type: 'button',
-                      onclick: async () => {
-                        await api(`/api/tailscale/peers/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
-                        toast(`Removed ${p.name}`);
-                        await draw();
-                      },
-                    }, 'Remove'),
-                  )
-                : null,
-            ))
+        peerRows.length
+          ? peerRows
           : emptyState(
-              'No Tailscale peers found yet',
-              'Install and sign in to Tailscale on your other systems, or add a Tailscale IP below.',
-              h('button.btn.primary', { type: 'button', onclick: doSync }, icon('refresh'), 'Discover & Sync'),
+              'No other Tailscale computers found',
+              'Sign in to Tailscale and open Rubicon on another computer — it will show up here automatically.',
+              h('button.btn.primary', { type: 'button', onclick: doSync }, icon('refresh'), 'Refresh'),
             ),
       ),
-      settingCard({
-        title: 'Add a Tailscale system manually',
-        description: 'Optional: pin another computer by its Tailscale IP (100.x.y.z) or MagicDNS hostname.',
-      },
+      h('details.s-card', { style: { padding: '12px 16px' } },
+        h('summary', { style: { cursor: 'pointer', fontWeight: '500' } }, 'Advanced: add a computer manually'),
+        h('p.s-row-desc', { style: { margin: '8px 0 10px' } }, 'Only needed if a computer isn’t discovered automatically or uses a custom port.'),
         h('form.storage-form', {
-          style: { padding: '12px 16px' },
           onsubmit: async (e) => {
             e.preventDefault();
             try {
@@ -976,18 +986,18 @@ async function tailscaleTab() {
                 method: 'POST',
                 body: { address: peerAddr.value.trim(), name: peerName.value.trim() || undefined, port: Number(peerPort.value) || 8420 },
               });
-              toast('Peer added and drives synced');
-              await draw();
+              toast('Computer added and drives synced');
+              await draw('cache');
             } catch (err) {
-              toast(err.message || 'Could not add peer', 'error');
+              toast(err.message || 'Could not add computer', 'error');
             }
           },
-        }, peerAddr, peerName, peerPort, h('button.btn.primary', { type: 'submit' }, 'Add & Sync')),
+        }, peerAddr, peerName, peerPort, h('button.btn.primary', { type: 'submit' }, 'Add')),
       ),
     );
   }
 
-  await draw(true);
+  await draw('auto');
   return { el: panel };
 }
 
