@@ -499,6 +499,16 @@ export class Locks {
     return this.folders.filter((f) => rec.folders.has(f.id)).map(({ id, path: p, name, addedAt }) => ({ id, path: p, name, addedAt }));
   }
 
+  /** Number of locked folders currently hidden from this device (count only — never names or paths). */
+  lockedCount(token: string | undefined, owner: string): number {
+    this.reloadIfChanged();
+    if (!this.folders.length) return 0;
+    const unlocked = this.record(token, owner)?.folders;
+    let hidden = 0;
+    for (const f of this.folders) if (!unlocked?.has(f.id)) hidden++;
+    return hidden;
+  }
+
   /** Seconds until this device's unlock ends unless it's used, or null when nothing is unlocked. */
   expiresIn(token: string | undefined, owner: string): number | null {
     const rec = this.record(token, owner);

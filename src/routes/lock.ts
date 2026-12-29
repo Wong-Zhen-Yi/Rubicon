@@ -5,7 +5,7 @@ import {
   type LockedFolder,
 } from '../lock.ts';
 import { resolveRealPath, storagePath } from '../storage.ts';
-import { requireManager } from './access.ts';
+import { canManage, requireManager } from './access.ts';
 import { intParam, requireLocal, route, type Deps } from './helpers.ts';
 
 function unlockCookie(ctx: Ctx, token: string, clear = false) {
@@ -51,9 +51,11 @@ export function registerLockRoutes(r: Router, d: Deps) {
 
   route(r, 'GET /api/lock', (ctx) => {
     const owner = lockOwner(ctx);
-    const token = isAgentRequest(ctx.req) ? undefined : unlockToken(ctx.req);
+    const agent = isAgentRequest(ctx.req);
+    const token = agent ? undefined : unlockToken(ctx.req);
     return {
       unlocked: locks.unlockedFolders(token, owner).map((f) => folderOut(ctx, f)),
+      lockedCount: agent || !canManage(ctx) ? 0 : locks.lockedCount(token, owner),
       expiresIn: locks.expiresIn(token, owner),
       retryAfter: locks.retryAfter(owner),
       pausedForEveryone: locks.pausedForEveryone,

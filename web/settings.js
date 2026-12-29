@@ -5,7 +5,7 @@ import { homeShortcutHelp, openPairDialog } from './pair.js';
 import { appearanceTab } from './preferences.js';
 import { chooseStorage } from './storage.js';
 import { setLibraryHidden } from './hide.js';
-import { lockedFoldersTab, lockLibrary, lockState, onLockChange } from './lock.js';
+import { lockedFoldersTab, lockedNote, lockedStatusChip, lockLibrary, lockRemindersEnabled, lockState, onLockChange, onLockStatus } from './lock.js';
 import { copyChip, draftInput, sectionHeader, selectControl, settingCard, settingRow, statusPill, stepper, switchRow } from './settings-ui.js';
 
 // Devices comes first, and is where Settings opens, so paired devices are easy to check.
@@ -53,7 +53,7 @@ const SEARCH_INDEX = [
   { tab: 'devices', target: 'set-paired', title: 'Paired devices', keywords: 'manage permission access pair qr code link phone tablet browser unpair remove' },
   { tab: 'devices', target: 'set-autoplay', title: 'Autoplay next video', keywords: 'next episode continuous playback' },
   { tab: 'devices', target: 'set-splash', title: 'Privacy screen', keywords: 'splash hide cover welcome open' },
-  { tab: 'appearance', target: 'set-theme', title: 'Theme', keywords: 'dark light oled black color mode' },
+  { tab: 'appearance', target: 'set-theme', title: 'Theme', keywords: 'dark light oled black system auto color mode' },
   { tab: 'appearance', target: 'set-accent', title: 'Accent color', keywords: 'amber sky mint rose highlight' },
   { tab: 'appearance', target: 'set-density', title: 'Poster size', keywords: 'library layout density grid compact comfortable large' },
   { tab: 'appearance', target: 'set-badges', title: 'Quality badges', keywords: 'hdr 4k resolution subtitle tags' },
@@ -61,6 +61,7 @@ const SEARCH_INDEX = [
   { tab: 'appearance', target: 'set-modelTurntables', title: 'Spinning model thumbnails', keywords: '3d turntable animation gif cover rotation' },
   { tab: 'appearance', target: 'set-reduceMotion', title: 'Reduce motion', keywords: 'animation transitions accessibility' },
   { tab: 'locks', title: 'Locked folders and PINs', keywords: 'pin hide private password forgot reset unlock lock now' },
+  { tab: 'locks', target: 'set-lock-reminders', title: 'Show locked-folder reminders', keywords: 'badge banner indicator discreet hidden locked folder alert notice' },
   { tab: 'libraries', title: 'Media libraries', keywords: 'movies shows tv photos 3d models blender scan add folder lock hide hidden show' },
   { tab: 'drives', target: 'set-mount-drive', title: 'Mount drive', keywords: 'mounted disk unmount external nas network share folder path' },
   { tab: 'drives', target: 'set-synced-drives', title: 'Synced drives', keywords: 'drive sync tailscale remote network systems', manager: true },
@@ -110,7 +111,30 @@ export async function settingsView({ params }) {
   }[tab] ?? (() => serverTab(tab));
 
   const out = await view();
-  const counts = { libraries: state.libraries?.length, locks: lockState.unlocked?.length };
+  const lockCountBadge = h('span.s-nav-count', { hidden: true });
+  const syncLockBadge = () => {
+    const open = lockState.unlocked?.length || 0;
+    const locked = lockState.lockedCount || 0;
+    if (open > 0) {
+      lockCountBadge.hidden = false;
+      lockCountBadge.textContent = String(open);
+      lockCountBadge.dataset.tone = 'ok';
+      lockCountBadge.title = `${open} unlocked on this device`;
+    } else if (locked > 0 && lockRemindersEnabled()) {
+      lockCountBadge.hidden = false;
+      lockCountBadge.textContent = String(locked);
+      lockCountBadge.dataset.tone = 'warn';
+      lockCountBadge.title = `${locked} locked folder${locked === 1 ? '' : 's'} hidden`;
+    } else {
+      lockCountBadge.hidden = true;
+      lockCountBadge.textContent = '';
+      delete lockCountBadge.dataset.tone;
+      lockCountBadge.removeAttribute('title');
+    }
+  };
+  syncLockBadge();
+  const unsubLockBadge = onLockStatus(syncLockBadge);
+  const libCount = state.libraries?.length;
 
   const nav = h('nav.s-nav', { 'aria-label': 'Settings sections' },
     NAV_GROUPS.map((group) => ({ ...group, items: group.items.filter((item) => tabShown(item.id)) })).filter((group) => group.items.length).map((group) => h('div.s-nav-group',
@@ -122,7 +146,7 @@ export async function settingsView({ params }) {
       },
         icon(item.icon),
         h('span.s-nav-label', item.label),
-        counts[item.id] ? h('span.s-nav-count', String(counts[item.id])) : null,
+        item.id === 'locks' ? lockCountBadge : (item.id === 'libraries' && libCount ? h('span.s-nav-count', String(libCount)) : null),
       )),
     )),
   );
@@ -154,6 +178,10 @@ export async function settingsView({ params }) {
     title: 'Expand Settings',
     onclick: () => setAsideCollapsed(false),
   }, icon('chevronsRight'), h('span.u-col-rail-ico', icon('gear')), h('span.u-col-rail-label', 'Settings'));
+  const asideFoot = h('div.s-aside-foot',
+    h('a.s-aside-back', { href: '#/' }, icon('back'), h('span', 'Back to Rubicon')),
+    h('span.s-aside-hint', h('kbd', '/'), ' Search'),
+  );
   aside.append(asideHead, asideRailBtn, h('div.s-aside-body',
     h('div.phone-settings-title', h('span', 'Settings'),
       h('select', {
@@ -161,12 +189,18 @@ export async function settingsView({ params }) {
         onchange: (e) => go('/settings/' + e.target.value),
       }, TABS.filter(item => tabShown(item.id)).map(item =>
         h('option', { value: item.id, selected: tab === item.id }, item.label)))),
-    search.el, nav));
+    search.el, nav, asideFoot));
 
   const el = h('div.settings-shell',
     aside,
     h('div.settings-body',
-      h('header.s-topbar', h('span.s-section-icon', icon(tabMeta(tab).icon)), h('h1', h('span.s-crumb', 'Settings'), ' ', icon('chevron'), ' ', tabMeta(tab).label)),
+      h('header.s-topbar',
+        h('div.s-topbar-left',
+          h('span.s-section-icon', icon(tabMeta(tab).icon)),
+          h('h1', h('span.s-crumb', 'Settings'), ' ', icon('chevron'), ' ', tabMeta(tab).label),
+        ),
+        h('div.s-topbar-right', tab === 'locks' ? null : lockedStatusChip()),
+      ),
       h('div.s-content', out.el),
     ),
   );
@@ -190,6 +224,7 @@ export async function settingsView({ params }) {
     },
     cleanup() {
       document.removeEventListener('keydown', onSearchSlash, true);
+      unsubLockBadge();
       search.cleanup();
       out.cleanup?.();
     },
@@ -309,16 +344,19 @@ async function librariesTab() {
     const libs = await api('/api/libraries', opts);
     state.libraries = libs;
     refreshLibraries(opts).catch(() => {});
+    const hiddenCount = libs.filter((l) => l.hidden).length;
     fill(panel,
       sectionHeader({
         title: 'Libraries',
         subtitle: 'Folders on the server that Rubicon shows as movies, TV shows, photos or 3D models.',
         scope: 'server',
       }),
+      lockedNote({ context: 'libraries' }),
       status,
       translateStatus,
       settingCard({
         title: 'Libraries',
+        badge: hiddenCount ? statusPill('muted', `${hiddenCount} hidden`) : null,
         description: libs.length ? 'Hide leaves a library out of the side bar, Home, Search and Watchlist on every device. Anyone can show it again here. To keep it private, use Lock.' : null,
         action: libs.length ? [
           h('button.btn.small.ghost', { type: 'button', onclick: scanAll }, icon('refresh'), 'Scan all'),

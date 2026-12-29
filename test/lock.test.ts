@@ -444,9 +444,12 @@ test('locked folders are hidden from every route until a device enters the PIN',
     assert.deepEqual(status.unlocked.map((f: any) => f.name).sort(), ['Narwhal Album', 'Okapi Parts', 'Walrus Show', 'Zebra Movie (2003)']);
     assert.ok(status.unlocked.every((f: any) => f.path === undefined), 'paths stay on this computer');
     assert.equal(status.canReset, false);
+    assert.equal(status.lockedCount, 1, 'manager device sees count of remaining locked folders (1 of 5 still locked)');
 
     await hidden('desktop');
-    assert.deepEqual((await desktop('/api/lock')).json.unlocked, [], 'the desktop app is still locked');
+    const desktopLockStatus = (await desktop('/api/lock')).json;
+    assert.deepEqual(desktopLockStatus.unlocked, [], 'the desktop app is still locked');
+    assert.equal(desktopLockStatus.lockedCount, 5, 'local computer sees total count of hidden locked folders without names');
     // The phone's unlock cookie is no use from another device.
     desktopUnlock = phoneUnlock;
     await hidden('desktop');
@@ -1024,9 +1027,11 @@ test('agents cannot unlock, reset, or read locked folders even with a valid unlo
   assert.equal((await request(base, `/api/items/${lockedMovie}`, {
     headers: { 'X-Requested-With': 'cli-anything-rubicon', 'X-Rubicon-Unlock': unlockTokenValue },
   })).status, 404);
-  assert.deepEqual((await request(base, '/api/lock', {
+  const agentLockStatus = (await request(base, '/api/lock', {
     headers: { 'X-Rubicon-Agent': '1', 'X-Rubicon-Unlock': unlockTokenValue },
-  })).json.unlocked, []);
+  })).json;
+  assert.deepEqual(agentLockStatus.unlocked, []);
+  assert.equal(agentLockStatus.lockedCount, 0, 'agents do not even see lockedCount');
 
   // Agent requests carrying a valid unlock token cannot change PINs or delete folder locks.
   const changePinBlocked = await request(base, `/api/lock/folders/${lockedFolderId}`, {
@@ -1316,4 +1321,56 @@ test('a kept listing never outlives an unlock, and its tag says nothing about lo
   const res = await ask(url, locked.get(url));
   assert.equal(res.status, 200);
   assert.match(res.text, /Narwhal/);
+});
+
+test('lockedCount is reported to local/manager devices without names, and stays 0 for watch-only devices and agents', async (t) => {
+  const clean = cleanupStack(t);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rubicon-lock-count-'));
+  clean.defer(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const media = path.join(root, 'Models');
+  const secretA = path.join(media, 'SecretA');
+  const secretB = path.join(media, 'SecretB');
+  fs.mkdirSync(secretA, { recursive: true });
+  fs.mkdirSync(secretB, { recursive: true });
+  fs.writeFileSync(path.join(secretA, 'a.stl'), asciiStl());
+  fs.writeFileSync(path.join(secretB, 'b.stl'), asciiStl());
+
+  const app = await startServer({ dataDir: path.join(root, 'data'), port: 0, host: '127.0.0.1', quiet: true, controlToken: 'ctl' });
+  clean.defer(() => app.close());
+  const base = `http://127.0.0.1:${app.port}`;
+  assert.equal((await request(base, '/api/libraries', { method: 'POST', body: { name: 'Models', type: 'models', paths: [media] } })).status, 200);
+  assert.equal((await request(base, '/api/lock/folders', { method: 'POST', body: { path: secretA, pin: '112233' } })).status, 200);
+  assert.equal((await request(base, '/api/lock/folders', { method: 'POST', body: { path: secretB, pin: '445566' } })).status, 200);
+
+  // Local computer sees count=2 and zero secret names.
+  const localBefore = await request(base, '/api/lock');
+  assert.equal(localBefore.json.lockedCount, 2);
+  assert.doesNotMatch(localBefore.text, /SecretA|SecretB/);
+
+  // Agents always see lockedCount=0.
+  assert.equal((await request(base, '/api/lock', { headers: { 'X-Rubicon-Agent': '1' } })).json.lockedCount, 0);
+  assert.equal((await request(base, '/api/lock', { headers: { 'X-Requested-With': 'cli-anything-rubicon' } })).json.lockedCount, 0);
+
+  // Pair a watch-only device (canManage=false): lockedCount stays 0.
+  const { code } = (await request(base, '/api/control/pair', {
+    method: 'POST', headers: { Authorization: 'Bearer ctl' }, body: {},
+  })).json;
+  const redeemed = await request(base, '/api/pair/redeem', { method: 'POST', body: { code } });
+  const deviceCookie = redeemed.headers['set-cookie']![0].split(';')[0];
+  app.store.update({ trustLocal: false });
+  assert.equal((await request(base, '/api/lock', { cookie: deviceCookie })).json.lockedCount, 0, 'watch-only device sees 0');
+
+  // Grant canManage=true: device sees lockedCount=2, and after unlocking one it drops to 1.
+  app.store.update({ trustLocal: true });
+  const [{ id }] = (await request(base, '/api/devices')).json;
+  await request(base, `/api/devices/${id}`, { method: 'PUT', body: { canManage: true } });
+  app.store.update({ trustLocal: false });
+  assert.equal((await request(base, '/api/lock', { cookie: deviceCookie })).json.lockedCount, 2, 'manager device sees 2');
+  const unlocked = await request(base, '/api/lock/unlock', { method: 'POST', cookie: deviceCookie, body: { pin: '112233' } });
+  const unlockCookie = unlocked.headers['set-cookie']![0].split(';')[0];
+  const combined = `${deviceCookie}; ${unlockCookie}`;
+  const afterUnlock = await request(base, '/api/lock', { cookie: combined });
+  assert.equal(afterUnlock.json.unlocked.length, 1);
+  assert.equal(afterUnlock.json.lockedCount, 1);
+  assert.doesNotMatch(afterUnlock.text, /SecretB/);
 });

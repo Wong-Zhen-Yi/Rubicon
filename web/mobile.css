@@ -282,6 +282,10 @@ button, a, summary { touch-action: manipulation; }
 .s-card .s-item-actions .btn, .s-card-action > .btn, .s-head-actions > .btn { min-height: 44px; }
 .s-head-actions .toolbar { width: 100%; }
 .s-head-actions .toolbar .btn { flex: 1 1 120px; min-height: 44px; }
+.lock-notice { padding: 10px 12px; gap: 8px; }
+.lock-notice-actions { width: 100%; }
+.lock-notice-actions .btn { flex: 1 1 auto; min-height: 40px; }
+.s-alert .btn { width: 100%; min-height: 40px; }
 .storage-page .picker { padding: 14px; border: 1px solid var(--line); border-radius: 16px; background: var(--wall); }
 .storage-form .btn { flex: auto; }
 .storage-form input { flex-basis: 150px; }

@@ -79,6 +79,19 @@ test('a folder locks from its page, unlocks with the PIN pad and closes when loc
       await wait(() => folderNames().length === 1, 'one folder left');
       const hidden = folderNames();
       const entry = lockEntry().textContent;
+      const railHasDot = lockEntry().dataset.hasLocked === 'true';
+      const noticeShown = !!(await wait(() => document.querySelector('.lock-notice:not([hidden])'), 'locked-folder notice on library'));
+
+      // Settings → Locked folders shows the hidden count and allows toggling reminders off/on.
+      location.hash = '#/settings/locks';
+      const locksAlert = await wait(() => document.querySelector('.s-alert.warn')?.textContent, 'locked folders status alert');
+      const toggle = (await wait(() => document.getElementById('set-lock-reminders'), 'reminders toggle')).querySelector('input');
+      toggle.click();
+      await wait(() => lockEntry().dataset.hasLocked !== 'true', 'rail dot hidden when reminders off');
+      toggle.click();
+      await wait(() => lockEntry().dataset.hasLocked === 'true', 'rail dot restored when reminders on');
+      location.hash = '#/library/${lib.id}';
+      await wait(() => folderNames().length === 1, 'back to library');
 
       // Unlock: a wrong PIN, then the right one pasted.
       lockEntry().click();
@@ -95,13 +108,16 @@ test('a folder locks from its page, unlocks with the PIN pad and closes when loc
       lockEntry().click();
       await wait(() => !document.querySelector('.model-viewer') && location.hash === '#/', 'the viewer closed');
       await wait(() => lockEntry().textContent.includes('Unlock'), 'Unlock in the rail');
-      return { short, mismatch, hidden, entry, wrong, shown, keptTag: list[1] };
+      return { short, mismatch, hidden, entry, railHasDot, noticeShown, locksAlert, wrong, shown, keptTag: list[1] };
     `);
     assert.equal(out.short, 'Enter all 6 digits.');
     assert.match(out.mismatch, /don’t match/);
     assert.deepEqual(out.hidden, ['Ships']);
     assert.equal(out.keptTag, null, 'the page dropped the listings it kept when the folder locked');
     assert.equal(out.entry, 'Unlock');
+    assert.equal(out.railHasDot, true, 'sidebar marks Unlock when locked folders exist');
+    assert.equal(out.noticeShown, true, 'library page shows subtle locked-folder reminder');
+    assert.match(out.locksAlert, /1 locked folder currently hidden/);
     assert.match(out.wrong, /doesn’t open any folder/);
     assert.deepEqual(out.shown.sort(), ['Okapi Parts', 'Ships']);
   } finally {

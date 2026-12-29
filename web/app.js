@@ -15,7 +15,7 @@ import { photoCard, photoGridView, photosLibraryView } from './photos.js';
 import { closePhotoViewer, showPhoto } from './photo-viewer.js';
 import { modelCard, modelGridView, modelsLibraryView } from './models.js';
 import { closeModelViewer, showModel } from './model-viewer.js';
-import { lockButton, lockNow, lockState, onLockChange, openUnlock, refreshLock } from './lock.js';
+import { lockButton, lockedNote, lockedStatusChip, lockNow, lockRemindersEnabled, lockState, onLockChange, onLockStatus, openUnlock, refreshLock } from './lock.js';
 import { studio3dView } from './studio-3d.js';
 import { photoStudioView } from './studio-photo.js';
 import { videoStudioView } from './studio-video.js';
@@ -87,6 +87,7 @@ async function gone(url) {
 /** Folders showed or hid on this device: close what's now locked, and redraw the rest. */
 onLockChange(async (kind) => {
   renderRail();
+  renderShellRight();
   refreshLibraries().catch(() => {});
   if (kind === 'locked') {
     if (activePlayer && await gone(`/api/items/${activePlayer.itemId}`)) closeActivePlayer();
@@ -99,6 +100,11 @@ onLockChange(async (kind) => {
     }
   }
   redrawPage();
+});
+
+onLockStatus(() => {
+  renderRail();
+  renderShellRight();
 });
 
 /** Draw the same page again, with what's now shown. */
@@ -650,6 +656,9 @@ function renderShellRight(path = currentRoute().path) {
   if (!shellRight || shellRight.el.hidden) return;
   const visibleLibs = state.libraries.filter((l) => !l.hidden);
   const currentTheme = store.get('theme', 'Dark');
+  const openLocks = lockState.unlocked.length;
+  const hiddenLocks = lockState.lockedCount || 0;
+  const showLockCard = openLocks > 0 || (hiddenLocks > 0 && lockRemindersEnabled());
   fill(shellRight.body,
     h('section.sr-card',
       h('div.sr-head', h('span.sr-label', 'Workspace'), h('span.sr-pill', routeLabel(path))),
@@ -662,6 +671,20 @@ function renderShellRight(path = currentRoute().path) {
         },
       }, icon('expand'), 'Focus mode'),
     ),
+    showLockCard
+      ? h('section.sr-card',
+          h('div.sr-head',
+            h('span.sr-label', 'Locked folders'),
+            h('span.sr-pill' + (openLocks ? '.live' : ''), openLocks ? `${openLocks} open` : `${hiddenLocks} locked`),
+          ),
+          h('div.sr-lock-actions',
+            openLocks
+              ? h('button.btn.small', { type: 'button', onclick: () => lockNow() }, icon('lock'), 'Lock now')
+              : h('button.btn.small', { type: 'button', onclick: () => openUnlock() }, icon('unlock'), 'Unlock'),
+            h('a.btn.small.ghost', { href: '#/settings/locks' }, 'Manage'),
+          ),
+        )
+      : null,
     h('section.sr-card',
       h('div.sr-head', h('span.sr-label', 'Studios')),
       h('div.sr-studio-grid',
@@ -747,8 +770,19 @@ function renderRail() {
   const settings = railLink({ href: '#/settings', 'data-path': '/settings' }, 'gear', 'Settings');
   // Locked folders are hidden until their PIN is entered on this device; while any is open, this locks them again.
   const unlocked = lockState.unlocked.length > 0;
+  const lockedCount = lockState.lockedCount || 0;
+  const hasLockedIndicator = !unlocked && lockedCount > 0 && lockRemindersEnabled();
+  const lockTitle = unlocked
+    ? `Lock now (${lockState.unlocked.length} unlocked on this device)`
+    : hasLockedIndicator
+      ? `Unlock (${lockedCount} locked folder${lockedCount === 1 ? '' : 's'} hidden)`
+      : 'Unlock';
   const lockEntry = railLink({
-    href: '#', 'data-lock': unlocked ? 'open' : 'closed',
+    href: '#',
+    title: lockTitle,
+    'data-lock': unlocked ? 'open' : 'closed',
+    'data-has-locked': hasLockedIndicator ? 'true' : undefined,
+    'data-locked-count': lockedCount ? String(lockedCount) : undefined,
     onclick: (e) => { e.preventDefault(); if (unlocked) lockNow(); else openUnlock(); },
   }, unlocked ? 'lock' : 'unlock', unlocked ? 'Lock now' : 'Unlock');
   // Only the computer running the server can let new devices in.
@@ -1180,6 +1214,7 @@ function drawHome(el, data) {
 
   const choices = data.recent.flatMap(r => r.items || r.series || []);
   const tools = h('div.home-tools',
+    lockedStatusChip(),
     choices.length ? h('button.btn', { type: 'button', onclick: async () => {
       try {
         const pick = await api('/api/surprise');
@@ -1196,16 +1231,18 @@ function drawHome(el, data) {
   // `recent` has an entry for every library, so this doesn't need to wait for the library list.
   if (!data.recent.length && state.libraries.some((l) => l.hidden)) {
     el.append(
+      lockedNote({ context: 'library' }),
       emptyState('Every library is hidden', 'Your files haven’t moved. Choose what to show in Settings.', h('a.btn.primary', { href: '#/settings/libraries' }, icon('eye'), 'Choose libraries')),
     );
     return cleanups;
   }
   if (!data.recent.length && !state.me?.canManage) {
-    el.append(emptyState('Nothing to watch yet', 'Libraries are added on the computer running Rubicon.'));
+    el.append(lockedNote({ context: 'library' }), emptyState('Nothing to watch yet', 'Libraries are added on the computer running Rubicon.'));
     return cleanups;
   }
   if (!data.recent.length) {
     el.append(
+      lockedNote({ context: 'library' }),
       h('section.welcome',
         h('div.eyebrow', 'Get started'),
         h('h2', 'Add your first library'),
@@ -1570,6 +1607,7 @@ async function libraryView({ params, query }) {
   }, icon('sort'), 'Sort');
   const el = h('div.video-library',
     hiddenNote(lib),
+    lockedNote({ context: 'library' }),
     h('div.page-head',
       h('div', h('h1', lib.name), count),
       h('div.toolbar',
@@ -1999,7 +2037,7 @@ async function searchView({ query }) {
   if (files) {
     await librariesReady.catch(() => {});
     const browser = storageBrowser({ libraries: state.libraries });
-    return { el: h('div.search-page.storage-page', heading, tabs, browser.el), cleanup: browser.cleanup };
+    return { el: h('div.search-page.storage-page', heading, tabs, lockedNote({ context: 'files' }), browser.el), cleanup: browser.cleanup };
   }
   const q = query.get('q') ?? '';
   // Autofocus opens the keyboard on phones and covers the first results; let the viewer tap when ready.
@@ -2033,18 +2071,21 @@ async function searchView({ query }) {
     if (data.episodes.length) parts.push(gridSection('Episodes', data.episodes.map((e) => frameCard(e, { play: false })), true));
     const total = data.movies.length + data.series.length + data.episodes.length;
     if (total) parts.unshift(h('p.muted', `${total} result${total === 1 ? '' : 's'}`));
-    fill(results, ...(parts.length ? parts : [emptyState(
-      `Nothing matches “${term}”`,
-      'Check the spelling, or try part of the title.',
-      h('button.btn', {
-        type: 'button',
-        onclick() {
-          input.value = '';
-          input.dispatchEvent(new Event('input'));
-          input.focus();
-        },
-      }, 'Clear search'),
-    )]));
+    fill(results, ...(parts.length ? parts : [
+      lockedNote({ context: 'search' }),
+      emptyState(
+        `Nothing matches “${term}”`,
+        'Check the spelling, or try part of the title.',
+        h('button.btn', {
+          type: 'button',
+          onclick() {
+            input.value = '';
+            input.dispatchEvent(new Event('input'));
+            input.focus();
+          },
+        }, 'Clear search'),
+      ),
+    ]));
     announce(total ? `${total} result${total === 1 ? '' : 's'}` : 'No results');
   };
   input.addEventListener('input', () => {

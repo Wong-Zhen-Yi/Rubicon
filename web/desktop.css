@@ -151,24 +151,29 @@
   .mv-label { display: inline; font-size: 13px; }
 }
 
-/* Settings, file selection, pairing and error recovery */
-.settings-aside .s-nav-item { min-height: 36px; gap: 10px; border-radius: 8px; }
-.s-nav-group-label { font-size: 11px; text-transform: uppercase; letter-spacing: .09em; font-weight: 650; }
-.s-nav-item[aria-current="page"] { background: var(--tint); color: var(--lamp); font-weight: 600; }
-.s-topbar { position: sticky; clip-path: none; width: auto; height: 64px; padding-inline: clamp(18px, 2.5vw, 36px); gap: 12px; background: var(--wall); }
-.s-section-icon { display: grid; place-items: center; background: var(--tint); width: 36px; height: 36px; border-radius: 10px; }
-.s-section-icon svg { color: var(--lamp); opacity: 1; width: 19px; height: 19px; }
-.s-topbar h1 { font-size: 21px; letter-spacing: -.02em; font-weight: 650; gap: 10px; }
-.s-topbar .s-crumb { font-size: 14px; font-weight: 450; letter-spacing: 0; }
-.s-content { padding: 26px clamp(18px, 2.5vw, 36px) 68px; max-width: 984px; }
-.settings-body .panel { gap: 26px; }
+/* Settings, file selection, pairing and error recovery — T3 Code–inspired precision */
+.settings-aside .s-nav-item { min-height: 32px; gap: 9px; border-radius: 7px; }
+.s-nav-group-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: .08em; font-weight: 600; }
+.s-nav-item[aria-current="page"] { background: var(--seat); color: var(--screen); font-weight: 550; box-shadow: inset 2px 0 0 var(--lamp); }
+.s-topbar {
+  position: sticky; clip-path: none; width: auto; height: 52px; padding-inline: clamp(18px, 2.5vw, 32px); gap: 12px;
+  background: color-mix(in srgb, var(--booth) 86%, transparent); backdrop-filter: blur(12px);
+}
+.s-section-icon {
+  display: grid; place-items: center; background: var(--field); border: 1px solid var(--edge);
+  width: 28px; height: 28px; border-radius: 7px;
+}
+.s-section-icon svg { color: var(--lamp); opacity: 1; width: 15px; height: 15px; }
+.s-topbar h1 { font-size: 15px; letter-spacing: -.015em; font-weight: 600; gap: 8px; }
+.s-topbar .s-crumb { font-size: 13.5px; font-weight: 450; letter-spacing: 0; }
+.s-content { padding: 24px clamp(18px, 2.5vw, 32px) 68px; max-width: 860px; }
+.settings-body .panel { gap: 22px; }
 .s-head, .s-card-head { padding-inline: 2px; }
 .s-head-copy { gap: 8px; }
-.s-head .s-scope { color: var(--lamp); }
-.s-card-title-row h2 { font-size: 18px; letter-spacing: -.02em; }
-.s-card, .s-row { scroll-margin-top: 78px; }
-.s-row { padding: 15px 18px; }
-.s-card-desc, .s-row-desc { font-size: 13px; }
+.s-card-title-row h2 { font-size: 13.5px; letter-spacing: -.01em; }
+.s-card, .s-row { scroll-margin-top: 68px; }
+.s-row { padding: 14px 16px; }
+.s-card-desc, .s-row-desc { font-size: 12.5px; }
 .s-row-switch:has(label:hover) { background: var(--hover); }
 .search-page.storage-page { max-width: 1080px; }
 .storage-page > .picker { background: var(--wall); border-radius: 16px; padding: 20px; border: 1px solid var(--line); }

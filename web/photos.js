@@ -2,7 +2,7 @@
 // for Home. The full-screen viewer is in photo-viewer.js.
 import { api, byName, bytes, emptyState, fill, h, icon, longList, store, tileSizePicker } from './lib.js';
 import { hiddenNote, hideButton } from './hide.js';
-import { lockButton } from './lock.js';
+import { lockButton, lockedNote } from './lock.js';
 import { albumQuery, modelGridView } from './models.js';
 
 /** Photos asked for at a time. The server allows up to 500. */
@@ -62,7 +62,7 @@ export function photosLibraryView(data) {
   const { library: lib, allPhotos, albums } = data;
   const el = h('div');
   if (!allPhotos.count) {
-    fill(el, hiddenNote(lib), h('div.page-head', h('h1', lib.name), hideButton(lib)), emptyState('This library has no photos yet',
+    fill(el, hiddenNote(lib), lockedNote({ context: 'library' }), h('div.page-head', h('h1', lib.name), hideButton(lib)), emptyState('This library has no photos yet',
       lib.lastScanAt ? 'No pictures were found in its folders.' : 'The first scan has not finished yet. A whole-computer search can take a while.',
       h('a.btn', { href: '#/settings/libraries' }, 'Check library folders')));
     return { el };
@@ -110,6 +110,7 @@ export function photosLibraryView(data) {
   draw();
   fill(el,
     hiddenNote(lib),
+    lockedNote({ context: 'library' }),
     h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', h('label.search-field.compact', icon('search'), filter), select, hideButton(lib))),
     content,
   );

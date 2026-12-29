@@ -1,18 +1,33 @@
 import { api, fill, h, icon, store, toast } from './lib.js';
 import { sectionHeader, segmented, settingCard, settingRow, switchRow } from './settings-ui.js';
 
+const systemLight = matchMedia('(prefers-color-scheme: light)');
+let systemThemeListening = false;
+
 export function applyAppearance() {
   const root = document.documentElement;
-  root.dataset.theme = store.get('theme', 'Dark');
+  const choice = store.get('theme', 'Dark');
+  const resolved = choice === 'System' ? (systemLight.matches ? 'Light' : 'Dark') : choice;
+  root.dataset.theme = resolved;
+  root.dataset.themeChoice = choice;
   root.dataset.accent = store.get('accent', 'Amber');
   root.dataset.density = store.get('density', 'Comfortable');
   root.dataset.motion = store.get('reduceMotion', false) ? 'reduced' : 'normal';
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) metaTheme.content = resolved === 'Light' ? '#f6f7fa' : resolved === 'OLED black' ? '#000000' : '#101115';
+  if (!systemThemeListening) {
+    systemThemeListening = true;
+    systemLight.addEventListener('change', () => {
+      if (store.get('theme', 'Dark') === 'System') applyAppearance();
+    });
+  }
 }
 
 const THEMES = [
   { id: 'Dark', booth: '#101115', wall: '#17181e', line: '#32343e', ink: '#f6f6f7' },
   { id: 'OLED black', booth: '#000000', wall: '#0d0d10', line: '#383840', ink: '#f6f6f7' },
   { id: 'Light', booth: '#f6f7fa', wall: '#ffffff', line: '#cdd4df', ink: '#162238' },
+  { id: 'System', booth: 'linear-gradient(135deg, #101115 50%, #f6f7fa 50%)', wall: '#1e2028', line: '#4b5060', ink: '#d6dae6' },
 ];
 
 const ACCENTS = [

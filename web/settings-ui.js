@@ -69,7 +69,13 @@ export function settingRow({ title, description, status, control, below, reset, 
     ),
     below,
   );
-  const sync = () => { if (resetBtn) resetBtn.hidden = reset.isDefault(); };
+  const sync = () => {
+    if (!resetBtn) return;
+    const isDef = reset.isDefault();
+    resetBtn.hidden = isDef;
+    if (isDef) el.removeAttribute('data-modified');
+    else el.dataset.modified = 'true';
+  };
   sync();
   return { row: el, sync };
 }

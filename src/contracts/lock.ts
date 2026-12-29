@@ -7,6 +7,8 @@ export const lockedFolder = object({ id: number, name: string, path: optional(st
 export const lockStatus = object({
   /** The locked folders this device has unlocked. */
   unlocked: array(lockedFolder),
+  /** Number of locked folders currently hidden from this device (0 for watch-only devices and agents). */
+  lockedCount: number,
   /** Seconds until they lock again unless the device is used, or null when none is unlocked. */
   expiresIn: nullable(number),
   /** Seconds this device must wait before entering another PIN, or 0. */

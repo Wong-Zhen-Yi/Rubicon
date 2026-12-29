@@ -402,7 +402,7 @@ test('every playback and pairing route answers in the shape clients rely on', { 
 
   await t.test('folders locked with a PIN', async () => {
     const folder = { id: 'number', name: 'string', path: 'string', addedAt: 'number' };
-    const status = { unlocked: [], expiresIn: 'null', retryAfter: 'number', pausedForEveryone: 'boolean', canReset: 'boolean' };
+    const status = { unlocked: [], lockedCount: 'number', expiresIn: 'null', retryAfter: 'number', pausedForEveryone: 'boolean', canReset: 'boolean' };
     await expect(status, 'GET /api/lock');
     const { json: locked } = await expect(folder, 'POST /api/lock/folders', {}, { body: { item: movie, pin: '314159' } });
     await call('GET /api/items/:id', { id: movie }, { status: 404 });

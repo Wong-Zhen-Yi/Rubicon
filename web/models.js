@@ -4,7 +4,7 @@
 import { announce, api, byName, bytes, emptyState, fill, h, icon, longList, store, tileSizePicker, toast } from './lib.js';
 import { createColumnToggle } from './columns.js';
 import { hiddenNote, hideButton } from './hide.js';
-import { lockButton } from './lock.js';
+import { lockButton, lockedNote } from './lock.js';
 
 const PAGE = 200;
 /** Thumbnails are drawn only for models up to this size: a bigger one could stall a phone. */
@@ -577,7 +577,7 @@ export function modelsLibraryView(data) {
   const { library: lib, allModels, albums } = data;
   const el = h('div.models-org');
   if (!allModels.count) {
-    fill(el, hiddenNote(lib), h('div.page-head', h('h1', lib.name), hideButton(lib)), emptyState('This library has no 3D models yet',
+    fill(el, hiddenNote(lib), lockedNote({ context: 'library' }), h('div.page-head', h('h1', lib.name), hideButton(lib)), emptyState('This library has no 3D models yet',
       lib.lastScanAt ? 'No 3D model files were found in its folders.' : 'The first scan has not finished yet. A whole-computer search can take a while.',
       h('a.btn', { href: '#/settings/libraries' }, 'Check library folders')));
     return { el };
@@ -1121,6 +1121,7 @@ export function modelsLibraryView(data) {
   draw();
   fill(el,
     hiddenNote(lib),
+    lockedNote({ context: 'library' }),
     h('div.page-head', h('div', h('h1', lib.name), count), h('div.toolbar', h('label.search-field.compact', icon('search'), filter), select, hideButton(lib))),
     filterStrip,
     crumbBar,
