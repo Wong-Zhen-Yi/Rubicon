@@ -2309,39 +2309,7 @@ html.photo-open { overflow: hidden; }
 }
 
 
-/* Compute & Tailscale Link */
-.stc-grid { min-height: 0; }
-.stc-center {
-  min-height: 0; min-width: 0; overflow-y: auto;
-  display: flex; flex-direction: column; gap: 10px;
-}
-.stc-left .stc-card, .stc-right .stc-card {
-  background: transparent; border: 0; border-radius: 0; padding: 0;
-}
-.stc-left .st3-grid2 { grid-template-columns: 1fr; }
-.stc-card {
-  display: flex; flex-direction: column; gap: 10px;
-  background: var(--wall); border: 1px solid var(--line); border-radius: 10px; padding: 14px;
-}
-.stc-list { display: flex; flex-direction: column; gap: 8px; }
-.stc-peer-row {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-  padding: 9px 10px; border-radius: 8px; background: var(--booth); border: 1px solid var(--line);
-}
-.stc-peer-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.stc-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
-.stc-job-card {
-  display: flex; flex-direction: column; gap: 6px; padding: 9px 10px;
-  border-radius: 8px; background: var(--booth); border: 1px solid var(--line);
-}
-.stc-log {
-  margin: 0; padding: 7px 9px; border-radius: 6px; background: #0f131d; color: var(--dim);
-  font: 11.5px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-x: auto;
-}
-.stc-outputs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.stc-thumb { max-width: 200px; max-height: 140px; border-radius: 6px; border: 1px solid var(--line); }
-
-/* ---------- Live Build Jobs (Rail, Compute & Link, 3D Studio, Activity) ---------- */
+/* ---------- Live Build Jobs (Rail, 3D Studio, Activity) ---------- */
 @keyframes lj-pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.82); }
@@ -2462,9 +2430,6 @@ button.lj-part-chip:hover { border-color: var(--lamp); background: var(--seat); 
   margin-left: auto; font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
   background: var(--lamp); color: var(--lamp-ink); font-variant-numeric: tabular-nums;
 }
-
-/* Compute & Link full-width top span for Live Build Jobs */
-.stc-live-span { grid-column: 1 / -1; }
 
 /* 3D Studio live-builds floating drawer */
 .st3-live-drawer {

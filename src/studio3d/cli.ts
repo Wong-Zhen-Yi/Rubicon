@@ -136,7 +136,7 @@ async function main() {
     const [width, height] = parseSize(typeof flags.size === 'string' ? flags.size : undefined) ?? [];
     // The turn ends with this process.
     await heavyTurn(cmd === 'parts' ? 'studio3d_build_parts' : 'studio3d_render', {
-      execution: 'local', engine: flags.engine, width, height, frames: Number(flags.frames) || undefined,
+      engine: flags.engine, width, height, frames: Number(flags.frames) || undefined,
     }, { onWait: (reason) => console.error(reason) });
   }
 

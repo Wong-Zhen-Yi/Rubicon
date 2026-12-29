@@ -256,7 +256,7 @@ test('studio3dSpec includes Bob-Pipe syntax and preprocessBobPipe expands includ
       method: 'tools/call',
       params: {
         name: 'studio3d_pipe',
-        arguments: { path: bodyPath, vars: { size_w: 140, size_h: 80 }, out_glb: outGlb, execution: 'local' },
+        arguments: { path: bodyPath, vars: { size_w: 140, size_h: 80 }, out_glb: outGlb },
       },
     });
     const parsed = JSON.parse((resp?.result as any).content[0].text);
@@ -276,7 +276,6 @@ test('studio3dSpec includes Bob-Pipe syntax and preprocessBobPipe expands includ
         arguments: {
           prepend: [headPath],
           pipe: 'p = plate(50, 40) | mat("steel")',
-          execution: 'local',
         },
       },
     });
@@ -284,10 +283,10 @@ test('studio3dSpec includes Bob-Pipe syntax and preprocessBobPipe expands includ
     assert.equal(parsed2.ok, true, parsed2.error);
     assert.ok(Math.abs((parsed2.parts.p.bbox_max[0] - parsed2.parts.p.bbox_min[0]) - 50) < 0.01);
 
-    // studio3d_render includes routing decision and supports execution/offload_device
+    // studio3d_render runs locally via Bob or Three.js without remote offload parameters
     const renderTool = MCP_TOOLS.find((tool) => tool.name === 'studio3d_render');
-    assert.ok(renderTool && 'execution' in renderTool.inputSchema.properties);
-    assert.ok(renderTool && 'offload_device' in renderTool.inputSchema.properties);
+    assert.ok(renderTool);
+    assert.ok(!('offload_device' in renderTool.inputSchema.properties));
     const outPng = path.join(tmp, 'part.png');
     const rResp = await handle({
       jsonrpc: '2.0',
@@ -301,7 +300,6 @@ test('studio3dSpec includes Bob-Pipe syntax and preprocessBobPipe expands includ
           width: 160,
           height: 120,
           spp: 2,
-          execution: 'local',
         },
       },
     }).catch(() => null);

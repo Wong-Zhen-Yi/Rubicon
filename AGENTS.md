@@ -66,7 +66,7 @@ Several agents often work on this computer at once, and it has run out of memory
 
 - **Tests:** while working, run `npm run test:changed` or name the files (`npm test -- test/lock.test.ts`). Run the full `npm test` once, before the pull request. Don't call `node --test "test/*.test.ts"`: the runner shares one limit between all test runs on the computer, and that command doesn't.
 - **Temporary files:** on Linux `/tmp` may be held in memory and capped per user. Put large files, repository copies and builds under `/var/tmp` or in a git worktree, and delete them when done.
-- **Bob, Blender, Unreal and other builds of your own:** run one at a time through the shared lock or the Computer Link pool (`pool_status` shows what is running), not several in the background.
+- **Bob, Blender, Unreal and other builds of your own:** run one at a time through the shared lock (`src/heavy-turn.ts` / `src/machine-slots.ts`), not several in the background.
 
 ### Invariants to preserve
 
@@ -77,15 +77,12 @@ Several agents often work on this computer at once, and it has run out of memory
 - **API contracts & lock sweep:** Register JSON routes through `src/contracts/index.ts` and keep `test/contracts.test.ts` updated. Any new `GET` route that can expose library contents must be included in the locked-folder sweep in `test/lock.test.ts`.
 - **Skill mirror parity:** Keep `skills/cli-anything-rubicon/SKILL.md` and `agent-harness/cli_anything/rubicon/skills/SKILL.md` byte-for-byte identical (`npm run check` verifies this).
 
-## Agent routing policy: Use Rubicon locally for small jobs
+## Local Studio Tool Guidance
 
-AI agents should use Rubicon's fast local MCP/CLI tools (`node src/mcp.ts`, `npm run studio3d`, `npm run photo`, `npm run render`) directly for small jobs instead of spawning heavyweight external tools (such as full Blender startups) or incurring remote offload transfer overhead:
+AI agents should use Rubicon's fast local MCP/CLI tools (`node src/mcp.ts`, `npm run studio3d`, `npm run photo`, `npm run render`) directly instead of spawning heavyweight external tools (such as full Blender startups):
 
-| Job class | Default target | Why |
+| Job class | Default tool | Why |
 | --- | --- | --- |
-| 3D parametric build, boolean, watertight check, GLB/STL/OBJ export | **Local Rubicon (`studio3d_pipe` / `studio3d_edit`)** | Bob completes solid builds in ~3–20 ms locally (20x–200x faster than Blender, faster than any network round-trip) |
-| Quick 3D preview (`<= 1024x768`, `spp <= 32`, `1` frame) or Three.js contact sheet | **Local Rubicon (`studio3d_render` / `render_3d_model`)** | Sub-second to ~2s locally with bounded inline previews |
-| Single photo inspect/edit/compare or small batch (`<= 5` files) | **Local Rubicon (`photo_inspect` / `photo_edit` / `photo_compare`)** | Completes in <500 ms locally, non-destructive, zero upload overhead |
-| Heavy 3D renders (`> 1024x768` or `spp > 32` or multi-frame animations), large photo batches (`> 5` files), video exports | **Offload through the Computer Link compute pool (`compute_offload_3d` / `execution="auto"`)**. Jobs are sent with `cl pool submit`, so they use the worker's shared locks and memory guard, show in `pool_jobs`, work on Windows and Unix workers, and are ended at their time limit. If the worker can't be reached, a small job runs locally and a heavy one fails with a clear error | Network transfer pays off once a linked peer is available; gracefully falls back to local if no peer is linked |
-
-Use `compute_route` (or `npm run compute -- route`) and `npm run bench:efficacy` to verify routing and latency efficacy.
+| 3D parametric build, boolean, watertight check, GLB/STL/OBJ export | **Local Rubicon (`studio3d_pipe` / `studio3d_edit`)** | Bob completes solid builds in ~3–20 ms locally (20x–200x faster than Blender) |
+| 3D preview or Three.js contact sheet | **Local Rubicon (`studio3d_render` / `render_3d_model`)** | Fast local renders with bounded inline previews and shared memory/turn guards |
+| Photo inspect/edit/compare or batch | **Local Rubicon (`photo_inspect` / `photo_edit` / `photo_compare` / `photo_batch`)** | Completes locally, non-destructive, with automatic concurrency guards |

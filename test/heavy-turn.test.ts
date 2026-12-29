@@ -19,7 +19,7 @@ function setup(t: { after(fn: () => void): void }): HeavyTurnOptions & { folder:
   return { folder, memorySampler: memory(12_000), pollMs: 5 };
 }
 
-test('heavy work takes turns, and work that is light or runs elsewhere does not wait', async (t) => {
+test('heavy work takes turns, and light work does not wait', async (t) => {
   const opts = setup(t);
   const first = await heavyTurn(...RENDER, opts);
   let waited = '';
@@ -27,7 +27,7 @@ test('heavy work takes turns, and work that is light or runs elsewhere does not 
   const second = heavyTurn(...RENDER, { ...opts, turnWaitMs: 60_000, onWait: (reason) => { waited = reason; } })
     .then((done) => { started = true; return done; });
   await heavyTurn('studio3d_pipe', { pipe: 'box 1 1 1' }, opts);
-  await heavyTurn('compute_offload_3d', { device: 'other-pc' }, opts);
+  await heavyTurn('photo_inspect', { path: 'sample.jpg' }, opts);
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(started, false);
   assert.match(waited, /another heavy job/);
