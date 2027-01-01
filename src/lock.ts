@@ -7,7 +7,7 @@ import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import type { RowFilter } from './catalog.ts';
+
 import { HttpError, parseCookies } from './http.ts';
 
 export const UNLOCK_COOKIE = 'rubicon_unlock';
@@ -175,6 +175,7 @@ export class Locks {
   private unlocks = new Map<string, Unlocked>();
   private scopes = new AsyncLocalStorage<Scope>();
   /** Wrong PINs in a row from each device, and when it may try again. */
+  private checking = new Set<string>();
   private guesses = new Map<string, { wrong: number; until: number }>();
   /** When each recent wrong PIN was entered, from any device. */
   private recentWrong: number[] = [];
@@ -182,14 +183,6 @@ export class Locks {
   /** SQLite's count of changes made by other connections, such as `npm run reset-locks`. */
   private dataVersion = -1;
   private dataVersionStmt: ReturnType<DatabaseSync['prepare']>;
-
-  /** For the catalog: hides the files of folders the current request hasn't unlocked. */
-  readonly filter: RowFilter = {
-    active: () => this.folders.length > 0 && !!this.scope(),
-    hidden: (file) => this.hidden(file),
-    hiddenLibrary: (libraryId) => this.hiddenLibrary(libraryId),
-    hiddenKeys: (platform) => this.hiddenKeys(platform),
-  };
 
   constructor(db: DatabaseSync, opts: LockOptions = {}) {
     this.db = db;
@@ -362,26 +355,6 @@ export class Locks {
     return hidden;
   }
 
-  /** What the current request is kept from seeing, for list queries to find by index (see `RowFilter`). */
-  private hiddenKeys(platform: NodeJS.Platform): { paths: string[]; libraries: number[] } | null {
-    if (platform !== this.platform) return null;
-    const scope = this.scope();
-    const paths: string[] = [];
-    const libraries: number[] = [];
-    if (!scope) return { paths, libraries };
-    const sep = platform === 'win32' ? '\\' : '/';
-    for (const f of this.folders) {
-      // A list doesn't say which folders its rows are in, so it counts as holding files from every unlocked one.
-      if (scope.unlocked.has(f.id)) scope.sawLocked = true;
-      else if (f.libraryId !== undefined) {
-        if (Number.isSafeInteger(f.libraryId)) libraries.push(f.libraryId);
-      } else if (!f.key || f.key.endsWith(sep) || /[\0\ufffd]/.test(f.key) || !f.key.isWellFormed()) {
-        return null; // A name SQLite may hold in other bytes than JavaScript shows, or not a plain folder.
-      } else paths.push(f.key);
-    }
-    return { paths, libraries };
-  }
-
   /** Whether a device may see `file` (and optionally its library), outside its own requests (for events). */
   visibleTo(token: string | undefined, owner: string, file: string, libraryId?: number): boolean {
     this.reloadIfChanged();
@@ -434,7 +407,17 @@ export class Locks {
     }
     const value = checkPin(pin);
     const folders = [...this.folders];
-    const matches = await Promise.all(folders.map((f) => pinMatches(value, f.hash)));
+    if (this.checking.has(owner) || this.checking.size >= 4) {
+      throw new HttpError(429, 'Wait for the other PIN check to finish.', 'PIN_PAUSED');
+    }
+    this.checking.add(owner);
+    let matches: boolean[];
+    try {
+      matches = [];
+      for (const folder of folders) matches.push(await pinMatches(value, folder.hash));
+    } finally {
+      this.checking.delete(owner);
+    }
     // Checking takes a moment, in which a lock can go and another get its id.
     this.reloadIfChanged();
     const opened = folders.filter((f, i) => matches[i] && this.current(f)).map((f) => f.id);

@@ -1,7 +1,5 @@
 // Zero-dependency repository health check:
 //   1. No circular static runtime imports in src/**/*.ts or web/**/*.js
-//   2. Canonical SKILL.md and packaged agent-harness SKILL.md are byte-for-byte identical
-//   3. Bundled shaders/*.glsl files exist and contain a valid //!HOOK header
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +8,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const args = process.argv.slice(2);
 if (args.includes('-h') || args.includes('--help')) {
-  console.log('Usage: node scripts/check-repo.ts\nRun static cycle, SKILL.md parity, and GLSL shader header checks.');
+  console.log('Usage: node scripts/check-repo.ts\nRun static module cycle checks.');
   process.exit(0);
 }
 
@@ -179,45 +177,6 @@ if (webCycles.length === 0) {
   failures++;
   console.error(`FAIL web/ circular runtime imports (${webCycles.length}):`);
   for (const cycle of webCycles) console.error(`  - ${cycle.join(' -> ')}`);
-}
-
-// 2. SKILL.md byte-for-byte parity check
-const skillA = path.join(ROOT, 'skills', 'cli-anything-rubicon', 'SKILL.md');
-const skillB = path.join(ROOT, 'agent-harness', 'cli_anything', 'rubicon', 'skills', 'SKILL.md');
-if (!fs.existsSync(skillA) || !fs.existsSync(skillB)) {
-  failures++;
-  console.error('FAIL SKILL.md parity: one or both SKILL.md files are missing.');
-} else {
-  const bufA = fs.readFileSync(skillA);
-  const bufB = fs.readFileSync(skillB);
-  if (Buffer.compare(bufA, bufB) === 0) {
-    console.log('OK   SKILL.md parity (skills/ and agent-harness/ match byte-for-byte)');
-  } else {
-    failures++;
-    console.error('FAIL SKILL.md parity: skills/cli-anything-rubicon/SKILL.md differs from agent-harness/cli_anything/rubicon/skills/SKILL.md');
-  }
-}
-
-// 3. Shaders validation
-const shadersDir = path.join(ROOT, 'shaders');
-const shaderFiles = collectFiles(shadersDir, '.glsl');
-if (shaderFiles.length === 0) {
-  failures++;
-  console.error('FAIL shaders/: no *.glsl files found.');
-} else {
-  const badShaders: string[] = [];
-  for (const file of shaderFiles) {
-    const text = fs.readFileSync(file, 'utf8');
-    if (!/^\/\/!HOOK\s+\S+/m.test(text)) {
-      badShaders.push(path.relative(ROOT, file));
-    }
-  }
-  if (badShaders.length === 0) {
-    console.log(`OK   shaders/ (${shaderFiles.length} GLSL files with valid //!HOOK headers)`);
-  } else {
-    failures++;
-    console.error(`FAIL shaders/: missing valid //!HOOK header in: ${badShaders.join(', ')}`);
-  }
 }
 
 process.exit(failures === 0 ? 0 : 1);

@@ -3,25 +3,38 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="dark light">
-  <meta name="theme-color" content="#101115">
+  <meta name="theme-color" content="#151b26">
   <title>Rubicon</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/desktop.css" media="(min-width: 761px) and ((min-height: 501px) or (min-width: 961px) or (not (pointer: coarse)))">
-  <link rel="stylesheet" href="/mobile.css" media="(max-width: 760px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px)">
   <script type="module" src="/app.js"></script>
-  <!-- Fetch app.js's core imports alongside it instead of after it has been parsed. -->
-  <link rel="modulepreload" href="/lib.js">
-  <link rel="modulepreload" href="/nav.js">
-  <link rel="modulepreload" href="/cards.js">
-  <link rel="modulepreload" href="/live.js">
-  <link rel="modulepreload" href="/browse.js">
 </head>
 <body>
-  <div id="app"></div>
-  <div id="announcer" class="visually-hidden" aria-live="polite"></div>
-  <div id="announcer-assertive" class="visually-hidden" aria-live="assertive" role="alert"></div>
-  <noscript>Rubicon needs JavaScript turned on.</noscript>
+  <header class="bar">
+    <a class="brand" href="/" aria-label="Rubicon home"><img src="/icon.svg" alt="">Rubicon</a>
+    <nav id="nav" aria-label="Library" hidden>
+      <button type="button" data-kind="" aria-current="page">Home</button>
+      <button type="button" data-kind="movie">Movies</button>
+      <button type="button" data-kind="tv">TV shows</button>
+    </nav>
+    <div id="actions" class="actions" hidden>
+      <button type="button" id="lock" hidden>Unlock folders</button>
+      <button type="button" id="settings" hidden>Settings</button>
+      <button type="button" id="pair" class="primary" hidden>Pair a phone</button>
+    </div>
+  </header>
+  <main id="main" aria-busy="true">
+    <p role="status">Opening Rubicon…</p>
+  </main>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <div class="dialog-head">
+      <h2 id="dialog-title"></h2>
+      <button id="close" type="button" aria-label="Close">×</button>
+    </div>
+    <div id="dialog-body"></div>
+  </dialog>
+  <template id="cover">
+    <img class="cover-image" src="" alt="" loading="lazy" decoding="async">
+  </template>
 </body>
 </html>
