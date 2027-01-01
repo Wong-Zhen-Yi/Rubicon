@@ -15,7 +15,13 @@ On Windows you can also use `start.cmd`. On macOS and Linux use `./start.sh`. Th
 
 To run just the server, use `npm start` and open `http://127.0.0.1:8421` on the server computer. Use `npm start -- --help` to see server options. `RUBICON_VIDEO_PORT`, `RUBICON_VIDEO_HOST`, and `RUBICON_VIDEO_DATA_DIR` also work for the desktop launch.
 
-Rubicon starts with an empty catalog and uses a fresh data folder called `Rubicon Video` on Windows and macOS or `rubicon-video` on Linux. The previous Rubicon installation used port 8420 and a separate data folder.
+Rubicon starts with an empty catalog and uses a fresh data folder called `Rubicon Video` on Windows and macOS or `rubicon-video` on Linux. The rebuilt catalog uses its own database.
+
+## Automatic updates
+
+Official Git checkouts on the Main branch with no local source changes fetch updates when Rubicon is running. Rubicon restarts the server when playback is idle and refreshes its desktop window. The existing Windows tray and background services can open the new release. On those launchers Rubicon keeps the original server address, while the standalone rebuild defaults to port 8421. The catalog and device pairings start fresh.
+
+Open **Pair a phone** inside the Rubicon window to generate a link.
 
 ## Add movies and TV
 

@@ -1,4 +1,4 @@
-import { mkdir, realpath } from 'node:fs/promises';
+import { mkdir, readFile, realpath } from 'node:fs/promises';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { Access } from './access.ts';
 import { Catalog, itemView, localFile } from './catalog.ts';
 import { api, ContractError, type RequestOf, type ResponseOf, type RouteKey } from './contracts/index.ts';
-import { HttpError, Router, readJson, sendFile, sendJson, type Ctx, type Viewer } from './http.ts';
+import { HttpError, Router, mimeFor, readJson, sendFile, sendJson, type Ctx, type Viewer } from './http.ts';
 import { isAgentRequest, Locks, UNLOCK_COOKIE, unlockToken } from './lock.ts';
 import { Playback, playView } from './playback.ts';
 
@@ -33,6 +33,9 @@ function idOf(value: string | number) {
 }
 
 export async function createServer(options: { dataDir: string; port: number; host?: string; now?: () => number }) {
+  const assets = new Map(await Promise.all([...publicFiles].map(async ([route, name]) => [
+    route, { data: await readFile(path.join(web, name)), mime: mimeFor(name) },
+  ] as const)));
   const host = options.host ?? '0.0.0.0';
   await mkdir(options.dataDir, { recursive: true, mode: 0o700 });
   const dir = await realpath(options.dataDir);
@@ -207,7 +210,10 @@ export async function createServer(options: { dataDir: string; port: number; hos
     }
   }
 
+  let openRequests = 0;
   const server = createHttpServer(async (req, res) => {
+    openRequests++;
+    res.once('close', () => { openRequests--; });
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -220,9 +226,10 @@ export async function createServer(options: { dataDir: string; port: number; hos
       const url = new URL(req.url, authority.origin);
       const safe = method === 'GET' || method === 'HEAD';
       if (!safe && req.headers.origin !== authority.origin) throw new HttpError(403, 'This request must come from Rubicon.');
-      const staticFile = safe && publicFiles.get(url.pathname);
+      const staticFile = safe && assets.get(url.pathname);
       if (staticFile) {
-        await sendFile(req, res, path.join(web, staticFile), noStore);
+        res.writeHead(200, { 'Content-Type': staticFile.mime, 'Content-Length': staticFile.data.length });
+        res.end(method === 'HEAD' ? undefined : staticFile.data);
         return;
       }
       const match = router.match(method, url.pathname);
@@ -255,6 +262,7 @@ export async function createServer(options: { dataDir: string; port: number; hos
   let closing: Promise<void> | undefined;
   return {
     port,
+    isIdle: () => openRequests === 0 && playback.isIdle() && !access.pairing(),
     async close() {
       closing ??= (async () => {
         const ended = new Promise<void>((resolve) => server.close(() => resolve()));

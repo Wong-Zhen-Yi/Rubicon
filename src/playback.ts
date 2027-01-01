@@ -384,6 +384,10 @@ export class Playback {
     }
   }
 
+  isIdle() {
+    return !this.starting.size && !this.sessions.size;
+  }
+
   async close() {
     clearInterval(this.reap);
     this.abort.abort();

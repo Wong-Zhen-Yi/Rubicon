@@ -80,6 +80,10 @@ export class Access {
     };
   }
 
+  pairing() {
+    return this.invite !== null && this.invite.expires > this.now();
+  }
+
   redeem(code: string, label: string) {
     // Links carry 192 random bits, expire, and can be redeemed once.
     const invite = this.invite;
