@@ -4,8 +4,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 
-export const chrome = [process.env.RUBICON_TEST_CHROME, 'google-chrome', 'chromium']
-  .find((bin) => bin && spawnSync(bin, ['--version'], { timeout: 3000 }).status === 0);
+export const chrome = [process.env.RUBICON_TEST_CHROME, 'google-chrome', 'chromium', 'C:/Program Files/Google/Chrome/Application/chrome.exe']
+  .find((bin) => bin && (fs.existsSync(bin) || spawnSync(bin, ['--version'], { timeout: 3000 }).status === 0));
 
 /** WebGL without a graphics card, for the 3D viewer. */
 export const SOFTWARE_WEBGL = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'];

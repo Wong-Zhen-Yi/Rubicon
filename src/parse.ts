@@ -148,3 +148,28 @@ export function subtitleLanguage(videoBase: string, subFile: string): { lang: st
   const lang = parts.find((p) => /^[a-z]{2,3}$/.test(p) && p !== 'sdh') ?? null;
   return { lang, forced };
 }
+
+/** Derive catalog metadata from the filename and its folders within one library. */
+export function describeVideo(kind: 'movie' | 'tv', root: string, file: string) {
+  const name = path.basename(file);
+  const dirs = path.relative(root, path.dirname(file)).split(path.sep).filter(Boolean);
+  if (kind === 'movie') {
+    let info = parseMovieName(name);
+    if (dirs.length) {
+      const parent = parseTitleAndYear(dirs[dirs.length - 1]);
+      if (parent.year && (!info.year || info.year === parent.year)) info = parent;
+    }
+    return { ...info, group: null, show: null, season: null, episode: null };
+  }
+
+  const info = parseEpisodeName(name);
+  const seriesFolder = dirs.find((folder) => parseSeasonFolder(folder) === null);
+  const parsed = seriesFolder ? parseTitleAndYear(seriesFolder) : null;
+  const show = parsed?.title || info.series || cleanTitle(stripExt(name));
+  const year = parsed?.year ?? info.year;
+  const seasonFolder = dirs.map(parseSeasonFolder).findLast((n) => n !== null);
+  const group = seriesFolder ?? show.toLowerCase() + '|' + (year ?? '');
+  const title = info.episodeTitle && sortTitle(info.episodeTitle) !== sortTitle(show) ? info.episodeTitle
+    : info.episode === null ? stripExt(name) : 'Episode ' + info.episode;
+  return { title, year, group, show, season: info.season ?? seasonFolder ?? 1, episode: info.episode };
+}

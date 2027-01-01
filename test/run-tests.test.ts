@@ -11,17 +11,15 @@ import { takeSlot } from '../src/machine-slots.ts';
 const all = fs.readdirSync('test').filter((f) => f.endsWith('.test.ts')).map((f) => `test/${f}`);
 
 test('a change runs the tests that can notice it', () => {
-  const mcp = testsFor(['src/mcp.ts'], all)!;
-  assert.ok(mcp.includes('test/agent-hardening.test.ts'), 'imports it');
-  assert.ok(!mcp.includes('test/parse.test.ts'));
-  assert.ok(testsFor(['src/scanner.ts'], all)!.includes('test/server.test.ts'), 'through import() in main.ts');
+  const playback = testsFor(['src/playback.ts'], all)!;
+  assert.ok(playback.includes('test/server.test.ts'), 'imports it through the server fixture');
+  assert.ok(!playback.includes('test/parse.test.ts'));
   assert.deepEqual(testsFor(['test/parse.test.ts'], all), ['test/parse.test.ts']);
-  assert.ok(testsFor(['test/chrome.ts'], all)!.includes('test/photos-browser.test.ts'), 'a helper');
+  assert.ok(testsFor(['test/chrome.ts'], all)!.includes('test/phone-browser.test.ts'), 'a helper');
   const web = testsFor(['web/styles.css'], all)!;
   for (const f of all) if (fs.readFileSync(f, 'utf8').includes("'./chrome.ts'")) assert.ok(web.includes(f), `${f} opens a page`);
   assert.deepEqual(testsFor(['README.md', 'docs/architecture.md'], all), []);
   assert.equal(testsFor(['package.json'], all), null, 'may matter anywhere');
-  assert.equal(testsFor(['src/mcp.ts', 'shaders/cas.glsl'], all), null);
   assert.ok(testsFor(['src/no-longer-there.ts'], all)!.includes('test/server.test.ts'));
 });
 

@@ -61,7 +61,7 @@ export function testsFor(changed: string[], tests: string[]): string[] | null {
     if (code.some((f) => used.has(f))) return true;
     // A deleted or renamed file is no longer found by name: anything that starts the server may miss it.
     if (code.some((f) => !fs.existsSync(path.join(ROOT, f))) && used.has('src/server.ts')) return true;
-    return web && (used.has('test/chrome.ts') || used.has('src/model-render.ts') || used.has('src/http.ts'));
+    return web && (used.has('test/chrome.ts') || used.has('src/http.ts'));
   });
 }
 

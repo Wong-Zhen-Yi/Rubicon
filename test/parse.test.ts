@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
 import { parseEpisodeName, parseMovieName, parseSeasonFolder, sortTitle, subtitleLanguage } from '../src/parse.ts';
-import { describe as describeFile, isInside } from '../src/scanner.ts';
+import { describeVideo } from '../src/parse.ts';
 
 test('movie names', () => {
   const cases: [string, string, number | null][] = [
@@ -63,36 +63,29 @@ test('subtitle languages from sidecar names', () => {
 
 test('describe uses folder structure', () => {
   const root = path.join(path.sep, 'media', 'Shows');
-  const ep = describeFile('shows', { root, file: path.join(root, 'The Bear (2022)', 'Season 2', 'The.Bear.S02E06.Fishes.mkv') });
-  assert.equal(ep.series, 'The Bear');
-  assert.equal(ep.seriesYear, 2022);
+  const ep = describeVideo('tv', root, path.join(root, 'The Bear (2022)', 'Season 2', 'The.Bear.S02E06.Fishes.mkv'));
+  assert.equal(ep.show, 'The Bear');
+  assert.equal(ep.year, 2022);
   assert.equal(ep.season, 2);
   assert.equal(ep.episode, 6);
   assert.equal(ep.title, 'Fishes');
 
   // No season marker in the name: the season folder decides.
-  const ep2 = describeFile('shows', { root, file: path.join(root, 'Planet', 'Season 3', '04.mkv') });
+  const ep2 = describeVideo('tv', root, path.join(root, 'Planet', 'Season 3', '04.mkv'));
   assert.equal(ep2.season, 3);
   assert.equal(ep2.episode, 4);
   assert.equal(ep2.title, 'Episode 4');
 
   const mroot = path.join(path.sep, 'media', 'Movies');
-  const mv = describeFile('movies', { root: mroot, file: path.join(mroot, 'Heat (1995)', 'heat.mkv') });
+  const mv = describeVideo('movie', mroot, path.join(mroot, 'Heat (1995)', 'heat.mkv'));
   assert.deepEqual([mv.title, mv.year], ['Heat', 1995]);
-});
-
-test('isInside', () => {
-  const root = path.join(path.sep, 'a', 'b');
-  assert.equal(isInside(root, path.join(root, 'c.mkv')), true);
-  assert.equal(isInside(root, path.join(path.sep, 'a', 'bc', 'd.mkv')), false);
-  assert.equal(isInside(root, root), false);
 });
 
 test('describe keeps years from dotted library folder names', () => {
   const root = path.join(path.sep, 'synthetic');
-  const movie = describeFile('movies', { root, file: path.join(root, 'Test.Movie.(2001)', 'video.mkv') });
+  const movie = describeVideo('movie', root, path.join(root, 'Test.Movie.(2001)', 'video.mkv'));
   assert.deepEqual([movie.title, movie.year], ['Test Movie', 2001]);
 
-  const episode = describeFile('shows', { root, file: path.join(root, 'Test.Show.(2002)', 'S01E01.mkv') });
-  assert.deepEqual([episode.series, episode.seriesYear], ['Test Show', 2002]);
+  const episode = describeVideo('tv', root, path.join(root, 'Test.Show.(2002)', 'S01E01.mkv'));
+  assert.deepEqual([episode.show, episode.year], ['Test Show', 2002]);
 });
