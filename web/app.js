@@ -126,11 +126,11 @@ dialog.addEventListener('close', () => {
   }
 });
 
-function art(item, css = '') {
+function art(item, css = '', series = false) {
   const cover = node('span', '', 'cover ' + css);
   const image = coverTemplate.content.firstElementChild.cloneNode();
   image.addEventListener('error', () => image.remove(), { once: true });
-  image.src = '/api/items/' + item.id + '/art';
+  image.src = '/api/items/' + item.id + '/art' + (series ? '?scope=series' : '');
   cover.append(image);
   return cover;
 }
@@ -148,7 +148,7 @@ function tile(item, resume) {
     ? [item.show, episodeNumber(item)].filter(Boolean).join(' · ')
     : [item.year, !isShow && item.watched ? 'Watched' : ''].filter(Boolean).join(' · ');
   const card = button('', () => isShow ? void showSeries(item) : void showItem(item), 'card');
-  const cover = art(item);
+  const cover = art(item, '', isShow);
   if (resume && item.duration > 0) {
     const watched = node('progress');
     watched.max = item.duration;
@@ -289,7 +289,7 @@ async function showSeries(item) {
       section.append(node('h3', season === 0 ? 'Specials' : 'Season ' + season), items);
       list.append(section);
     }
-    show(title, [art(episodes[0], 'detail-cover'), node('p', year ? String(year) : ''), list]);
+    show(title, [art(episodes[0], 'detail-cover', true), node('p', year ? String(year) : ''), list]);
   } catch (error) {
     if (version === modalVersion) report(loading, error);
   }

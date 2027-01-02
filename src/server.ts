@@ -109,10 +109,11 @@ export async function createServer(options: { dataDir: string; port: number; hos
     const episodes = catalog.series(params.id);
     return { title: episodes[0].show!, year: episodes[0].year, episodes: episodes.map(itemView) };
   });
-  router.get('/api/items/:id/art', async ({ req, res, params, viewer }) => {
+  router.get('/api/items/:id/art', async ({ req, res, params, query, viewer }) => {
     viewerRequired(viewer);
     const item = catalog.item(idOf(params.id));
-    const file = await playback.artwork(item, (candidate) => !locks.hidden(candidate));
+    const scope = query.get('scope') === 'series' ? 'series' : 'item';
+    const file = await playback.artwork(item, (candidate) => !locks.hidden(candidate), scope);
     requireCurrent(req, viewer, item.id, item.file);
     if (locks.hidden(file)) throw missing();
     await sendFile(req, res, file, noStore);

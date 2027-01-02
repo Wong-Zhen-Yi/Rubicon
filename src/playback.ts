@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { localFile, type Item } from './catalog.ts';
 import { startHelper } from './child-limits.ts';
 import { HttpError } from './http.ts';
-import { IMAGE_EXTENSIONS, stripExt, subtitleLanguage } from './parse.ts';
+import { IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, stripExt, subtitleLanguage } from './parse.ts';
 
 const mediaFormats = 'mov,matroska,webm,avi,asf,mpegts,mpeg,mpegvideo,flv,ogg,m4v';
 const textFormats = 'srt,webvtt,ass,microdvd';
@@ -29,8 +29,8 @@ function binary(name: 'ffprobe' | 'ffmpeg') {
 }
 
 async function capture(bin: string, args: string[], signal: AbortSignal, timeoutMs: number) {
+  const child = await startHelper(bin, args, ['ignore', 'pipe', 'ignore'], { signal, maxMs: timeoutMs });
   const timeout = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-  const child = await startHelper(bin, args, ['ignore', 'pipe', 'ignore'], { signal: timeout, maxMs: timeoutMs });
   return new Promise<Buffer>((resolve, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
@@ -291,27 +291,11 @@ export class Playback {
     }
   }
 
-  async artwork(item: Item, visible: (file: string) => boolean) {
+  async artwork(item: Item, visible: (file: string) => boolean, scope: 'item' | 'series' = 'item') {
     const dir = path.dirname(item.file);
     const base = stripExt(path.basename(item.file));
-    const looking = [dir];
-    if (item.kind === 'tv' && dir !== item.root) {
-      for (let parent = path.dirname(dir); parent !== item.root && parent !== path.dirname(parent); parent = path.dirname(parent)) {
-        looking.push(parent);
-      }
-    }
-    for (const folder of looking) {
-      const names = folder === dir ? [base, base + '-poster', 'poster', 'folder', 'cover'] : ['poster', 'folder', 'cover'];
-      for (const stem of names) {
-        for (const ext of IMAGE_EXTENSIONS) {
-          const file = path.join(folder, stem + ext);
-          if (visible(file) && existsSync(file)) {
-            const art = await localFile(file).catch(() => null);
-            if (art) return art;
-          }
-        }
-      }
-    }
+    const local = await findArtwork(item, dir, base, visible, scope);
+    if (local) return local;
     const key = 'cover-' + item.id + '-' + item.modified + '-' + item.size;
     let job = this.art.get(key);
     if (!job) {
@@ -331,11 +315,17 @@ export class Playback {
 
   private async makeArtwork(item: Item, target: string) {
     const file = await localFile(item.file);
+    const grab = (seekSeconds: number) => capture(binary('ffmpeg'), [
+      ...ffmpegOptions, ...sourceOptions(),
+      ...(seekSeconds > 0 ? ['-noaccurate_seek', '-ss', String(seekSeconds)] : []),
+      '-threads', '2', '-i', file, '-map', '0:V:0', '-frames:v', '1',
+      '-filter_threads', '1', '-vf', 'scale=480:-2,format=yuvj420p', '-an', '-sn', '-dn',
+      '-q:v', '4', '-f', 'image2pipe', '-c:v', 'mjpeg', 'pipe:1',
+    ], this.abort.signal, 20_000);
     try {
-      const frame = await capture(binary('ffmpeg'), [
-        ...ffmpegOptions, ...sourceOptions(), '-threads', '2', '-i', file, '-map', '0:V:0', '-frames:v', '1',
-        '-filter_threads', '1', '-vf', 'scale=480:-2', '-an', '-f', 'image2pipe', '-c:v', 'mjpeg', 'pipe:1',
-      ], this.abort.signal, 20_000);
+      let frame = await grab(15).catch(() => Buffer.alloc(0));
+      if (!frame.length) frame = await grab(0);
+      if (!frame.length) throw new Error('Empty thumbnail.');
       await writeFile(target, frame);
       return target;
     } catch {
@@ -395,6 +385,125 @@ export class Playback {
     await Promise.allSettled([...this.tasks, ...this.ending]);
     await rm(this.root, { recursive: true, force: true });
   }
+}
+
+function itemStems(base: string) {
+  return [
+    base,
+    base + '-poster',
+    base + '-thumb',
+    base + '-thumbnail',
+    base + '.thumb',
+    base + '-landscape',
+    base + '-fanart',
+    base + '-backdrop',
+  ];
+}
+
+function folderStems(folder: string, kind: Item['kind'], season: number | null, includeSeason: boolean) {
+  const seasonStems: string[] = [];
+  if (includeSeason && kind === 'tv' && season !== null) {
+    if (season === 0) {
+      seasonStems.push('season-specials-poster', 'season00-poster', 'season-specials', 'season00');
+    } else {
+      const padded = String(season).padStart(2, '0');
+      seasonStems.push(`season${padded}-poster`, `season${season}-poster`, `season${padded}`, `season${season}`);
+    }
+  }
+  return [
+    ...seasonStems,
+    'poster',
+    'folder',
+    'cover',
+    kind === 'movie' ? 'movie' : 'show',
+    path.basename(folder),
+    'thumb',
+    'thumbnail',
+    'landscape',
+    'fanart',
+    'backdrop',
+  ];
+}
+
+type FolderMedia = { images: Map<string, string>; videos: number };
+
+async function listFolderMedia(folder: string): Promise<FolderMedia> {
+  const images = new Map<string, string>();
+  let videos = 0;
+  const entries = await readdir(folder, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') || !entry.isFile()) continue;
+    const lower = entry.name.toLowerCase();
+    const ext = path.extname(lower);
+    if (IMAGE_EXTENSIONS.includes(ext)) images.set(lower, entry.name);
+    else if (VIDEO_EXTENSIONS.has(ext)) videos++;
+  }
+  return { images, videos };
+}
+
+async function folderMedia(folder: string, cache: Map<string, FolderMedia>) {
+  let media = cache.get(folder);
+  if (!media) {
+    media = await listFolderMedia(folder);
+    cache.set(folder, media);
+  }
+  return media;
+}
+
+async function matchFolderImage(
+  folder: string,
+  stems: string[],
+  visible: (file: string) => boolean,
+  cache: Map<string, FolderMedia>,
+) {
+  const { images } = await folderMedia(folder, cache);
+  for (const stem of stems) {
+    for (const ext of IMAGE_EXTENSIONS) {
+      const actual = images.get((stem + ext).toLowerCase());
+      if (!actual) continue;
+      const file = path.join(folder, actual);
+      if (!visible(file)) continue;
+      const art = await localFile(file).catch(() => null);
+      if (art) return art;
+    }
+  }
+  return null;
+}
+
+async function findArtwork(
+  item: Item,
+  dir: string,
+  base: string,
+  visible: (file: string) => boolean,
+  scope: 'item' | 'series',
+) {
+  const cache = new Map<string, FolderMedia>();
+  const dedicatedFolders: string[] = [];
+  if (dir !== item.root) {
+    if (item.kind === 'tv' || (await folderMedia(dir, cache)).videos <= 1) dedicatedFolders.push(dir);
+    if (item.kind === 'tv') {
+      for (let parent = path.dirname(dir); parent !== item.root && parent !== path.dirname(parent); parent = path.dirname(parent)) {
+        dedicatedFolders.push(parent);
+      }
+    }
+  }
+
+  if (scope === 'series' && item.kind === 'tv') {
+    for (const folder of [...dedicatedFolders].reverse()) {
+      const hit = await matchFolderImage(folder, folderStems(folder, 'tv', null, false), visible, cache);
+      if (hit) return hit;
+    }
+    return matchFolderImage(dir, itemStems(base), visible, cache);
+  }
+
+  const itemHit = await matchFolderImage(dir, itemStems(base), visible, cache);
+  if (itemHit) return itemHit;
+  for (let i = 0; i < dedicatedFolders.length; i++) {
+    const folder = dedicatedFolders[i];
+    const hit = await matchFolderImage(folder, folderStems(folder, item.kind, item.season, i > 0), visible, cache);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 function seconds(value: string) {
