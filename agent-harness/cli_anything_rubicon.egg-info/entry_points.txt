@@ -1,0 +1,2 @@
+[console_scripts]
+cli-anything-rubicon = cli_anything.rubicon.rubicon_cli:main

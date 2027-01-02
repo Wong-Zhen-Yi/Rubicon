@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: cli-anything-rubicon
+Version: 0.1.0
+Summary: CLI-Anything client for the Rubicon media server
+Requires-Python: >=3.10
+Requires-Dist: click>=8
+Requires-Dist: prompt-toolkit>=3
+Provides-Extra: test
+Requires-Dist: pytest>=8; extra == "test"
+Dynamic: provides-extra
+Dynamic: requires-dist
+Dynamic: requires-python
+Dynamic: summary

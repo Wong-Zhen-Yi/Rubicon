@@ -1,0 +1,5 @@
+click>=8
+prompt-toolkit>=3
+
+[test]
+pytest>=8
